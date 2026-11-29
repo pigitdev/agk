@@ -7,9 +7,14 @@ The `agk` executable runs native Agenkit sessions through the headless CLI or AC
 ```sh
 agk run --path /absolute/workspace --format stream-jsonl 'Summarize this repository'
 agk run --path /absolute/workspace --format stream-jsonl --thread-id THREAD_ID 'Continue the summary'
+agk session list --path /absolute/workspace
+agk session show THREAD_ID --path /absolute/workspace
+agk session export THREAD_ID --path /absolute/workspace
 ```
 
 `stream-jsonl` emits a `session_opened` event with `thread_id` when the turn starts, followed by redacted AGK wire events. `--format jsonl` emits the existing completed-turn report. For live model calls, select `--provider qwen` and provide `QWEN_API_KEY` and `QWEN_BASE_URL` in the environment or a file passed with `--env-file`. The default provider is a deterministic mock.
+
+The `session` commands print JSON and read metadata without selecting a provider. `show` prints the session identity. `export` includes session metadata and up to 1,000 recent redacted events. Discovery and resume use the workspace recorded when the session was created. Pass the same `--session-root` when working with a custom store.
 
 ## ACP client configuration
 
@@ -27,7 +32,7 @@ Launch `agk acp` as a custom stdio agent. Pass the same provider and storage opt
 }
 ```
 
-The agent negotiates ACP v1, creates and loads durable sessions, replays user and assistant text, and streams assistant chunks and tool status. It accepts one active prompt per connection. A cancel notification aborts at the runtime's next step boundary and returns `cancelled` on the original prompt. An advisory lock protects each durable thread from concurrent CLI and ACP writers. [ACP prompt lifecycle](https://agentclientprotocol.com/protocol/v1/prompt-turn), [ACP session setup](https://agentclientprotocol.com/protocol/v1/session-setup)
+The agent negotiates ACP v1 and streams assistant chunks and tool status. `session/list` returns paginated results for the supplied `cwd` and defaults to the agent process's working directory. `session/load` attaches a durable session and replays user and assistant text. `session/resume` attaches it without replay. `session/close` detaches the session and cancels its active turn if needed while preserving its durable history. The agent accepts one active prompt per connection. A cancel notification aborts at the runtime's next step boundary and returns `cancelled` on the original prompt. An advisory lock protects each durable thread from concurrent CLI and ACP writers. [ACP session list](https://agentclientprotocol.com/protocol/v1/session-list), [ACP prompt lifecycle](https://agentclientprotocol.com/protocol/v1/prompt-turn), [ACP session setup](https://agentclientprotocol.com/protocol/v1/session-setup)
 
 Project tool policy also applies over ACP. AGK sends `session/request_permission` for `Ask` decisions with redacted details and allow-once or deny choices. Cancellation, missing replies, and invalid choices deny the request. The default tools cover repository reads, session inspection, and skill reads. Select additional registered tools explicitly with `--tools`. Agent prompts currently accept text blocks, and workspace tool configuration comes from the AGK host.
 
@@ -42,4 +47,4 @@ This comparison covers the documented interfaces and AGK's local implementation.
 | **Codex** | `codex exec` with structured output, an SDK, and a bidirectional app-server protocol. [Integration surfaces](https://developers.openai.com/blog/codex-as-a-platform) | Persistent threads, turn steering and interruption, streamed command and file-change items, approval flows, and sandbox policy. [App server protocol](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md) |
 | **Pi** | CLI print and JSON modes, stdio RPC, and a TypeScript SDK. [CLI](https://docs.pi.dev/latest/cli), [RPC commands](https://docs.pi.dev/latest/rpc-commands) | Configurable coding tools, extensions, model selection, session branches, and compaction. Its RPC lets hosts steer the agent and invoke extension commands. [Extensions](https://docs.pi.dev/latest/extensions), [Session format](https://docs.pi.dev/latest/session-file-format) |
 
-The main gaps on AGK's command-line and ACP surfaces are session discovery, model and tool selection from the client, richer prompt attachments, in-flight steering, and structured diff and usage events. The Rust core already has durable session metadata, tool policies, and steering that those surfaces can reuse.
+The main gaps on AGK's command-line and ACP surfaces are model and tool selection from the client, richer prompt attachments, in-flight steering, and structured diff and usage events. The Rust core already has durable session metadata, tool policies, and steering that those surfaces can reuse.

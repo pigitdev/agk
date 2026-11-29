@@ -1,8 +1,10 @@
+use std::path::Path;
 use std::sync::Arc;
 
 pub use agenkitty_core::sessions::*;
 use agk::server::AgentSession;
 use agk_core::{AgenkitError, AgenkitResult};
+use serde::Serialize;
 
 use crate::tools::session::{
     SessionEventFilter, SessionMetadataStore, current_time_ms, redact_artifact_link,
@@ -10,6 +12,7 @@ use crate::tools::session::{
 };
 
 pub const DEFAULT_SESSION_EXPORT_EVENT_LIMIT: usize = 1_000;
+pub(crate) const LOCAL_PRINCIPAL: &str = "local:agenkitty";
 
 #[derive(Clone)]
 pub struct SessionHost {
@@ -23,11 +26,37 @@ pub struct SessionListFilter {
     pub project_id: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SessionListEntry {
     pub identity: SessionIdentity,
     pub event_count: u64,
     pub closed: bool,
+}
+
+impl SessionListFilter {
+    pub(crate) fn local(project_id: Option<String>) -> Self {
+        Self {
+            principal_key: Some(LOCAL_PRINCIPAL.to_owned()),
+            project_id,
+        }
+    }
+
+    fn matches(&self, identity: &SessionIdentity) -> bool {
+        self.principal_key
+            .as_ref()
+            .is_none_or(|principal| identity.principal_key.as_ref() == Some(principal))
+            && self
+                .project_id
+                .as_ref()
+                .is_none_or(|project| identity.project_id.as_ref() == Some(project))
+    }
+}
+
+pub(crate) fn project_id_from_root(root: &Path) -> String {
+    std::fs::canonicalize(root)
+        .unwrap_or_else(|_| root.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,19 +105,7 @@ impl SessionHost {
     }
 
     pub async fn list(&self, filter: SessionListFilter) -> AgenkitResult<Vec<SessionListEntry>> {
-        let mut identities = self.store.list_identities().await?;
-        identities.retain(|identity| {
-            filter
-                .principal_key
-                .as_ref()
-                .is_none_or(|principal| identity.principal_key.as_ref() == Some(principal))
-                && filter
-                    .project_id
-                    .as_ref()
-                    .is_none_or(|project| identity.project_id.as_ref() == Some(project))
-        });
-        identities.sort_by(|left, right| left.thread_id.cmp(&right.thread_id));
-
+        let identities = self.list_identities(filter).await?;
         let mut entries = Vec::with_capacity(identities.len());
         for identity in identities {
             let event_count = self.store.event_count(&identity.thread_id).await?;
@@ -102,8 +119,29 @@ impl SessionHost {
         Ok(entries)
     }
 
+    pub(crate) async fn list_identities(
+        &self,
+        filter: SessionListFilter,
+    ) -> AgenkitResult<Vec<SessionIdentity>> {
+        let mut identities = self.store.list_identities().await?;
+        identities.retain(|identity| filter.matches(identity));
+        identities.sort_by(|left, right| left.thread_id.cmp(&right.thread_id));
+        Ok(identities)
+    }
+
     pub async fn open(&self, thread_id: &str) -> AgenkitResult<Option<SessionIdentity>> {
         self.store.identity(thread_id).await
+    }
+
+    pub(crate) async fn open_local(
+        &self,
+        thread_id: &str,
+        project_id: Option<&str>,
+    ) -> AgenkitResult<Option<SessionIdentity>> {
+        Ok(self.open(thread_id).await?.filter(|identity| {
+            identity.project_id.as_deref() == project_id
+                && identity.principal_key.as_deref() == Some(LOCAL_PRINCIPAL)
+        }))
     }
 
     pub async fn export(

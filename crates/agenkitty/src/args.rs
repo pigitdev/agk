@@ -11,8 +11,9 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use crate::events::{render_human, render_jsonl};
 use crate::policy::{AutoApprover, ToolApprover, TtyApprover};
 use crate::project::ProjectContext;
+use crate::sessions::{SessionExportOptions, SessionHost, SessionListFilter};
 use crate::supervisor::{AgentRunOptions, FrameworkRunner, QwenProviderConfig};
-use crate::tools::resolve_tool_ids;
+use crate::tools::{LocalJsonlSessionMetadataStore, resolve_tool_ids};
 
 /// AGK command-line interface.
 #[derive(Debug, Parser)]
@@ -31,6 +32,8 @@ enum Command {
     Run(RunArgs),
     /// Serve native AGK sessions over ACP v1 on stdin and stdout.
     Acp(SessionOptions),
+    /// Inspect durable sessions in a workspace as JSON.
+    Session(SessionArgs),
     /// Inspect, validate, and render Agent Skills (RFC-121) without a run.
     Skills(crate::skills::SkillsArgs),
     /// Internal: the bubblewrap egress-proxy entrypoint. Not a user command — it
@@ -68,6 +71,28 @@ struct RunArgs {
     yes: bool,
     /// Prompt to send to the agent.
     prompt: String,
+}
+
+#[derive(Debug, Args)]
+struct SessionArgs {
+    /// Workspace directory.
+    #[arg(long, global = true, default_value = ".")]
+    path: PathBuf,
+    /// Durable session root. Relative paths are resolved against the workspace.
+    #[arg(long, global = true, value_name = "PATH")]
+    session_root: Option<PathBuf>,
+    #[command(subcommand)]
+    command: SessionCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionCommand {
+    /// List sessions in this workspace.
+    List,
+    /// Show the identity of one session.
+    Show { thread_id: String },
+    /// Export session metadata and recent redacted events.
+    Export { thread_id: String },
 }
 
 #[derive(Debug, Args)]
@@ -132,6 +157,7 @@ pub async fn run() -> Result<()> {
         Command::Doctor(args) => doctor(args).await,
         Command::Run(args) => run_prompt(args).await,
         Command::Acp(options) => crate::acp::run(options).await,
+        Command::Session(args) => inspect_session(args).await,
         Command::Skills(args) => {
             // The skills CLI carries its own 0/1/2 exit-code contract
             // (success / findings / usage), so it exits directly instead of
@@ -144,6 +170,60 @@ pub async fn run() -> Result<()> {
             let code = crate::tools::process::run_egress_shim(args.uds, args.command).await;
             std::process::exit(code);
         }
+    }
+}
+
+async fn inspect_session(args: SessionArgs) -> Result<()> {
+    let root = canonical_workspace(&args.path)?;
+    let project_id = root.to_string_lossy().into_owned();
+    let host = session_host(&root, args.session_root.as_deref())?;
+    let value = match &args.command {
+        SessionCommand::List => {
+            let entries = match host {
+                Some(host) => {
+                    host.list(SessionListFilter::local(Some(project_id)))
+                        .await?
+                }
+                None => Vec::new(),
+            };
+            serde_json::to_value(entries)?
+        }
+        SessionCommand::Show { thread_id } | SessionCommand::Export { thread_id } => {
+            let host = host.context("session not found in this workspace")?;
+            let identity = host
+                .open_local(thread_id, Some(&project_id))
+                .await?
+                .context("session not found in this workspace")?;
+            if matches!(&args.command, SessionCommand::Show { .. }) {
+                serde_json::to_value(identity)?
+            } else {
+                serde_json::to_value(
+                    host.export(thread_id, SessionExportOptions::default())
+                        .await?,
+                )?
+            }
+        }
+    };
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
+}
+
+pub(crate) fn canonical_workspace(path: &Path) -> Result<PathBuf> {
+    let root = path
+        .canonicalize()
+        .with_context(|| format!("resolve workspace `{}`", path.display()))?;
+    anyhow::ensure!(root.is_dir(), "workspace must be a directory");
+    Ok(root)
+}
+
+fn session_host(root: &Path, session_root: Option<&Path>) -> Result<Option<SessionHost>> {
+    let metadata = resolve_session_root(root, session_root).join("metadata");
+    if metadata.try_exists()? {
+        Ok(Some(SessionHost::new(Arc::new(
+            LocalJsonlSessionMetadataStore::open(metadata)?,
+        ))))
+    } else {
+        Ok(None)
     }
 }
 
@@ -178,6 +258,10 @@ async fn doctor(args: DoctorArgs) -> Result<()> {
 }
 
 impl SessionOptions {
+    pub(crate) fn session_host(&self, workspace: &Path) -> Result<Option<SessionHost>> {
+        session_host(workspace, self.session_root.as_deref())
+    }
+
     pub(crate) fn prepare(&self, path: &Path) -> Result<(FrameworkRunner, AgentRunOptions)> {
         let project = ProjectContext::discover(path)
             .with_context(|| format!("discover project at `{}`", path.display()))?;

@@ -11,6 +11,7 @@ use super::{approvals::Approval, rpc};
 
 pub(super) struct Turn {
     pub session_id: String,
+    pub close_requests: Vec<Value>,
     run: LiveRun,
     approvals: mpsc::Receiver<Approval>,
     pending: HashMap<String, Approval>,
@@ -40,6 +41,7 @@ impl Turn {
     ) -> Self {
         Self {
             session_id,
+            close_requests: Vec::new(),
             run,
             approvals,
             pending: HashMap::new(),

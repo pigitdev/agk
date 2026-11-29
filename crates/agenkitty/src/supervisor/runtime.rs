@@ -17,6 +17,7 @@ use futures::StreamExt;
 use crate::events::{FrameworkEvent, RunStatus};
 use crate::policy::{ToolApprover, no_approver_reason};
 use crate::project::load_project_config;
+use crate::sessions::{LOCAL_PRINCIPAL, SessionHost, project_id_from_root};
 use crate::tools::session::{redact_json_value, redact_text_to_limit};
 use crate::tools::{
     ArtifactRuntime, ArtifactScope, CurrentArtifactContext, CurrentMemoryContext,
@@ -32,8 +33,6 @@ use agenkitty_core::{
     ApprovalDecision, ApprovalRequest, PolicyDecision, PolicyEvaluator, SessionArtifactLink,
     SessionIdentity, SessionSourceRef, SessionStoreKind,
 };
-
-const LOCAL_PRINCIPAL: &str = "local:agenkitty";
 
 #[derive(Clone, Debug)]
 pub struct AgentRunOptions {
@@ -426,7 +425,11 @@ impl FrameworkRunner {
 
     async fn run(&self, options: AgentRunOptions, live: Option<Live>) -> Result<AgentRunReport> {
         let _turn_lock = match options.thread_id.as_deref() {
-            Some(id) => self.lock_turn(id)?,
+            Some(id) => {
+                let lock = self.lock_turn(id)?;
+                self.owned_session_identity(id).await?;
+                lock
+            }
             None => None,
         };
         let config = AgentConfig::new()
@@ -678,22 +681,31 @@ impl FrameworkRunner {
 
     pub(crate) async fn session_history(&self, id: &str) -> Result<Vec<Message>> {
         let _turn_lock = self.lock_turn(id)?;
-        let identity = self
-            .session_runtime
-            .store()
-            .identity(id)
+        self.owned_session_identity(id).await?;
+        let session = self.open_existing_session(id).await?;
+        Ok(session.history().await?)
+    }
+
+    pub(crate) async fn resume_session(&self, id: &str) -> Result<()> {
+        let _turn_lock = self.lock_turn(id)?;
+        self.owned_session_identity(id).await?;
+        self.open_existing_session(id).await?;
+        Ok(())
+    }
+
+    async fn owned_session_identity(&self, id: &str) -> Result<SessionIdentity> {
+        SessionHost::new(self.session_runtime.store().clone())
+            .open_local(id, self.project_id.as_deref())
             .await?
-            .context("session not found in this workspace")?;
-        anyhow::ensure!(
-            identity.project_id == self.project_id
-                && identity.principal_key.as_deref() == Some(LOCAL_PRINCIPAL),
-            "session not found in this workspace"
-        );
+            .context("session not found in this workspace")
+    }
+
+    async fn open_existing_session(&self, id: &str) -> Result<AgentSession> {
         let session = AgentSession::builder(&self.agenkit)
             .principal(local_principal())
             .open_existing(AgentThreadId::new(id))
             .await?;
-        Ok(session.history().await?)
+        Ok(session)
     }
 
     async fn persist_identity(
@@ -930,16 +942,6 @@ fn mock_builder() -> AgenkitBuilder {
     Agenkit::builder()
         .provider(MockProvider::new("local").default_text("hello from agenkitty mock"))
         .default_model(ModelRef::new("local/default"))
-}
-
-/// Derive a stable project id from a project root: the canonical path (so two
-/// worktrees of the same checkout, or relative vs absolute invocations, agree),
-/// falling back to the given path if it cannot be canonicalized.
-fn project_id_from_root(root: &Path) -> String {
-    std::fs::canonicalize(root)
-        .unwrap_or_else(|_| root.to_path_buf())
-        .to_string_lossy()
-        .into_owned()
 }
 
 /// Map a runtime event onto the supervisor's persisted [`FrameworkEvent`]

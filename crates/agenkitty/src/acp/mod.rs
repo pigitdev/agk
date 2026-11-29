@@ -15,13 +15,16 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 
-use crate::args::SessionOptions;
+use crate::args::{SessionOptions, canonical_workspace};
+use crate::sessions::SessionListFilter;
 use crate::supervisor::{AgentRunOptions, FrameworkRunner};
 use crate::tools::session::redact_text_to_limit;
 
 use self::approvals::ClientApprover;
 use self::rpc::{Request, error, message_chunk, success, update, write_frame};
 use self::turn::{Turn, Update};
+
+const SESSION_PAGE_SIZE: usize = 50;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +40,19 @@ struct LoadSession {
     session_id: String,
     #[serde(flatten)]
     workspace: Workspace,
+}
+
+#[derive(Clone, Copy)]
+enum OpenMode {
+    New,
+    Load,
+    Resume,
+}
+
+#[derive(Default, Deserialize)]
+struct ListSessions {
+    cwd: Option<PathBuf>,
+    cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -139,8 +155,12 @@ async fn serve(
                         }
                     }
                     Update::Finished => {
-                        if let Some(turn) = agent.active.take() {
+                        if let Some(mut turn) = agent.active.take() {
+                            let close_requests = std::mem::take(&mut turn.close_requests);
                             write_frame(&mut output, &turn.finish().await).await?;
+                            for id in close_requests {
+                                write_frame(&mut output, &success(id, json!({}))).await?;
+                            }
                         }
                     }
                 }
@@ -169,8 +189,22 @@ impl Agent {
         let response = match request.method.as_str() {
             "initialize" if !self.initialized => self.initialize(id, &params),
             _ if !self.initialized => error(id, -32600, "Initialize ACP first"),
-            "session/new" => self.open_session(id, params, false, output).await?,
-            "session/load" => self.open_session(id, params, true, output).await?,
+            "session/new" => self.open_session(id, params, OpenMode::New, output).await?,
+            "session/load" => {
+                self.open_session(id, params, OpenMode::Load, output)
+                    .await?
+            }
+            "session/resume" => {
+                self.open_session(id, params, OpenMode::Resume, output)
+                    .await?
+            }
+            "session/list" => self.list_sessions(id, params).await,
+            "session/close" => {
+                let Some(response) = self.close_session(id, &params) else {
+                    return Ok(());
+                };
+                response
+            }
             "session/prompt" => {
                 if let Some(response) = self.prompt(id, params) {
                     write_frame(output, &response).await?;
@@ -192,7 +226,10 @@ impl Agent {
             json!({
                 "protocolVersion": 1,
                 "agentInfo": {"name": "agk", "title": "AGK", "version": env!("CARGO_PKG_VERSION")},
-                "agentCapabilities": {"loadSession": true},
+                "agentCapabilities": {
+                    "loadSession": true,
+                    "sessionCapabilities": {"list": {}, "resume": {}, "close": {}}
+                },
                 "authMethods": []
             }),
         )
@@ -202,12 +239,12 @@ impl Agent {
         &mut self,
         id: Value,
         params: Value,
-        load: bool,
+        mode: OpenMode,
         output: &mut (impl AsyncWrite + Unpin),
     ) -> Result<Value> {
-        let (existing_id, workspace) = if load {
+        let (existing_id, workspace) = if !matches!(mode, OpenMode::New) {
             let Ok(params) = serde_json::from_value::<LoadSession>(params) else {
-                return Ok(error(id, -32602, "Invalid session load parameters"));
+                return Ok(error(id, -32602, "Invalid existing session parameters"));
             };
             (Some(params.session_id), params.workspace)
         } else {
@@ -245,19 +282,24 @@ impl Agent {
             {
                 return Ok(error(id, -32010, "Session already has an active turn"));
             }
-            let Ok(history) = runner.session_history(&session_id).await else {
-                return Ok(error(id, -32602, "Session unavailable in this workspace"));
-            };
-            for message in history {
-                let kind = match message.role {
-                    Role::User => "user_message_chunk",
-                    Role::Assistant => "agent_message_chunk",
-                    _ => continue,
+            if matches!(mode, OpenMode::Load) {
+                let Ok(history) = runner.session_history(&session_id).await else {
+                    return Ok(error(id, -32602, "Session unavailable in this workspace"));
                 };
-                let text = redact_text_to_limit(&message.text(), 256 * 1024);
-                if !text.is_empty() {
-                    write_frame(output, &update(&session_id, message_chunk(kind, &text))).await?;
+                for message in history {
+                    let kind = match message.role {
+                        Role::User => "user_message_chunk",
+                        Role::Assistant => "agent_message_chunk",
+                        _ => continue,
+                    };
+                    let text = redact_text_to_limit(&message.text(), 256 * 1024);
+                    if !text.is_empty() {
+                        write_frame(output, &update(&session_id, message_chunk(kind, &text)))
+                            .await?;
+                    }
                 }
+            } else if runner.resume_session(&session_id).await.is_err() {
+                return Ok(error(id, -32602, "Session unavailable in this workspace"));
             }
             session_id
         } else {
@@ -271,12 +313,76 @@ impl Agent {
             .insert(session_id.clone(), Session { runner, options });
         Ok(success(
             id,
-            if load {
-                json!({})
-            } else {
-                json!({"sessionId": session_id})
+            match mode {
+                OpenMode::New => json!({"sessionId": session_id}),
+                OpenMode::Load | OpenMode::Resume => json!({}),
             },
         ))
+    }
+
+    async fn list_sessions(&self, id: Value, params: Value) -> Value {
+        let params = if params.is_null() {
+            ListSessions::default()
+        } else {
+            let Ok(params) = serde_json::from_value::<ListSessions>(params) else {
+                return error(id, -32602, "Invalid session list parameters");
+            };
+            params
+        };
+        if params.cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
+            return error(id, -32602, "Session cwd must be an absolute directory");
+        }
+        let cwd = params.cwd.unwrap_or_else(|| PathBuf::from("."));
+        let Ok(cwd) = canonical_workspace(&cwd) else {
+            return error(id, -32602, "Session cwd must be an absolute directory");
+        };
+        let sessions = match self.options.session_host(&cwd) {
+            Ok(Some(host)) => {
+                let filter = SessionListFilter::local(Some(cwd.to_string_lossy().into_owned()));
+                match host.list_identities(filter).await {
+                    Ok(sessions) => sessions,
+                    Err(_) => return error(id, -32603, "AGK could not list sessions"),
+                }
+            }
+            Ok(None) => Vec::new(),
+            Err(_) => return error(id, -32603, "AGK could not open session metadata"),
+        };
+        let start = match params.cursor {
+            Some(cursor) => match sessions.binary_search_by(|entry| entry.thread_id.cmp(&cursor)) {
+                Ok(index) => index + 1,
+                Err(_) => return error(id, -32602, "Invalid session list cursor"),
+            },
+            None => 0,
+        };
+        let end = (start + SESSION_PAGE_SIZE).min(sessions.len());
+        let page = &sessions[start..end];
+        let entries: Vec<_> = page
+            .iter()
+            .map(|entry| json!({"sessionId": entry.thread_id, "cwd": cwd}))
+            .collect();
+        let mut result = json!({"sessions": entries});
+        if end < sessions.len() {
+            result["nextCursor"] = json!(sessions[end - 1].thread_id);
+        }
+        success(id, result)
+    }
+
+    fn close_session(&mut self, id: Value, params: &Value) -> Option<Value> {
+        let Some(session_id) = params["sessionId"].as_str().filter(|id| !id.is_empty()) else {
+            return Some(error(id, -32602, "A sessionId is required"));
+        };
+        self.sessions.remove(session_id);
+        if let Some(turn) = self
+            .active
+            .as_mut()
+            .filter(|turn| turn.session_id == session_id)
+        {
+            turn.cancel();
+            turn.close_requests.push(id);
+            None
+        } else {
+            Some(success(id, json!({})))
+        }
     }
 
     fn prompt(&mut self, id: Value, params: Value) -> Option<Value> {

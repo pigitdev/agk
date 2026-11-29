@@ -157,3 +157,28 @@ async fn cancel_releases_the_writer_and_rejects_late_approval() {
     assert!(!root.join("fixture.txt").exists());
     assert_eq!(other.run_prompt(other_turn).await.unwrap().thread_id, id);
 }
+
+#[tokio::test]
+async fn closing_a_session_cancels_pending_approval_and_preserves_the_thread() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let (mut agent, session_id) = tool_turn(&root).await;
+    let (_, permission) = next_permission(agent.active.as_mut().unwrap()).await;
+    let session = agent.sessions[&session_id].runner.clone();
+
+    assert!(
+        agent
+            .close_session(json!(31), &json!({"sessionId":session_id}))
+            .is_none()
+    );
+    assert!(!agent.sessions.contains_key(&session_id));
+    let mut turn = agent.active.take().unwrap();
+    turn.permission_result(
+        permission["id"].as_str().unwrap(),
+        &json!({"result":{"outcome":{"outcome":"selected","optionId":"allow-once"}}}),
+    );
+    assert_eq!(turn.close_requests, vec![json!(31)]);
+    assert_eq!(finish_turn(turn).await["result"]["stopReason"], "cancelled");
+    assert!(!root.join("fixture.txt").exists());
+    session.resume_session(&session_id).await.unwrap();
+}

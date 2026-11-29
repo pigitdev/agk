@@ -18,9 +18,13 @@ struct Client {
 }
 
 impl Client {
-    async fn launch() -> Self {
-        let mut process = Command::new(AGK)
-            .arg("acp")
+    async fn launch(cwd: &Path, session_root: Option<&Path>) -> Self {
+        let mut command = Command::new(AGK);
+        command.arg("acp").current_dir(cwd);
+        if let Some(session_root) = session_root {
+            command.arg("--session-root").arg(session_root);
+        }
+        let mut process = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
@@ -44,6 +48,12 @@ impl Client {
         assert_eq!(response["id"], "init");
         assert_eq!(response["result"]["protocolVersion"], 1);
         assert_eq!(response["result"]["agentCapabilities"]["loadSession"], true);
+        assert_eq!(
+            response["result"]["agentCapabilities"]["sessionCapabilities"],
+            json!({
+                "list": {}, "resume": {}, "close": {}
+            })
+        );
         client
     }
 
@@ -102,7 +112,7 @@ impl Client {
 async fn native_acp_and_headless_cli_share_a_durable_thread() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().canonicalize().unwrap();
-    let mut client = Client::launch().await;
+    let mut client = Client::launch(&cwd, None).await;
     let id = client.open(&cwd).await;
     client
         .send(
@@ -124,7 +134,35 @@ async fn native_acp_and_headless_cli_share_a_durable_thread() {
         })
         .collect();
     assert_eq!(answer, "hello from agenkitty mock");
+    client
+        .send(json!(5), "session/close", json!({"sessionId":id}))
+        .await;
+    assert_eq!(client.read().await["result"], json!({}));
+    client
+        .send(json!(6), "session/close", json!({"sessionId":id}))
+        .await;
+    assert_eq!(client.read().await["result"], json!({}));
+    client
+        .send(
+            json!(7),
+            "session/prompt",
+            json!({"sessionId":id,"prompt":[{"type":"text","text":"closed"}]}),
+        )
+        .await;
+    assert!(client.read().await.get("error").is_some());
     client.shutdown().await;
+
+    let entries = session_command(&cwd, None, &["list"]).await;
+    assert_eq!(entries.as_array().unwrap().len(), 1);
+    assert_eq!(entries[0]["identity"]["thread_id"], id);
+    assert_eq!(entries[0]["closed"], false);
+    assert_eq!(
+        session_command(&cwd, None, &["show", &id]).await["thread_id"],
+        id
+    );
+    let export = session_command(&cwd, None, &["export", &id]).await;
+    assert_eq!(export["identity"]["thread_id"], id);
+    assert!(export["total_events"].as_u64().unwrap() > 0);
 
     let run = Command::new(AGK)
         .args([
@@ -158,7 +196,12 @@ async fn native_acp_and_headless_cli_share_a_durable_thread() {
     );
     assert_eq!(events.last().unwrap()["event"], "stopped");
 
-    let mut restarted = Client::launch().await;
+    let mut restarted = Client::launch(&cwd, None).await;
+    restarted.send(json!(8), "session/list", json!({})).await;
+    assert_eq!(
+        restarted.read().await["result"]["sessions"],
+        json!([{"sessionId":id,"cwd":cwd}])
+    );
     restarted
         .send(
             json!(3),
@@ -188,6 +231,20 @@ async fn native_acp_and_headless_cli_share_a_durable_thread() {
         ]
     );
     restarted
+        .send(json!(9), "session/close", json!({"sessionId":id}))
+        .await;
+    assert_eq!(restarted.read().await["result"], json!({}));
+    restarted
+        .send(
+            json!(10),
+            "session/resume",
+            json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}),
+        )
+        .await;
+    let (history, response) = restarted.collect_until(10).await;
+    assert!(history.is_empty(), "resume must not replay the transcript");
+    assert_eq!(response["result"], json!({}));
+    restarted
         .send(
             json!(4),
             "session/prompt",
@@ -201,11 +258,138 @@ async fn native_acp_and_headless_cli_share_a_durable_thread() {
     restarted.shutdown().await;
 }
 
+async fn session_command(cwd: &Path, session_root: Option<&Path>, args: &[&str]) -> Value {
+    let mut command = Command::new(AGK);
+    command.arg("session").args(args).arg("--path").arg(cwd);
+    if let Some(session_root) = session_root {
+        command.arg("--session-root").arg(session_root);
+    }
+    let result = command.output().await.unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    serde_json::from_slice(&result.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn a_shared_store_keeps_workspace_sessions_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    std::fs::create_dir(&first).unwrap();
+    std::fs::create_dir(&second).unwrap();
+    let first = first.canonicalize().unwrap();
+    let second = second.canonicalize().unwrap();
+    assert_eq!(
+        session_command(&first, Some(&store), &["list"]).await,
+        json!([])
+    );
+    assert!(
+        !store.exists(),
+        "discovery should leave an unused workspace untouched"
+    );
+    let mut client = Client::launch(&first, Some(&store)).await;
+    let first_id = client.open(&first).await;
+    let second_id = client.open(&second).await;
+    client
+        .send(json!(2), "session/list", json!({"cwd":second}))
+        .await;
+    assert_eq!(
+        client.read().await["result"]["sessions"],
+        json!([{"sessionId":second_id,"cwd":second}])
+    );
+    client
+        .send(
+            json!(3),
+            "session/resume",
+            json!({"sessionId":first_id,"cwd":second}),
+        )
+        .await;
+    assert!(client.read().await.get("error").is_some());
+    client
+        .send(
+            json!(4),
+            "session/load",
+            json!({"sessionId":first_id,"cwd":second}),
+        )
+        .await;
+    assert!(client.read().await.get("error").is_some());
+
+    let sessions = session_command(&first, Some(&store), &["list"]).await;
+    assert_eq!(sessions.as_array().unwrap().len(), 1);
+    assert_eq!(sessions[0]["identity"]["thread_id"], first_id);
+    for action in ["show", "export"] {
+        let result = Command::new(AGK)
+            .args(["session", action, &first_id, "--path"])
+            .arg(&second)
+            .arg("--session-root")
+            .arg(&store)
+            .output()
+            .await
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+    }
+    let run = Command::new(AGK)
+        .args(["run", "--thread-id", &first_id, "--path"])
+        .arg(&second)
+        .arg("--session-root")
+        .arg(&store)
+        .arg("attempt to resume an out-of-workspace thread")
+        .output()
+        .await
+        .unwrap();
+    assert!(!run.status.success());
+    assert!(run.stdout.is_empty());
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_list_paginates_with_a_workspace_scoped_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let mut client = Client::launch(&cwd, None).await;
+    let mut expected = Vec::new();
+    for _ in 0..51 {
+        expected.push(client.open(&cwd).await);
+    }
+    expected.sort();
+    let mut found = Vec::new();
+    let mut params = json!({"cwd":cwd});
+    for page_id in 2..=3 {
+        client
+            .send(json!(page_id), "session/list", params.clone())
+            .await;
+        let result = client.read().await["result"].clone();
+        let page = result["sessions"].as_array().unwrap();
+        assert_eq!(page.len(), if page_id == 2 { 50 } else { 1 });
+        found.extend(
+            page.iter()
+                .map(|entry| entry["sessionId"].as_str().unwrap().to_owned()),
+        );
+        if page_id == 2 {
+            params["cursor"] = json!(result["nextCursor"].as_str().unwrap());
+        } else {
+            assert!(result.get("nextCursor").is_none());
+        }
+    }
+    assert_eq!(found, expected);
+    let other = cwd.join("another-workspace");
+    std::fs::create_dir(&other).unwrap();
+    params["cwd"] = json!(other);
+    client.send(json!(4), "session/list", params).await;
+    assert_eq!(client.read().await["error"]["code"], -32602);
+    client.shutdown().await;
+}
+
 #[tokio::test]
 async fn invalid_requests_do_not_create_or_replace_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().canonicalize().unwrap();
-    let mut client = Client::launch().await;
+    let mut client = Client::launch(&cwd, None).await;
     client.input.write_all(b"not JSON\n").await.unwrap();
     assert_eq!(client.read().await["error"]["code"], -32700);
     client

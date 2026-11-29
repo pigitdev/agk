@@ -1669,12 +1669,31 @@ impl AgentSessionBuilder {
                 }
             },
         };
+        Ok(self.attach_thread(thread_id, owner_key))
+    }
+
+    /// Open an existing owned thread. An unknown ID is an error.
+    pub async fn open_existing(self, id: AgentThreadId) -> AgenkitResult<AgentSession> {
+        if self.parent.is_some() {
+            return Err(AgenkitError::config(
+                "an existing thread cannot change its parent",
+            ));
+        }
+        let owner = ThreadOwner::from_principal(&self.principal);
+        let owner_key = owner.key().map(str::to_owned);
+        if self.inner.thread_store.load(&id, owner).await?.is_none() {
+            return Err(AgenkitError::not_found("agent thread not found"));
+        }
+        Ok(self.attach_thread(id, owner_key))
+    }
+
+    fn attach_thread(self, thread_id: AgentThreadId, owner_key: Option<String>) -> AgentSession {
         let thread = AgentThreadHandle {
             id: thread_id,
-            store,
+            store: self.inner.thread_store.clone(),
             owner: owner_key,
         };
-        Ok(AgentSession {
+        AgentSession {
             inner: self.inner,
             principal: self.principal,
             config: self.config,
@@ -1686,7 +1705,7 @@ impl AgentSessionBuilder {
             },
             busy: Arc::new(AtomicBool::new(false)),
             capture: self.capture,
-        })
+        }
     }
 }
 

@@ -1,0 +1,333 @@
+//! The ACP v1 stdio agent backed by the native AGK session runner.
+
+mod approvals;
+mod rpc;
+mod turn;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use agk_core::Role;
+use anyhow::Result;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
+
+use crate::args::SessionOptions;
+use crate::supervisor::{AgentRunOptions, FrameworkRunner};
+use crate::tools::session::redact_text_to_limit;
+
+use self::approvals::ClientApprover;
+use self::rpc::{Request, error, message_chunk, success, update, write_frame};
+use self::turn::{Turn, Update};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Workspace {
+    cwd: PathBuf,
+    #[serde(default)]
+    mcp_servers: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LoadSession {
+    session_id: String,
+    #[serde(flatten)]
+    workspace: Workspace,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Prompt {
+    session_id: String,
+    prompt: Vec<PromptBlock>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum PromptBlock {
+    Text {
+        text: String,
+    },
+    #[serde(other)]
+    Unsupported,
+}
+
+struct Session {
+    runner: FrameworkRunner,
+    options: AgentRunOptions,
+}
+
+struct Agent {
+    options: SessionOptions,
+    initialized: bool,
+    sessions: HashMap<String, Session>,
+    active: Option<Turn>,
+    turn_sequence: u64,
+}
+
+pub(crate) async fn run(options: SessionOptions) -> Result<()> {
+    serve(
+        BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        options,
+    )
+    .await
+}
+
+async fn serve(
+    mut input: impl AsyncBufRead + Unpin,
+    mut output: impl AsyncWrite + Unpin,
+    options: SessionOptions,
+) -> Result<()> {
+    let mut agent = Agent {
+        options,
+        initialized: false,
+        sessions: HashMap::new(),
+        active: None,
+        turn_sequence: 0,
+    };
+    let mut frame = Vec::new();
+    loop {
+        tokio::select! {
+            ready = rpc::read_frame(&mut input, &mut frame) => {
+                if !ready? {
+                    if let Some(mut turn) = agent.active.take() {
+                        turn.cancel();
+                        let _ = tokio::time::timeout(Duration::from_secs(5), turn.finish()).await;
+                    }
+                    return Ok(());
+                }
+                let request = serde_json::from_slice::<Value>(&frame);
+                frame.clear();
+                match request {
+                    Ok(value) if value["jsonrpc"] == "2.0" && value.get("method").is_none()
+                        && (value.get("result").is_some() || value.get("error").is_some()) => {
+                        if let Some(turn) = &mut agent.active && let Some(id) = value["id"].as_str() {
+                            turn.permission_result(id, &value);
+                        }
+                    }
+                    Ok(value) => match serde_json::from_value::<Request>(value) {
+                        Ok(request) if request.valid() => agent.handle(request, &mut output).await?,
+                        _ => write_frame(&mut output, &error(Value::Null, -32600, "Invalid request")).await?,
+                    },
+                    Err(_) => write_frame(&mut output, &error(Value::Null, -32700, "Parse error")).await?,
+                }
+            }
+            event = async {
+                match agent.active.as_mut() {
+                    Some(turn) => turn.next().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match event {
+                    Update::Event(event) => {
+                        if let Some(update) = agent.active.as_mut().and_then(|turn| turn.on_event(event)) {
+                            write_frame(&mut output, &update).await?;
+                        }
+                    }
+                    Update::Permission(approval) => {
+                        if let Some(turn) = &mut agent.active {
+                            let (pending, request) = turn.permission(approval);
+                            if let Some(update) = pending {
+                                write_frame(&mut output, &update).await?;
+                            }
+                            write_frame(&mut output, &request).await?;
+                        }
+                    }
+                    Update::Finished => {
+                        if let Some(turn) = agent.active.take() {
+                            write_frame(&mut output, &turn.finish().await).await?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Agent {
+    async fn handle(
+        &mut self,
+        request: Request,
+        output: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<()> {
+        let Some(id) = request.id else {
+            if self.initialized
+                && request.method == "session/cancel"
+                && let Some(turn) = &mut self.active
+                && request.params["sessionId"].as_str() == Some(&turn.session_id)
+            {
+                turn.cancel();
+            }
+            return Ok(());
+        };
+        let params = request.params;
+        let response = match request.method.as_str() {
+            "initialize" if !self.initialized => self.initialize(id, &params),
+            _ if !self.initialized => error(id, -32600, "Initialize ACP first"),
+            "session/new" => self.open_session(id, params, false, output).await?,
+            "session/load" => self.open_session(id, params, true, output).await?,
+            "session/prompt" => {
+                if let Some(response) = self.prompt(id, params) {
+                    write_frame(output, &response).await?;
+                }
+                return Ok(());
+            }
+            _ => error(id, -32601, "Method not supported"),
+        };
+        write_frame(output, &response).await
+    }
+
+    fn initialize(&mut self, id: Value, params: &Value) -> Value {
+        if params["protocolVersion"].as_u64().is_none() {
+            return error(id, -32602, "A protocolVersion is required");
+        }
+        self.initialized = true;
+        success(
+            id,
+            json!({
+                "protocolVersion": 1,
+                "agentInfo": {"name": "agk", "title": "AGK", "version": env!("CARGO_PKG_VERSION")},
+                "agentCapabilities": {"loadSession": true},
+                "authMethods": []
+            }),
+        )
+    }
+
+    async fn open_session(
+        &mut self,
+        id: Value,
+        params: Value,
+        load: bool,
+        output: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<Value> {
+        let (existing_id, workspace) = if load {
+            let Ok(params) = serde_json::from_value::<LoadSession>(params) else {
+                return Ok(error(id, -32602, "Invalid session load parameters"));
+            };
+            (Some(params.session_id), params.workspace)
+        } else {
+            let Ok(workspace) = serde_json::from_value::<Workspace>(params) else {
+                return Ok(error(id, -32602, "Invalid session parameters"));
+            };
+            (None, workspace)
+        };
+        if !workspace.cwd.is_absolute() || !workspace.cwd.is_dir() {
+            return Ok(error(
+                id,
+                -32602,
+                "Session cwd must be an absolute directory",
+            ));
+        }
+        if !workspace.mcp_servers.is_empty() {
+            return Ok(error(
+                id,
+                -32602,
+                "AGK does not accept client-supplied MCP servers",
+            ));
+        }
+        let Ok((runner, mut options)) = self.options.prepare(&workspace.cwd) else {
+            return Ok(error(
+                id,
+                -32603,
+                "AGK workspace or provider configuration failed",
+            ));
+        };
+        let session_id = if let Some(session_id) = existing_id {
+            if self
+                .active
+                .as_ref()
+                .is_some_and(|turn| turn.session_id == session_id)
+            {
+                return Ok(error(id, -32010, "Session already has an active turn"));
+            }
+            let Ok(history) = runner.session_history(&session_id).await else {
+                return Ok(error(id, -32602, "Session unavailable in this workspace"));
+            };
+            for message in history {
+                let kind = match message.role {
+                    Role::User => "user_message_chunk",
+                    Role::Assistant => "agent_message_chunk",
+                    _ => continue,
+                };
+                let text = redact_text_to_limit(&message.text(), 256 * 1024);
+                if !text.is_empty() {
+                    write_frame(output, &update(&session_id, message_chunk(kind, &text))).await?;
+                }
+            }
+            session_id
+        } else {
+            let Ok(session_id) = runner.create_session(&options).await else {
+                return Ok(error(id, -32603, "AGK could not create the session"));
+            };
+            session_id
+        };
+        options.thread_id = Some(session_id.clone());
+        self.sessions
+            .insert(session_id.clone(), Session { runner, options });
+        Ok(success(
+            id,
+            if load {
+                json!({})
+            } else {
+                json!({"sessionId": session_id})
+            },
+        ))
+    }
+
+    fn prompt(&mut self, id: Value, params: Value) -> Option<Value> {
+        let Ok(prompt) = serde_json::from_value::<Prompt>(params) else {
+            return Some(error(id, -32602, "Invalid prompt parameters"));
+        };
+        let Some(session) = self.sessions.get(&prompt.session_id) else {
+            return Some(error(
+                id,
+                -32602,
+                "Create or load the session before prompting",
+            ));
+        };
+        if self.active.is_some() {
+            return Some(error(
+                id,
+                -32010,
+                "An AGK prompt is already active on this connection",
+            ));
+        }
+        let mut chunks = Vec::new();
+        for block in prompt.prompt {
+            match block {
+                PromptBlock::Text { text } => chunks.push(text),
+                PromptBlock::Unsupported => {
+                    return Some(error(id, -32602, "AGK ACP accepts text prompts"));
+                }
+            }
+        }
+        let text = chunks.join("\n");
+        if text.trim().is_empty() {
+            return Some(error(id, -32602, "Prompt text is empty"));
+        }
+        let mut options = session.options.clone();
+        options.prompt = text;
+        self.turn_sequence += 1;
+        let (approver, approvals) = tokio::sync::mpsc::channel(32);
+        let runner = session
+            .runner
+            .clone()
+            .with_approver(Arc::new(ClientApprover(approver)));
+        self.active = Some(Turn::new(
+            prompt.session_id,
+            id,
+            self.turn_sequence,
+            runner.start_prompt(options),
+            approvals,
+        ));
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests;

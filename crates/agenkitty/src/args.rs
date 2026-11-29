@@ -1,12 +1,14 @@
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use agk::server::SecretString;
+use agk::server::{AgentEvent, AgentEventRedactor, SecretString};
+use agk_core::Redactor;
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use crate::events::{EventFormat, render_human, render_jsonl};
+use crate::events::{render_human, render_jsonl};
 use crate::policy::{AutoApprover, ToolApprover, TtyApprover};
 use crate::project::ProjectContext;
 use crate::supervisor::{AgentRunOptions, FrameworkRunner, QwenProviderConfig};
@@ -27,6 +29,8 @@ enum Command {
     Doctor(DoctorArgs),
     /// Run one prompt through the local framework runner.
     Run(RunArgs),
+    /// Serve native AGK sessions over ACP v1 on stdin and stdout.
+    Acp(SessionOptions),
     /// Inspect, validate, and render Agent Skills (RFC-121) without a run.
     Skills(crate::skills::SkillsArgs),
     /// Internal: the bubblewrap egress-proxy entrypoint. Not a user command — it
@@ -48,6 +52,26 @@ struct RunArgs {
     /// Project root.
     #[arg(long, default_value = ".")]
     path: PathBuf,
+    #[command(flatten)]
+    session: SessionOptions,
+    /// Resume an existing durable agent thread id.
+    #[arg(long)]
+    thread_id: Option<String>,
+    /// Render format.
+    #[arg(long, default_value = "human")]
+    format: OutputFormat,
+    /// Auto-approve every `Ask`-gated tool call without prompting. Required to
+    /// run write/command tools non-interactively (CI, piped input) where no
+    /// operator can answer the TTY prompt. Without it, `Ask` tools fail closed
+    /// in a non-terminal invocation.
+    #[arg(long, short = 'y')]
+    yes: bool,
+    /// Prompt to send to the agent.
+    prompt: String,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct SessionOptions {
     /// Provider selection.
     #[arg(long, default_value = "mock")]
     provider: ProviderArg,
@@ -72,24 +96,10 @@ struct RunArgs {
     /// Agent id persisted on the thread.
     #[arg(long, default_value = "agenkitty")]
     agent_id: String,
-    /// Resume an existing durable agent thread id.
-    #[arg(long)]
-    thread_id: Option<String>,
     /// Durable session root for transcript and Agenkitty metadata. Relative
     /// paths are resolved against the project root.
     #[arg(long, value_name = "PATH")]
     session_root: Option<PathBuf>,
-    /// Render format.
-    #[arg(long, default_value = "human")]
-    format: OutputFormat,
-    /// Auto-approve every `Ask`-gated tool call without prompting. Required to
-    /// run write/command tools non-interactively (CI, piped input) where no
-    /// operator can answer the TTY prompt. Without it, `Ask` tools fail closed
-    /// in a non-terminal invocation.
-    #[arg(long, short = 'y')]
-    yes: bool,
-    /// Prompt to send to the agent.
-    prompt: String,
 }
 
 #[cfg(unix)]
@@ -113,15 +123,7 @@ enum ProviderArg {
 enum OutputFormat {
     Human,
     Jsonl,
-}
-
-impl From<OutputFormat> for EventFormat {
-    fn from(value: OutputFormat) -> Self {
-        match value {
-            OutputFormat::Human => EventFormat::Human,
-            OutputFormat::Jsonl => EventFormat::Jsonl,
-        }
-    }
+    StreamJsonl,
 }
 
 pub async fn run() -> Result<()> {
@@ -129,6 +131,7 @@ pub async fn run() -> Result<()> {
     match cli.command {
         Command::Doctor(args) => doctor(args).await,
         Command::Run(args) => run_prompt(args).await,
+        Command::Acp(options) => crate::acp::run(options).await,
         Command::Skills(args) => {
             // The skills CLI carries its own 0/1/2 exit-code contract
             // (success / findings / usage), so it exits directly instead of
@@ -174,26 +177,53 @@ async fn doctor(args: DoctorArgs) -> Result<()> {
     Ok(())
 }
 
+impl SessionOptions {
+    pub(crate) fn prepare(&self, path: &Path) -> Result<(FrameworkRunner, AgentRunOptions)> {
+        let project = ProjectContext::discover(path)
+            .with_context(|| format!("discover project at `{}`", path.display()))?;
+        // Read the base prompt before the runner is built so an unreadable
+        // instructions file fails fast, before any session-root directories are
+        // created on disk.
+        let base_system = project.system_prompt()?;
+        let tool_ids = resolve_tool_ids(&self.tools).map_err(|err| anyhow::anyhow!(err))?;
+        let session_root = resolve_session_root(&project.root, self.session_root.as_deref());
+        let (runner, model) = match self.provider {
+            ProviderArg::Mock => (
+                FrameworkRunner::mock_for_project_with_session_root(&project.root, &session_root)?,
+                self.model
+                    .clone()
+                    .unwrap_or_else(|| "local/default".to_string()),
+            ),
+            ProviderArg::Qwen => qwen_runner(
+                self.model.clone(),
+                self.env_file.clone(),
+                &project.root,
+                &session_root,
+            )?,
+        };
+        // The skill index (RFC-121 level 1) rides as a fourth system-prompt part,
+        // rendered from the same runtime view the skill.* tools enforce and
+        // gated on the skill tools actually being in the run's tool set.
+        let system = runner.compose_system_prompt(&base_system, &tool_ids);
+        Ok((
+            runner,
+            AgentRunOptions {
+                agent_id: self.agent_id.clone(),
+                model,
+                system,
+                prompt: String::new(),
+                thread_id: None,
+                max_steps_per_turn: 8,
+                tool_ids,
+            },
+        ))
+    }
+}
+
 async fn run_prompt(args: RunArgs) -> Result<()> {
-    let project = ProjectContext::discover(&args.path)
-        .with_context(|| format!("discover project at `{}`", args.path.display()))?;
-    // Read the base prompt before the runner is built so an unreadable
-    // instructions file fails fast, before any session-root directories are
-    // created on disk.
-    let base_system = project.system_prompt()?;
-    let tool_ids = resolve_tool_ids(&args.tools).map_err(|err| anyhow::anyhow!(err))?;
-    let session_root = resolve_session_root(&project.root, args.session_root.as_deref());
-    let (runner, model) = match args.provider {
-        ProviderArg::Mock => (
-            FrameworkRunner::mock_for_project_with_session_root(&project.root, &session_root)?,
-            args.model.unwrap_or_else(|| "local/default".to_string()),
-        ),
-        ProviderArg::Qwen => qwen_runner(args.model, args.env_file, &project.root, &session_root)?,
-    };
-    // The skill index (RFC-121 level 1) rides as a fourth system-prompt part,
-    // rendered from the same runtime view the skill.* tools enforce and
-    // gated on the skill tools actually being in the run's tool set.
-    let system = runner.compose_system_prompt(&base_system, &tool_ids);
+    let (runner, mut options) = args.session.prepare(&args.path)?;
+    options.prompt = args.prompt;
+    options.thread_id = args.thread_id;
     // Approver selection: `--yes` auto-approves (the explicit opt-out for
     // CI/piped runs); otherwise prompt the operator when on a terminal;
     // otherwise no approver, so every Ask fails closed (the secure default —
@@ -207,30 +237,56 @@ async fn run_prompt(args: RunArgs) -> Result<()> {
         Some(approver) => runner.with_approver(approver),
         None => runner,
     };
-    let report = runner
-        .run_prompt(AgentRunOptions {
-            agent_id: args.agent_id,
-            model,
-            system,
-            prompt: args.prompt,
-            thread_id: args.thread_id,
-            max_steps_per_turn: 8,
-            tool_ids,
-        })
-        .await?;
+    if matches!(args.format, OutputFormat::StreamJsonl) {
+        return stream_prompt(&runner, options).await;
+    }
+    let report = runner.run_prompt(options).await?;
 
-    match EventFormat::from(args.format) {
-        EventFormat::Human => render_human(&report.events),
-        EventFormat::Jsonl => {
+    match args.format {
+        OutputFormat::Human => render_human(&report.events),
+        OutputFormat::Jsonl => {
             for line in render_jsonl(&report.events)? {
                 println!("{line}");
             }
         }
+        OutputFormat::StreamJsonl => unreachable!("streaming output handled before running"),
     }
 
     if report.failed() {
         bail!("agent run failed");
     }
+    Ok(())
+}
+
+async fn stream_prompt(runner: &FrameworkRunner, mut options: AgentRunOptions) -> Result<()> {
+    let thread_id = match options.thread_id.take() {
+        Some(id) => id,
+        None => runner.create_session(&options).await?,
+    };
+    options.thread_id = Some(thread_id.clone());
+    let mut run = runner.start_prompt(options);
+    let mut redactor = AgentEventRedactor::new(
+        Redactor::new().secret_classifier(agenkitty_core::looks_like_secret),
+    );
+    while let Some(event) = run.next_event().await {
+        if matches!(event, AgentEvent::Started) {
+            write_jsonl(&serde_json::json!({"event": "session_opened", "thread_id": thread_id}))?;
+        }
+        if let Some(event) = redactor.redact(&event) {
+            write_jsonl(&event)?;
+        }
+    }
+    if run.finish().await?.failed() {
+        bail!("agent run failed");
+    }
+    Ok(())
+}
+
+fn write_jsonl(event: &impl serde::Serialize) -> Result<()> {
+    let mut out = io::stdout().lock();
+    serde_json::to_writer(&mut out, event)?;
+    writeln!(out)?;
+    out.flush()?;
     Ok(())
 }
 

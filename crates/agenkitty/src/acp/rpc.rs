@@ -1,0 +1,70 @@
+use anyhow::{Result, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+const FRAME_LIMIT: usize = 1024 * 1024;
+
+#[derive(Deserialize)]
+pub(super) struct Request {
+    pub jsonrpc: String,
+    pub id: Option<Value>,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+impl Request {
+    pub fn valid(&self) -> bool {
+        self.jsonrpc == "2.0"
+            && self
+                .id
+                .as_ref()
+                .is_none_or(|id| id.is_string() || id.is_i64() || id.is_u64())
+    }
+}
+
+pub(super) async fn read_frame(
+    input: &mut (impl AsyncBufRead + Unpin),
+    frame: &mut Vec<u8>,
+) -> Result<bool> {
+    // read_until keeps bytes already read in frame if select! handles an event
+    // before this future completes. Bound the remaining bytes on every poll.
+    let read = input
+        .take((FRAME_LIMIT + 1 - frame.len()) as u64)
+        .read_until(b'\n', frame)
+        .await?;
+    if read == 0 && frame.is_empty() {
+        return Ok(false);
+    }
+    ensure!(frame.len() <= FRAME_LIMIT, "ACP request exceeds 1 MiB");
+    ensure!(frame.ends_with(b"\n"), "ACP request ended mid-frame");
+    Ok(true)
+}
+
+pub(super) async fn write_frame(
+    output: &mut (impl AsyncWrite + Unpin),
+    frame: &Value,
+) -> Result<()> {
+    let mut bytes = serde_json::to_vec(frame)?;
+    bytes.push(b'\n');
+    output.write_all(&bytes).await?;
+    output.flush().await?;
+    Ok(())
+}
+
+pub(super) fn success(id: Value, result: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+pub(super) fn error(id: Value, code: i32, message: &'static str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+pub(super) fn update(session_id: &str, update: Value) -> Value {
+    json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": update}})
+}
+
+pub(super) fn message_chunk(kind: &str, text: &str) -> Value {
+    json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}})
+}

@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use agk::prelude::{Agenkit, AgenkitBuilder, ModelRef};
@@ -8,9 +9,9 @@ use agk::server::{
     AgentConfig, AgentEvent, AgentSession, AuthUser, MockProvider, Principal, SessionThreadStore,
     StopReason, ToolCall, ToolDecision,
 };
-use agk_core::AgentThreadId;
+use agk_core::{AgentThreadId, Message};
 use agk_oai::OpenAiProvider;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 
 use crate::events::{FrameworkEvent, RunStatus};
@@ -31,6 +32,8 @@ use agenkitty_core::{
     ApprovalDecision, ApprovalRequest, PolicyDecision, PolicyEvaluator, SessionArtifactLink,
     SessionIdentity, SessionSourceRef, SessionStoreKind,
 };
+
+const LOCAL_PRINCIPAL: &str = "local:agenkitty";
 
 #[derive(Clone, Debug)]
 pub struct AgentRunOptions {
@@ -79,6 +82,7 @@ pub struct FrameworkRunner {
     /// namespace.
     project_id: Option<String>,
     transcript_store: SessionStoreKind,
+    turn_lock_root: Option<PathBuf>,
     /// The central tool-call policy gate (F1): built-in specs + the project's
     /// `[policy]` overrides, consulted in `before_tool_call` before any
     /// context injection. Project-less runners evaluate under the defaults.
@@ -140,6 +144,7 @@ impl FrameworkRunner {
             skill_runtime: Arc::new(SkillRuntime::empty()),
             project_id: None,
             transcript_store: SessionStoreKind::InMemory,
+            turn_lock_root: None,
             policy: default_policy(),
             approver: None,
         }
@@ -222,6 +227,7 @@ impl FrameworkRunner {
             skill_runtime: Arc::new(SkillRuntime::empty()),
             project_id: None,
             transcript_store: SessionStoreKind::InMemory,
+            turn_lock_root: None,
             policy: default_policy(),
             approver: None,
         })
@@ -289,6 +295,7 @@ impl FrameworkRunner {
             skill_runtime,
             project_id,
             transcript_store: SessionStoreKind::InMemory,
+            turn_lock_root: None,
             policy,
             approver: None,
         })
@@ -344,6 +351,7 @@ impl FrameworkRunner {
             skill_runtime,
             project_id,
             transcript_store: SessionStoreKind::LocalJsonl,
+            turn_lock_root: Some(session_root.join("turn-locks")),
             policy,
             approver: None,
         })
@@ -417,18 +425,15 @@ impl FrameworkRunner {
     }
 
     async fn run(&self, options: AgentRunOptions, live: Option<Live>) -> Result<AgentRunReport> {
-        let agent_id = options.agent_id.clone();
-        let model = options.model.clone();
-        let system = options.system.clone();
-        let tool_ids = options.tool_ids.clone();
-        let max_steps_per_turn = options.max_steps_per_turn;
-        let principal = Principal::from_user(AuthUser::new("local:agenkitty"));
+        let _turn_lock = match options.thread_id.as_deref() {
+            Some(id) => self.lock_turn(id)?,
+            None => None,
+        };
         let config = AgentConfig::new()
-            .model(ModelRef::new(model.clone()))
-            .system(system)
-            .tools(tool_ids.clone())
-            .max_steps_per_turn(max_steps_per_turn);
-        let resume_id = options.thread_id.map(AgentThreadId::new);
+            .model(ModelRef::new(options.model.clone()))
+            .system(options.system.clone())
+            .tools(options.tool_ids.clone())
+            .max_steps_per_turn(options.max_steps_per_turn);
         let current_session: Arc<Mutex<Option<CurrentSessionContext>>> = Arc::new(Mutex::new(None));
         let current_memory: Arc<Mutex<Option<CurrentMemoryContext>>> = Arc::new(Mutex::new(None));
         let current_artifact: Arc<Mutex<Option<CurrentArtifactContext>>> =
@@ -444,9 +449,9 @@ impl FrameworkRunner {
         let current_skill_for_hook = current_skill.clone();
         let policy_for_hook = self.policy.clone();
         let approver_for_hook = self.approver.clone();
-        let session = AgentSession::builder(&self.agenkit)
-            .agent_id(agent_id.clone())
-            .principal(principal)
+        let builder = AgentSession::builder(&self.agenkit)
+            .agent_id(options.agent_id.clone())
+            .principal(local_principal())
             .config(config)
             .before_tool_call(move |call: &ToolCall| {
                 let policy = policy_for_hook.clone();
@@ -549,41 +554,18 @@ impl FrameworkRunner {
                     }
                     ToolDecision::Proceed
                 })
-            })
-            .open(resume_id)
-            .await?;
-        let thread_id = session.id().as_str().to_string();
-        let now = current_time_ms();
-        let existing_identity = self.session_runtime.store().identity(&thread_id).await?;
-        let created_at_ms = existing_identity
-            .as_ref()
-            .map_or(now, |identity| identity.created_at_ms);
-        // Prefer a resumed identity's project id; otherwise seed it from the
-        // runner's project so project/agent memory has a namespace on a fresh run.
-        let project_id = existing_identity
-            .as_ref()
-            .and_then(|identity| identity.project_id.clone())
-            .or_else(|| self.project_id.clone());
-        let identity = SessionIdentity {
-            thread_id: thread_id.clone(),
-            agent_id,
-            model,
-            run_id: None,
-            turn_id: None,
-            principal_key: Some("local:agenkitty".to_string()),
-            tool_ids,
-            max_steps_per_turn,
-            capture_policy: "full".to_string(),
-            transcript_store: self.transcript_store,
-            metadata_store: self.session_runtime.store().kind(),
-            created_at_ms,
-            last_active_at_ms: now,
-            project_id,
+            });
+        let session = match options.thread_id.as_deref() {
+            Some(id) => builder.open_existing(AgentThreadId::new(id)).await?,
+            None => builder.open(None).await?,
         };
-        self.session_runtime
-            .store()
-            .upsert_identity(identity.clone())
-            .await?;
+        let thread_id = session.id().as_str().to_owned();
+        let _new_turn_lock = if options.thread_id.is_none() {
+            self.lock_turn(&thread_id)?
+        } else {
+            None
+        };
+        let identity = self.persist_identity(&thread_id, &options).await?;
         let report_identity = identity.clone();
         if let Ok(mut current) = current_session.lock() {
             *current = Some(CurrentSessionContext { identity });
@@ -681,6 +663,97 @@ impl FrameworkRunner {
             session: report_identity,
             events,
         })
+    }
+
+    pub(crate) async fn create_session(&self, options: &AgentRunOptions) -> Result<String> {
+        let session = AgentSession::builder(&self.agenkit)
+            .agent_id(options.agent_id.clone())
+            .principal(local_principal())
+            .open(None)
+            .await?;
+        let id = session.id().as_str().to_owned();
+        self.persist_identity(&id, options).await?;
+        Ok(id)
+    }
+
+    pub(crate) async fn session_history(&self, id: &str) -> Result<Vec<Message>> {
+        let _turn_lock = self.lock_turn(id)?;
+        let identity = self
+            .session_runtime
+            .store()
+            .identity(id)
+            .await?
+            .context("session not found in this workspace")?;
+        anyhow::ensure!(
+            identity.project_id == self.project_id
+                && identity.principal_key.as_deref() == Some(LOCAL_PRINCIPAL),
+            "session not found in this workspace"
+        );
+        let session = AgentSession::builder(&self.agenkit)
+            .principal(local_principal())
+            .open_existing(AgentThreadId::new(id))
+            .await?;
+        Ok(session.history().await?)
+    }
+
+    async fn persist_identity(
+        &self,
+        thread_id: &str,
+        options: &AgentRunOptions,
+    ) -> Result<SessionIdentity> {
+        let now = current_time_ms();
+        let existing_identity = self.session_runtime.store().identity(thread_id).await?;
+        let created_at_ms = existing_identity
+            .as_ref()
+            .map_or(now, |identity| identity.created_at_ms);
+        // Prefer a resumed identity's project id; otherwise seed it from the
+        // runner's project so project/agent memory has a namespace on a fresh run.
+        let project_id = existing_identity
+            .as_ref()
+            .and_then(|identity| identity.project_id.clone())
+            .or_else(|| self.project_id.clone());
+        let identity = SessionIdentity {
+            thread_id: thread_id.to_owned(),
+            agent_id: options.agent_id.clone(),
+            model: options.model.clone(),
+            run_id: None,
+            turn_id: None,
+            principal_key: Some(LOCAL_PRINCIPAL.to_owned()),
+            tool_ids: options.tool_ids.clone(),
+            max_steps_per_turn: options.max_steps_per_turn,
+            capture_policy: "full".to_string(),
+            transcript_store: self.transcript_store,
+            metadata_store: self.session_runtime.store().kind(),
+            created_at_ms,
+            last_active_at_ms: now,
+            project_id,
+        };
+        self.session_runtime
+            .store()
+            .upsert_identity(identity.clone())
+            .await?;
+        Ok(identity)
+    }
+
+    fn lock_turn(&self, thread_id: &str) -> Result<Option<File>> {
+        let Some(root) = &self.turn_lock_root else {
+            return Ok(None);
+        };
+        // Keep the lock file so competing processes always lock the same inode.
+        // OS advisory locks release on process exit, including a crash.
+        std::fs::create_dir_all(root).context("create session lock directory")?;
+        let key = agk_primitives::sha256_hex(thread_id.as_bytes());
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join(key))
+            .context("open session turn lock")?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => bail!("session already has an active turn"),
+            Err(TryLockError::Error(err)) => Err(err).context("lock session turn"),
+        }
     }
 
     /// The run-end cleanup seam. Today it links the run's session-scoped
@@ -848,6 +921,10 @@ impl RunHandle {
 /// Upper bound on artifacts linked into the session at run end (a safety cap on
 /// a pathological run that produced an unbounded number of artifacts).
 const ARTIFACT_LINK_SCAN_LIMIT: usize = 1_000;
+
+fn local_principal() -> Principal {
+    Principal::from_user(AuthUser::new(LOCAL_PRINCIPAL))
+}
 
 fn mock_builder() -> AgenkitBuilder {
     Agenkit::builder()

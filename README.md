@@ -13,6 +13,8 @@ cargo run --locked -p agenkitty --bin agk -- --help
 
 The summary example uses a mock model and needs no API key. See the [Agenkit guide](docs/guides/agenkit/README.md) for runtime setup and the [Qwen example](examples/agenkitty-qwen/README.md) for running the `agk` CLI with a provider.
 
+Use `agk run --format stream-jsonl` for a headless turn or `agk acp` for a native ACP client connection. The [session guide](docs/guides/agenkit/session-interfaces.md) covers shared session IDs, client configuration, and the tooling comparison with OpenCode, Codex, and Pi.
+
 ## Host integration
 
 The host authenticates the caller and supplies an AGK `Principal` through `.principal(...)` or `with_principal`. Public flows expose redacted events through `PublicFlowStream` and report client-safe failures through `PublicFlowError`. The host maps these types to its own transport. The [streaming guide](docs/guides/agenkit/streaming-and-secrets.md) covers visibility and reasoning controls.

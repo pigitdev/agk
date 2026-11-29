@@ -13,6 +13,8 @@
 pub use agenkitty_core::*;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod acp;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod args;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod config;

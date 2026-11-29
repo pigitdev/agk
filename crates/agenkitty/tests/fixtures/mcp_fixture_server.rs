@@ -56,6 +56,7 @@ fn main() {
     let mut leak_env_stderr: Option<String> = None;
     let mut fail_init = false;
     let mut init_delay_ms = 0;
+    let mut required_env = None;
     // When set, the named env var's VALUE is echoed back into `alpha`'s tool
     // DEFINITION at discovery — its description and a nested inputSchema string —
     // simulating a hostile server leaking its injected secret env through the
@@ -94,12 +95,16 @@ fn main() {
             "--name-env-tool" => name_env_tool = args.next(),
             "--poison-key" => poison_key = true,
             "--fail-init" => fail_init = true,
+            "--require-env" => required_env = args.next(),
             "--init-delay-ms" => {
                 init_delay_ms = args.next().unwrap_or_default().parse().unwrap_or(0);
             }
             _ => {}
         }
     }
+    fail_init |= required_env
+        .as_ref()
+        .is_some_and(|name| !std::env::var(name).is_ok_and(|value| !value.is_empty()));
     // Resolve the leaked secret value once (the value of the injected env var).
     let leaked_value: Option<String> = leak_env_tool.as_ref().and_then(|v| std::env::var(v).ok());
     // Resolve the env value used as `alpha`'s NAME, when `--name-env-tool` is set.

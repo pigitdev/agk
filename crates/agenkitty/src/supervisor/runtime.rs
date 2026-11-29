@@ -25,7 +25,9 @@ use crate::settings::{ConfigChange, SessionSettings};
 #[cfg(unix)]
 use crate::tools::ProcessTable;
 #[cfg(unix)]
-use crate::tools::mcp::{McpRuntime, McpServerConfig, registry::register_session_mcp_tools};
+use crate::tools::mcp::{
+    McpRuntime, McpServerConfig, native::bind_credentials, registry::register_session_mcp_tools,
+};
 use crate::tools::session::{SessionEventFilter, redact_json_value, redact_text_to_limit};
 use crate::tools::{
     ArtifactRuntime, ArtifactScope, CurrentArtifactContext, CurrentMemoryContext,
@@ -348,14 +350,17 @@ impl FrameworkRunner {
         builder: AgenkitBuilder,
         root: &Path,
         session_root: &Path,
-        configs: Vec<McpServerConfig>,
+        mut configs: Vec<McpServerConfig>,
     ) -> Result<Self> {
-        let mcp = Arc::new(
-            McpRuntime::new(configs)?
-                .with_root(root)
-                .with_per_call_approval(),
-        );
         let principal = local_principal();
+        let credentials = bind_credentials(&mut configs, &principal)?;
+        let mcp = McpRuntime::new(configs)?
+            .with_root(root)
+            .with_per_call_approval();
+        let mcp = Arc::new(match credentials {
+            Some(runtime) => mcp.with_secret_runtime(runtime),
+            None => mcp,
+        });
         let connections = mcp
             .servers()
             .iter()

@@ -240,18 +240,49 @@ impl SecretRuntime {
             .ttl_ms
             .unwrap_or(DEFAULT_GRANT_TTL_MS)
             .clamp(1, MAX_GRANT_TTL_MS);
+        Ok(self.issue_grant(
+            SecretGrantKey {
+                secret_ref: input.secret_ref,
+                purpose: input.purpose,
+                target_tool: input.target_tool,
+                destination: input.destination,
+            },
+            principal,
+            Some(now.saturating_add(ttl)),
+            input.inheritable.unwrap_or(false),
+        ))
+    }
+
+    /// Install a transport binding derived from operator configuration. Keep
+    /// this runtime private to the attached session and discard it on close.
+    #[cfg(unix)]
+    pub(crate) fn bind_session_secret(
+        &self,
+        key: SecretGrantKey,
+        principal: &Principal,
+    ) -> SecretGrant {
+        self.issue_grant(key, principal, None, false)
+    }
+
+    fn issue_grant(
+        &self,
+        key: SecretGrantKey,
+        principal: &Principal,
+        expires_at_ms: Option<u64>,
+        inheritable: bool,
+    ) -> SecretGrant {
         let grant = {
             let mut inner = self.inner.lock().expect("secret runtime poisoned");
             inner.counter += 1;
             let handle_id = format!("secret-{}-{:016x}", inner.counter, rand::random::<u64>());
             let grant = SecretGrant {
                 handle_id: handle_id.clone(),
-                secret_ref: input.secret_ref,
-                purpose: input.purpose,
-                target_tool: input.target_tool,
-                destination: input.destination,
-                expires_at_ms: Some(now.saturating_add(ttl)),
-                inheritable: input.inheritable.unwrap_or(false),
+                secret_ref: key.secret_ref,
+                purpose: key.purpose,
+                target_tool: key.target_tool,
+                destination: key.destination,
+                expires_at_ms,
+                inheritable,
             };
             inner.grants.insert(
                 handle_id,
@@ -275,7 +306,7 @@ impl SecretRuntime {
             outcome = "issued",
             "secret grant issued"
         );
-        Ok(grant)
+        grant
     }
 
     fn request_gate(&self, input: &SecretRequestInput) -> AgenkitResult<RequestGate> {

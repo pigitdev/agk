@@ -34,6 +34,10 @@ impl Client {
         if let Some(session_root) = session_root {
             command.arg("--session-root").arg(session_root);
         }
+        Self::launch_command(command, timeout).await
+    }
+
+    async fn launch_command(mut command: Command, timeout: Duration) -> Self {
         let mut process = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -880,6 +884,79 @@ async fn native_mcp_uses_only_host_approved_session_servers() {
         String::from_utf8_lossy(&headless.stderr)
     );
     assert_eq!(read_tools().await, tools);
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn native_mcp_resolves_an_operator_credential_into_the_selected_child() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let config = root.join("host-mcp.json");
+    let fixture = env!("CARGO_BIN_EXE_mcp_fixture_server");
+    let mut file = json!({"mcpServers": {"docs": {
+        "command":fixture,
+        "args":["--require-env","DOCS_TOKEN","--leak-env-tool","DOCS_TOKEN"],
+        "env":{"DOCS_TOKEN":"env:AGK_MCP_FIXTURE_TOKEN"},
+        "allowedTools":["alpha"]
+    }}});
+    std::fs::write(&config, file.to_string()).unwrap();
+    const SOURCE: &str = "AGK_MCP_FIXTURE_TOKEN";
+    const FIXTURE_VALUE: &str = "synthetic-docs-credential-81fac2";
+    let mut acp = Command::new(AGK);
+    acp.current_dir(&root)
+        .arg("acp")
+        .arg("--mcp-config")
+        .arg(&config)
+        .env(SOURCE, FIXTURE_VALUE);
+    let mut client = Client::launch_command(acp, TIMEOUT).await;
+    let id = client.open(&root).await;
+    client.shutdown().await;
+
+    let run = || {
+        let mut cmd = Command::new(AGK);
+        cmd.current_dir(&root)
+            .arg("run")
+            .arg("--mcp-config")
+            .arg(&config)
+            .args([
+                "--thread-id",
+                &id,
+                "--format",
+                "stream-jsonl",
+                "credential fixture",
+            ]);
+        cmd
+    };
+    let with_credential = run().env(SOURCE, FIXTURE_VALUE).output().await.unwrap();
+    assert!(
+        with_credential.status.success(),
+        "{}",
+        String::from_utf8_lossy(&with_credential.stderr)
+    );
+    let missing_credential = run().env_remove(SOURCE).output().await.unwrap();
+    assert!(!missing_credential.status.success());
+    let export = Command::new(AGK)
+        .current_dir(&root)
+        .args(["session", "export", &id])
+        .output()
+        .await
+        .unwrap();
+    assert!(export.status.success());
+
+    // Reject plaintext in the operator file and keep it out of diagnostics.
+    file["mcpServers"]["docs"]["env"]["DOCS_TOKEN"] = json!(FIXTURE_VALUE);
+    std::fs::write(&config, file.to_string()).unwrap();
+    let plaintext_config = run().output().await.unwrap();
+    assert!(!plaintext_config.status.success());
+    for result in [
+        with_credential,
+        missing_credential,
+        plaintext_config,
+        export,
+    ] {
+        assert!(!String::from_utf8_lossy(&result.stdout).contains(FIXTURE_VALUE));
+        assert!(!String::from_utf8_lossy(&result.stderr).contains(FIXTURE_VALUE));
+    }
 }
 
 #[tokio::test]

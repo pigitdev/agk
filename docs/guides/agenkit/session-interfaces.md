@@ -86,7 +86,9 @@ On Unix, launch `agk acp --mcp-config /path/to/host-mcp.json` or use `agk run --
 }
 ```
 
-ACP clients can request a subset using exact server names and matching executable arguments or Streamable HTTP endpoints. An empty client list uses the host's configured servers. The host file supplies the transport and capabilities. Client-supplied environment variables and headers are rejected. Native sessions currently support endpoints that can connect without secret handles. Embedded hosts can wire a secret resolver through `McpRuntime`. [ACP session MCP servers](https://agentclientprotocol.com/protocol/v1/session-setup#mcp-servers)
+ACP clients can request a subset using exact server names and matching executable arguments or Streamable HTTP endpoints. An empty client list uses the host's configured servers. The host file supplies the transport and capabilities. AGK rejects client-supplied environment variables and headers. [ACP session MCP servers](https://agentclientprotocol.com/protocol/v1/session-setup#mcp-servers)
+
+For an authenticated server, set a credential in the AGK process environment and reference it from the host file. For example, `"env": {"DOCS_TOKEN": "env:AGK_DOCS_TOKEN"}` passes a credential to the configured stdio child. For Streamable HTTP, `"headers": {"Authorization": "env:AGK_REMOTE_AUTHORIZATION"}` sends the complete header value, including `Bearer ` when required. AGK binds each reference to the selected server and destination for that session. Embedded hosts can also supply their own secret resolver through `McpRuntime`.
 
 AGK exposes admitted tools under stable `mcp.*` IDs. Use `--tools` to narrow the set or the read-only profile to omit imported tools. Each `Ask` invocation goes through the ACP permission prompt or the CLI approver. Each open session owns its connections. Closing a session or cancelling its turn tears down those connections, and the next turn reconnects if needed. Changing the available server list on resume remains subject to the durable tool ceiling.
 

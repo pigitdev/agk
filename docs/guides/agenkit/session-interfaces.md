@@ -12,7 +12,15 @@ agk session show THREAD_ID --path /absolute/workspace
 agk session export THREAD_ID --path /absolute/workspace
 ```
 
-`stream-jsonl` emits a `session_opened` event with `thread_id` when the turn starts, followed by redacted AGK wire events. `--format jsonl` emits the existing completed-turn report. For live model calls, select `--provider qwen` and provide `QWEN_API_KEY` and `QWEN_BASE_URL` in the environment or a file passed with `--env-file`. The default provider is a deterministic mock.
+`stream-jsonl` emits a `session_opened` event with `thread_id` when the turn starts, followed by redacted AGK wire events. `--format jsonl` emits the completed-turn report. The default provider is a deterministic mock.
+
+For Qwen, select `--provider qwen` and provide `QWEN_API_KEY` and the `QWEN_BASE_URL` for your Alibaba Model Studio account. For Claude, select `--provider anthropic` and provide `ANTHROPIC_API_KEY`. `ANTHROPIC_BASE_URL` is optional and defaults to Anthropic’s API. Both providers read their settings from the environment or a dotenv file passed with `--env-file`. Use `--model`, `QWEN_MODEL`, or `ANTHROPIC_MODEL` to select a model. [Alibaba Model Studio Chat API](https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope), [Claude model IDs](https://platform.claude.com/docs/en/about-claude/models/model-ids-and-versions)
+
+With credentials in the environment, run the opt-in test with `AGK_LIVE_PROVIDER=qwen` or `AGK_LIVE_PROVIDER=anthropic`. It sends two small prompts and verifies that an ACP session can resume headlessly on the same thread.
+
+```sh
+cargo test --locked -p agenkitty --test acp_cli live_provider_smoke_runs_acp_and_headless -- --ignored
+```
 
 The `session` commands print JSON and read metadata without selecting a provider. `show` prints the session identity. `export` includes session metadata and up to 1,000 recent redacted events. Discovery and resume use the workspace recorded when the session was created. Pass the same `--session-root` when working with a custom store.
 

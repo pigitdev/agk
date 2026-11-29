@@ -3,8 +3,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use agk::server::{AgentEvent, AgentEventRedactor, SecretString};
-use agk_core::Redactor;
+use agk::server::{Agenkit, AgentEvent, AgentEventRedactor, SecretString};
+use agk_anthropic::AnthropicProvider;
+use agk_core::{ModelRef, Redactor};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -100,12 +101,11 @@ pub(crate) struct SessionOptions {
     /// Provider selection.
     #[arg(long, default_value = "mock")]
     provider: ProviderArg,
-    /// Read provider settings from a dotenv-style file. Currently used for
-    /// QWEN_API_KEY, QWEN_BASE_URL, and QWEN_MODEL.
+    /// Read provider settings from a dotenv-style file. Uses QWEN_ or
+    /// ANTHROPIC_ variables for the selected provider.
     #[arg(long, value_name = "PATH")]
     env_file: Option<PathBuf>,
-    /// Model alias to bind on the Agenkit runtime. For qwen, a bare model like
-    /// `qwen-plus` is normalized to `qwen/qwen-plus`.
+    /// Provider-qualified model alias or a bare model ID for the selected provider.
     #[arg(long)]
     model: Option<String>,
     /// Comma-separated tool ids to expose to the agent. Use `none` to disable
@@ -142,6 +142,7 @@ struct EgressShimArgs {
 enum ProviderArg {
     Mock,
     Qwen,
+    Anthropic,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -284,6 +285,12 @@ impl SessionOptions {
                 &project.root,
                 &session_root,
             )?,
+            ProviderArg::Anthropic => anthropic_runner(
+                self.model.clone(),
+                self.env_file.as_deref(),
+                &project.root,
+                &session_root,
+            )?,
         };
         // The skill index (RFC-121 level 1) rides as a fourth system-prompt part,
         // rendered from the same runtime view the skill.* tools enforce and
@@ -392,11 +399,7 @@ fn qwen_runner(
     root: &Path,
     session_root: &Path,
 ) -> Result<(FrameworkRunner, String)> {
-    let env_file = env_file
-        .as_deref()
-        .map(read_qwen_env_file)
-        .transpose()?
-        .unwrap_or_default();
+    let env_file = read_provider_env_file(env_file.as_deref(), "QWEN_")?;
     let model = qwen_model_ref(model, &env_file);
     let api_key = env_file
         .api_key
@@ -418,37 +421,80 @@ fn qwen_runner(
     Ok((runner, model))
 }
 
-fn qwen_model_ref(model: Option<String>, env_file: &QwenEnvFile) -> String {
+fn anthropic_runner(
+    model: Option<String>,
+    env_file: Option<&Path>,
+    root: &Path,
+    session_root: &Path,
+) -> Result<(FrameworkRunner, String)> {
+    let env_file = read_provider_env_file(env_file, "ANTHROPIC_")?;
+    let model = namespaced_model(
+        "anthropic",
+        model
+            .or(env_file.model)
+            .or_else(|| std::env::var("ANTHROPIC_MODEL").ok())
+            .unwrap_or_else(|| "claude-sonnet-4-6".to_owned()),
+    );
+    let api_key = env_file
+        .api_key
+        .or_else(|| {
+            std::env::var("ANTHROPIC_API_KEY")
+                .ok()
+                .map(SecretString::new)
+        })
+        .context("ANTHROPIC_API_KEY is not set")?;
+    let mut provider = AnthropicProvider::new("anthropic", api_key.expose());
+    if let Some(base_url) = env_file
+        .base_url
+        .or_else(|| std::env::var("ANTHROPIC_BASE_URL").ok())
+    {
+        provider = provider.with_base_url(base_url);
+    }
+    let builder = Agenkit::builder()
+        .provider(provider)
+        .default_model(ModelRef::new(model.clone()));
+    let runner = FrameworkRunner::from_builder_with_repo_tools_and_session_root(
+        builder,
+        root,
+        session_root,
+    )?;
+    Ok((runner, model))
+}
+
+fn qwen_model_ref(model: Option<String>, env_file: &ProviderEnvFile) -> String {
     let model = model
         .or_else(|| env_file.model.clone())
         .or_else(|| std::env::var("QWEN_MODEL").ok())
         .unwrap_or_else(|| "qwen-plus".to_string());
-    normalize_qwen_model_ref(model)
+    namespaced_model("qwen", model)
 }
 
-fn normalize_qwen_model_ref(model: String) -> String {
+fn namespaced_model(provider: &str, model: String) -> String {
     if model.contains('/') {
         model
     } else {
-        format!("qwen/{model}")
+        format!("{provider}/{model}")
     }
 }
 
 #[derive(Default)]
-struct QwenEnvFile {
+struct ProviderEnvFile {
     api_key: Option<SecretString>,
     base_url: Option<String>,
     model: Option<String>,
 }
 
-fn read_qwen_env_file(path: &Path) -> Result<QwenEnvFile> {
+fn read_provider_env_file(path: Option<&Path>, prefix: &str) -> Result<ProviderEnvFile> {
+    let Some(path) = path else {
+        return Ok(ProviderEnvFile::default());
+    };
     let content =
         fs::read_to_string(path).with_context(|| format!("read env file `{}`", path.display()))?;
-    parse_qwen_env_file(&content)
+    parse_provider_env_file(&content, prefix)
 }
 
-fn parse_qwen_env_file(content: &str) -> Result<QwenEnvFile> {
-    let mut parsed = QwenEnvFile::default();
+fn parse_provider_env_file(content: &str, prefix: &str) -> Result<ProviderEnvFile> {
+    let mut parsed = ProviderEnvFile::default();
     for (index, raw_line) in content.lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -458,12 +504,13 @@ fn parse_qwen_env_file(content: &str) -> Result<QwenEnvFile> {
         let Some((key, value)) = line.split_once('=') else {
             bail!("invalid env line {}: expected KEY=value", index + 1);
         };
-        let key = key.trim();
-        let value = unquote_env_value(value.trim());
+        let Some(key) = key.trim().strip_prefix(prefix) else {
+            continue;
+        };
         match key {
-            "QWEN_API_KEY" => parsed.api_key = Some(SecretString::new(value)),
-            "QWEN_BASE_URL" => parsed.base_url = Some(value),
-            "QWEN_MODEL" => parsed.model = Some(value),
+            "API_KEY" => parsed.api_key = Some(SecretString::new(unquote_env_value(value.trim()))),
+            "BASE_URL" => parsed.base_url = Some(unquote_env_value(value.trim())),
+            "MODEL" => parsed.model = Some(unquote_env_value(value.trim())),
             _ => {}
         }
     }
@@ -484,26 +531,24 @@ fn unquote_env_value(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        normalize_qwen_model_ref, parse_qwen_env_file, qwen_model_ref, resolve_session_root,
-    };
+    use super::{namespaced_model, parse_provider_env_file, qwen_model_ref, resolve_session_root};
     use std::path::Path;
 
     #[test]
     fn qwen_model_ref_accepts_bare_or_prefixed_model() {
         assert_eq!(
-            normalize_qwen_model_ref("qwen-plus".to_string()),
+            namespaced_model("qwen", "qwen-plus".to_string()),
             "qwen/qwen-plus"
         );
         assert_eq!(
-            normalize_qwen_model_ref("qwen/qwen-max".to_string()),
+            namespaced_model("qwen", "qwen/qwen-max".to_string()),
             "qwen/qwen-max"
         );
     }
 
     #[test]
     fn qwen_model_ref_prefers_explicit_then_env_file_model() {
-        let env = parse_qwen_env_file("QWEN_MODEL=qwen-max").unwrap();
+        let env = parse_provider_env_file("QWEN_MODEL=qwen-max", "QWEN_").unwrap();
         assert_eq!(qwen_model_ref(None, &env), "qwen/qwen-max");
         assert_eq!(
             qwen_model_ref(Some("qwen-turbo".to_string()), &env),
@@ -513,7 +558,7 @@ mod tests {
 
     #[test]
     fn qwen_env_file_parses_quotes_and_ignores_unknown_keys() {
-        let env = parse_qwen_env_file(
+        let env = parse_provider_env_file(
             r#"
 # comment
 export QWEN_API_KEY="secret"
@@ -521,6 +566,7 @@ QWEN_BASE_URL='https://example.test/compatible-mode/v1'
 QWEN_MODEL=qwen-plus
 OTHER=value
 "#,
+            "QWEN_",
         )
         .unwrap();
         assert_eq!(env.api_key.unwrap().expose(), "secret");
@@ -529,6 +575,17 @@ OTHER=value
             Some("https://example.test/compatible-mode/v1")
         );
         assert_eq!(env.model.as_deref(), Some("qwen-plus"));
+    }
+
+    #[test]
+    fn anthropic_env_loads_only_its_own_provider_settings() {
+        let parsed = parse_provider_env_file(
+            "QWEN_API_KEY=other-test-key\nANTHROPIC_API_KEY=test-key\nANTHROPIC_MODEL=claude-sonnet-4-6",
+            "ANTHROPIC_",
+        ).unwrap();
+        assert_eq!(parsed.api_key.unwrap().expose(), "test-key");
+        assert_eq!(parsed.model.as_deref(), Some("claude-sonnet-4-6"));
+        assert!(parsed.base_url.is_none());
     }
 
     #[test]

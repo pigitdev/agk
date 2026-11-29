@@ -12,6 +12,7 @@ use agk::server::{
 };
 use agk_core::{AgentThreadId, Message};
 use agk_oai::OpenAiProvider;
+use agk_qwen::QwenProvider;
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 
@@ -171,22 +172,11 @@ impl FrameworkRunner {
     }
 
     pub fn qwen(config: QwenProviderConfig) -> Result<Self> {
-        Self::openai_compatible(
-            "qwen",
-            config.api_key.expose().to_string(),
-            config.base_url,
-            config.default_model,
-        )
+        Self::from_builder(qwen_builder(config))
     }
 
     pub fn qwen_for_project(config: QwenProviderConfig, root: impl AsRef<Path>) -> Result<Self> {
-        Self::openai_compatible_for_project(
-            "qwen",
-            config.api_key.expose().to_string(),
-            config.base_url,
-            config.default_model,
-            root,
-        )
+        Self::from_builder_with_repo_tools(qwen_builder(config), root)
     }
 
     pub fn qwen_for_project_with_session_root(
@@ -194,11 +184,8 @@ impl FrameworkRunner {
         root: impl AsRef<Path>,
         session_root: impl AsRef<Path>,
     ) -> Result<Self> {
-        Self::openai_compatible_for_project_with_session_root(
-            "qwen",
-            config.api_key.expose().to_string(),
-            config.base_url,
-            config.default_model,
+        Self::from_builder_with_repo_tools_and_session_root(
+            qwen_builder(config),
             root,
             session_root,
         )
@@ -211,15 +198,18 @@ impl FrameworkRunner {
         default_model: impl Into<String>,
     ) -> Result<Self> {
         let provider = OpenAiProvider::new(alias, api_key).with_base_url(base_url);
+        Self::from_builder(
+            Agenkit::builder()
+                .provider(provider)
+                .default_model(ModelRef::new(default_model)),
+        )
+    }
+
+    fn from_builder(builder: AgenkitBuilder) -> Result<Self> {
         let session_runtime = Arc::new(SessionRuntime::in_memory());
         let memory_runtime = Arc::new(MemoryRuntime::in_memory());
         let agenkit = register_memory_tools(
-            register_session_tools(
-                Agenkit::builder()
-                    .provider(provider)
-                    .default_model(ModelRef::new(default_model)),
-                session_runtime.clone(),
-            ),
+            register_session_tools(builder, session_runtime.clone()),
             memory_runtime.clone(),
         )
         .build()?;
@@ -960,6 +950,14 @@ fn mock_builder() -> AgenkitBuilder {
     Agenkit::builder()
         .provider(MockProvider::new("local").default_text("hello from agenkitty mock"))
         .default_model(ModelRef::new("local/default"))
+}
+
+fn qwen_builder(config: QwenProviderConfig) -> AgenkitBuilder {
+    let provider =
+        QwenProvider::new("qwen", config.api_key.expose()).with_base_url(config.base_url);
+    Agenkit::builder()
+        .provider(provider)
+        .default_model(ModelRef::new(config.default_model))
 }
 
 /// Map a runtime event onto the supervisor's persisted [`FrameworkEvent`]

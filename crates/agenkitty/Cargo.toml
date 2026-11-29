@@ -41,9 +41,11 @@ ipnet = "2"
 # Unguessable process-handle ids (cross-session isolation).
 rand = "0.8"
 agk = { workspace = true }
+agk-anthropic = { workspace = true }
 agk-core = { workspace = true }
 agk-oai = { workspace = true }
 agk-primitives = { workspace = true }
+agk-qwen = { workspace = true }
 # MCP tool family: official Rust SDK. Pinned exact (breaking minors ~2-3 wks).
 # We inject OUR OWN transports (sandboxed stdio + SSRF/egress-guarded HTTP), so
 # default features (which pull rmcp's own child-process spawn + reqwest client)

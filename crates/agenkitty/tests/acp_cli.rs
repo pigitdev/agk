@@ -15,12 +15,22 @@ struct Client {
     process: Child,
     input: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
+    timeout: Duration,
 }
 
 impl Client {
     async fn launch(cwd: &Path, session_root: Option<&Path>) -> Self {
+        Self::launch_with_args(cwd, session_root, &[], TIMEOUT).await
+    }
+
+    async fn launch_with_args(
+        cwd: &Path,
+        session_root: Option<&Path>,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Self {
         let mut command = Command::new(AGK);
-        command.arg("acp").current_dir(cwd);
+        command.arg("acp").args(args).current_dir(cwd);
         if let Some(session_root) = session_root {
             command.arg("--session-root").arg(session_root);
         }
@@ -36,6 +46,7 @@ impl Client {
             process,
             input,
             output,
+            timeout,
         };
         client
             .send(
@@ -67,7 +78,7 @@ impl Client {
     }
 
     async fn read(&mut self) -> Value {
-        let line = tokio::time::timeout(TIMEOUT, self.output.next_line())
+        let line = tokio::time::timeout(self.timeout, self.output.next_line())
             .await
             .unwrap()
             .unwrap()
@@ -99,13 +110,80 @@ impl Client {
     async fn shutdown(mut self) {
         drop(self.input);
         assert!(
-            tokio::time::timeout(TIMEOUT, self.process.wait())
+            tokio::time::timeout(self.timeout, self.process.wait())
                 .await
                 .unwrap()
                 .unwrap()
                 .success()
         );
     }
+}
+
+#[tokio::test]
+#[ignore = "requires live provider credentials and uses paid API calls"]
+async fn live_provider_smoke_runs_acp_and_headless() {
+    let provider = std::env::var("AGK_LIVE_PROVIDER")
+        .expect("select qwen or anthropic with AGK_LIVE_PROVIDER");
+    assert!(matches!(provider.as_str(), "qwen" | "anthropic"));
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let args = ["--provider", &provider, "--tools", "none"];
+    let timeout = Duration::from_secs(60);
+    let mut acp = Client::launch_with_args(&cwd, None, &args, timeout).await;
+    let session_id = acp.open(&cwd).await;
+    acp.send(json!(2), "session/prompt", json!({
+        "sessionId":session_id,"prompt":[{"type":"text","text":"Remember the codeword CEDAR57. Reply with the codeword only."}]
+    })).await;
+    let (updates, reply) = acp.collect_until(2).await;
+    assert_eq!(reply["result"]["stopReason"], "end_turn");
+    let response: String = updates
+        .iter()
+        .filter_map(|update| update["params"]["update"]["content"]["text"].as_str())
+        .collect();
+    assert!(
+        response.contains("CEDAR57"),
+        "live ACP response did not contain the fixture codeword"
+    );
+    acp.shutdown().await;
+
+    let mut command = Command::new(AGK);
+    command
+        .kill_on_drop(true)
+        .arg("run")
+        .args(args)
+        .args([
+            "--format",
+            "stream-jsonl",
+            "--thread-id",
+            &session_id,
+            "--path",
+        ])
+        .arg(&cwd)
+        .arg("What was the codeword? Reply with the codeword only.");
+    let run = tokio::time::timeout(timeout, command.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(run.status.success(), "live headless turn failed");
+    let events: Vec<Value> = String::from_utf8(run.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        events[0],
+        json!({"event":"session_opened", "thread_id":session_id})
+    );
+    let response: String = events
+        .iter()
+        .filter(|event| event["event"] == "assistant_delta")
+        .filter_map(|event| event["text"].as_str())
+        .collect();
+    assert!(
+        response.contains("CEDAR57"),
+        "live headless response did not remember the fixture codeword"
+    );
+    assert_eq!(events.last().unwrap()["event"], "stopped");
 }
 
 #[tokio::test]

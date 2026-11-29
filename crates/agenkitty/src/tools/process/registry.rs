@@ -65,6 +65,15 @@ pub fn register_process_tools_with(
     root: impl AsRef<Path>,
     config: &ProcessToolConfig,
 ) -> AgenkitResult<AgenkitBuilder> {
+    register_process_tools_in(builder, root, config, ProcessTable::new())
+}
+
+pub(crate) fn register_process_tools_in(
+    builder: AgenkitBuilder,
+    root: impl AsRef<Path>,
+    config: &ProcessToolConfig,
+    table: ProcessTable,
+) -> AgenkitResult<AgenkitBuilder> {
     let root = canonical_root(root.as_ref())?;
 
     let mut sandbox = SandboxPolicy::workspace(&root);
@@ -86,7 +95,6 @@ pub fn register_process_tools_with(
         }
     }
 
-    let table = ProcessTable::new();
     let mut run = ProcessRunTool::new(&root)?
         .with_shell(config.allow_shell)
         .with_sandbox(sandbox.clone());

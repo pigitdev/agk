@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agk::server::{AiTool, AiToolContext, BoxFuture, Principal, SecretString};
-use agk_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use agk_core::{AgenkitError, AgenkitResult, AgentThreadId, ToolDescriptor};
 use nix::sys::signal::Signal;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -36,10 +36,9 @@ const KILL_GRACE: Duration = Duration::from_secs(2);
 type Ring = Arc<Mutex<OutputRing>>;
 
 struct ProcessEntry {
-    /// The principal that spawned this process. read/write/kill are rejected
-    /// (as `not_found`) for any other caller, so a shared table across sessions
-    /// can't be hijacked by guessing a `process-N` id.
+    /// Read, write and kill are scoped to the spawning principal and thread.
     owner: Principal,
+    thread_id: Option<AgentThreadId>,
     pid: u32,
     command: Vec<String>,
     cwd: String,
@@ -61,10 +60,15 @@ struct TableInner {
 }
 
 impl TableInner {
-    /// Look up an entry the `caller` owns, or `None` (caller can't tell a
-    /// missing id from someone else's id).
-    fn owned(&self, id: &str, caller: &Principal) -> Option<&ProcessEntry> {
-        self.entries.get(id).filter(|entry| &entry.owner == caller)
+    fn owned(
+        &self,
+        id: &str,
+        caller: &Principal,
+        thread_id: Option<&AgentThreadId>,
+    ) -> Option<&ProcessEntry> {
+        self.entries
+            .get(id)
+            .filter(|entry| &entry.owner == caller && entry.thread_id.as_ref() == thread_id)
     }
 }
 
@@ -99,6 +103,24 @@ impl ProcessTable {
                 counter: 0,
             })),
         }
+    }
+
+    pub(crate) async fn reap_thread(&self, thread_id: &AgentThreadId) {
+        let entries: Vec<_> = self
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entries
+            .extract_if(|_, entry| entry.thread_id.as_ref() == Some(thread_id))
+            .map(|(_, entry)| entry)
+            .collect();
+        futures::future::join_all(entries.into_iter().map(|mut entry| async move {
+            let _ = shutdown_child(&mut entry.child, Some(entry.pid), KILL_GRACE).await;
+            for reader in entry.readers {
+                reader.abort();
+            }
+        }))
+        .await;
     }
 }
 
@@ -224,6 +246,15 @@ impl ProcessSpawnTool {
         input: ProcessSpawnInput,
         owner: Principal,
     ) -> AgenkitResult<ProcessSpawnOutput> {
+        self.run_in_thread(input, owner, None).await
+    }
+
+    async fn run_in_thread(
+        &self,
+        input: ProcessSpawnInput,
+        owner: Principal,
+        thread_id: Option<AgentThreadId>,
+    ) -> AgenkitResult<ProcessSpawnOutput> {
         let shell = input.shell.unwrap_or(false);
         if !shell {
             check_allowed_prefixes(&self.allowed_prefixes, &input.command)?;
@@ -271,6 +302,7 @@ impl ProcessSpawnTool {
         let cwd = relative_cwd(&self.root, &resolved_cwd);
         let entry = ProcessEntry {
             owner,
+            thread_id,
             pid,
             command: input.command.clone(),
             cwd: cwd.clone(),
@@ -286,9 +318,7 @@ impl ProcessSpawnTool {
         let handle_id = {
             let mut table = self.table.inner.lock().expect("process table poisoned");
             table.counter += 1;
-            // Append an unguessable token: the owner check only blocks a *different*
-            // principal, so without this a concurrent session for the SAME (or the
-            // anonymous) principal could reach this handle by guessing `process-N`.
+            // Keep unguessable handles in addition to checking the caller's scope.
             let id = format!("process-{}-{:016x}", table.counter, rand::random::<u64>());
             table.entries.insert(id.clone(), entry);
             id
@@ -385,7 +415,13 @@ impl AiTool for ProcessSpawnTool {
         ctx: AiToolContext,
     ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
         let owner = ctx.principal().clone();
-        Box::pin(async move { self.run(input, owner).await })
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                () = ctx.cancelled() => Err(AgenkitError::Cancelled),
+                result = self.run_in_thread(input, owner, ctx.thread_id().cloned()) => result,
+            }
+        })
     }
 }
 
@@ -409,8 +445,17 @@ impl ProcessReadTool {
         input: ProcessReadInput,
         caller: &Principal,
     ) -> AgenkitResult<ProcessReadOutput> {
+        self.run_in_thread(input, caller, None)
+    }
+
+    fn run_in_thread(
+        &self,
+        input: ProcessReadInput,
+        caller: &Principal,
+        thread_id: Option<&AgentThreadId>,
+    ) -> AgenkitResult<ProcessReadOutput> {
         let mut table = self.table.inner.lock().expect("process table poisoned");
-        if table.owned(&input.handle_id, caller).is_none() {
+        if table.owned(&input.handle_id, caller, thread_id).is_none() {
             return Err(AgenkitError::not_found(format!(
                 "unknown process `{}`",
                 input.handle_id
@@ -493,8 +538,7 @@ impl AiTool for ProcessReadTool {
         input: Self::Input,
         ctx: AiToolContext,
     ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
-        let caller = ctx.principal().clone();
-        Box::pin(async move { self.run(input, &caller) })
+        Box::pin(async move { self.run_in_thread(input, ctx.principal(), ctx.thread_id()) })
     }
 }
 
@@ -518,11 +562,22 @@ impl ProcessWriteTool {
         input: ProcessWriteInput,
         caller: &Principal,
     ) -> AgenkitResult<ProcessWriteOutput> {
+        self.run_in_thread(input, caller, None).await
+    }
+
+    async fn run_in_thread(
+        &self,
+        input: ProcessWriteInput,
+        caller: &Principal,
+        thread_id: Option<&AgentThreadId>,
+    ) -> AgenkitResult<ProcessWriteOutput> {
         let stdin = {
             let table = self.table.inner.lock().expect("process table poisoned");
-            let entry = table.owned(&input.handle_id, caller).ok_or_else(|| {
-                AgenkitError::not_found(format!("unknown process `{}`", input.handle_id))
-            })?;
+            let entry = table
+                .owned(&input.handle_id, caller, thread_id)
+                .ok_or_else(|| {
+                    AgenkitError::not_found(format!("unknown process `{}`", input.handle_id))
+                })?;
             Arc::clone(&entry.stdin)
         };
 
@@ -583,8 +638,13 @@ impl AiTool for ProcessWriteTool {
         input: Self::Input,
         ctx: AiToolContext,
     ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
-        let caller = ctx.principal().clone();
-        Box::pin(async move { self.run(input, &caller).await })
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                () = ctx.cancelled() => Err(AgenkitError::Cancelled),
+                result = self.run_in_thread(input, ctx.principal(), ctx.thread_id()) => result,
+            }
+        })
     }
 }
 
@@ -608,9 +668,18 @@ impl ProcessKillTool {
         input: ProcessKillInput,
         caller: &Principal,
     ) -> AgenkitResult<ProcessKillOutput> {
+        self.run_in_thread(input, caller, None).await
+    }
+
+    async fn run_in_thread(
+        &self,
+        input: ProcessKillInput,
+        caller: &Principal,
+        thread_id: Option<&AgentThreadId>,
+    ) -> AgenkitResult<ProcessKillOutput> {
         let mut entry = {
             let mut table = self.table.inner.lock().expect("process table poisoned");
-            if table.owned(&input.handle_id, caller).is_none() {
+            if table.owned(&input.handle_id, caller, thread_id).is_none() {
                 return Err(AgenkitError::not_found(format!(
                     "unknown process `{}`",
                     input.handle_id
@@ -697,8 +766,10 @@ impl AiTool for ProcessKillTool {
         input: Self::Input,
         ctx: AiToolContext,
     ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
-        let caller = ctx.principal().clone();
-        Box::pin(async move { self.run(input, &caller).await })
+        Box::pin(async move {
+            self.run_in_thread(input, ctx.principal(), ctx.thread_id())
+                .await
+        })
     }
 }
 
@@ -728,6 +799,53 @@ mod tests {
             secret_env: BTreeMap::new(),
             shell: None,
         }
+    }
+
+    #[tokio::test]
+    async fn cancelling_one_thread_only_reaps_its_own_processes() {
+        let (table, spawn) = spawn_tool();
+        let first = AgentThreadId::new("first");
+        let second = AgentThreadId::new("second");
+        let first_process = spawn
+            .run_in_thread(spawn_input(&["sleep", "30"]), owner(), Some(first.clone()))
+            .await
+            .unwrap();
+        let second_process = spawn
+            .run_in_thread(spawn_input(&["sleep", "30"]), owner(), Some(second.clone()))
+            .await
+            .unwrap();
+        let read = ProcessReadTool::new(table.clone());
+        let read_input = |id: &str| ProcessReadInput {
+            handle_id: id.to_owned(),
+        };
+        assert!(
+            read.run_in_thread(
+                read_input(&first_process.handle_id),
+                &owner(),
+                Some(&second)
+            )
+            .is_err()
+        );
+
+        table.reap_thread(&first).await;
+        assert!(
+            read.run_in_thread(read_input(&first_process.handle_id), &owner(), Some(&first))
+                .is_err()
+        );
+        assert!(
+            read.run_in_thread(
+                read_input(&second_process.handle_id),
+                &owner(),
+                Some(&second)
+            )
+            .unwrap()
+            .running
+        );
+        assert_eq!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(first_process.pid as i32), None),
+            Err(nix::errno::Errno::ESRCH)
+        );
+        table.reap_thread(&second).await;
     }
 
     #[tokio::test]

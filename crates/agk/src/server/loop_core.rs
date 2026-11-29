@@ -111,6 +111,7 @@ pub(crate) async fn run_model_step(
     // `+ Sync`: the reference is held across the model `.await` inside a turn that
     // runs on a spawned (Send) task, so the observer must be shareable.
     observer: &(dyn LoopObserver + Sync),
+    abort: Option<&AbortHandle>,
 ) -> AgenkitResult<GenerateResponse> {
     // RFC-122 §4.1 replay: persisted assistant artifact refs become text
     // placeholders before any wire sees them.
@@ -120,11 +121,20 @@ pub(crate) async fn run_model_step(
     if let Some(step) = &step {
         span.record("agk.ai.step_id", step.as_str());
     }
-    let result = provider
-        .generate(request, cx)
-        .instrument(span.clone())
-        .await
-        .map_err(super::generate::reclassify_overflow);
+    let generation = provider.generate(request, cx).instrument(span.clone());
+    let result = if let Some(abort) = abort {
+        tokio::select! {
+            biased;
+            () = abort.cancelled() => {
+                span.in_scope(|| observer.model_cancelled(step.clone(), model));
+                Err(AgenkitError::Cancelled)
+            }
+            result = generation => result,
+        }
+    } else {
+        generation.await
+    }
+    .map_err(super::generate::reclassify_overflow);
     super::spans::close(&span, &result);
     let response = result?;
     if let Some(usage) = response.usage {

@@ -189,6 +189,31 @@ pub fn register_tools_with_all_runtimes_and_artifacts(
     secret_runtime: Arc<SecretRuntime>,
     artifact_runtime: Arc<ArtifactRuntime>,
 ) -> AgenkitResult<AgenkitBuilder> {
+    Ok(register_project_tools(
+        builder,
+        root,
+        session_runtime,
+        memory_runtime,
+        secret_runtime,
+        artifact_runtime,
+    )?
+    .builder)
+}
+
+pub(crate) struct RegisteredProjectTools {
+    pub builder: AgenkitBuilder,
+    #[cfg(unix)]
+    pub processes: ProcessTable,
+}
+
+fn register_project_tools(
+    builder: AgenkitBuilder,
+    root: impl AsRef<Path>,
+    session_runtime: Arc<SessionRuntime>,
+    memory_runtime: Arc<MemoryRuntime>,
+    secret_runtime: Arc<SecretRuntime>,
+    artifact_runtime: Arc<ArtifactRuntime>,
+) -> AgenkitResult<RegisteredProjectTools> {
     let root = root.as_ref();
     let builder = register_secret_tools(builder, secret_runtime.clone())?;
     let builder = register_fs_tools(builder, root)?;
@@ -197,15 +222,22 @@ pub fn register_tools_with_all_runtimes_and_artifacts(
     let builder = register_memory_tools(builder, memory_runtime);
     let builder = register_artifact_tools(builder, artifact_runtime);
     #[cfg(unix)]
-    let builder = register_process_tools_with(
+    let processes = ProcessTable::new();
+    #[cfg(unix)]
+    let builder = process::register_process_tools_in(
         builder,
         root,
         &ProcessToolConfig {
             secret_runtime: Some(secret_runtime),
             ..ProcessToolConfig::default()
         },
+        processes.clone(),
     )?;
-    Ok(builder)
+    Ok(RegisteredProjectTools {
+        builder,
+        #[cfg(unix)]
+        processes,
+    })
 }
 
 /// Register the repo tools plus the skill family against a caller-owned
@@ -221,17 +253,37 @@ pub fn register_tools_with_all_runtimes_artifacts_and_skills(
     artifact_runtime: Arc<ArtifactRuntime>,
     skill_runtime: Arc<SkillRuntime>,
 ) -> AgenkitResult<AgenkitBuilder> {
-    Ok(register_skill_tools(
-        register_tools_with_all_runtimes_and_artifacts(
-            builder,
-            root,
-            session_runtime,
-            memory_runtime,
-            secret_runtime,
-            artifact_runtime,
-        )?,
+    Ok(register_project_tools_with_skills(
+        builder,
+        root,
+        session_runtime,
+        memory_runtime,
+        secret_runtime,
+        artifact_runtime,
         skill_runtime,
-    ))
+    )?
+    .builder)
+}
+
+pub(crate) fn register_project_tools_with_skills(
+    builder: AgenkitBuilder,
+    root: impl AsRef<Path>,
+    session_runtime: Arc<SessionRuntime>,
+    memory_runtime: Arc<MemoryRuntime>,
+    secret_runtime: Arc<SecretRuntime>,
+    artifact_runtime: Arc<ArtifactRuntime>,
+    skill_runtime: Arc<SkillRuntime>,
+) -> AgenkitResult<RegisteredProjectTools> {
+    let mut registration = register_project_tools(
+        builder,
+        root,
+        session_runtime,
+        memory_runtime,
+        secret_runtime,
+        artifact_runtime,
+    )?;
+    registration.builder = register_skill_tools(registration.builder, skill_runtime);
+    Ok(registration)
 }
 
 pub fn default_read_only_tool_ids() -> Vec<String> {

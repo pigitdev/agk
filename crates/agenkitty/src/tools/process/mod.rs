@@ -32,6 +32,7 @@ pub use handle::{
     ProcessReadTool, ProcessSpawnInput, ProcessSpawnOutput, ProcessSpawnTool, ProcessTable,
     ProcessWriteInput, ProcessWriteOutput, ProcessWriteTool,
 };
+pub(crate) use registry::register_process_tools_in;
 pub use registry::{
     ProcessToolConfig, default_process_tool_ids, known_process_tool_ids, register_process_tools,
     register_process_tools_with,

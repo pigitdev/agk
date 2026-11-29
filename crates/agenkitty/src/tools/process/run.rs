@@ -120,6 +120,17 @@ impl ProcessRunTool {
         input: ProcessRunInput,
         caller: &Principal,
     ) -> AgenkitResult<ProcessRunOutput> {
+        self.run_until_cancelled(input, caller, std::future::pending())
+            .await
+    }
+
+    async fn run_until_cancelled(
+        &self,
+        input: ProcessRunInput,
+        caller: &Principal,
+        cancelled: impl Future<Output = ()> + Send,
+    ) -> AgenkitResult<ProcessRunOutput> {
+        tokio::pin!(cancelled);
         let shell = input.shell.unwrap_or(false);
         if !shell {
             check_allowed_prefixes(&self.allowed_prefixes, &input.command)?;
@@ -134,7 +145,11 @@ impl ProcessRunTool {
         // the host doesn't delegate a writable subtree. Held until the child is
         // reaped, then removed on drop.
         let cgroup = CgroupGuard::create(limits.memory_bytes, limits.max_processes);
-        let secrets = self.resolve_secret_env(&input.secret_env, caller).await?;
+        let secrets = tokio::select! {
+            biased;
+            () = &mut cancelled => return Err(AgenkitError::Cancelled),
+            result = self.resolve_secret_env(&input.secret_env, caller) => result?,
+        };
 
         let (std_cmd, resolved_cwd) = prepare_command(
             &self.root,
@@ -186,16 +201,24 @@ impl ProcessRunTool {
             let out_buf = Arc::clone(&stdout_buf);
             let err_buf = Arc::clone(&stderr_buf);
             let child_ref = &mut child;
-            tokio::time::timeout(timeout, async move {
+            let drain = tokio::time::timeout(timeout, async move {
                 tokio::join!(read_into(stdout, out_buf), read_into(stderr, err_buf));
                 child_ref.wait().await
-            })
-            .await
+            });
+            tokio::select! {
+                biased;
+                () = &mut cancelled => None,
+                captured = drain => Some(captured),
+            }
         };
 
         let (status, timed_out) = match captured {
-            Ok(Ok(status)) => (Some(status), false),
-            Ok(Err(err)) => {
+            None => {
+                let _ = shutdown_child(&mut child, pgid, KILL_GRACE).await;
+                return Err(AgenkitError::Cancelled);
+            }
+            Some(Ok(Ok(status))) => (Some(status), false),
+            Some(Ok(Err(err))) => {
                 return Err(AgenkitError::internal(format!(
                     "run `{}`: {err}",
                     input.command.join(" ")
@@ -203,7 +226,7 @@ impl ProcessRunTool {
             }
             // Timed out (child still running, or a descendant still holds stdio):
             // tear down the whole group and reap. Output read so far is kept.
-            Err(_elapsed) => (
+            Some(Err(_elapsed)) => (
                 shutdown_child(&mut child, pgid, KILL_GRACE).await.ok(),
                 true,
             ),
@@ -418,8 +441,10 @@ impl AiTool for ProcessRunTool {
         input: Self::Input,
         ctx: AiToolContext,
     ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
-        let caller = ctx.principal().clone();
-        Box::pin(async move { self.run_for(input, &caller).await })
+        Box::pin(async move {
+            self.run_until_cancelled(input, ctx.principal(), ctx.cancelled())
+                .await
+        })
     }
 }
 
@@ -446,6 +471,47 @@ mod tests {
             memory_mb: None,
             shell: None,
         }
+    }
+
+    #[tokio::test]
+    async fn cancellation_terminates_and_reaps_a_running_command() {
+        let workspace = tempfile::tempdir().unwrap();
+        let marker = workspace.path().join("pid");
+        let tool = ProcessRunTool::new(workspace.path())
+            .unwrap()
+            .with_shell(true);
+        let caller = Principal::anonymous();
+        let mut request = input(&["printf '%s' \"$$\" > pid; sleep 30"]);
+        request.shell = Some(true);
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        let operation = tool.run_until_cancelled(request, &caller, async {
+            let _ = cancelled.await;
+        });
+        tokio::pin!(operation);
+
+        let running = async {
+            loop {
+                if let Ok(raw) = std::fs::read_to_string(&marker)
+                    && let Ok(pid) = raw.parse::<i32>()
+                {
+                    return pid;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let pid = tokio::select! {
+            result = &mut operation => panic!("command finished before cancellation: {result:?}"),
+            pid = tokio::time::timeout(Duration::from_secs(3), running) => pid.unwrap(),
+        };
+        cancel.send(()).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3), operation)
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(AgenkitError::Cancelled)));
+        assert_eq!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+            Err(nix::errno::Errno::ESRCH)
+        );
     }
 
     #[tokio::test]

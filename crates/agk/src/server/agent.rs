@@ -344,7 +344,7 @@ async fn run_loop<A: AiAgent>(
             provider_options: config.provider_options.clone(),
         };
         let mut response =
-            loop_core::run_model_step(provider, request, &cx, model, &observer).await?;
+            loop_core::run_model_step(provider, request, &cx, model, &observer, None).await?;
         // RFC-122 §4.1 capture rule (typed run): inline model media goes
         // through the sink (or fails loudly) before the content persists in
         // the loop transcript.
@@ -449,8 +449,11 @@ async fn maybe_compact<A: AiAgent>(
         model,
         provider,
         cx,
-        CompactWhen::Overflowing { max_output },
-        &config.compaction_provider_options,
+        CompactOptions {
+            when: CompactWhen::Overflowing { max_output },
+            provider_options: &config.compaction_provider_options,
+            abort: None,
+        },
         &observer,
     )
     .await?
@@ -499,6 +502,12 @@ pub(crate) enum CompactWhen {
     Full,
 }
 
+pub(crate) struct CompactOptions<'a> {
+    pub when: CompactWhen,
+    pub provider_options: &'a serde_json::Map<String, serde_json::Value>,
+    pub abort: Option<&'a super::runtime::AbortHandle>,
+}
+
 /// Compact a thread `when` its active history would overflow the model's
 /// window, or now (consumes the W3 headroom signal → writes a W7 checkpoint).
 /// Keeps the recent tail verbatim (token-bounded, its reasoning dropped) and
@@ -512,8 +521,7 @@ pub(crate) async fn compact_thread(
     model: &ModelRef,
     provider: &Arc<dyn Provider>,
     cx: &ProviderContext,
-    when: CompactWhen,
-    provider_options: &serde_json::Map<String, serde_json::Value>,
+    options: CompactOptions<'_>,
     observer: &(dyn loop_core::LoopObserver + Sync),
 ) -> AgenkitResult<Option<Compaction>> {
     // Without catalog metadata we can't size the window — skip (degrade, no error).
@@ -523,7 +531,7 @@ pub(crate) async fn compact_thread(
     let history = thread.active_history().await?;
     // Between turns, a short thread has nothing meaningful to summarize yet;
     // a turn that filled the window needs room even then.
-    let full = when == CompactWhen::Full;
+    let full = options.when == CompactWhen::Full;
     if history.len() < if full { 2 } else { 4 } {
         return Ok(None);
     }
@@ -533,7 +541,7 @@ pub(crate) async fn compact_thread(
     // A turn that stopped because the conversation filled the window measured
     // it with its system prompt and tools; between turns, the history alone
     // decides.
-    if let CompactWhen::Overflowing { max_output } = when
+    if let CompactWhen::Overflowing { max_output } = options.when
         && !context_headroom(catalog_model, &history, max_output).over
     {
         return Ok(None); // still fits — no compaction
@@ -564,7 +572,7 @@ pub(crate) async fn compact_thread(
         .collect::<Vec<_>>()
         .join("\n");
     let (mut summary, usage) =
-        summarize(transcript, model, provider, cx, provider_options, observer).await?;
+        summarize(transcript, model, provider, cx, options, observer).await?;
     // The user's own words go on word for word, so the task and every
     // instruction outlive whatever the summary leaves out.
     let asked = folded_user_messages(&thread.history().await?, recent);
@@ -679,15 +687,15 @@ async fn summarize(
     model: &ModelRef,
     provider: &Arc<dyn Provider>,
     cx: &ProviderContext,
-    provider_options: &serde_json::Map<String, serde_json::Value>,
+    options: CompactOptions<'_>,
     observer: &(dyn loop_core::LoopObserver + Sync),
 ) -> AgenkitResult<(String, Usage)> {
-    let request = compaction_request(transcript, model, provider_options);
+    let request = compaction_request(transcript, model, options.provider_options);
     // Through `run_model_step`, not `provider.generate` directly: compaction is a
     // real model call against the caller's account, so it emits the same
     // request/response spans — and the same token usage and catalog cost — as any
     // other step. Calling the provider directly is what made this spend invisible.
-    let response = loop_core::run_model_step(provider, request, cx, model, observer)
+    let response = loop_core::run_model_step(provider, request, cx, model, observer, options.abort)
         .await
         .map_err(super::generate::reclassify_overflow)?;
     let usage = response.usage.unwrap_or_default();

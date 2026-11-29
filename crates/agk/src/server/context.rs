@@ -11,7 +11,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::server::Principal;
-use agk_core::{AgenkitError, AgenkitResult};
+use agk_core::{AgenkitError, AgenkitResult, AgentThreadId};
+
+use super::runtime::AbortHandle;
 
 /// A type-erased registry of app resources keyed by name. Tools/retrievers
 /// reach app services (a doc index, a db pool handle, ...) through here so the
@@ -53,6 +55,7 @@ pub struct AiContext {
     /// only for a tool call dispatched by a runtime with an `ArtifactSink`
     /// wired.
     artifacts: Option<super::artifact::Artifacts>,
+    turn: Option<(Option<AgentThreadId>, AbortHandle)>,
 }
 
 impl AiContext {
@@ -67,6 +70,7 @@ impl AiContext {
             state,
             principal,
             artifacts: None,
+            turn: None,
         }
     }
 
@@ -74,6 +78,30 @@ impl AiContext {
     pub(crate) fn with_artifacts(mut self, artifacts: super::artifact::Artifacts) -> Self {
         self.artifacts = Some(artifacts);
         self
+    }
+
+    pub(crate) fn with_turn(
+        mut self,
+        thread_id: Option<AgentThreadId>,
+        abort: AbortHandle,
+    ) -> Self {
+        self.turn = Some((thread_id, abort));
+        self
+    }
+
+    /// The durable conversation this tool belongs to, when called by a session.
+    pub fn thread_id(&self) -> Option<&AgentThreadId> {
+        self.turn
+            .as_ref()
+            .and_then(|(thread_id, _)| thread_id.as_ref())
+    }
+
+    /// Wait for cancellation of the current turn so a tool can clean up its work.
+    pub async fn cancelled(&self) {
+        match &self.turn {
+            Some((_, abort)) => abort.cancelled().await,
+            None => std::future::pending().await,
+        }
     }
 
     /// Fetch a framework-mediated app resource by key, downcast to `T`.

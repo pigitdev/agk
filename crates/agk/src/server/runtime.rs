@@ -58,7 +58,7 @@ pub enum StopReason {
     Idle,
     /// The per-turn model↔tool step budget was hit.
     MaxSteps,
-    /// An [`AbortHandle`] cancelled the turn (checked between steps).
+    /// An [`AbortHandle`] cancelled the turn.
     Aborted,
     /// The conversation filled the model's context window and compaction
     /// could not make room. A session compacts a full conversation and goes
@@ -653,6 +653,13 @@ impl TurnControls {
         self.abort.is_aborted()
     }
 
+    async fn cancelled(&self, events: &UnboundedSender<AgentEvent>) {
+        tokio::select! {
+            () = self.abort.cancelled() => {},
+            () = events.closed() => {},
+        }
+    }
+
     /// Pop the next steered follow-up message, if any.
     fn next_steer(&self) -> Option<String> {
         self.queue.lock().ok().and_then(|mut q| q.pop_front())
@@ -765,14 +772,16 @@ impl AgentLoop {
         }
 
         // Tool-execution context + a credential resolved once for the turn (W6).
-        let ctx = AiContext::with_principal(self.inner.state.clone(), self.principal.clone());
-        let cx = {
-            let credential = self
-                .inner
-                .credentials
-                .resolve(provider.id(), &self.principal)
-                .await?;
-            ProviderContext::for_request(credential)
+        let ctx = AiContext::with_principal(self.inner.state.clone(), self.principal.clone())
+            .with_turn(self.thread.clone(), controls.abort.clone());
+        let cx = tokio::select! {
+            biased;
+            () = controls.cancelled(events) => {
+                return Ok((StopReason::Aborted, ProviderContext::for_request(None), Usage::default()));
+            }
+            credential = self.inner.credentials.resolve(provider.id(), &self.principal) => {
+                ProviderContext::for_request(credential?)
+            }
         };
 
         // Open a trace run for this turn: mint correlation ids and an agent step
@@ -875,14 +884,13 @@ impl AgentLoop {
                 // Streamed: each text fragment reaches the firehose as an
                 // `AssistantDelta` (via the observer) while the step assembles
                 // the full response for the transcript.
-                let cancelled = async {
-                    tokio::select! {
-                        () = controls.abort.cancelled() => {},
-                        () = events.closed() => {},
-                    }
-                };
                 let mut response = match run_model_step_streamed(
-                    &provider, request, &cx, &model, &observer, cancelled,
+                    &provider,
+                    request,
+                    &cx,
+                    &model,
+                    &observer,
+                    controls.cancelled(events),
                 )
                 .await
                 {
@@ -1421,7 +1429,10 @@ impl AgentSession {
             // and always when the turn stopped because it did.
             let full = reason == StopReason::ContextFull;
             let provider = self.inner.providers.resolve(&model)?;
-            let compacted = self.compact(&model, &provider, &cx, full, events).await?;
+            let compacted = match self.compact(&model, &provider, &cx, full, events).await {
+                Err(AgenkitError::Cancelled) => return Ok(StopReason::Aborted),
+                result => result?,
+            };
             if !full || !compacted {
                 return Ok(reason);
             }
@@ -1562,12 +1573,15 @@ impl AgentSession {
             model,
             provider,
             cx,
-            if force {
-                super::agent::CompactWhen::Full
-            } else {
-                super::agent::CompactWhen::Overflowing { max_output }
+            super::agent::CompactOptions {
+                when: if force {
+                    super::agent::CompactWhen::Full
+                } else {
+                    super::agent::CompactWhen::Overflowing { max_output }
+                },
+                provider_options: &self.config.compaction_provider_options,
+                abort: Some(&self.controls.abort),
             },
-            &self.config.compaction_provider_options,
             &compaction_observer,
         )
         .await?

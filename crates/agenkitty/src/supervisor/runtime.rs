@@ -19,6 +19,8 @@ use crate::events::{FrameworkEvent, RunStatus};
 use crate::policy::{ToolApprover, no_approver_reason};
 use crate::project::load_project_config;
 use crate::sessions::{LOCAL_PRINCIPAL, SessionHost, project_id_from_root};
+#[cfg(unix)]
+use crate::tools::ProcessTable;
 use crate::tools::session::{redact_json_value, redact_text_to_limit};
 use crate::tools::{
     ArtifactRuntime, ArtifactScope, CurrentArtifactContext, CurrentMemoryContext,
@@ -26,8 +28,7 @@ use crate::tools::{
     LocalJsonlMemoryStore, LocalJsonlSessionMetadataStore, MemoryRuntime, SecretRuntime,
     SessionRuntime, SkillRuntime, builtin_tool_specs, current_time_ms, known_artifact_tool_ids,
     known_memory_tool_ids, known_session_tool_ids, known_skill_tool_ids, register_memory_tools,
-    register_session_tools, register_tools_with_all_runtimes_artifacts_and_skills,
-    session_event_from_framework,
+    register_project_tools_with_skills, register_session_tools, session_event_from_framework,
 };
 use agenkitty_core::config::PolicyConfigSection;
 use agenkitty_core::{
@@ -76,6 +77,8 @@ pub struct FrameworkRunner {
     /// `[skills]` config. Retained so the host can render the system-prompt
     /// index from the same view the tools enforce.
     skill_runtime: Arc<SkillRuntime>,
+    #[cfg(unix)]
+    processes: Option<ProcessTable>,
     /// Stable project id for this runner, derived from the canonical project
     /// root. `None` for project-less runners (mock / bare provider). Used to seed
     /// `SessionIdentity::project_id` on a fresh run so project/agent memory has a
@@ -142,6 +145,8 @@ impl FrameworkRunner {
             artifact_runtime: Arc::new(ArtifactRuntime::in_memory()),
             secret_runtime: Arc::new(SecretRuntime::empty()),
             skill_runtime: Arc::new(SkillRuntime::empty()),
+            #[cfg(unix)]
+            processes: None,
             project_id: None,
             transcript_store: SessionStoreKind::InMemory,
             turn_lock_root: None,
@@ -225,6 +230,8 @@ impl FrameworkRunner {
             artifact_runtime: Arc::new(ArtifactRuntime::in_memory()),
             secret_runtime: Arc::new(SecretRuntime::empty()),
             skill_runtime: Arc::new(SkillRuntime::empty()),
+            #[cfg(unix)]
+            processes: None,
             project_id: None,
             transcript_store: SessionStoreKind::InMemory,
             turn_lock_root: None,
@@ -276,7 +283,7 @@ impl FrameworkRunner {
         )));
         let secret_runtime = Arc::new(SecretRuntime::empty());
         let skill_runtime = Arc::new(SkillRuntime::from_config(root.as_ref(), &config.skills));
-        let agenkit = register_tools_with_all_runtimes_artifacts_and_skills(
+        let registration = register_project_tools_with_skills(
             builder,
             root,
             session_runtime.clone(),
@@ -284,15 +291,16 @@ impl FrameworkRunner {
             secret_runtime.clone(),
             artifact_runtime.clone(),
             skill_runtime.clone(),
-        )?
-        .build()?;
+        )?;
         Ok(Self {
-            agenkit,
+            agenkit: registration.builder.build()?,
             session_runtime,
             memory_runtime,
             artifact_runtime,
             secret_runtime,
             skill_runtime,
+            #[cfg(unix)]
+            processes: Some(registration.processes),
             project_id,
             transcript_store: SessionStoreKind::InMemory,
             turn_lock_root: None,
@@ -332,7 +340,7 @@ impl FrameworkRunner {
         )));
         let secret_runtime = Arc::new(SecretRuntime::empty());
         let skill_runtime = Arc::new(SkillRuntime::from_config(root.as_ref(), &config.skills));
-        let agenkit = register_tools_with_all_runtimes_artifacts_and_skills(
+        let registration = register_project_tools_with_skills(
             builder.thread_store(thread_store),
             root,
             session_runtime.clone(),
@@ -340,15 +348,16 @@ impl FrameworkRunner {
             secret_runtime.clone(),
             artifact_runtime.clone(),
             skill_runtime.clone(),
-        )?
-        .build()?;
+        )?;
         Ok(Self {
-            agenkit,
+            agenkit: registration.builder.build()?,
             session_runtime,
             memory_runtime,
             artifact_runtime,
             secret_runtime,
             skill_runtime,
+            #[cfg(unix)]
+            processes: Some(registration.processes),
             project_id,
             transcript_store: SessionStoreKind::LocalJsonl,
             turn_lock_root: Some(session_root.join("turn-locks")),
@@ -615,6 +624,16 @@ impl FrameworkRunner {
             live.handle.started();
         }
         while let Some(event) = stream.next().await {
+            #[cfg(unix)]
+            if matches!(
+                event,
+                AgentEvent::Stopped {
+                    reason: StopReason::Aborted
+                }
+            ) && let Some(processes) = &self.processes
+            {
+                processes.reap_thread(session.id()).await;
+            }
             if let Some(live) = &live {
                 let _ = live.tx.send(event.clone());
             }
@@ -772,12 +791,7 @@ impl FrameworkRunner {
     /// The run-end cleanup seam. Today it links the run's session-scoped
     /// artifacts into the session metadata store (deduped against existing
     /// links, so a resumed session doesn't double-link). It deliberately does
-    /// **not** `close_session` — a run may be resumed, and marking a resumable
-    /// session closed every run is wrong; explicit close stays
-    /// `SessionHost::close`. Process-handle reaping is deferred: it needs the
-    /// process sandbox to become session-aware (a thread key on each handle +
-    /// a reap-by-session method + exposing the table to the runner), which is
-    /// its own unit rather than a change smuggled into this seam.
+    /// preserves the durable session so that it can be resumed.
     async fn finalize_run(&self, thread_id: &str) -> Result<()> {
         let accessible = vec![(ArtifactScope::Session, thread_id.to_string())];
         let artifacts = self
@@ -1082,6 +1096,62 @@ mod tests {
             events.push(event);
         }
         events
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_a_resumed_turn_reaps_the_threads_background_process() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let builder = Agenkit::builder()
+            .provider(
+                MockProvider::new("local")
+                    .on_prompt_tool(
+                        "start fixture",
+                        "process.spawn",
+                        serde_json::json!({"command":["sleep","30"]}),
+                    )
+                    .with_delay_ms(100),
+            )
+            .default_model(ModelRef::new("local/default"));
+        let runner = FrameworkRunner::from_builder_with_repo_tools_and_session_root(
+            builder,
+            root,
+            root.join("sessions"),
+        )
+        .unwrap()
+        .with_approver(Arc::new(crate::policy::StaticApprover(true)));
+        let mut starting = live_options("start fixture", &["process.spawn"]);
+        starting.max_steps_per_turn = 1;
+        let report = runner.run_prompt(starting).await.unwrap();
+        let pid = report
+            .events
+            .iter()
+            .filter_map(|event| event.payload.as_ref())
+            .find_map(|payload| payload["output"]["pid"].as_i64())
+            .unwrap();
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap());
+        assert!(nix::sys::signal::kill(pid, None).is_ok());
+
+        let mut resuming = live_options("continue", &[]);
+        resuming.thread_id = Some(report.thread_id);
+        let mut run = runner.start_prompt(resuming);
+        assert!(matches!(run.next_event().await, Some(AgentEvent::Started)));
+        run.handle().abort();
+        let events = tokio::time::timeout(std::time::Duration::from_secs(5), drain(&mut run))
+            .await
+            .unwrap();
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Stopped {
+                reason: StopReason::Aborted
+            })
+        ));
+        assert_eq!(
+            nix::sys::signal::kill(pid, None),
+            Err(nix::errno::Errno::ESRCH)
+        );
+        assert!(!run.finish().await.unwrap().failed());
     }
 
     #[tokio::test]

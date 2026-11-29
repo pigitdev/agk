@@ -84,6 +84,9 @@ pub(super) fn usage_frame(
             "sessionUpdate": "usage_update", "used": context.used, "size":context.size,
             "_meta": { (USAGE_CAPABILITY): {"turns":usage.turns,"compaction":usage.compaction} },
         });
+        if let Some(turn) = &usage.last_turn {
+            payload["_meta"][USAGE_CAPABILITY]["last_turn"] = json!(turn);
+        }
         if let Some(cost) = &usage.cost {
             payload["cost"] = json!(cost);
         }

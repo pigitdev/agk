@@ -236,16 +236,17 @@ async fn replay_uses_the_live_invocation_ids_and_keeps_tool_events_in_turn_order
 }
 
 #[tokio::test]
-async fn usage_updates_are_cumulative_and_replay_only_the_latest_snapshot() {
+async fn usage_updates_include_turn_and_session_totals_and_replay_the_latest_snapshot() {
     use agk::server::catalog::{Model, register};
     use agk_core::Usage;
 
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path().canonicalize().unwrap();
     let model = "local/usage-fixture";
-    register(Model::new(model, 8192, 1024)).unwrap();
+    register(Model::new(model, 16_384, 1024)).unwrap();
+    // The second response fills the window and triggers one compaction.
     let provider = MockProvider::new("local")
-        .default_text("answer")
+        .default_text("answer".repeat(6_666))
         .with_usage(Usage::new(10, 5).with_cache(6, 2));
     let builder = Agenkit::builder()
         .provider(provider)
@@ -310,12 +311,22 @@ async fn usage_updates_are_cumulative_and_replay_only_the_latest_snapshot() {
             .collect();
         assert_eq!(updates.len(), 1);
         let record = &updates[0]["params"]["update"];
-        assert_eq!(record["size"], 8192);
+        assert_eq!(record["size"], 16_384);
         assert!(record["used"].as_u64().unwrap() > 0);
-        let tokens = &record["_meta"][rpc::USAGE_CAPABILITY]["turns"];
+        let usage = &record["_meta"][rpc::USAGE_CAPABILITY];
+        let tokens = &usage["turns"];
         assert_eq!(tokens["input_tokens"], 10 * turn);
         assert_eq!(tokens["cache_read_tokens"], 6 * turn);
         assert_eq!(tokens["cache_creation_tokens"], 2 * turn);
+        let per_call = json!(Usage::new(10, 5).with_cache(6, 2));
+        let compaction = if turn == 2 {
+            per_call.clone()
+        } else {
+            json!(Usage::default())
+        };
+        assert_eq!(usage["compaction"], compaction);
+        assert_eq!(usage["last_turn"]["generation"], per_call);
+        assert_eq!(usage["last_turn"]["compaction"], compaction);
         latest = updates.into_iter().next();
     }
 

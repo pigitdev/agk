@@ -814,9 +814,16 @@ impl FrameworkRunner {
 
         let started = FrameworkEvent::started(format!("started session {thread_id}"));
         let mut start_record = session_event_from_framework(&started, current_time_ms());
+        let mut usage_checkpoint = None;
         if self.settings.is_some() {
             start_record.payload =
                 Some(serde_json::json!({"history_offset":session.history().await?.len()}));
+            match session.usage_checkpoint().await {
+                Ok(count) => usage_checkpoint = Some(count),
+                Err(error) => {
+                    tracing::warn!(target: "agk.log", error_kind = error.kind(), "session usage checkpoint unavailable");
+                }
+            }
         }
         self.session_runtime
             .store()
@@ -855,7 +862,7 @@ impl FrameworkRunner {
                     AgentEvent::Stopped { .. } | AgentEvent::Failed { .. }
                 )
             {
-                match session.usage_snapshot().await {
+                match session.usage_snapshot_since(usage_checkpoint).await {
                     Ok(usage) => {
                         self.publish_event(
                             &thread_id,

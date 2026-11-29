@@ -90,6 +90,18 @@ impl CostEstimate {
     }
 }
 
+/// Token and cost accounting for one completed, failed, or cancelled turn.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TurnUsage {
+    /// Provider calls that answer the prompt, including tool follow-ups.
+    pub generation: Usage,
+    /// Provider calls that compacted the conversation during the turn.
+    pub compaction: Usage,
+    /// Estimated cost of these calls when pricing is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<CostEstimate>,
+}
+
 /// Cumulative accounting and current context-window use for an agent thread.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SessionUsage {
@@ -103,6 +115,9 @@ pub struct SessionUsage {
     /// Estimated cumulative cost of turns and compactions with known pricing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<CostEstimate>,
+    /// Usage recorded by the turn that produced this snapshot, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn: Option<TurnUsage>,
 }
 
 /// Estimated input usage and total size of the active model's context window.

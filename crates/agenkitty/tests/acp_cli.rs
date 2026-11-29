@@ -10,6 +10,8 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 const AGK: &str = env!("CARGO_BIN_EXE_agk");
 const TIMEOUT: Duration = Duration::from_secs(10);
+const USAGE_CAPABILITY: &str = "io.github.pigitdev.agk/usage";
+const USAGE_NOTIFICATION: &str = "_io.github.pigitdev.agk/session/usage";
 
 struct Client {
     process: Child,
@@ -37,7 +39,15 @@ impl Client {
         Self::launch_command(command, timeout).await
     }
 
-    async fn launch_command(mut command: Command, timeout: Duration) -> Self {
+    async fn launch_command(command: Command, timeout: Duration) -> Self {
+        Self::launch_with_capabilities(command, timeout, json!({})).await
+    }
+
+    async fn launch_with_capabilities(
+        mut command: Command,
+        timeout: Duration,
+        capabilities: Value,
+    ) -> Self {
         let mut process = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -56,13 +66,19 @@ impl Client {
             .send(
                 json!("init"),
                 "initialize",
-                json!({"protocolVersion": 1, "clientCapabilities": {}}),
+                json!({"protocolVersion": 1, "clientCapabilities": capabilities}),
             )
             .await;
         let response = client.read().await;
         assert_eq!(response["id"], "init");
         assert_eq!(response["result"]["protocolVersion"], 1);
         assert_eq!(response["result"]["agentCapabilities"]["loadSession"], true);
+        if capabilities["_meta"][USAGE_CAPABILITY] == true {
+            assert_eq!(
+                response["result"]["agentCapabilities"]["_meta"][USAGE_CAPABILITY],
+                true
+            );
+        }
         assert_eq!(
             response["result"]["agentCapabilities"]["sessionCapabilities"],
             json!({
@@ -97,7 +113,10 @@ impl Client {
             if message["id"] == id {
                 return (updates, message);
             }
-            assert_eq!(message["method"], "session/update");
+            assert!(matches!(
+                message["method"].as_str(),
+                Some("session/update" | USAGE_NOTIFICATION)
+            ));
             updates.push(message);
         }
     }
@@ -278,13 +297,28 @@ async fn native_acp_and_headless_cli_share_a_durable_thread() {
     );
     assert_eq!(events.last().unwrap()["event"], "stopped");
 
-    let mut restarted = Client::launch(&cwd, None).await;
+    let mut command = Command::new(AGK);
+    command.arg("acp").current_dir(&cwd);
+    let mut restarted = Client::launch_with_capabilities(
+        command,
+        TIMEOUT,
+        json!({"_meta": {(USAGE_CAPABILITY): true}}),
+    )
+    .await;
     let usage: Vec<_> = events
         .iter()
         .filter(|event| event["event"] == "session_usage")
         .collect();
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0]["usage"]["turns"]["output_tokens"], 16);
+    assert_eq!(
+        usage[0]["usage"]["last_turn"]["generation"]["output_tokens"],
+        8
+    );
+    assert_eq!(
+        usage[0]["usage"]["last_turn"]["compaction"]["output_tokens"],
+        0
+    );
     restarted.send(json!(8), "session/list", json!({})).await;
     assert_eq!(
         restarted.read().await["result"]["sessions"],
@@ -299,8 +333,18 @@ async fn native_acp_and_headless_cli_share_a_durable_thread() {
         .await;
     let (history, response) = restarted.collect_until(3).await;
     assert!(response["result"]["configOptions"].is_array());
+    let replayed_usage: Vec<_> = history
+        .iter()
+        .filter(|message| message["method"] == USAGE_NOTIFICATION)
+        .map(|message| &message["params"])
+        .collect();
+    assert_eq!(
+        replayed_usage,
+        vec![&json!({"sessionId": id, "usage": usage[0]["usage"]})]
+    );
     let messages: Vec<_> = history
         .iter()
+        .filter(|message| message["method"] == "session/update")
         .map(|message| {
             let update = &message["params"]["update"];
             (

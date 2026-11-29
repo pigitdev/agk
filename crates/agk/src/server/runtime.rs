@@ -31,7 +31,7 @@ use agk_core::{
     AgenkitError, AgenkitResult, AgentThreadId, AgentWireEvent, ArtifactRef, Content, ContentPart,
     CostEstimate, MediaGroupRef, Message, ModelRef, Redactor, Role, RunId, SessionContextUsage,
     SessionUsage, StepId, StepKind, StepStatus, ThinkingLevel, ThreadRetention, ToolCall,
-    ToolDescriptor, ToolFileChange, TraceId, Usage, WireArtifactOrigin, WireMediaMode,
+    ToolDescriptor, ToolFileChange, TraceId, TurnUsage, Usage, WireArtifactOrigin, WireMediaMode,
     WireStopReason, events,
 };
 use futures::future::BoxFuture;
@@ -645,6 +645,21 @@ fn total_usage_cost(records: &[UsageRecord]) -> Option<CostEstimate> {
         .filter(|cost| cost.currency == first.currency)
         .fold(first.amount, |amount, cost| amount + cost.amount);
     Some(CostEstimate::new(first.currency.clone(), amount))
+}
+
+fn usage_breakdown(records: &[UsageRecord]) -> TurnUsage {
+    let mut usage = TurnUsage {
+        cost: total_usage_cost(records),
+        ..TurnUsage::default()
+    };
+    for record in records {
+        let amount = match record.source {
+            UsageSource::Turn => &mut usage.generation,
+            UsageSource::Compaction => &mut usage.compaction,
+        };
+        *amount = amount.merge(record.usage);
+    }
+    usage
 }
 
 fn replace_history_images(messages: &mut [Message]) {
@@ -1275,21 +1290,35 @@ impl AgentSession {
         Ok(total_usage_cost(&self.usage_records().await?))
     }
 
+    /// Capture the count of durable usage records while holding exclusive
+    /// access to this thread, immediately before prompting it.
+    pub async fn usage_checkpoint(&self) -> AgenkitResult<usize> {
+        Ok(self.usage_records().await?.len())
+    }
+
     /// Read cumulative usage from durable provenance and estimate the next
     /// request's input size from the current compacted history and config.
     pub async fn usage_snapshot(&self) -> AgenkitResult<SessionUsage> {
+        self.usage_snapshot_since(None).await
+    }
+
+    /// Include usage added since a checkpoint taken on this thread before the
+    /// turn. Pass `None` to request only cumulative totals.
+    pub async fn usage_snapshot_since(
+        &self,
+        checkpoint: Option<usize>,
+    ) -> AgenkitResult<SessionUsage> {
         let records = self.usage_records().await?;
+        let cumulative = usage_breakdown(&records);
         let mut usage = SessionUsage {
-            cost: total_usage_cost(&records),
+            turns: cumulative.generation,
+            compaction: cumulative.compaction,
+            cost: cumulative.cost,
+            last_turn: checkpoint
+                .and_then(|count| records.get(count..))
+                .map(usage_breakdown),
             ..SessionUsage::default()
         };
-        for record in records {
-            let amount = match record.source {
-                UsageSource::Turn => &mut usage.turns,
-                UsageSource::Compaction => &mut usage.compaction,
-            };
-            *amount = amount.merge(record.usage);
-        }
         let model = self
             .config
             .model

@@ -1,14 +1,14 @@
 use std::collections::{HashMap, HashSet};
 
 use agenkitty_core::{SessionEvent, SessionEventKind, SessionSourceRef};
-use agk_core::{Message, Role};
+use agk_core::{Message, Role, ToolFileChange};
 use anyhow::Result;
 use serde_json::{Value, json};
 use tokio::io::AsyncWrite;
 
 use crate::tools::session::redact_text_to_limit;
 
-use super::rpc::{message_chunk, tool_update, update, write_frame};
+use super::rpc::{file_changes, message_chunk, tool_update, update, write_frame};
 
 /// Replay transcript text and tool events in each recorded turn's order.
 pub(super) async fn write_replay(
@@ -99,18 +99,23 @@ async fn write_text(
 }
 
 fn replay_tool(event: &SessionEvent, calls: &mut HashSet<String>) -> Option<Value> {
-    let status = match event.kind {
-        SessionEventKind::ToolStarted => "in_progress",
-        SessionEventKind::ToolCompleted => "completed",
-        SessionEventKind::ToolFailed | SessionEventKind::ToolBlocked => "failed",
-        _ => return None,
-    };
     let (id, title) = event.source_refs.iter().find_map(|source| match source {
         SessionSourceRef::ToolCall { call_id, tool_id } if call_id.starts_with("agk-") => {
             Some((call_id, tool_id))
         }
         _ => None,
     })?;
+    let status = match event.kind {
+        SessionEventKind::ToolStarted => "in_progress",
+        SessionEventKind::ToolCompleted => "completed",
+        SessionEventKind::ToolFailed | SessionEventKind::ToolBlocked => "failed",
+        SessionEventKind::ToolFileChanges => {
+            let changes: Vec<ToolFileChange> =
+                serde_json::from_value(event.payload.as_ref()?.get("changes")?.clone()).ok()?;
+            return file_changes(id, &changes);
+        }
+        _ => return None,
+    };
     Some(tool_update(calls, id, title, status))
 }
 

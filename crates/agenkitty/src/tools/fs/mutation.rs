@@ -6,13 +6,23 @@ use agk_core::{AgenkitError, AgenkitResult, ToolDescriptor};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::changes::FileSnapshots;
 use super::common::{
     canonical_existing_path, canonical_root, checked_descendant_target_path,
     checked_existing_entry_path, checked_target_path, reject_secret_path,
 };
 
+macro_rules! capture_snapshots {
+    ($ctx:expr, $root:expr, $id:expr, $input:ident; [$($path:ident),*]) => {
+        FileSnapshots::capture($ctx, $root, $id, [$($input.$path.as_str()),*])
+    };
+    ($ctx:expr, $root:expr, $id:expr, $input:ident; $source:ident => [$($path:ident),*]) => {
+        FileSnapshots::capture_tree($ctx, $root, $id, &$input.$source, &[$($input.$path.as_str()),*])
+    };
+}
+
 macro_rules! impl_tool {
-    ($tool:ty, $input:ty, $output:ty, $id:expr, $description:expr) => {
+    ($tool:ty, $input:ty, $output:ty, $id:expr, $description:expr, $($capture:tt)*) => {
         impl AiTool for $tool {
             const ID: &'static str = $id;
             type Input = $input;
@@ -25,9 +35,14 @@ macro_rules! impl_tool {
             fn call(
                 &self,
                 input: Self::Input,
-                _ctx: AiToolContext,
+                ctx: AiToolContext,
             ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
-                Box::pin(async move { self.run(input) })
+                Box::pin(async move {
+                    let snapshots = capture_snapshots!(&ctx, &self.root, $id, input; $($capture)*);
+                    let output = self.run(input)?;
+                    snapshots.record(&ctx, &self.root, $id);
+                    Ok(output)
+                })
             }
         }
     };
@@ -102,7 +117,8 @@ impl_tool!(
     FsWriteInput,
     FsMutationOutput,
     FS_WRITE_TOOL_ID,
-    "Create or replace a UTF-8 text file inside the project workspace."
+    "Create or replace a UTF-8 text file inside the project workspace.",
+    [path]
 );
 
 #[derive(Clone, Debug)]
@@ -153,7 +169,8 @@ impl_tool!(
     FsAppendInput,
     FsMutationOutput,
     FS_APPEND_TOOL_ID,
-    "Append UTF-8 text to a file inside the project workspace."
+    "Append UTF-8 text to a file inside the project workspace.",
+    [path]
 );
 
 #[derive(Clone, Debug)]
@@ -192,7 +209,8 @@ impl_tool!(
     FsMkdirInput,
     FsMutationOutput,
     FS_MKDIR_TOOL_ID,
-    "Create a directory inside the project workspace."
+    "Create a directory inside the project workspace.",
+    []
 );
 
 #[derive(Clone, Debug)]
@@ -286,7 +304,8 @@ impl_tool!(
     FsCopyInput,
     FsMutationOutput,
     FS_COPY_TOOL_ID,
-    "Copy a file, or a directory tree with `recursive: true`, inside the project workspace."
+    "Copy a file, or a directory tree with `recursive: true`, inside the project workspace.",
+    source => [destination]
 );
 
 #[derive(Clone, Debug)]
@@ -331,7 +350,8 @@ impl_tool!(
     FsMoveInput,
     FsMutationOutput,
     FS_MOVE_TOOL_ID,
-    "Move or rename a path inside the project workspace."
+    "Move or rename a path inside the project workspace.",
+    source => [source, destination]
 );
 
 #[derive(Clone, Debug)]
@@ -402,7 +422,8 @@ impl_tool!(
     FsMutationOutput,
     FS_REMOVE_TOOL_ID,
     "Remove a file, an empty directory, or a directory tree with `recursive: true`, inside the \
-     project workspace."
+     project workspace.",
+    path => [path]
 );
 
 /// Recursively copy the directory at `source` to `destination`, confined to the

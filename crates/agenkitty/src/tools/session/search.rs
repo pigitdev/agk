@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use agenkitty_core::SessionEvent;
+use agenkitty_core::{SessionEvent, SessionEventKind};
 use agk::server::{AiTool, AiToolContext, BoxFuture};
 use agk_core::{AgenkitError, AgenkitResult, ToolDescriptor};
 use schemars::JsonSchema;
@@ -111,6 +111,9 @@ fn event_matches(event: &SessionEvent, needle: &str) -> bool {
         .is_some_and(|tool| tool.to_lowercase().contains(needle))
     {
         return true;
+    }
+    if event.kind == SessionEventKind::ToolFileChanges {
+        return false;
     }
     event
         .payload

@@ -151,6 +151,9 @@ impl Turn {
             AgentWireEvent::ToolCompleted { id, tool, .. } => {
                 self.tool_update(id, tool, "completed")
             }
+            AgentWireEvent::ToolFileChanges { id, changes, .. } => {
+                rpc::file_changes(&id, &changes)?
+            }
             AgentWireEvent::ToolBlocked { id, tool, .. }
             | AgentWireEvent::ToolFailed { id, tool, .. } => self.tool_update(id, tool, "failed"),
             AgentWireEvent::Stopped { reason } => {

@@ -284,10 +284,15 @@ fn redact_event(mut event: SessionEvent) -> SessionEvent {
     event.message = event
         .message
         .map(|message| redact_text_to_limit(&message, 4096));
+    let limit = if event.kind == SessionEventKind::ToolFileChanges {
+        agk_core::ToolFileChange::MAX_TEXT_BYTES
+    } else {
+        2048
+    };
     event.payload = event
         .payload
         .as_ref()
-        .map(|payload| redact_json_value(payload, 2048));
+        .map(|payload| redact_json_value(payload, limit));
     event
 }
 

@@ -1,3 +1,4 @@
+use agk_core::ToolFileChange;
 use std::collections::HashSet;
 
 use anyhow::{Result, ensure};
@@ -69,6 +70,30 @@ pub(super) fn update(session_id: &str, update: Value) -> Value {
 
 pub(super) fn message_chunk(kind: &str, text: &str) -> Value {
     json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}})
+}
+
+pub(super) fn file_changes(id: &str, changes: &[ToolFileChange]) -> Option<Value> {
+    if changes.is_empty() {
+        return None;
+    }
+    let content: Vec<_> = changes
+        .iter()
+        .map(|change| {
+            json!({
+                "type":"diff",
+                "path":change.path,
+                "oldText":change.old_text,
+                "newText":change.new_text.as_deref().unwrap_or_default(),
+            })
+        })
+        .collect();
+    let locations: Vec<_> = changes
+        .iter()
+        .map(|change| json!({"path":change.path}))
+        .collect();
+    Some(
+        json!({"sessionUpdate":"tool_call_update","toolCallId":id,"content":content,"locations":locations}),
+    )
 }
 
 pub(super) fn tool_update(

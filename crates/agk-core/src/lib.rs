@@ -77,7 +77,7 @@ pub use retrieval::{
 };
 pub use schema::SchemaRef;
 pub use sse::SseFraming;
-pub use stream::{AgentWireEvent, FlowStreamEvent, WireStopReason};
+pub use stream::{AgentWireEvent, FlowStreamEvent, ToolFileChange, WireStopReason};
 pub use thread::{AgentThreadDescriptor, ThreadCheckpoint, ThreadMessage};
 pub use tool::{ToolCall, ToolDescriptor, ToolResult};
 pub use tool_name::{ToolNameMap, sanitize_tool_name};

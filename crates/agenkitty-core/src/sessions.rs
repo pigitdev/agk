@@ -131,6 +131,7 @@ pub enum SessionEventKind {
     AssistantText,
     ToolStarted,
     ToolCompleted,
+    ToolFileChanges,
     ToolFailed,
     ToolBlocked,
     /// A message steered into the running turn reached the model.
@@ -159,6 +160,7 @@ impl SessionEventKind {
             Self::AssistantText => "assistant_text",
             Self::ToolStarted => "tool_started",
             Self::ToolCompleted => "tool_completed",
+            Self::ToolFileChanges => "tool_file_changes",
             Self::ToolFailed => "tool_failed",
             Self::ToolBlocked => "tool_blocked",
             Self::Steered => "steered",
@@ -202,6 +204,7 @@ impl<'de> Deserialize<'de> for SessionEventKind {
             "assistant_text" => Self::AssistantText,
             "tool_started" => Self::ToolStarted,
             "tool_completed" => Self::ToolCompleted,
+            "tool_file_changes" => Self::ToolFileChanges,
             "tool_failed" => Self::ToolFailed,
             "tool_blocked" => Self::ToolBlocked,
             "steered" => Self::Steered,

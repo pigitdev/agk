@@ -7,10 +7,10 @@ use agk::prelude::{Agenkit, AgenkitBuilder, ModelRef};
 use agk::server::SecretString;
 use agk::server::session::JsonlSessionStore;
 use agk::server::{
-    AgentConfig, AgentEvent, AgentSession, AuthUser, MockProvider, Principal, SessionThreadStore,
-    StopReason, ToolCall, ToolDecision,
+    AgentConfig, AgentEvent, AgentEventRedactor, AgentSession, AuthUser, MockProvider, Principal,
+    SessionThreadStore, StopReason, ToolCall, ToolDecision,
 };
-use agk_core::{AgentThreadId, Message};
+use agk_core::{AgentThreadId, AgentWireEvent, Message, Redactor};
 use agk_oai::OpenAiProvider;
 use agk_qwen::QwenProvider;
 use anyhow::{Context, Result, bail};
@@ -36,7 +36,7 @@ use agenkitty_core::config::PolicyConfigSection;
 use agenkitty_core::{
     ApprovalDecision, ApprovalRequest, PolicyDecision, PolicyEvaluator, SessionArtifactLink,
     SessionConfiguration, SessionEvent, SessionEventKind, SessionIdentity, SessionSourceRef,
-    SessionStoreKind,
+    SessionStoreKind, ToolMode,
 };
 
 #[derive(Clone, Debug)]
@@ -511,12 +511,17 @@ impl FrameworkRunner {
         let current_memory_for_hook = current_memory.clone();
         let current_artifact_for_hook = current_artifact.clone();
         let current_skill_for_hook = current_skill.clone();
+        let capture_file_changes = self.settings.is_some()
+            && policy
+                .spec(crate::tools::FS_READ_TOOL_ID)
+                .is_some_and(|spec| policy.effective_mode(spec) == ToolMode::Allow);
         let policy_for_hook = policy;
         let approver_for_hook = self.approver.clone();
         let builder = AgentSession::builder(&self.agenkit)
             .agent_id(options.agent_id.clone())
             .principal(local_principal())
             .config(config)
+            .capture_tool_file_changes(capture_file_changes)
             .before_tool_call(move |call: &ToolCall| {
                 let policy = policy_for_hook.clone();
                 let approver = approver_for_hook.clone();
@@ -704,20 +709,19 @@ impl FrameworkRunner {
             {
                 processes.reap_thread(session.id()).await;
             }
-            if let Some(live) = &live {
-                let _ = live.tx.send(event.clone());
+            if let Some(mapped) = map_agent_event(event.clone()) {
+                self.session_runtime
+                    .store()
+                    .append_event(
+                        &thread_id,
+                        session_event_from_framework(&mapped, current_time_ms()),
+                    )
+                    .await?;
+                events.push(mapped);
             }
-            let Some(event) = map_agent_event(event) else {
-                continue;
-            };
-            self.session_runtime
-                .store()
-                .append_event(
-                    &thread_id,
-                    session_event_from_framework(&event, current_time_ms()),
-                )
-                .await?;
-            events.push(event);
+            if let Some(live) = &live {
+                let _ = live.tx.send(event);
+            }
         }
         if let Some(live) = &live {
             live.handle.detach();
@@ -829,6 +833,7 @@ impl FrameworkRunner {
                         SessionEventKind::Steered,
                         SessionEventKind::ToolStarted,
                         SessionEventKind::ToolCompleted,
+                        SessionEventKind::ToolFileChanges,
                         SessionEventKind::ToolFailed,
                         SessionEventKind::ToolBlocked,
                     ],
@@ -1157,6 +1162,19 @@ fn map_agent_event(event: AgentEvent) -> Option<FrameworkEvent> {
                 }))
                 .with_source_ref(tool_call_ref(&id, &tool))
         }
+        event @ AgentEvent::ToolFileChanges { .. } => {
+            let redactor = Redactor::new().secret_classifier(agenkitty_core::looks_like_secret);
+            let Some(AgentWireEvent::ToolFileChanges { id, tool, changes }) =
+                AgentEventRedactor::new(redactor).redact(&event)
+            else {
+                return None;
+            };
+            if changes.is_empty() {
+                return None;
+            }
+            let source = tool_call_ref(&id, &tool);
+            FrameworkEvent::tool_file_changes(tool, id, changes).with_source_ref(source)
+        }
         AgentEvent::ToolFailed { id, tool, error } => {
             FrameworkEvent::tool_failed(tool.clone(), redact_text_to_limit(&error, 4096))
                 .with_call_id(id.clone())
@@ -1263,6 +1281,121 @@ mod tests {
             events.push(event);
         }
         events
+    }
+
+    #[tokio::test]
+    async fn native_jsonl_diff_matches_patch_and_tree_mutations_and_honors_read_policy() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        fs::create_dir(root.join("srcdir")).unwrap();
+        fs::write(root.join("adjust.txt"), "before\n").unwrap();
+        fs::write(root.join("srcdir/entry.txt"), "moved\n").unwrap();
+        fs::write(root.join("large.txt"), "a".repeat(9 * 1024)).unwrap();
+        let patch = "*** Begin Patch\n*** Update File: adjust.txt\n@@\n-before\n+after\n*** Add File: created.txt\n+created\n*** End Patch";
+        let provider = MockProvider::new("local")
+            .on_prompt_tool(
+                "edit files",
+                "patch.apply",
+                serde_json::json!({"patch":patch}),
+            )
+            .on_prompt_tool(
+                "move directory",
+                "fs.move",
+                serde_json::json!({"source":"srcdir","destination":"dstdir"}),
+            )
+            .on_prompt_tool(
+                "replace large file",
+                "fs.write",
+                serde_json::json!({"path":"large.txt","content":"small"}),
+            )
+            .on_prompt_tool(
+                "write without read",
+                "fs.write",
+                serde_json::json!({"path":"write-only.txt","content":"written"}),
+            );
+        let builder = Agenkit::builder()
+            .provider(provider)
+            .default_model(ModelRef::new("local/default"));
+        let runner = FrameworkRunner::from_builder_with_repo_tools_and_session_root(
+            builder,
+            &root,
+            root.join("sessions"),
+        )
+        .unwrap()
+        .with_approver(Arc::new(crate::policy::StaticApprover(true)))
+        .with_session_settings(SessionSettings {
+            workspace: root.clone(),
+            models: vec!["local/default".into()],
+            default_effort: None,
+            default_profile: Default::default(),
+            overrides: Default::default(),
+        });
+
+        for (prompt, tool, expected) in [
+            (
+                "edit files",
+                "patch.apply",
+                vec![
+                    ("adjust.txt", Some("before\n"), Some("after\n")),
+                    ("created.txt", None, Some("created\n")),
+                ],
+            ),
+            (
+                "move directory",
+                "fs.move",
+                vec![
+                    ("srcdir/entry.txt", Some("moved\n"), None),
+                    ("dstdir/entry.txt", None, Some("moved\n")),
+                ],
+            ),
+            ("replace large file", "fs.write", vec![]),
+            ("write without read", "fs.write", vec![]),
+        ] {
+            if prompt == "write without read" {
+                fs::create_dir(root.join(".agenkitty")).unwrap();
+                fs::write(
+                    root.join(".agenkitty/config.toml"),
+                    "[policy]\nread_mode = \"deny\"\n",
+                )
+                .unwrap();
+            }
+            let mut options = live_options(prompt, &[tool]);
+            options.max_steps_per_turn = 1;
+            let mut run = runner.start_prompt(options);
+            let events = drain(&mut run).await;
+            let report = run.finish().await.unwrap();
+            assert!(!report.failed());
+            let mut redactor = AgentEventRedactor::new(
+                Redactor::new().secret_classifier(agenkitty_core::looks_like_secret),
+            );
+            let frames: Vec<_> = events
+                .iter()
+                .filter_map(|event| redactor.redact(event))
+                .map(|event| serde_json::to_value(event).unwrap())
+                .collect();
+            let diff = frames
+                .iter()
+                .find(|frame| frame["event"] == "tool_file_changes");
+            if expected.is_empty() {
+                assert!(diff.is_none());
+                continue;
+            }
+            let diff = diff.unwrap();
+            let completion = frames
+                .iter()
+                .find(|frame| frame["event"] == "tool_completed")
+                .unwrap();
+            assert_eq!(diff["id"], completion["id"]);
+            let expected: Vec<_> = expected.into_iter().map(|(path, old_text, new_text)| {
+                serde_json::json!({"path":root.join(path),"old_text":old_text,"new_text":new_text})
+            }).collect();
+            assert_eq!(diff["changes"], serde_json::json!(expected));
+        }
+        assert_eq!(fs::read_to_string(root.join("large.txt")).unwrap(), "small");
+        assert_eq!(
+            fs::read_to_string(root.join("write-only.txt")).unwrap(),
+            "written"
+        );
     }
 
     #[tokio::test]

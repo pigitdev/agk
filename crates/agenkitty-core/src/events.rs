@@ -1,3 +1,4 @@
+use agk_core::ToolFileChange;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -89,6 +90,17 @@ impl FrameworkEvent {
         }
     }
 
+    pub fn tool_file_changes(tool: String, call_id: String, changes: Vec<ToolFileChange>) -> Self {
+        Self {
+            kind: FrameworkEventKind::ToolFileChanges,
+            message: None,
+            tool: Some(tool),
+            call_id: Some(call_id),
+            source_refs: Vec::new(),
+            payload: Some(serde_json::json!({"changes":changes})),
+        }
+    }
+
     pub fn tool_failed(tool: impl Into<String>, error: impl Into<String>) -> Self {
         Self {
             kind: FrameworkEventKind::ToolFailed,
@@ -168,6 +180,7 @@ pub enum FrameworkEventKind {
     AssistantText,
     ToolStarted,
     ToolCompleted,
+    ToolFileChanges,
     ToolFailed,
     ToolBlocked,
     Steered,

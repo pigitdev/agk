@@ -30,8 +30,8 @@ use crate::server::Principal;
 use agk_core::{
     AgenkitError, AgenkitResult, AgentThreadId, AgentWireEvent, ArtifactRef, Content, CostEstimate,
     MediaGroupRef, Message, ModelRef, Redactor, Role, RunId, StepId, StepKind, StepStatus,
-    ThinkingLevel, ThreadRetention, ToolCall, ToolDescriptor, TraceId, Usage, WireArtifactOrigin,
-    WireMediaMode, WireStopReason, events,
+    ThinkingLevel, ThreadRetention, ToolCall, ToolDescriptor, ToolFileChange, TraceId, Usage,
+    WireArtifactOrigin, WireMediaMode, WireStopReason, events,
 };
 use futures::future::BoxFuture;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -114,6 +114,12 @@ pub enum AgentEvent {
         tool: String,
         /// The tool's output.
         output: serde_json::Value,
+    },
+    /// A successful tool recorded complete text snapshots for changed files.
+    ToolFileChanges {
+        id: String,
+        tool: String,
+        changes: Vec<ToolFileChange>,
     },
     /// A tool call failed; the error is fed back to the model (the loop
     /// continues) rather than aborting the conversation.
@@ -420,6 +426,27 @@ fn redact_agent_event(event: &AgentEvent, redactor: &Redactor) -> AgentWireEvent
             tool: tool.clone(),
             output: redactor.json(output),
         },
+        AgentEvent::ToolFileChanges { id, tool, changes } => AgentWireEvent::ToolFileChanges {
+            id: id.clone(),
+            tool: tool.clone(),
+            changes: changes
+                .iter()
+                .filter_map(|change| {
+                    let path = redactor.text(&change.path);
+                    std::path::Path::new(&path)
+                        .is_absolute()
+                        .then(|| ToolFileChange {
+                            path,
+                            old_text: change.old_text.as_deref().map(|text| {
+                                redactor.text_to_limit(text, ToolFileChange::MAX_TEXT_BYTES)
+                            }),
+                            new_text: change.new_text.as_deref().map(|text| {
+                                redactor.text_to_limit(text, ToolFileChange::MAX_TEXT_BYTES)
+                            }),
+                        })
+                })
+                .collect(),
+        },
         AgentEvent::ToolFailed { id, tool, error } => AgentWireEvent::ToolFailed {
             id: id.clone(),
             tool: tool.clone(),
@@ -612,6 +639,7 @@ impl UsageRecord {
 pub(crate) struct Hooks {
     before_tool_call: Option<Arc<super::loop_core::ToolCallHook>>,
     invocation_ids: Option<Arc<super::loop_core::ToolInvocationIds>>,
+    capture_file_changes: bool,
 }
 
 /// A handle to cancel a running turn. Cancellation interrupts provider work and
@@ -944,6 +972,7 @@ impl AgentLoop {
                             before_call: controls.hooks.before_tool_call.as_deref(),
                             abort: Some(&controls.abort),
                             invocation_ids: controls.hooks.invocation_ids.as_deref(),
+                            capture_file_changes: controls.hooks.capture_file_changes,
                         },
                     )
                     .await?,
@@ -1030,6 +1059,14 @@ impl LoopObserver for RuntimeObserver<'_> {
             output: output.clone(),
         });
         self.trace.tool_completed(step, call, output);
+    }
+
+    fn tool_file_changes(&self, call: &ToolCall, changes: Vec<ToolFileChange>) {
+        let _ = self.events.send(AgentEvent::ToolFileChanges {
+            id: call.id.clone(),
+            tool: call.tool_id.clone(),
+            changes,
+        });
     }
 
     fn tool_failed(&self, call: &ToolCall, error: &str) {
@@ -1613,6 +1650,11 @@ pub struct AgentSessionBuilder {
 }
 
 impl AgentSessionBuilder {
+    /// Let tools report bounded snapshots to the host after file mutations.
+    pub fn capture_tool_file_changes(mut self, enabled: bool) -> Self {
+        self.hooks.capture_file_changes = enabled;
+        self
+    }
     /// Set the ID generator used for host-visible tool invocations, including
     /// events, approval hooks, and artifact provenance. Provide a unique ID
     /// per invocation. The provider's own IDs still link requests and results

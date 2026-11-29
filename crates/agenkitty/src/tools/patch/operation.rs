@@ -83,6 +83,12 @@ pub(crate) struct PreparedChange {
     diff_lines: Vec<String>,
 }
 
+impl PreparedChange {
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.summary.path.as_str()).chain(self.summary.destination.as_deref())
+    }
+}
+
 #[derive(Clone, Debug)]
 enum ParsedOperation {
     Add {

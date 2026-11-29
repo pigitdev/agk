@@ -264,6 +264,12 @@ pub enum AgentWireEvent {
         /// The tool's output (redacted).
         output: serde_json::Value,
     },
+    /// Bounded text snapshots of files changed by a successful tool call.
+    ToolFileChanges {
+        id: String,
+        tool: String,
+        changes: Vec<ToolFileChange>,
+    },
     /// A tool call failed (the loop continues).
     ToolFailed {
         /// The provider's call id.
@@ -358,6 +364,24 @@ pub enum AgentWireEvent {
     /// older client skips a newer server's events instead of failing.
     #[serde(other)]
     Unknown,
+}
+
+/// Before and after text of one file, reported separately from the model's tool result.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ToolFileChange {
+    /// Absolute path in the workspace.
+    pub path: String,
+    /// `None` for a newly created file.
+    pub old_text: Option<String>,
+    /// `None` for a deleted file.
+    pub new_text: Option<String>,
+}
+
+impl ToolFileChange {
+    /// Upper byte limit for each complete UTF-8 text snapshot.
+    pub const MAX_TEXT_BYTES: usize = 8 * 1024;
+    /// Number of files that may be included for one invocation.
+    pub const MAX_FILES: usize = 16;
 }
 
 /// Why a turn ended, on the wire.

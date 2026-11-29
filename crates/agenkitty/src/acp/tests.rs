@@ -88,16 +88,21 @@ async fn next_permission(turn: &mut Turn) -> (Option<Value>, Value) {
     .unwrap()
 }
 
-async fn finish_turn(mut turn: Turn) -> Value {
+async fn finish_turn(turn: Turn) -> Value {
+    finish_with_updates(turn).await.1
+}
+
+async fn finish_with_updates(mut turn: Turn) -> (Vec<Value>, Value) {
     tokio::time::timeout(Duration::from_secs(5), async {
+        let mut updates = Vec::new();
         loop {
             match std::future::poll_fn(|cx| turn.poll_next(cx)).await {
                 Update::Configuration(_) => continue,
                 Update::Event(event) => {
-                    turn.on_event(event);
+                    updates.extend(turn.on_event(event));
                 }
                 Update::Permission(_) => panic!("unexpected second approval"),
-                Update::Finished => return turn.finish().await,
+                Update::Finished => return (updates, turn.finish().await),
             }
         }
     })
@@ -137,8 +142,10 @@ async fn allow_once_runs_the_correlated_tool() {
 async fn replay_uses_the_live_invocation_ids_and_keeps_tool_events_in_turn_order() {
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path().canonicalize().unwrap();
+    std::fs::write(root.join("fixture.txt"), "original fixture").unwrap();
     let (mut agent, session_id) = tool_turn(&root).await;
     let mut ids = Vec::new();
+    let mut recorded_diff = None;
     for choice in ["allow-once", "reject-once"] {
         let turn = agent.active.front_mut().unwrap();
         let (_, permission) = next_permission(turn).await;
@@ -155,12 +162,24 @@ async fn replay_uses_the_live_invocation_ids_and_keeps_tool_events_in_turn_order
                 "result":{"outcome":{"outcome":"selected","optionId":choice}}
             }),
         );
-        assert_eq!(
-            finish_turn(agent.active.pop_front().unwrap()).await["result"]["stopReason"],
-            "max_turn_requests"
-        );
+        let (live, terminal) = finish_with_updates(agent.active.pop_front().unwrap()).await;
+        assert_eq!(terminal["result"]["stopReason"], "max_turn_requests");
+        let diff: Vec<_> = live
+            .iter()
+            .map(|frame| &frame["params"]["update"])
+            .filter(|update| update["content"].is_array())
+            .collect();
         if choice == "allow-once" {
+            assert_eq!(diff.len(), 1);
+            assert_eq!(diff[0]["toolCallId"], ids[0]);
+            assert_eq!(
+                diff[0]["content"],
+                json!([{"type":"diff","path":root.join("fixture.txt"),"oldText":"original fixture","newText":"approved fixture"}])
+            );
+            recorded_diff = Some(diff[0].clone());
             assert!(agent.prompt(json!(13), json!({"sessionId":session_id,"prompt":[{"type":"text","text":"write a fixture"}]})).is_none());
+        } else {
+            assert!(diff.is_empty());
         }
     }
 
@@ -187,9 +206,9 @@ async fn replay_uses_the_live_invocation_ids_and_keeps_tool_events_in_turn_order
         .iter()
         .map(|frame| &frame["params"]["update"])
         .collect();
-    assert_eq!(updates.len(), 6);
-    for (turn, status) in [(0, "completed"), (1, "failed")] {
-        let first = 3 * turn;
+    assert_eq!(updates.len(), 7);
+    assert_eq!(updates[3], &recorded_diff.unwrap());
+    for (turn, first, status) in [(0, 0, "completed"), (1, 4, "failed")] {
         assert_eq!(updates[first]["sessionUpdate"], "user_message_chunk");
         assert_eq!(updates[first + 1]["toolCallId"], ids[turn]);
         assert_eq!(updates[first + 1]["status"], "in_progress");

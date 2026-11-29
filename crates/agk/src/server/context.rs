@@ -8,10 +8,10 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::server::Principal;
-use agk_core::{AgenkitError, AgenkitResult, AgentThreadId};
+use agk_core::{AgenkitError, AgenkitResult, AgentThreadId, ToolFileChange};
 
 use super::runtime::AbortHandle;
 
@@ -56,6 +56,7 @@ pub struct AiContext {
     /// wired.
     artifacts: Option<super::artifact::Artifacts>,
     turn: Option<(Option<AgentThreadId>, AbortHandle)>,
+    file_changes: Option<Arc<Mutex<Vec<ToolFileChange>>>>,
 }
 
 impl AiContext {
@@ -71,6 +72,7 @@ impl AiContext {
             principal,
             artifacts: None,
             turn: None,
+            file_changes: None,
         }
     }
 
@@ -101,6 +103,51 @@ impl AiContext {
         match &self.turn {
             Some((_, abort)) => abort.cancelled().await,
             None => std::future::pending().await,
+        }
+    }
+
+    pub(crate) fn with_file_changes(mut self, changes: Arc<Mutex<Vec<ToolFileChange>>>) -> Self {
+        self.file_changes = Some(changes);
+        self
+    }
+
+    /// Whether the host requested before and after file snapshots for this invocation.
+    pub fn captures_file_changes(&self) -> bool {
+        self.file_changes.is_some()
+    }
+
+    /// Record complete text snapshots after a file mutation has committed.
+    /// The runtime releases them as host events only if the tool succeeds.
+    pub fn record_file_changes(&self, changes: impl IntoIterator<Item = ToolFileChange>) {
+        let Some(mut recorded) = self
+            .file_changes
+            .as_ref()
+            .and_then(|changes| changes.lock().ok())
+        else {
+            return;
+        };
+        let size = |change: &ToolFileChange| {
+            change.path.len()
+                + change.old_text.as_ref().map_or(0, String::len)
+                + change.new_text.as_ref().map_or(0, String::len)
+        };
+        let mut total: usize = recorded.iter().map(size).sum();
+        for change in changes {
+            if recorded.len() >= ToolFileChange::MAX_FILES {
+                break;
+            }
+            if !std::path::Path::new(&change.path).is_absolute()
+                || change.old_text == change.new_text
+                || [&change.old_text, &change.new_text]
+                    .into_iter()
+                    .flatten()
+                    .any(|text| text.len() > ToolFileChange::MAX_TEXT_BYTES)
+                || total.saturating_add(size(&change)) > 64 * 1024
+            {
+                continue;
+            }
+            total += size(&change);
+            recorded.push(change);
         }
     }
 

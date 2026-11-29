@@ -4,6 +4,7 @@ use agk::server::{AiTool, AiToolContext, BoxFuture};
 use agk_core::{AgenkitResult, ToolDescriptor};
 
 use super::operation::{PatchInput, PatchOutput, apply_prepared, output_for, prepare_patch};
+use crate::tools::fs::changes::FileSnapshots;
 use crate::tools::fs::common::canonical_root;
 
 pub const PATCH_APPLY_TOOL_ID: &str = "patch.apply";
@@ -21,8 +22,23 @@ impl PatchApplyTool {
     }
 
     pub fn run(&self, input: PatchInput) -> AgenkitResult<PatchOutput> {
+        self.apply(input, None)
+    }
+
+    fn apply(&self, input: PatchInput, ctx: Option<&AiToolContext>) -> AgenkitResult<PatchOutput> {
         let changes = prepare_patch(&self.root, &input.patch, PATCH_APPLY_TOOL_ID)?;
+        let snapshots = ctx.map(|ctx| {
+            FileSnapshots::capture(
+                ctx,
+                &self.root,
+                PATCH_APPLY_TOOL_ID,
+                changes.iter().flat_map(|change| change.paths()),
+            )
+        });
         apply_prepared(&changes)?;
+        if let Some((ctx, snapshots)) = ctx.zip(snapshots) {
+            snapshots.record(ctx, &self.root, PATCH_APPLY_TOOL_ID);
+        }
         Ok(output_for(&changes, true))
     }
 }
@@ -43,8 +59,8 @@ impl AiTool for PatchApplyTool {
     fn call(
         &self,
         input: Self::Input,
-        _ctx: AiToolContext,
+        ctx: AiToolContext,
     ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
-        Box::pin(async move { self.run(input) })
+        Box::pin(async move { self.apply(input, Some(&ctx)) })
     }
 }

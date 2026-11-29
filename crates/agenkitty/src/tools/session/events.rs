@@ -107,6 +107,7 @@ pub enum SessionEventKindFilter {
     AssistantText,
     ToolStarted,
     ToolCompleted,
+    ToolFileChanges,
     ToolFailed,
     ToolBlocked,
     Steered,
@@ -128,6 +129,7 @@ impl From<SessionEventKindFilter> for SessionEventKind {
             SessionEventKindFilter::AssistantText => Self::AssistantText,
             SessionEventKindFilter::ToolStarted => Self::ToolStarted,
             SessionEventKindFilter::ToolCompleted => Self::ToolCompleted,
+            SessionEventKindFilter::ToolFileChanges => Self::ToolFileChanges,
             SessionEventKindFilter::ToolFailed => Self::ToolFailed,
             SessionEventKindFilter::ToolBlocked => Self::ToolBlocked,
             SessionEventKindFilter::Steered => Self::Steered,
@@ -176,7 +178,11 @@ impl From<SessionEvent> for SessionEventView {
             kind: event.kind.as_str().to_string(),
             message: event.message,
             tool: event.tool,
-            payload: event.payload,
+            payload: if event.kind == SessionEventKind::ToolFileChanges {
+                None
+            } else {
+                event.payload
+            },
             policy: event.policy.map(|policy| policy_name(policy).to_string()),
         }
     }

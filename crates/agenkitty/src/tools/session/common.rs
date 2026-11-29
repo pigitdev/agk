@@ -700,6 +700,7 @@ pub fn session_event_from_framework(event: &FrameworkEvent, timestamp_ms: u64) -
         FrameworkEventKind::AssistantText => SessionEventKind::AssistantText,
         FrameworkEventKind::ToolStarted => SessionEventKind::ToolStarted,
         FrameworkEventKind::ToolCompleted => SessionEventKind::ToolCompleted,
+        FrameworkEventKind::ToolFileChanges => SessionEventKind::ToolFileChanges,
         FrameworkEventKind::ToolFailed => SessionEventKind::ToolFailed,
         FrameworkEventKind::ToolBlocked => SessionEventKind::ToolBlocked,
         FrameworkEventKind::Steered => SessionEventKind::Steered,
@@ -727,6 +728,7 @@ pub fn session_event_from_framework(event: &FrameworkEvent, timestamp_ms: u64) -
     session_event.policy = match &event.kind {
         FrameworkEventKind::ToolStarted
         | FrameworkEventKind::ToolCompleted
+        | FrameworkEventKind::ToolFileChanges
         | FrameworkEventKind::Compacted => Some(SessionEventPolicy::SideEffecting),
         FrameworkEventKind::ToolFailed | FrameworkEventKind::Failed => {
             Some(SessionEventPolicy::Failed)
@@ -735,7 +737,12 @@ pub fn session_event_from_framework(event: &FrameworkEvent, timestamp_ms: u64) -
         _ => Some(SessionEventPolicy::ReadOnly),
     };
     if let Some(payload) = &event.payload {
-        session_event.payload = Some(redact_json_value(payload, 2048));
+        let limit = if event.kind == FrameworkEventKind::ToolFileChanges {
+            agk_core::ToolFileChange::MAX_TEXT_BYTES
+        } else {
+            2048
+        };
+        session_event.payload = Some(redact_json_value(payload, limit));
     }
     if let FrameworkEventKind::Stopped { status } = &event.kind {
         session_event.payload = Some(serde_json::json!({ "status": status_name(*status) }));

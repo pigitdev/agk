@@ -1,5 +1,6 @@
 //! Filesystem-backed host tools.
 
+pub(crate) mod changes;
 pub(crate) mod common;
 mod exists;
 mod list;

@@ -14,12 +14,12 @@
 //! observer wraps a [`TraceObserver`]) — which is how conversational turns get
 //! cost/usage metering, closing the formerly-duplicated loops.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tracing::Instrument as _;
 
 use agk_core::{
     AgenkitError, AgenkitResult, Content, ContentPart, Message, ModelRef, StepId, StepKind,
-    StepStatus, ToolCall, Usage, events,
+    StepStatus, ToolCall, ToolFileChange, Usage, events,
 };
 use futures::StreamExt;
 use futures::future::BoxFuture;
@@ -75,6 +75,7 @@ pub(crate) struct ToolDispatchControls<'a> {
     pub before_call: Option<&'a ToolCallHook>,
     pub abort: Option<&'a AbortHandle>,
     pub invocation_ids: Option<&'a ToolInvocationIds>,
+    pub capture_file_changes: bool,
 }
 
 /// The observable points of one model↔tool step. Each loop implements only the
@@ -104,6 +105,7 @@ pub(crate) trait LoopObserver {
     /// A tool returned successfully.
     fn tool_completed(&self, _step: Option<StepId>, _call: &ToolCall, _output: &serde_json::Value) {
     }
+    fn tool_file_changes(&self, _call: &ToolCall, _changes: Vec<ToolFileChange>) {}
     /// A tool failed (its error is fed back to the model under [`ToolErrorMode::FeedBack`]).
     fn tool_failed(&self, _call: &ToolCall, _error: &str) {}
     /// A `before_tool_call` hook blocked a tool (its reason replaces the result).
@@ -402,7 +404,7 @@ pub(crate) async fn dispatch_tool_calls(
                 // per-invocation capture surface (RFC-122 §2): the tool
                 // reaches it as `ctx.artifacts()`, and every capture carries
                 // the call's provenance without the tool declaring anything.
-                let call_ctx = match artifacts {
+                let mut call_ctx = match artifacts {
                     Some(dispatch) => ctx.clone().with_artifacts(Artifacts::for_tool_call(
                         dispatch,
                         ctx.principal().clone(),
@@ -411,6 +413,12 @@ pub(crate) async fn dispatch_tool_calls(
                     )),
                     None => ctx.clone(),
                 };
+                let captured = controls
+                    .capture_file_changes
+                    .then(|| Arc::new(Mutex::new(Vec::new())));
+                if let Some(changes) = &captured {
+                    call_ctx = call_ctx.with_file_changes(changes.clone());
+                }
                 let outcome = tool
                     .call_json(args, call_ctx)
                     .instrument(tool_span.clone())
@@ -419,6 +427,17 @@ pub(crate) async fn dispatch_tool_calls(
                 match outcome {
                     Ok(output) => {
                         tool_span.in_scope(|| observer.tool_completed(step, call, &output));
+                        if let Some(changes) = captured
+                            .and_then(|changes| {
+                                changes
+                                    .lock()
+                                    .ok()
+                                    .map(|mut changes| std::mem::take(&mut *changes))
+                            })
+                            .filter(|changes| !changes.is_empty())
+                        {
+                            observer.tool_file_changes(call, changes);
+                        }
                         serde_json::to_string(&output).map_err(|e| {
                             AgenkitError::internal(format!(
                                 "tool `{}` output encode: {e}",

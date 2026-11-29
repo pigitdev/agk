@@ -25,6 +25,17 @@ pub fn render_human(events: &[FrameworkEvent]) {
                     event.tool.as_deref().unwrap_or("<unknown>")
                 );
             }
+            FrameworkEventKind::ToolFileChanges => {
+                let count = event
+                    .payload
+                    .as_ref()
+                    .and_then(|value| value["changes"].as_array())
+                    .map_or(0, Vec::len);
+                println!(
+                    "{} changed {count} file(s)",
+                    event.tool.as_deref().unwrap_or("tool")
+                );
+            }
             FrameworkEventKind::ToolFailed | FrameworkEventKind::ToolBlocked => {
                 println!(
                     "tool issue: {} {}",

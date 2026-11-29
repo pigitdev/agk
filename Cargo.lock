@@ -37,6 +37,7 @@ dependencies = [
  "rand 0.8.6",
  "reqwest",
  "rmcp",
+ "rustix",
  "schemars",
  "seccompiler",
  "serde",

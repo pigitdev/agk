@@ -74,6 +74,7 @@ url = "2"
 # `waitpid` (the off-runtime reaper fallback for a dropped mcp stdio child).
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.29", features = ["signal", "resource", "process"] }
+rustix = { version = "1", features = ["fs"] }
 
 # Linux-only kernel sandboxing: Landlock filesystem confinement + seccomp
 # network denial, applied per-child in the process tool's pre_exec hook.

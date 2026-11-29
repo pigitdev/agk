@@ -62,6 +62,8 @@ Project tool policy also applies over ACP. AGK sends `session/request_permission
 
 Each native tool invocation has an opaque ID shared by permission requests, live ACP updates, headless JSONL, and durable session events. `session/load` replays recorded tool status in transcript order with the same IDs.
 
+Successful filesystem and patch edits report bounded UTF-8 snapshots as `tool_file_changes` in headless JSONL and as ACP diffs on the tool call. AGK sends up to 16 changes per call, with up to 8 KiB of text per snapshot and a 64 KiB total payload budget. The same snapshots are replayed after restart. Workspace read policy controls capture, and only successful edits with different before-and-after contents produce diffs. [ACP diff content](https://agentclientprotocol.com/protocol/v1/tool-calls)
+
 ## Comparison with open-source coding agents
 
 This comparison covers the documented interfaces and AGK's local implementation. It measures feature coverage.

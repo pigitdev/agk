@@ -23,7 +23,7 @@ use crate::sessions::{LOCAL_PRINCIPAL, SessionHost, project_id_from_root};
 use crate::settings::{ConfigChange, SessionSettings};
 #[cfg(unix)]
 use crate::tools::ProcessTable;
-use crate::tools::session::{redact_json_value, redact_text_to_limit};
+use crate::tools::session::{SessionEventFilter, redact_json_value, redact_text_to_limit};
 use crate::tools::{
     ArtifactRuntime, ArtifactScope, CurrentArtifactContext, CurrentMemoryContext,
     CurrentSessionContext, CurrentSkillContext, InMemoryArtifactStore, LocalArtifactStore,
@@ -35,7 +35,8 @@ use crate::tools::{
 use agenkitty_core::config::PolicyConfigSection;
 use agenkitty_core::{
     ApprovalDecision, ApprovalRequest, PolicyDecision, PolicyEvaluator, SessionArtifactLink,
-    SessionConfiguration, SessionIdentity, SessionSourceRef, SessionStoreKind,
+    SessionConfiguration, SessionEvent, SessionEventKind, SessionIdentity, SessionSourceRef,
+    SessionStoreKind,
 };
 
 #[derive(Clone, Debug)]
@@ -618,6 +619,11 @@ impl FrameworkRunner {
                     ToolDecision::Proceed
                 })
             });
+        let builder = if self.settings.is_some() {
+            builder.tool_invocation_ids(|| format!("agk-{:032x}", rand::random::<u128>()))
+        } else {
+            builder
+        };
         let session = match options.thread_id.as_deref() {
             Some(id) => builder.open_existing(AgentThreadId::new(id)).await?,
             None => builder.open(None).await?,
@@ -667,12 +673,14 @@ impl FrameworkRunner {
         }
 
         let started = FrameworkEvent::started(format!("started session {thread_id}"));
+        let mut start_record = session_event_from_framework(&started, current_time_ms());
+        if self.settings.is_some() {
+            start_record.payload =
+                Some(serde_json::json!({"history_offset":session.history().await?.len()}));
+        }
         self.session_runtime
             .store()
-            .append_event(
-                &thread_id,
-                session_event_from_framework(&started, current_time_ms()),
-            )
+            .append_event(&thread_id, start_record)
             .await?;
         let mut events = vec![started];
         // Steers asked for before the turn opened are queued before
@@ -800,11 +808,35 @@ impl FrameworkRunner {
         Ok(Some(response))
     }
 
-    pub(crate) async fn session_history(&self, id: &str) -> Result<Vec<Message>> {
+    pub(crate) async fn session_replay(
+        &self,
+        id: &str,
+    ) -> Result<(Vec<Message>, Vec<SessionEvent>)> {
         let _turn_lock = self.lock_turn(id)?;
         self.owned_session_identity(id).await?;
         let session = self.open_existing_session(id).await?;
-        Ok(session.history().await?)
+        let history = session.history().await?;
+        let events = self
+            .session_runtime
+            .store()
+            .list_events(
+                id,
+                SessionEventFilter {
+                    limit: usize::MAX,
+                    kinds: vec![
+                        SessionEventKind::Started,
+                        SessionEventKind::AssistantText,
+                        SessionEventKind::Steered,
+                        SessionEventKind::ToolStarted,
+                        SessionEventKind::ToolCompleted,
+                        SessionEventKind::ToolFailed,
+                        SessionEventKind::ToolBlocked,
+                    ],
+                    ..SessionEventFilter::default()
+                },
+            )
+            .await?;
+        Ok((history, events))
     }
 
     pub(crate) async fn resume_session(&self, id: &str) -> Result<()> {

@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use crate::settings::SessionSettings;
 use agk::prelude::{Agenkit, ModelRef};
 use agk::server::MockProvider;
 use clap::Parser;
@@ -23,7 +24,14 @@ async fn tool_agent(dir: &Path) -> (Agent, String) {
         .default_model(ModelRef::new("local/default"));
     let runner =
         FrameworkRunner::from_builder_with_repo_tools_and_session_root(builder, dir, &transcript)
-            .unwrap();
+            .unwrap()
+            .with_session_settings(SessionSettings {
+                workspace: dir.to_path_buf(),
+                models: vec!["local/default".into()],
+                default_effort: None,
+                default_profile: Default::default(),
+                overrides: Default::default(),
+            });
     let mut options = AgentRunOptions {
         agent_id: "fixture".into(),
         model: "local/default".into(),
@@ -36,7 +44,7 @@ async fn tool_agent(dir: &Path) -> (Agent, String) {
     let id = runner.create_session(&options).await.unwrap();
     options.thread_id = Some(id.clone());
     let agent = Agent {
-        options: TestArgs::parse_from(["agk acp"]).session,
+        options: TestArgs::parse_from(["agk acp", "--session-root", "sessions"]).session,
         initialized: true,
         sessions: HashMap::from([(
             id.clone(),
@@ -123,6 +131,71 @@ async fn allow_once_runs_the_correlated_tool() {
         std::fs::read_to_string(root.join("fixture.txt")).unwrap(),
         "approved fixture"
     );
+}
+
+#[tokio::test]
+async fn replay_uses_the_live_invocation_ids_and_keeps_tool_events_in_turn_order() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let (mut agent, session_id) = tool_turn(&root).await;
+    let mut ids = Vec::new();
+    for choice in ["allow-once", "reject-once"] {
+        let turn = agent.active.front_mut().unwrap();
+        let (_, permission) = next_permission(turn).await;
+        let id = permission["params"]["toolCall"]["toolCallId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(id.starts_with("agk-"));
+        assert!(!ids.contains(&id));
+        ids.push(id);
+        turn.permission_result(
+            permission["id"].as_str().unwrap(),
+            &json!({
+                "result":{"outcome":{"outcome":"selected","optionId":choice}}
+            }),
+        );
+        assert_eq!(
+            finish_turn(agent.active.pop_front().unwrap()).await["result"]["stopReason"],
+            "max_turn_requests"
+        );
+        if choice == "allow-once" {
+            assert!(agent.prompt(json!(13), json!({"sessionId":session_id,"prompt":[{"type":"text","text":"write a fixture"}]})).is_none());
+        }
+    }
+
+    let mut wire = Vec::new();
+    agent
+        .handle(
+            Request {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(14)),
+                method: "session/load".into(),
+                params: json!({"sessionId":session_id,"cwd":root}),
+            },
+            &mut wire,
+        )
+        .await
+        .unwrap();
+    let frames: Vec<Value> = String::from_utf8(wire)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(frames.last().unwrap()["id"], 14);
+    let updates: Vec<_> = frames[..frames.len() - 1]
+        .iter()
+        .map(|frame| &frame["params"]["update"])
+        .collect();
+    assert_eq!(updates.len(), 6);
+    for (turn, status) in [(0, "completed"), (1, "failed")] {
+        let first = 3 * turn;
+        assert_eq!(updates[first]["sessionUpdate"], "user_message_chunk");
+        assert_eq!(updates[first + 1]["toolCallId"], ids[turn]);
+        assert_eq!(updates[first + 1]["status"], "in_progress");
+        assert_eq!(updates[first + 2]["toolCallId"], ids[turn]);
+        assert_eq!(updates[first + 2]["status"], status);
+    }
 }
 
 #[tokio::test]

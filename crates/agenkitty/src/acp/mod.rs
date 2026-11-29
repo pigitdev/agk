@@ -1,6 +1,7 @@
 //! The ACP v1 stdio agent backed by the native AGK session runner.
 
 mod approvals;
+mod replay;
 mod rpc;
 mod turn;
 
@@ -10,7 +11,6 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use agk_core::Role;
 use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,10 +20,9 @@ use crate::args::{SessionOptions, canonical_workspace};
 use crate::sessions::SessionListFilter;
 use crate::settings::{ConfigChange, parse_choice};
 use crate::supervisor::{AgentRunOptions, FrameworkRunner};
-use crate::tools::session::redact_text_to_limit;
 
 use self::approvals::ClientApprover;
-use self::rpc::{Request, error, message_chunk, success, update, write_frame};
+use self::rpc::{Request, error, success, update, write_frame};
 use self::turn::{Turn, Update};
 
 const SESSION_PAGE_SIZE: usize = 50;
@@ -326,20 +325,10 @@ impl Agent {
             ));
         };
         if matches!(mode, OpenMode::Load) {
-            let Ok(history) = runner.session_history(&session_id).await else {
+            let Ok((history, events)) = runner.session_replay(&session_id).await else {
                 return Ok(error(id, -32602, "Session unavailable in this workspace"));
             };
-            for message in history {
-                let kind = match message.role {
-                    Role::User => "user_message_chunk",
-                    Role::Assistant => "agent_message_chunk",
-                    _ => continue,
-                };
-                let text = redact_text_to_limit(&message.text(), 256 * 1024);
-                if !text.is_empty() {
-                    write_frame(output, &update(&session_id, message_chunk(kind, &text))).await?;
-                }
-            }
+            replay::write_replay(output, &session_id, &history, &events).await?;
         } else if matches!(mode, OpenMode::Resume)
             && runner.resume_session(&session_id).await.is_err()
         {

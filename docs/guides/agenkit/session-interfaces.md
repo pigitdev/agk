@@ -60,6 +60,8 @@ Clients that support AGK steering can set `clientCapabilities._meta["io.github.p
 
 Project tool policy also applies over ACP. AGK sends `session/request_permission` for `Ask` decisions with redacted details and allow-once or deny choices. Cancellation, missing replies, and invalid choices deny the request. The default tools cover repository reads, session inspection, and skill reads. Select additional registered tools explicitly with `--tools`. Agent prompts currently accept text blocks, and workspace tool configuration comes from the AGK host.
 
+Each native tool invocation has an opaque ID shared by permission requests, live ACP updates, headless JSONL, and durable session events. `session/load` replays recorded tool status in transcript order with the same IDs.
+
 ## Comparison with open-source coding agents
 
 This comparison covers the documented interfaces and AGK's local implementation. It measures feature coverage.

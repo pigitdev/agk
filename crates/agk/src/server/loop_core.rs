@@ -66,6 +66,17 @@ pub(crate) enum ToolErrorMode {
     FeedBack,
 }
 
+pub(crate) type ToolCallHook =
+    dyn for<'a> Fn(&'a ToolCall) -> BoxFuture<'a, ToolDecision> + Send + Sync;
+pub(crate) type ToolInvocationIds = dyn Fn() -> String + Send + Sync;
+
+#[derive(Default)]
+pub(crate) struct ToolDispatchControls<'a> {
+    pub before_call: Option<&'a ToolCallHook>,
+    pub abort: Option<&'a AbortHandle>,
+    pub invocation_ids: Option<&'a ToolInvocationIds>,
+}
+
 /// The observable points of one model↔tool step. Each loop implements only the
 /// surface it has — the default no-ops let the typed run skip the
 /// firehose-specific points (it propagates tool errors and has no hooks, so
@@ -256,21 +267,17 @@ pub(crate) async fn run_model_step_streamed(
 /// `error_mode`. `agent_label` prefixes the allowlist-violation error (e.g.
 /// ``agent `weather` `` for the typed run, `agent` for the runtime).
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn dispatch_tool_calls<H>(
+pub(crate) async fn dispatch_tool_calls(
     inner: &Arc<AgenkitInner>,
     allowlist: &[String],
     ctx: &AiContext,
     response: &GenerateResponse,
     agent_label: &str,
-    before_tool_call: Option<&H>,
     error_mode: ToolErrorMode,
     observer: &(dyn LoopObserver + Sync),
     artifacts: Option<&ArtifactDispatch>,
-    abort: Option<&AbortHandle>,
-) -> AgenkitResult<Vec<Message>>
-where
-    H: for<'a> Fn(&'a ToolCall) -> BoxFuture<'a, ToolDecision> + ?Sized,
-{
+    controls: ToolDispatchControls<'_>,
+) -> AgenkitResult<Vec<Message>> {
     let mut out = Vec::with_capacity(response.tool_calls.len() + 1);
     // The assistant's tool-request turn — kept (with any text the model emitted
     // alongside the calls) so the next request carries the protocol linkage.
@@ -279,7 +286,18 @@ where
         response.tool_calls.clone(),
     ));
 
-    for call in &response.tool_calls {
+    for provider_call in &response.tool_calls {
+        let invocation;
+        let call = match controls.invocation_ids {
+            Some(next_id) => {
+                invocation = ToolCall {
+                    id: next_id(),
+                    ..provider_call.clone()
+                };
+                &invocation
+            }
+            None => provider_call,
+        };
         // Enforce the explicit tool allowlist (§D5/§D10), then that the tool
         // exists. Both refuse to run the call; what differs is whether
         // refusing should end the run.
@@ -323,7 +341,7 @@ where
                     );
                     observer.tool_blocked(call, &reason);
                     out.push(Message::tool_result(
-                        call.id.clone(),
+                        provider_call.id.clone(),
                         serde_json::json!({
                             "error": reason,
                             "hint": "This tool is not available in this conversation. \
@@ -352,12 +370,12 @@ where
         // approval gate can await a human decision. Absent on the typed run
         // (`None`).
         let decide = async {
-            match before_tool_call {
+            match controls.before_call {
                 Some(hook) => hook(call).await,
                 None => ToolDecision::Proceed,
             }
         };
-        let decision = if let Some(abort) = abort {
+        let decision = if let Some(abort) = controls.abort {
             tokio::select! {
                 biased;
                 () = abort.cancelled() => ToolDecision::Block { reason: "turn cancelled".to_owned() },
@@ -419,7 +437,7 @@ where
                 }
             }
         };
-        out.push(Message::tool_result(call.id.clone(), result_text));
+        out.push(Message::tool_result(provider_call.id.clone(), result_text));
     }
     Ok(out)
 }

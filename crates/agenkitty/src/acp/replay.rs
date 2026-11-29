@@ -1,0 +1,146 @@
+use std::collections::{HashMap, HashSet};
+
+use agenkitty_core::{SessionEvent, SessionEventKind, SessionSourceRef};
+use agk_core::{Message, Role};
+use anyhow::Result;
+use serde_json::{Value, json};
+use tokio::io::AsyncWrite;
+
+use crate::tools::session::redact_text_to_limit;
+
+use super::rpc::{message_chunk, tool_update, update, write_frame};
+
+/// Replay transcript text and tool events in each recorded turn's order.
+pub(super) async fn write_replay(
+    output: &mut (impl AsyncWrite + Unpin),
+    session_id: &str,
+    history: &[Message],
+    events: &[SessionEvent],
+) -> Result<()> {
+    let turns: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| {
+            if event.kind != SessionEventKind::Started {
+                return None;
+            }
+            let offset = event.payload.as_ref()?.get("history_offset")?.as_u64()?;
+            Some((index, usize::try_from(offset).ok()?))
+        })
+        .collect();
+    let mut turns = turns.into_iter().peekable();
+    let legacy_end = turns
+        .peek()
+        .map_or(history.len(), |&(_, offset)| offset.min(history.len()));
+    write_legacy(output, session_id, &history[..legacy_end]).await?;
+    let mut consumed = legacy_end;
+    let mut calls = HashSet::new();
+    while let Some((event_at, start)) = turns.next() {
+        let (until_event, end) = turns
+            .peek()
+            .copied()
+            .unwrap_or((events.len(), history.len()));
+        let start = start.clamp(consumed, history.len());
+        let end = end.clamp(start, history.len());
+        let mut messages = history[start..end].iter();
+        for event in &events[event_at..until_event] {
+            match event.kind {
+                SessionEventKind::Started | SessionEventKind::Steered => {
+                    write_through(output, session_id, &mut messages, Role::User).await?;
+                }
+                SessionEventKind::AssistantText => {
+                    write_through(output, session_id, &mut messages, Role::Assistant).await?;
+                }
+                _ => {
+                    if let Some(tool) = replay_tool(event, &mut calls) {
+                        write_frame(output, &update(session_id, tool)).await?;
+                    }
+                }
+            }
+        }
+        for message in messages {
+            write_text(output, session_id, message).await?;
+        }
+        consumed = end;
+    }
+    Ok(())
+}
+
+async fn write_through(
+    output: &mut (impl AsyncWrite + Unpin),
+    session_id: &str,
+    messages: &mut std::slice::Iter<'_, Message>,
+    end: Role,
+) -> Result<()> {
+    for message in messages {
+        if write_text(output, session_id, message).await? && message.role == end {
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn write_text(
+    output: &mut (impl AsyncWrite + Unpin),
+    session_id: &str,
+    message: &Message,
+) -> Result<bool> {
+    let kind = match message.role {
+        Role::User => "user_message_chunk",
+        Role::Assistant => "agent_message_chunk",
+        _ => return Ok(false),
+    };
+    let text = redact_text_to_limit(&message.text(), 256 * 1024);
+    if text.is_empty() {
+        return Ok(false);
+    }
+    write_frame(output, &update(session_id, message_chunk(kind, &text))).await?;
+    Ok(true)
+}
+
+fn replay_tool(event: &SessionEvent, calls: &mut HashSet<String>) -> Option<Value> {
+    let status = match event.kind {
+        SessionEventKind::ToolStarted => "in_progress",
+        SessionEventKind::ToolCompleted => "completed",
+        SessionEventKind::ToolFailed | SessionEventKind::ToolBlocked => "failed",
+        _ => return None,
+    };
+    let (id, title) = event.source_refs.iter().find_map(|source| match source {
+        SessionSourceRef::ToolCall { call_id, tool_id } if call_id.starts_with("agk-") => {
+            Some((call_id, tool_id))
+        }
+        _ => None,
+    })?;
+    Some(tool_update(calls, id, title, status))
+}
+
+async fn write_legacy(
+    output: &mut (impl AsyncWrite + Unpin),
+    session_id: &str,
+    history: &[Message],
+) -> Result<()> {
+    let mut pending = HashMap::new();
+    for (position, message) in history.iter().enumerate() {
+        write_text(output, session_id, message).await?;
+        for (index, call) in message.tool_calls.iter().enumerate() {
+            let id = format!("legacy-{session_id}-{position}-{index}");
+            pending.insert(call.id.as_str(), id.clone());
+            write_frame(output, &update(session_id,json!({
+                "sessionUpdate":"tool_call", "toolCallId":id, "title":call.tool_id, "status":"in_progress"
+            }))).await?;
+        }
+        if let Some(id) = message
+            .tool_call_id
+            .as_deref()
+            .and_then(|id| pending.remove(id))
+        {
+            let failed = serde_json::from_str::<Value>(&message.text()).is_ok_and(|result| {
+                result.get("blocked").is_some() || result.get("error").is_some()
+            });
+            write_frame(output, &update(session_id, json!({
+                "sessionUpdate":"tool_call_update", "toolCallId":id, "status":if failed { "failed" } else { "completed" }
+            }))).await?;
+        }
+    }
+    Ok(())
+}

@@ -398,21 +398,10 @@ async fn run_loop<A: AiAgent>(
                 &ctx,
                 &response,
                 &agent_label,
-                // No steering hook on the typed run; `+ Sync` keeps the loop's
-                // future `Send` (it runs inside Send flow handlers).
-                None::<
-                    &(
-                         dyn for<'a> Fn(
-                        &'a agk_core::ToolCall,
-                    )
-                        -> futures::future::BoxFuture<'a, loop_core::ToolDecision>
-                             + Sync
-                     ),
-                >,
                 ToolErrorMode::Propagate,
                 &observer,
                 artifact_dispatch.as_ref(),
-                None,
+                loop_core::ToolDispatchControls::default(),
             )
             .await?,
         );

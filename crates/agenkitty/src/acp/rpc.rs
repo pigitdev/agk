@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -67,4 +69,17 @@ pub(super) fn update(session_id: &str, update: Value) -> Value {
 
 pub(super) fn message_chunk(kind: &str, text: &str) -> Value {
     json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}})
+}
+
+pub(super) fn tool_update(
+    calls: &mut HashSet<String>,
+    id: &str,
+    tool: &str,
+    status: &str,
+) -> Value {
+    if calls.insert(id.to_owned()) {
+        json!({"sessionUpdate": "tool_call", "toolCallId": id, "title": tool, "status": status})
+    } else {
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": status})
+    }
 }

@@ -109,11 +109,8 @@ impl Turn {
                 let update = self.tool_update(id.to_owned(), approval.title(), "pending");
                 rpc::update(&self.session_id, update)
             });
-        let tool_call_id = approval.call_id().map_or_else(
-            || request_id.clone(),
-            |id| format!("{}:{id}", self.sequence),
-        );
-        let request = approval.message(&request_id, &self.session_id, &tool_call_id);
+        let tool_call_id = approval.call_id().unwrap_or(&request_id);
+        let request = approval.message(&request_id, &self.session_id, tool_call_id);
         self.pending.insert(request_id, approval);
         (pending, request)
     }
@@ -166,12 +163,7 @@ impl Turn {
     }
 
     fn tool_update(&mut self, id: String, tool: String, status: &str) -> Value {
-        let call_id = format!("{}:{id}", self.sequence);
-        if self.calls.insert(id) {
-            json!({"sessionUpdate": "tool_call", "toolCallId": call_id, "title": tool, "status": status})
-        } else {
-            json!({"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": status})
-        }
+        rpc::tool_update(&mut self.calls, &id, &tool, status)
     }
 
     pub async fn finish(self) -> Value {

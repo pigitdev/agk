@@ -459,6 +459,21 @@ impl FrameworkRunner {
         }
     }
 
+    pub(crate) fn attachment_root(&self) -> Result<&Path> {
+        let settings = self
+            .settings
+            .as_ref()
+            .context("workspace is required for file attachments")?;
+        let policy = self.current_policy()?;
+        anyhow::ensure!(
+            policy
+                .spec(crate::tools::FS_READ_TOOL_ID)
+                .is_some_and(|spec| policy.effective_mode(spec) == ToolMode::Allow),
+            "workspace policy does not allow file attachments"
+        );
+        Ok(&settings.workspace)
+    }
+
     async fn run(
         &self,
         mut options: AgentRunOptions,

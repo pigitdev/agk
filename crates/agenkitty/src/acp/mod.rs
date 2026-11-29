@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 
 use crate::args::{SessionOptions, canonical_workspace};
+use crate::attachments::PromptText;
 use crate::sessions::SessionListFilter;
 use crate::settings::{ConfigChange, parse_choice};
 use crate::supervisor::{AgentRunOptions, FrameworkRunner};
@@ -74,13 +75,32 @@ struct Prompt {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 enum PromptBlock {
     Text {
         text: String,
     },
+    ResourceLink {
+        uri: String,
+        mime_type: Option<String>,
+    },
+    Resource {
+        resource: EmbeddedResource,
+    },
     #[serde(other)]
     Unsupported,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EmbeddedResource {
+    uri: String,
+    mime_type: Option<String>,
+    text: String,
 }
 
 struct Session {
@@ -261,6 +281,7 @@ impl Agent {
                 "agentInfo": {"name": "agk", "title": "AGK", "version": env!("CARGO_PKG_VERSION")},
                 "agentCapabilities": {
                     "loadSession": true,
+                    "promptCapabilities": {"embeddedContext":true},
                     "sessionCapabilities": {"list": {}, "resume": {}, "close": {}},
                     "_meta": {(STEER_CAPABILITY): true, (rpc::USAGE_CAPABILITY):true}
                 },
@@ -511,16 +532,40 @@ impl Agent {
         {
             return Some(error(id, -32010, "Session already has an active turn"));
         }
-        let mut chunks = Vec::new();
+        let mut context = PromptText::default();
         for block in prompt.prompt {
-            match block {
-                PromptBlock::Text { text } => chunks.push(text),
-                PromptBlock::Unsupported => {
-                    return Some(error(id, -32602, "AGK ACP accepts text prompts"));
+            let added = match block {
+                PromptBlock::Text { text } => {
+                    context.text(text);
+                    Ok(())
                 }
+                PromptBlock::ResourceLink { uri, mime_type } => session
+                    .runner
+                    .attachment_root()
+                    .and_then(|root| context.file_uri(root, &uri, mime_type.as_deref())),
+                PromptBlock::Resource { resource } => url::Url::parse(&resource.uri)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|uri| {
+                        let root = if uri.scheme() == "file" {
+                            Some(session.runner.attachment_root()?)
+                        } else {
+                            None
+                        };
+                        context.embedded(&uri, resource.mime_type.as_deref(), resource.text, root)
+                    }),
+                PromptBlock::Unsupported => {
+                    return Some(error(id, -32602, "Unsupported prompt content type"));
+                }
+            };
+            if added.is_err() {
+                return Some(error(
+                    id,
+                    -32602,
+                    "Prompt attachment exceeds limits or is unavailable in this workspace",
+                ));
             }
         }
-        let text = chunks.join("\n");
+        let text = context.finish();
         if text.trim().is_empty() {
             return Some(error(id, -32602, "Prompt text is empty"));
         }

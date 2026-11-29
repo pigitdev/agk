@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
@@ -7,7 +7,8 @@ use agk::server::AiToolContext;
 use agk_core::ToolFileChange;
 
 use super::common::{
-    checked_descendant_target_path, checked_existing_entry_path, reject_secret_path,
+    checked_descendant_target_path, checked_existing_entry_path, open_workspace_file,
+    reject_secret_path,
 };
 
 /// An unavailable snapshot differs from a file that is absent. Skip the former
@@ -26,7 +27,7 @@ impl Snapshot {
             _ => return None,
         }
         let file_path = checked_existing_entry_path(root, path, tool, false).ok()?;
-        let file = open_snapshot(root, &file_path).ok()?;
+        let file = open_workspace_file(root, &file_path).ok()?;
         if !file.metadata().ok()?.is_file() {
             return None;
         }
@@ -46,29 +47,6 @@ impl Snapshot {
             Self::Text(text) => Some(text),
         }
     }
-}
-
-#[cfg(unix)]
-fn open_snapshot(root: &Path, file: &Path) -> std::io::Result<File> {
-    use rustix::fs::{Mode, OFlags, open, openat};
-
-    let relative = file.strip_prefix(root).map_err(std::io::Error::other)?;
-    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-    let mut parent = open(root, flags | OFlags::DIRECTORY, Mode::empty())?;
-    let mut names = relative.iter().peekable();
-    while let Some(name) = names.next() {
-        if names.peek().is_none() {
-            let file = openat(&parent, name, flags | OFlags::NONBLOCK, Mode::empty())?;
-            return Ok(File::from(file));
-        }
-        parent = openat(&parent, name, flags | OFlags::DIRECTORY, Mode::empty())?;
-    }
-    Err(std::io::Error::from(ErrorKind::InvalidInput))
-}
-
-#[cfg(not(unix))]
-fn open_snapshot(_root: &Path, file: &Path) -> std::io::Result<File> {
-    File::open(file)
 }
 
 #[derive(Default)]

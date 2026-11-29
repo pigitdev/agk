@@ -58,7 +58,9 @@ The agent negotiates ACP v1 and streams assistant chunks and tool status. `sessi
 
 Clients that support AGK steering can set `clientCapabilities._meta["io.github.pigitdev.agk/steering"]` to `true` at initialization and check the corresponding agent capability. Send `_io.github.pigitdev.agk/session/steer` with `sessionId` and `text` during an active turn. The response includes a `steerId`. The `_io.github.pigitdev.agk/session/steered` notification includes that ID once the runtime reads the queued instruction. [ACP extensions](https://agentclientprotocol.com/protocol/v1/extensibility)
 
-Project tool policy also applies over ACP. AGK sends `session/request_permission` for `Ask` decisions with redacted details and allow-once or deny choices. Cancellation, missing replies, and invalid choices deny the request. The default tools cover repository reads, session inspection, and skill reads. Select additional registered tools explicitly with `--tools`. Agent prompts currently accept text blocks, and workspace tool configuration comes from the AGK host.
+Project tool policy also applies over ACP. AGK sends `session/request_permission` for `Ask` decisions with redacted details and allow-once or deny choices. Cancellation, missing replies, and invalid choices deny the request. The default tools cover repository reads, session inspection, and skill reads. Select additional registered tools explicitly with `--tools`.
+
+ACP prompts accept text, workspace `file:` references, and embedded UTF-8 resources such as unsaved buffers. `agk run --file PATH` adds a workspace file to a headless prompt and can be repeated. File attachments require an allowing workspace read policy. Limits are 16 attachments, 64 KiB per attachment, and 256 KiB total. The text becomes part of the durable turn and appears on session load. [ACP content blocks](https://agentclientprotocol.com/protocol/v1/content)
 
 Each native tool invocation has an opaque ID shared by permission requests, live ACP updates, headless JSONL, and durable session events. `session/load` replays recorded tool status in transcript order with the same IDs.
 
@@ -77,4 +79,4 @@ This comparison covers the documented interfaces and AGK's local implementation.
 | **Codex** | `codex exec` with structured output, an SDK, and a bidirectional app-server protocol. [Integration surfaces](https://developers.openai.com/blog/codex-as-a-platform) | Persistent threads, turn steering and interruption, streamed command and file-change items, approval flows, and sandbox policy. [App server protocol](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md) |
 | **Pi** | CLI print and JSON modes, stdio RPC, and a TypeScript SDK. [CLI](https://docs.pi.dev/latest/cli), [RPC commands](https://docs.pi.dev/latest/rpc-commands) | Configurable coding tools, extensions, model selection, session branches, and compaction. Its RPC lets hosts steer the agent and invoke extension commands. [Extensions](https://docs.pi.dev/latest/extensions), [Session format](https://docs.pi.dev/latest/session-file-format) |
 
-The main gaps on AGK's command-line and ACP surfaces are richer prompt attachments and session-scoped MCP setup.
+The main gaps on AGK's command-line and ACP surfaces are image attachments and session-scoped MCP setup.

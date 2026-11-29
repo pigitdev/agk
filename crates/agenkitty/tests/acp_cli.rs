@@ -773,3 +773,79 @@ async fn invalid_requests_do_not_create_or_replace_sessions() {
         "a missing thread must not open a new session"
     );
 }
+
+#[tokio::test]
+async fn native_file_and_embedded_context_replay_and_reject_outside_workspace() {
+    let work = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let cwd = work.path().canonicalize().unwrap();
+    let outside_file = outside.path().canonicalize().unwrap().join("outside.txt");
+    std::fs::write(&outside_file, "outside file").unwrap();
+    let file = cwd.join("included file.txt");
+    std::fs::write(&file, "workspace file body").unwrap();
+    std::fs::write(cwd.join(".env"), "ignored fixture").unwrap();
+    std::fs::write(cwd.join("big.txt"), "x".repeat(64 * 1024 + 1)).unwrap();
+    let uri = |path: &Path| url::Url::from_file_path(path).unwrap().to_string();
+    let mut client = Client::launch(&cwd, None).await;
+    let id = client.open(&cwd).await;
+    let mut rejected = vec![
+        json!({"type":"resource_link", "uri":uri(&outside_file), "name":"outside"}),
+        json!({"type":"resource_link", "uri":uri(&cwd.join(".env")), "name":"secret"}),
+        json!({"type":"resource_link", "uri":uri(&cwd.join("big.txt")), "name":"oversized"}),
+        json!({"type":"resource_link", "uri":"https://example.test/distant.txt", "name":"remote"}),
+        json!({"type":"resource", "resource":{"uri":uri(&outside_file),"text":"out-of-scope text"}}),
+        json!({"type":"resource", "resource":{"uri":"memory://context/input","mimeType":"application/octet-stream","text":"bad media"}}),
+    ];
+    #[cfg(unix)]
+    {
+        let link = cwd.join("link.txt");
+        std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+        rejected.push(json!({"type":"resource_link", "uri":uri(&link), "name":"symlink"}));
+    }
+    for block in rejected.drain(..) {
+        client
+            .send(
+                json!(2),
+                "session/prompt",
+                json!({"sessionId":id,"prompt":[block]}),
+            )
+            .await;
+        assert_eq!(client.read().await["error"]["code"], -32602);
+    }
+
+    client.send(json!(3),"session/prompt",json!({"sessionId":id,"prompt":[
+        {"type":"text","text":"Work on included context"},
+        {"type":"resource_link","uri":uri(&file),"name":"included"},
+        {"type":"resource","resource":{"uri":uri(&cwd.join("unsaved.txt")),"mimeType":"text/plain","text":"unsaved buffer body"}}
+    ]})).await;
+    assert_eq!(
+        client.collect_until(3).await.1["result"]["stopReason"],
+        "end_turn"
+    );
+
+    let run = Command::new(AGK)
+        .arg("run")
+        .args(["--thread-id", &id, "--file", "included file.txt", "--path"])
+        .arg(&cwd)
+        .arg("headless context")
+        .output()
+        .await
+        .unwrap();
+    assert!(run.status.success());
+    client
+        .send(json!(4), "session/load", json!({"sessionId":id,"cwd":cwd}))
+        .await;
+    let (updates, loaded) = client.collect_until(4).await;
+    assert!(loaded["result"]["configOptions"].is_array());
+    let users: Vec<_> = updates
+        .iter()
+        .map(|frame| &frame["params"]["update"])
+        .filter(|update| update["sessionUpdate"] == "user_message_chunk")
+        .map(|update| update["content"]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(users.len(), 2);
+    assert!(users[0].contains("workspace file body"));
+    assert!(users[0].contains("unsaved buffer body"));
+    assert!(users[1].contains("headless context") && users[1].contains("workspace file body"));
+    client.shutdown().await;
+}

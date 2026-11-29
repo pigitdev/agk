@@ -17,6 +17,8 @@ mod acp;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod args;
 #[cfg(not(target_arch = "wasm32"))]
+mod attachments;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod config;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod events;

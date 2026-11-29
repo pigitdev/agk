@@ -10,6 +10,7 @@ use agk_core::{ModelRef, Redactor, ThinkingLevel};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use crate::attachments::PromptText;
 use crate::events::{render_human, render_jsonl};
 use crate::policy::{AutoApprover, ToolApprover, TtyApprover};
 use crate::project::{ProjectContext, load_project_config};
@@ -76,6 +77,9 @@ struct RunArgs {
     /// in a non-terminal invocation.
     #[arg(long, short = 'y')]
     yes: bool,
+    /// Include a UTF-8 file from this workspace. Repeat for multiple files.
+    #[arg(long, value_name = "PATH")]
+    file: Vec<PathBuf>,
     /// Prompt to send to the agent.
     prompt: String,
 }
@@ -468,7 +472,15 @@ async fn run_prompt(args: RunArgs) -> Result<()> {
         effort: args.session.effort,
         profile: args.session.tool_options.tool_profile,
     });
-    options.prompt = args.prompt;
+    let mut context = PromptText::default();
+    context.text(args.prompt);
+    if !args.file.is_empty() {
+        let root = runner.attachment_root()?;
+        for file in args.file {
+            context.file(root, &file)?;
+        }
+    }
+    options.prompt = context.finish();
     options.thread_id = args.thread_id;
     // Approver selection: `--yes` auto-approves (the explicit opt-out for
     // CI/piped runs); otherwise prompt the operator when on a terminal;

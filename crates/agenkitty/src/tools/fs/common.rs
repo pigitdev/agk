@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::fs::{self, FileType, Metadata};
+use std::fs::{self, File, FileType, Metadata};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
@@ -20,6 +20,29 @@ pub(crate) fn canonical_root(root: &Path) -> AgenkitResult<PathBuf> {
     root.canonicalize().map_err(|err| {
         AgenkitError::config(format!("canonicalize root `{}`: {err}", root.display()))
     })
+}
+
+#[cfg(unix)]
+pub(crate) fn open_workspace_file(root: &Path, file: &Path) -> std::io::Result<File> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+
+    let relative = file.strip_prefix(root).map_err(std::io::Error::other)?;
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let mut parent = open(root, flags | OFlags::DIRECTORY, Mode::empty())?;
+    let mut names = relative.iter().peekable();
+    while let Some(name) = names.next() {
+        if names.peek().is_none() {
+            let file = openat(&parent, name, flags | OFlags::NONBLOCK, Mode::empty())?;
+            return Ok(File::from(file));
+        }
+        parent = openat(&parent, name, flags | OFlags::DIRECTORY, Mode::empty())?;
+    }
+    Err(std::io::Error::from(ErrorKind::InvalidInput))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn open_workspace_file(_root: &Path, file: &Path) -> std::io::Result<File> {
+    File::open(file)
 }
 
 pub(crate) fn canonical_existing_path(

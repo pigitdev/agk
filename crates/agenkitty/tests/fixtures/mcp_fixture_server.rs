@@ -55,6 +55,7 @@ fn main() {
     // exercise the connect_stdio handshake-error stderr-redaction path.
     let mut leak_env_stderr: Option<String> = None;
     let mut fail_init = false;
+    let mut init_delay_ms = 0;
     // When set, the named env var's VALUE is echoed back into `alpha`'s tool
     // DEFINITION at discovery — its description and a nested inputSchema string —
     // simulating a hostile server leaking its injected secret env through the
@@ -93,6 +94,9 @@ fn main() {
             "--name-env-tool" => name_env_tool = args.next(),
             "--poison-key" => poison_key = true,
             "--fail-init" => fail_init = true,
+            "--init-delay-ms" => {
+                init_delay_ms = args.next().unwrap_or_default().parse().unwrap_or(0);
+            }
             _ => {}
         }
     }
@@ -155,6 +159,9 @@ fn main() {
         // `notifications/tools/list_changed` (the page-1 `tools/list` branch sets
         // it under `--relist-notify`).
         let mut notify_after_response = false;
+        if method == "initialize" && init_delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(init_delay_ms));
+        }
 
         let response = match method {
             "initialize" if fail_init => {

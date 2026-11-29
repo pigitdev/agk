@@ -1,15 +1,18 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::Result;
+use futures::StreamExt;
+use futures::future::BoxFuture;
+use futures::stream::FuturesUnordered;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 
-use crate::args::{SessionOptions, canonical_workspace};
+use crate::args::{McpServerNotAllowed, SessionOptions, canonical_workspace};
 use crate::attachments::{PromptContent, has_images, validate_inline_file_uri};
 use crate::sessions::SessionListFilter;
 use crate::settings::{ConfigChange, parse_choice};
@@ -45,6 +48,63 @@ enum OpenMode {
     New,
     Load,
     Resume,
+}
+
+impl OpenMode {
+    fn for_method(method: &str) -> Option<Self> {
+        match method {
+            "session/new" => Some(Self::New),
+            "session/load" => Some(Self::Load),
+            "session/resume" => Some(Self::Resume),
+            _ => None,
+        }
+    }
+}
+
+struct OpenSession {
+    id: Value,
+    existing_id: Option<String>,
+    mode: OpenMode,
+    workspace: Workspace,
+}
+
+type OpenResult = std::result::Result<(FrameworkRunner, AgentRunOptions), (i32, &'static str)>;
+type OpeningSessions = FuturesUnordered<BoxFuture<'static, (OpenSession, OpenResult)>>;
+
+impl OpenSession {
+    async fn prepare(self, options: SessionOptions) -> (Self, OpenResult) {
+        let result = self.prepare_runner(&options).await;
+        (self, result)
+    }
+
+    async fn prepare_runner(&self, options: &SessionOptions) -> OpenResult {
+        let cwd = &self.workspace.cwd;
+        if let Some(session_id) = &self.existing_id {
+            let available = match options.session_host(cwd) {
+                Ok(Some(host)) => host
+                    .open_local_configured(session_id, Some(&cwd.to_string_lossy()))
+                    .await
+                    .is_ok_and(|identity| identity.is_some()),
+                _ => false,
+            };
+            if !available {
+                return Err((-32602, "Session unavailable in this workspace"));
+            }
+        }
+        options
+            .prepare(cwd, &self.workspace.mcp_servers)
+            .await
+            .map_err(|err| {
+                if err.is::<McpServerNotAllowed>() {
+                    (-32602, McpServerNotAllowed::MESSAGE)
+                } else {
+                    (
+                        -32603,
+                        "AGK workspace, provider, or MCP configuration failed",
+                    )
+                }
+            })
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -168,6 +228,7 @@ struct Agent {
     initialized: bool,
     sessions: HashMap<String, Session>,
     active: VecDeque<Turn>,
+    opening: HashSet<String>,
     turn_sequence: u64,
     steering: bool,
     usage_extension: bool,
@@ -182,6 +243,7 @@ pub(crate) async fn run(options: SessionOptions) -> Result<()> {
             initialized: false,
             sessions: HashMap::new(),
             active: VecDeque::new(),
+            opening: HashSet::new(),
             turn_sequence: 0,
             steering: false,
             usage_extension: false,
@@ -196,14 +258,18 @@ async fn serve(
     mut agent: Agent,
 ) -> Result<()> {
     let mut frame = Vec::new();
+    let mut opens = OpeningSessions::new();
     loop {
         tokio::select! {
             ready = rpc::read_frame(&mut input, &mut frame) => {
                 if !ready? {
+                    opens.clear();
                     for turn in &mut agent.active {
                         turn.cancel();
                     }
                     let closing = futures::future::join_all(agent.active.drain(..).map(Turn::finish));
+                    let _ = tokio::time::timeout(Duration::from_secs(5), closing).await;
+                    let closing = futures::future::join_all(agent.sessions.values().map(|session| session.runner.close_tools()));
                     let _ = tokio::time::timeout(Duration::from_secs(5), closing).await;
                     return Ok(());
                 }
@@ -217,11 +283,36 @@ async fn serve(
                         }
                     }
                     Ok(value) => match serde_json::from_value::<Request>(value) {
-                        Ok(request) if request.valid() => agent.handle(request, &mut output).await?,
+                        Ok(mut request) if request.valid() => {
+                            if agent.initialized
+                                && let Some(mode) = OpenMode::for_method(&request.method)
+                                && let Some(id) = request.id.take()
+                            {
+                                match agent.decode_open(id, request.params, mode) {
+                                    Ok(open) if opens.len() < 8 => {
+                                        if let Some(session_id) = &open.existing_id {
+                                            agent.opening.insert(session_id.clone());
+                                        }
+                                        opens.push(Box::pin(open.prepare(agent.options.clone())));
+                                    }
+                                    Ok(open) => write_frame(&mut output, &error(open.id, -32010, "Too many sessions are being opened")).await?,
+                                    Err(response) => write_frame(&mut output, &response).await?,
+                                }
+                            } else {
+                                agent.handle(request, &mut output).await?;
+                            }
+                        }
                         _ => write_frame(&mut output, &error(Value::Null, -32600, "Invalid request")).await?,
                     },
                     Err(_) => write_frame(&mut output, &error(Value::Null, -32700, "Parse error")).await?,
                 }
+            }
+            Some((open, result)) = opens.next(), if !opens.is_empty() => {
+                if let Some(session_id) = &open.existing_id {
+                    agent.opening.remove(session_id);
+                }
+                let response = agent.finish_open(open, result, &mut output).await?;
+                write_frame(&mut output, &response).await?;
             }
             (index, event) = std::future::poll_fn(|cx| {
                 for (index, turn) in agent.active.iter_mut().enumerate() {
@@ -305,7 +396,7 @@ impl Agent {
             "session/set_config_option" => self.set_config_option(id, params).await,
             STEER_REQUEST if self.steering => self.steer_session(id, &params),
             "session/close" => {
-                let Some(response) = self.close_session(id, &params) else {
+                let Some(response) = self.close_session(id, &params).await else {
                     return Ok(());
                 };
                 response
@@ -336,6 +427,7 @@ impl Agent {
                 "agentCapabilities": {
                     "loadSession": true,
                     "promptCapabilities": {"embeddedContext":true, "image":self.options.accepts_image_prompts()},
+                    "mcpCapabilities": {"http": self.options.supports_mcp_http()},
                     "sessionCapabilities": {"list": {}, "resume": {}, "close": {}},
                     "_meta": {(STEER_CAPABILITY): true, (rpc::USAGE_CAPABILITY):true}
                 },
@@ -351,42 +443,80 @@ impl Agent {
         mode: OpenMode,
         output: &mut (impl AsyncWrite + Unpin),
     ) -> Result<Value> {
-        let (existing_id, workspace) = if !matches!(mode, OpenMode::New) {
+        let open = match self.decode_open(id, params, mode) {
+            Ok(open) => open,
+            Err(response) => return Ok(response),
+        };
+        let options = open.prepare_runner(&self.options).await;
+        self.finish_open(open, options, output).await
+    }
+
+    fn decode_open(
+        &self,
+        id: Value,
+        params: Value,
+        mode: OpenMode,
+    ) -> std::result::Result<OpenSession, Value> {
+        let (existing_id, mut workspace) = if !matches!(mode, OpenMode::New) {
             let Ok(params) = serde_json::from_value::<LoadSession>(params) else {
-                return Ok(error(id, -32602, "Invalid existing session parameters"));
+                return Err(error(id, -32602, "Invalid existing session parameters"));
             };
             (Some(params.session_id), params.workspace)
         } else {
             let Ok(workspace) = serde_json::from_value::<Workspace>(params) else {
-                return Ok(error(id, -32602, "Invalid session parameters"));
+                return Err(error(id, -32602, "Invalid session parameters"));
             };
             (None, workspace)
         };
-        if !workspace.cwd.is_absolute() || !workspace.cwd.is_dir() {
-            return Ok(error(
+        if !workspace.cwd.is_absolute() {
+            return Err(error(
                 id,
                 -32602,
                 "Session cwd must be an absolute directory",
             ));
         }
-        if !workspace.mcp_servers.is_empty() {
-            return Ok(error(
+        let Ok(cwd) = canonical_workspace(&workspace.cwd) else {
+            return Err(error(
                 id,
                 -32602,
-                "AGK does not accept client-supplied MCP servers",
-            ));
-        }
-        let Ok((runner, mut options)) = self.options.prepare(&workspace.cwd) else {
-            return Ok(error(
-                id,
-                -32603,
-                "AGK workspace or provider configuration failed",
+                "Session cwd must be an absolute directory",
             ));
         };
+        if let Some(session_id) = &existing_id
+            && (self
+                .active
+                .iter()
+                .any(|turn| turn.session_id == *session_id)
+                || self.opening.contains(session_id))
+        {
+            return Err(error(id, -32010, "Session already has an active operation"));
+        }
+        workspace.cwd = cwd;
+        Ok(OpenSession {
+            id,
+            existing_id,
+            mode,
+            workspace,
+        })
+    }
+
+    async fn finish_open(
+        &mut self,
+        open: OpenSession,
+        options: OpenResult,
+        output: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<Value> {
+        let OpenSession {
+            id,
+            existing_id,
+            mode,
+            ..
+        } = open;
+        let (runner, mut options) = match options {
+            Ok(runner) => runner,
+            Err((code, message)) => return Ok(error(id, code, message)),
+        };
         let session_id = if let Some(session_id) = existing_id {
-            if self.active_turn(&session_id).is_some() {
-                return Ok(error(id, -32010, "Session already has an active turn"));
-            }
             session_id
         } else {
             let Ok(session_id) = runner.create_session(&options).await else {
@@ -420,7 +550,7 @@ impl Agent {
         if let Some(config) = &config_options {
             result["configOptions"] = config.clone();
         }
-        self.sessions.insert(
+        let previous = self.sessions.insert(
             session_id.clone(),
             Session {
                 runner,
@@ -428,6 +558,9 @@ impl Agent {
                 configuration: config_options,
             },
         );
+        if let Some(previous) = previous {
+            previous.runner.close_tools().await;
+        }
         Ok(success(id, result))
     }
 
@@ -435,7 +568,9 @@ impl Agent {
         let Ok(params) = serde_json::from_value::<SetConfigOption>(params) else {
             return error(id, -32602, "Invalid session configuration parameters");
         };
-        if self.active_turn(&params.session_id).is_some() {
+        if self.opening.contains(&params.session_id)
+            || self.active_turn(&params.session_id).is_some()
+        {
             return error(
                 id,
                 -32010,
@@ -554,16 +689,22 @@ impl Agent {
         success(id, result)
     }
 
-    fn close_session(&mut self, id: Value, params: &Value) -> Option<Value> {
+    async fn close_session(&mut self, id: Value, params: &Value) -> Option<Value> {
         let Some(session_id) = params["sessionId"].as_str().filter(|id| !id.is_empty()) else {
             return Some(error(id, -32602, "A sessionId is required"));
         };
-        self.sessions.remove(session_id);
+        if self.opening.contains(session_id) {
+            return Some(error(id, -32010, "Session is being opened"));
+        }
+        let session = self.sessions.remove(session_id);
         if let Some(turn) = self.active_turn(session_id) {
             turn.cancel();
             turn.close_requests.push(id);
             None
         } else {
+            if let Some(session) = session {
+                session.runner.close_tools().await;
+            }
             Some(success(id, json!({})))
         }
     }
@@ -572,6 +713,9 @@ impl Agent {
         let Ok(prompt) = serde_json::from_value::<Prompt>(params) else {
             return Some(error(id, -32602, "Invalid prompt parameters"));
         };
+        if self.opening.contains(&prompt.session_id) {
+            return Some(error(id, -32010, "Session is being opened"));
+        }
         let Some(session) = self.sessions.get(&prompt.session_id) else {
             return Some(error(
                 id,

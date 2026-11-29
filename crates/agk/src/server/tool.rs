@@ -45,7 +45,7 @@ pub trait AiTool: Send + Sync + 'static {
 /// Object-safe erased tool. Stored as `Arc<dyn DynTool>`.
 pub trait DynTool: Send + Sync + 'static {
     /// The tool id.
-    fn id(&self) -> &'static str;
+    fn id(&self) -> &str;
     /// The descriptor.
     fn descriptor(&self) -> ToolDescriptor;
     /// Validate + dispatch a JSON-encoded call.
@@ -94,7 +94,7 @@ impl<T: AiTool> DynTool for T {
 /// A registry of tools keyed by id.
 #[derive(Default, Clone)]
 pub struct ToolRegistry {
-    tools: HashMap<&'static str, Arc<dyn DynTool>>,
+    tools: HashMap<std::borrow::Cow<'static, str>, Arc<dyn DynTool>>,
 }
 
 impl ToolRegistry {
@@ -105,12 +105,12 @@ impl ToolRegistry {
 
     /// Register a typed tool.
     pub fn register<T: AiTool>(&mut self, tool: T) {
-        self.tools.insert(T::ID, Arc::new(tool));
+        self.tools.insert(T::ID.into(), Arc::new(tool));
     }
 
     /// Register an already-erased tool (e.g. a retriever-as-tool adapter).
     pub fn register_dyn(&mut self, tool: Arc<dyn DynTool>) {
-        self.tools.insert(tool.id(), tool);
+        self.tools.insert(tool.id().to_owned().into(), tool);
     }
 
     /// Look up a tool by id.

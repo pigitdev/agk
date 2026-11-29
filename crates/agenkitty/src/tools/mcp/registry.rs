@@ -47,8 +47,46 @@ use super::verbs::{McpServersTool, McpToolsTool};
 /// so a secret-bearing child is never shared across identities and the redaction
 /// set is always the caller's own resolved secrets.
 pub fn register_mcp_tools(
+    builder: AgenkitBuilder,
+    runtime: Arc<McpRuntime>,
+) -> AgenkitResult<AgenkitBuilder> {
+    register_with_ids(builder, runtime, |server, tool, taken| {
+        Some(namespaced_tool_id(server, tool, taken))
+    })
+}
+
+pub(crate) fn register_session_mcp_tools(
+    builder: AgenkitBuilder,
+    runtime: Arc<McpRuntime>,
+) -> AgenkitResult<AgenkitBuilder> {
+    register_with_ids(builder, runtime, |server, tool, taken| {
+        let id = session_tool_id(server, tool);
+        (!taken.contains(&id)).then_some(id)
+    })
+}
+
+// Durable ceilings refer to these ids. An id must continue to identify the
+// same server and tool when a different subset of servers is discovered.
+fn session_tool_id(server: &str, tool: &str) -> String {
+    let simple = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    };
+    if simple(server) && simple(tool) && server.len() + tool.len() <= 58 {
+        format!("mcp.{server}.{tool}")
+    } else {
+        // Four segments keep these ids disjoint from the natural form.
+        let pair = format!("{}:{server}{tool}", server.len());
+        let digest = agk_primitives::sha256_hex(pair.as_bytes());
+        format!("mcp.remote.tool.{}", &digest[..40])
+    }
+}
+
+fn register_with_ids(
     mut builder: AgenkitBuilder,
     runtime: Arc<McpRuntime>,
+    tool_id: impl Fn(&str, &str, &HashSet<String>) -> Option<String>,
 ) -> AgenkitResult<AgenkitBuilder> {
     let mut taken: HashSet<String> = HashSet::new();
     let mut index: Vec<McpToolEntry> = Vec::new();
@@ -112,28 +150,16 @@ pub fn register_mcp_tools(
                 }
             }
 
-            let id = namespaced_tool_id(&server, &tool.name, &taken);
+            let Some(id) = tool_id(&server, &tool.name, &taken) else {
+                continue;
+            };
             taken.insert(id.clone());
 
-            index.push(McpToolEntry {
-                id: id.clone(),
-                server: server.clone(),
-                name: tool.name.clone(),
-                description: tool.description.clone(),
-                schema_digest: schema_digest(&tool.input_schema),
-                // Retained for deferred schema loading (D12): surfaced by
-                // `mcp.tools` only on demand, never in the default listing.
-                input_schema: tool.input_schema.clone(),
-            });
-
-            // `DynTool::id` returns `&'static str`; intern the namespaced id
-            // (bounded by config size — one leak per imported tool at startup).
-            let static_id: &'static str = Box::leak(id.into_boxed_str());
             // The adapter holds the runtime and resolves a live connection
             // **per calling principal** at dispatch (C1) — never the shared
             // registration-time connection.
             match McpToolAdapter::new(
-                static_id,
+                id.clone(),
                 server.clone(),
                 tool,
                 runtime.clone(),
@@ -141,7 +167,18 @@ pub fn register_mcp_tools(
                 pins.clone(),
                 observer.clone(),
             ) {
-                Ok(adapter) => builder = builder.tool_dyn(Arc::new(adapter)),
+                Ok(adapter) => {
+                    builder = builder.tool_dyn(Arc::new(adapter));
+                    index.push(McpToolEntry {
+                        id,
+                        server: server.clone(),
+                        name: tool.name.clone(),
+                        description: tool.description.clone(),
+                        schema_digest: schema_digest(&tool.input_schema),
+                        // `mcp.tools` includes the schema only on request.
+                        input_schema: tool.input_schema.clone(),
+                    });
+                }
                 Err(err) => tracing::warn!(
                     target: "agk.log",
                     server = server.as_str(),

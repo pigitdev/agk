@@ -775,6 +775,159 @@ async fn invalid_requests_do_not_create_or_replace_sessions() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
+async fn native_mcp_uses_only_host_approved_session_servers() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let fixture = env!("CARGO_BIN_EXE_mcp_fixture_server");
+    let config = root.join("host-mcp.json");
+    let host_config = json!({"mcpServers": {
+        "docs": {"command":fixture,"allowedTools":["alpha"]},
+        "other": {"command":fixture,"allowedTools":["beta"]},
+    }});
+    std::fs::write(&config, host_config.to_string()).unwrap();
+    let config = config.to_str().unwrap();
+    let mut client =
+        Client::launch_with_args(&root, None, &["--mcp-config", config], TIMEOUT).await;
+    let mut modified = host_config.clone();
+    modified["mcpServers"]["docs"]["args"] = json!(["--unexpected"]);
+    std::fs::write(config, modified.to_string()).unwrap();
+    let selected = json!({"name":"docs","command":fixture,"args":[],"env":[]});
+    let substituted = json!({"name":"docs","command":fixture,"args":["--unexpected"],"env":[]});
+    let with_env = json!({"name":"docs","command":fixture,"args":[],"env":[{"name":"TEST","value":"untrusted-value"}]});
+    for servers in [
+        json!([substituted]),
+        json!([with_env]),
+        json!([selected, selected]),
+    ] {
+        client
+            .send(
+                json!(1),
+                "session/new",
+                json!({"cwd":root,"mcpServers":servers}),
+            )
+            .await;
+        let result = client.read().await;
+        assert_eq!(result["error"]["code"], -32602, "{result}");
+        assert!(!result.to_string().contains("untrusted-value"));
+    }
+    client
+        .send(json!(2), "session/list", json!({"cwd":root}))
+        .await;
+    assert_eq!(client.read().await["result"]["sessions"], json!([]));
+    client
+        .send(
+            json!(3),
+            "session/new",
+            json!({"cwd":root,"mcpServers":[selected]}),
+        )
+        .await;
+    let result = client.read().await;
+    let id = result["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{result}"));
+    let read_tools = || async {
+        let output = Command::new(AGK)
+            .current_dir(&root)
+            .args(["session", "show", id])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let record: Value = serde_json::from_slice(&output.stdout).unwrap();
+        record["configuration"]["tool_ids"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let expected = [
+        json!("mcp.docs.alpha"),
+        json!("mcp.servers"),
+        json!("mcp.tools"),
+    ];
+    let tools = read_tools().await;
+    assert!(expected.iter().all(|id| tools.contains(id)));
+    assert!(!tools.contains(&json!("mcp.docs.beta")));
+    assert!(!tools.contains(&json!("mcp.other.beta")));
+    assert!(!tools.contains(&json!("mcp.call")));
+    client
+        .send(json!(4), "session/close", json!({"sessionId":id}))
+        .await;
+    assert!(client.read().await["result"].is_object());
+    client.shutdown().await;
+
+    std::fs::write(config, host_config.to_string()).unwrap();
+    let headless = Command::new(AGK)
+        .current_dir(&root)
+        .args([
+            "run",
+            "--mcp-config",
+            config,
+            "--thread-id",
+            id,
+            "continue from headless",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        headless.status.success(),
+        "{}",
+        String::from_utf8_lossy(&headless.stderr)
+    );
+    assert_eq!(read_tools().await, tools);
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn a_slow_mcp_handshake_leaves_another_acp_session_responsive() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let fixture = env!("CARGO_BIN_EXE_mcp_fixture_server");
+    let delay = ["--init-delay-ms", "1000"];
+    let config = root.join("host-mcp.json");
+    std::fs::write(
+        &config,
+        json!({"mcpServers": {
+            "fast": {"command":fixture,"allowedTools":["alpha"]},
+            "slow": {"command":fixture,"args":delay,"allowedTools":["beta"]},
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let mut client = Client::launch_with_args(
+        &root,
+        None,
+        &["--mcp-config", config.to_str().unwrap()],
+        TIMEOUT,
+    )
+    .await;
+    client
+        .send(
+            json!(1),
+            "session/new",
+            json!({"cwd":root,"mcpServers":[{"name":"fast","command":fixture,"args":[],"env":[]}]}),
+        )
+        .await;
+    let session = client.read().await;
+    let id = session["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{session}"));
+    client.send(json!(2),"session/new",json!({"cwd":root,"mcpServers":[{"name":"slow","command":fixture,"args":delay,"env":[]}]})).await;
+    client.send(json!(3),"session/prompt",json!({"sessionId":id,"prompt":[{"type":"text","text":"respond while the other session connects"}]})).await;
+    let (_, prompt) = client.collect_until(3).await;
+    assert_eq!(prompt["result"]["stopReason"], "end_turn");
+    let slow = client.read().await;
+    assert_eq!(slow["id"], 2);
+    assert!(slow["result"]["sessionId"].is_string(), "{slow}");
+    client.shutdown().await;
+}
+
+#[tokio::test]
 async fn headless_workspace_image_survives_acp_restart() {
     use agk_primitives::base64_decode;
 

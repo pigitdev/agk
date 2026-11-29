@@ -416,6 +416,7 @@ pub(crate) async fn dispatch_tool_calls(
                 let captured = controls
                     .capture_file_changes
                     .then(|| Arc::new(Mutex::new(Vec::new())));
+                call_ctx = call_ctx.with_tool_call_id(call.id.clone());
                 if let Some(changes) = &captured {
                     call_ctx = call_ctx.with_file_changes(changes.clone());
                 }

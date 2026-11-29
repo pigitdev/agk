@@ -24,6 +24,8 @@ use crate::sessions::{LOCAL_PRINCIPAL, SessionHost, project_id_from_root};
 use crate::settings::{ConfigChange, SessionSettings};
 #[cfg(unix)]
 use crate::tools::ProcessTable;
+#[cfg(unix)]
+use crate::tools::mcp::{McpRuntime, McpServerConfig, registry::register_session_mcp_tools};
 use crate::tools::session::{SessionEventFilter, redact_json_value, redact_text_to_limit};
 use crate::tools::{
     ArtifactRuntime, ArtifactScope, CurrentArtifactContext, CurrentMemoryContext,
@@ -98,6 +100,18 @@ pub struct FrameworkRunner {
     /// Ask fails closed.
     approver: Option<Arc<dyn ToolApprover>>,
     settings: Option<SessionSettings>,
+    #[cfg(unix)]
+    mcp: Option<Arc<McpRuntime>>,
+}
+
+#[cfg(unix)]
+struct McpApprovalScope<'a>(&'a McpRuntime);
+
+#[cfg(unix)]
+impl Drop for McpApprovalScope<'_> {
+    fn drop(&mut self) {
+        self.0.set_turn_approver(None);
+    }
 }
 
 /// The evaluator for runners without a project config: every tool's
@@ -158,6 +172,8 @@ impl FrameworkRunner {
             policy: default_policy(),
             approver: None,
             settings: None,
+            #[cfg(unix)]
+            mcp: None,
         }
     }
 
@@ -233,6 +249,8 @@ impl FrameworkRunner {
             policy: default_policy(),
             approver: None,
             settings: None,
+            #[cfg(unix)]
+            mcp: None,
         })
     }
 
@@ -303,6 +321,8 @@ impl FrameworkRunner {
             policy,
             approver: None,
             settings: None,
+            #[cfg(unix)]
+            mcp: None,
         })
     }
 
@@ -314,10 +334,46 @@ impl FrameworkRunner {
         root: impl AsRef<Path>,
         session_root: impl AsRef<Path>,
     ) -> Result<Self> {
-        let project_id = Some(project_id_from_root(root.as_ref()));
-        let config = load_project_config(root.as_ref())?;
+        Self::build_durable_runner(
+            builder,
+            root.as_ref(),
+            session_root.as_ref(),
+            #[cfg(unix)]
+            None,
+        )
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn with_native_mcp(
+        builder: AgenkitBuilder,
+        root: &Path,
+        session_root: &Path,
+        configs: Vec<McpServerConfig>,
+    ) -> Result<Self> {
+        let mcp = Arc::new(
+            McpRuntime::new(configs)?
+                .with_root(root)
+                .with_per_call_approval(),
+        );
+        let principal = local_principal();
+        let connections = mcp
+            .servers()
+            .iter()
+            .map(|server| mcp.ensure_connected_as(&server.name, &principal));
+        futures::future::try_join_all(connections).await?;
+        let builder = register_session_mcp_tools(builder, mcp.clone())?;
+        Self::build_durable_runner(builder, root, session_root, Some(mcp))
+    }
+
+    fn build_durable_runner(
+        builder: AgenkitBuilder,
+        root: &Path,
+        session_root: &Path,
+        #[cfg(unix)] mcp: Option<Arc<McpRuntime>>,
+    ) -> Result<Self> {
+        let project_id = Some(project_id_from_root(root));
+        let config = load_project_config(root)?;
         let policy = Arc::new(PolicyEvaluator::new(config.policy, builtin_tool_specs()));
-        let session_root = session_root.as_ref();
         let transcript_root = session_root.join("threads");
         let metadata_root = session_root.join("metadata");
         let memory_root = session_root.join("memory");
@@ -332,11 +388,10 @@ impl FrameworkRunner {
         // Durable artifacts live beside the session data; linked artifacts
         // resolve against the project workspace.
         let artifact_runtime = Arc::new(ArtifactRuntime::new(Arc::new(
-            LocalArtifactStore::open(session_root.join("artifacts"))?
-                .with_workspace_root(root.as_ref()),
+            LocalArtifactStore::open(session_root.join("artifacts"))?.with_workspace_root(root),
         )));
         let secret_runtime = Arc::new(SecretRuntime::empty());
-        let skill_runtime = Arc::new(SkillRuntime::from_config(root.as_ref(), &config.skills));
+        let skill_runtime = Arc::new(SkillRuntime::from_config(root, &config.skills));
         let registration = register_project_tools_with_skills(
             builder.thread_store(thread_store),
             root,
@@ -361,7 +416,25 @@ impl FrameworkRunner {
             policy,
             approver: None,
             settings: None,
+            #[cfg(unix)]
+            mcp,
         })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn mcp_tool_ids(&self) -> Vec<String> {
+        self.mcp.as_ref().map_or_else(Vec::new, |mcp| {
+            let mut ids: Vec<_> = mcp.tool_index().into_iter().map(|entry| entry.id).collect();
+            ids.sort_unstable();
+            ids
+        })
+    }
+
+    pub(crate) async fn close_tools(&self) {
+        #[cfg(unix)]
+        if let Some(mcp) = &self.mcp {
+            mcp.shutdown_all().await;
+        }
     }
 
     /// The skill runtime registered with this runner's tools (RFC-121). Hosts
@@ -472,10 +545,22 @@ impl FrameworkRunner {
 
     fn current_policy(&self) -> Result<Arc<PolicyEvaluator>> {
         match &self.settings {
-            Some(settings) => Ok(Arc::new(PolicyEvaluator::new(
-                load_project_config(&settings.workspace)?.policy,
-                builtin_tool_specs(),
-            ))),
+            Some(settings) => {
+                let specs = builtin_tool_specs();
+                #[cfg(unix)]
+                let specs = specs
+                    .into_iter()
+                    .chain(self.mcp_tool_ids().into_iter().map(|id| {
+                        // The remote admission gate handles approved definitions and per-call Ask.
+                        agenkitty_core::ToolSpec::built_in(id, "Imported MCP tool")
+                            .side_effecting()
+                            .with_mode(ToolMode::Allow)
+                    }));
+                Ok(Arc::new(PolicyEvaluator::new(
+                    load_project_config(&settings.workspace)?.policy,
+                    specs,
+                )))
+            }
             None => Ok(self.policy.clone()),
         }
     }
@@ -514,6 +599,11 @@ impl FrameworkRunner {
             }
             None => (None, None),
         };
+        #[cfg(unix)]
+        let _mcp_approvals = self.mcp.as_deref().map(|mcp| {
+            mcp.set_turn_approver(self.approver.clone());
+            McpApprovalScope(mcp)
+        });
         let policy = self.current_policy()?;
         let configuration = if let Some(settings) = &self.settings {
             let config = settings.resolve(&options, saved, &settings.overrides, &policy)?;
@@ -748,9 +838,11 @@ impl FrameworkRunner {
                 AgentEvent::Stopped {
                     reason: StopReason::Aborted
                 }
-            ) && let Some(processes) = &self.processes
-            {
-                processes.reap_thread(session.id()).await;
+            ) {
+                if let Some(processes) = &self.processes {
+                    processes.reap_thread(session.id()).await;
+                }
+                self.close_tools().await;
             }
             if self.settings.is_some()
                 && matches!(
@@ -1197,13 +1289,13 @@ fn local_principal() -> Principal {
     Principal::from_user(AuthUser::new(LOCAL_PRINCIPAL))
 }
 
-fn mock_builder() -> AgenkitBuilder {
+pub(crate) fn mock_builder() -> AgenkitBuilder {
     Agenkit::builder()
         .provider(MockProvider::new("local").default_text("hello from agenkitty mock"))
         .default_model(ModelRef::new("local/default"))
 }
 
-fn qwen_builder(config: QwenProviderConfig) -> AgenkitBuilder {
+pub(crate) fn qwen_builder(config: QwenProviderConfig) -> AgenkitBuilder {
     let provider =
         QwenProvider::new("qwen", config.api_key.expose()).with_base_url(config.base_url);
     Agenkit::builder()

@@ -3,9 +3,8 @@
 //! The adapter is the bridge from a discovered remote tool to the registry. It
 //! is **dynamic** — its id and input schema are known only at runtime — so it
 //! implements the erased [`DynTool`] directly (rather than the typed [`AiTool`])
-//! and is registered through [`AgenkitBuilder::tool_dyn`]. The id is interned to
-//! `'static` at registration (bounded by config size), since [`DynTool::id`]
-//! returns `&'static str`.
+//! and is registered through [`AgenkitBuilder::tool_dyn`]. The adapter owns its
+//! id for as long as it is registered.
 //!
 //! Behaviour:
 //! - **descriptor** — input schema is the server's `inputSchema` *verbatim*
@@ -55,8 +54,8 @@ const MAX_CONTENT_BLOCKS: usize = 64;
 
 /// One remote MCP tool, adapted to the erased [`DynTool`] contract.
 pub struct McpToolAdapter {
-    /// The interned `mcp.<server>.<tool>` id.
-    id: &'static str,
+    /// The `mcp.<server>.<tool>` id.
+    id: String,
     /// The owning server name (diagnostics / trace).
     server: String,
     /// The server-local tool name proxied to `tools/call`.
@@ -88,13 +87,13 @@ pub struct McpToolAdapter {
 impl McpToolAdapter {
     /// Build an adapter for one discovered tool.
     ///
-    /// `id` must already be the interned, namespaced
+    /// `id` must already be the namespaced
     /// (`mcp.<server>.<tool>`) id. Fails with a `validation` error if the tool's
     /// `inputSchema` is not an object schema (a null/non-object schema can't be
     /// surfaced as a function-calling `parameters` shape).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        id: &'static str,
+        id: impl Into<String>,
         server: impl Into<String>,
         tool: &McpToolDef,
         runtime: Arc<McpRuntime>,
@@ -102,7 +101,8 @@ impl McpToolAdapter {
         pins: Arc<PinStore>,
         observer: Arc<McpObserver>,
     ) -> AgenkitResult<Self> {
-        validate_object_schema(id, &tool.input_schema)?;
+        let id = id.into();
+        validate_object_schema(&id, &tool.input_schema)?;
         Ok(Self {
             id,
             server: server.into(),
@@ -136,32 +136,46 @@ impl McpToolAdapter {
     /// up front, then `ToolCompleted` on success, `ToolBlocked` on a policy
     /// refusal (`tool_policy`), or `ToolFailed` on any other error.
     pub async fn invoke(&self, args: Value, principal: &Principal) -> AgenkitResult<Value> {
+        self.invoke_call(args, principal, None).await
+    }
+
+    async fn invoke_call(
+        &self,
+        args: Value,
+        principal: &Principal,
+        call_id: Option<&str>,
+    ) -> AgenkitResult<Value> {
         self.observer
-            .call_started(self.id, &self.server, &self.tool_name);
-        match self.invoke_inner(args, principal).await {
+            .call_started(&self.id, &self.server, &self.tool_name);
+        match self.invoke_inner(args, principal, call_id).await {
             Ok(value) => {
                 self.observer
-                    .call_completed(self.id, &self.server, &self.tool_name);
+                    .call_completed(&self.id, &self.server, &self.tool_name);
                 Ok(value)
             }
             Err(err) => {
                 if err.kind() == "tool_policy" {
                     self.observer.call_blocked(
-                        self.id,
+                        &self.id,
                         &self.server,
                         &self.tool_name,
                         &err.to_string(),
                     );
                 } else {
                     self.observer
-                        .call_failed(self.id, &self.server, &self.tool_name, &err);
+                        .call_failed(&self.id, &self.server, &self.tool_name, &err);
                 }
                 Err(err)
             }
         }
     }
 
-    async fn invoke_inner(&self, args: Value, principal: &Principal) -> AgenkitResult<Value> {
+    async fn invoke_inner(
+        &self,
+        args: Value,
+        principal: &Principal,
+        call_id: Option<&str>,
+    ) -> AgenkitResult<Value> {
         // Resolve the connection **for this principal** (C1) and process any
         // pending `tools/list_changed` (rediscover → re-pin → revoke-missing)
         // *before* the admission/pin decision (RH1 TOCTOU): a notified mutation
@@ -180,8 +194,8 @@ impl McpToolAdapter {
 
         // Capability-scoped admission (D5) + pin/rug-pull guard (D8/T2), decided
         // *after* rediscovery and immediately before dispatch.
-        self.check_admission(principal).await?;
-
+        self.check_admission(principal, call_id.map(|id| (id, &args)))
+            .await?;
         let arguments = match args {
             Value::Object(map) => Some(map),
             Value::Null => None,
@@ -193,7 +207,6 @@ impl McpToolAdapter {
                 )));
             }
         };
-
         let result = connection.call_tool(&self.tool_name, arguments).await?;
 
         Ok(shape_call_result(result, &connection.redaction_secrets()))
@@ -213,16 +226,21 @@ impl McpToolAdapter {
     ///   closed otherwise. `principal` re-converges the connection after the
     ///   (possibly minutes-long) human await, so a `tools/list_changed` that
     ///   arrived mid-prompt lands before the approval binds.
-    async fn check_admission(&self, principal: &Principal) -> AgenkitResult<()> {
+    async fn check_admission(
+        &self,
+        principal: &Principal,
+        invocation: Option<(&str, &Value)>,
+    ) -> AgenkitResult<()> {
         match self.mode {
             ToolMode::Deny => Err(AgenkitError::tool_policy(format!(
                 "mcp tool `{}` is denied by policy (un-allowlisted tool on an untrusted server)",
                 self.id
             ))),
             ToolMode::Allow | ToolMode::Ask => {
-                if self
-                    .pins
-                    .is_approved(&self.server, &self.tool_name, &self.pin_hash)
+                if !(self.mode == ToolMode::Ask && self.runtime.approve_each_call())
+                    && self
+                        .pins
+                        .is_approved(&self.server, &self.tool_name, &self.pin_hash)
                 {
                     Ok(())
                 } else {
@@ -244,11 +262,12 @@ impl McpToolAdapter {
                         if self
                             .runtime
                             .resolve_ask_approval(
-                                self.id,
+                                &self.id,
                                 &self.pin_hash,
                                 &prompt,
                                 principal,
                                 &self.observer,
+                                invocation,
                             )
                             .await?
                         {
@@ -316,8 +335,8 @@ pub(crate) fn shape_call_result(
 }
 
 impl DynTool for McpToolAdapter {
-    fn id(&self) -> &'static str {
-        self.id
+    fn id(&self) -> &str {
+        &self.id
     }
 
     fn descriptor(&self) -> ToolDescriptor {
@@ -334,7 +353,7 @@ impl DynTool for McpToolAdapter {
             name: self.tool_name.clone(),
             json_schema: Some(Value::Object(self.input_schema.clone())),
         };
-        ToolDescriptor::new(self.id, description)
+        ToolDescriptor::new(self.id.clone(), description)
             .side_effecting()
             .with_input(input)
     }
@@ -346,8 +365,13 @@ impl DynTool for McpToolAdapter {
     ) -> BoxFuture<'a, AgenkitResult<Value>> {
         // The call principal drives per-principal connection resolution (C1): a
         // secret-bearing child is never shared across caller identities.
-        let principal = ctx.principal().clone();
-        Box::pin(async move { self.invoke(args, &principal).await })
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                () = ctx.cancelled() => Err(AgenkitError::Cancelled),
+                result = self.invoke_call(args, ctx.principal(), ctx.tool_call_id()) => result,
+            }
+        })
     }
 }
 

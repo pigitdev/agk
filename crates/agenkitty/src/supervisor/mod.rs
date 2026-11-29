@@ -4,3 +4,4 @@ pub use agenkitty_core::supervisor::{AgentSpec, BudgetSpec, SandboxSpec, Workspa
 pub use runtime::{
     AgentRunOptions, AgentRunReport, FrameworkRunner, LiveRun, QwenProviderConfig, RunHandle,
 };
+pub(crate) use runtime::{mock_builder, qwen_builder};

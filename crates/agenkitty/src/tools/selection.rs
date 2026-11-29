@@ -17,8 +17,17 @@ pub fn default_read_only_tool_ids() -> Vec<String> {
 }
 
 pub fn resolve_tool_ids(raw: &[String]) -> Result<Vec<String>, String> {
+    resolve_tool_ids_with_extra(raw, &[])
+}
+
+pub(crate) fn resolve_tool_ids_with_extra(
+    raw: &[String],
+    extra: &[String],
+) -> Result<Vec<String>, String> {
     if raw.is_empty() {
-        return Ok(default_read_only_tool_ids());
+        let mut ids = default_read_only_tool_ids();
+        ids.extend_from_slice(extra);
+        return Ok(ids);
     }
 
     let mut ids = Vec::new();
@@ -27,7 +36,7 @@ pub fn resolve_tool_ids(raw: &[String]) -> Result<Vec<String>, String> {
             if id.eq_ignore_ascii_case("none") {
                 return Ok(Vec::new());
             }
-            if !is_known_tool_id(id) {
+            if !is_known_tool_id(id) && !extra.iter().any(|extra_id| extra_id == id) {
                 return Err(format!("unknown tool `{id}`"));
             }
             if !ids.iter().any(|existing| existing == id) {

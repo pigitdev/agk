@@ -56,6 +56,7 @@ pub struct AiContext {
     /// wired.
     artifacts: Option<super::artifact::Artifacts>,
     turn: Option<(Option<AgentThreadId>, AbortHandle)>,
+    tool_call_id: Option<String>,
     file_changes: Option<Arc<Mutex<Vec<ToolFileChange>>>>,
 }
 
@@ -72,6 +73,7 @@ impl AiContext {
             principal,
             artifacts: None,
             turn: None,
+            tool_call_id: None,
             file_changes: None,
         }
     }
@@ -96,6 +98,16 @@ impl AiContext {
         self.turn
             .as_ref()
             .and_then(|(thread_id, _)| thread_id.as_ref())
+    }
+
+    pub(crate) fn with_tool_call_id(mut self, id: String) -> Self {
+        self.tool_call_id = Some(id);
+        self
+    }
+
+    /// The invocation ID reported in this tool call's lifecycle events.
+    pub fn tool_call_id(&self) -> Option<&str> {
+        self.tool_call_id.as_deref()
     }
 
     /// Wait for cancellation of the current turn so a tool can clean up its work.

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agenkitty_core::{PolicyEvaluator, ToolProfile};
-use agk::server::{Agenkit, AgentEvent, AgentEventRedactor, SecretString};
+use agk::server::{Agenkit, AgenkitBuilder, AgentEvent, AgentEventRedactor, SecretString};
 use agk_anthropic::AnthropicProvider;
 use agk_core::{Content, ModelRef, Redactor, ThinkingLevel};
 use anyhow::{Context, Result, bail};
@@ -16,8 +16,13 @@ use crate::policy::{AutoApprover, ToolApprover, TtyApprover};
 use crate::project::{ProjectContext, load_project_config};
 use crate::sessions::{SessionExportOptions, SessionHost, SessionListFilter};
 use crate::settings::{ConfigChange, SessionSettings, effort_options, parse_choice, profile_tools};
-use crate::supervisor::{AgentRunOptions, FrameworkRunner, QwenProviderConfig};
-use crate::tools::{LocalJsonlSessionMetadataStore, builtin_tool_specs, resolve_tool_ids};
+use crate::supervisor::{
+    AgentRunOptions, FrameworkRunner, QwenProviderConfig, mock_builder, qwen_builder,
+};
+use crate::tools::{
+    LocalJsonlSessionMetadataStore, builtin_tool_specs, resolve_tool_ids,
+    resolve_tool_ids_with_extra,
+};
 
 /// AGK command-line interface.
 #[derive(Debug, Parser)]
@@ -109,7 +114,7 @@ enum SessionCommand {
     Export { thread_id: String },
 }
 
-#[derive(Debug, Args)]
+#[derive(Clone, Debug, Args)]
 pub(crate) struct SessionOptions {
     #[command(flatten)]
     provider: ProviderOptions,
@@ -125,9 +130,32 @@ pub(crate) struct SessionOptions {
     /// paths are resolved against the project root.
     #[arg(long, value_name = "PATH")]
     session_root: Option<PathBuf>,
+    /// Operator-selected MCP configuration to use for native sessions.
+    #[cfg(unix)]
+    #[arg(long, value_name = "PATH")]
+    mcp_config: Option<PathBuf>,
+    #[cfg(unix)]
+    #[arg(skip)]
+    mcp_servers: Arc<[crate::tools::mcp::McpServerConfig]>,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug)]
+pub(crate) struct McpServerNotAllowed;
+
+impl McpServerNotAllowed {
+    pub(crate) const MESSAGE: &str =
+        "MCP servers must match the host configuration and omit client credentials";
+}
+
+impl std::fmt::Display for McpServerNotAllowed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(Self::MESSAGE)
+    }
+}
+
+impl std::error::Error for McpServerNotAllowed {}
+
+#[derive(Clone, Debug, Args)]
 struct ProviderOptions {
     /// Provider selection.
     #[arg(long, default_value = "mock")]
@@ -144,7 +172,7 @@ struct ProviderOptions {
     allow_model: Vec<String>,
 }
 
-#[derive(Debug, Args)]
+#[derive(Clone, Debug, Args)]
 struct ToolOptions {
     /// Comma-separated tool ids to expose to the agent. Use `none` to disable
     /// tools for a run. The default matches `default_read_only_tool_ids`,
@@ -267,7 +295,7 @@ pub async fn run() -> Result<()> {
     match cli.command {
         Command::Doctor(args) => doctor(args).await,
         Command::Run(args) => run_prompt(args).await,
-        Command::Acp(options) => crate::acp::run(options).await,
+        Command::Acp(options) => crate::acp::run(options.with_host_mcp()?).await,
         Command::Session(args) => inspect_session(args).await,
         Command::Models(options) => list_models(options),
         Command::Tools(args) => list_tools(args),
@@ -414,6 +442,17 @@ async fn doctor(args: DoctorArgs) -> Result<()> {
 }
 
 impl SessionOptions {
+    fn with_host_mcp(self) -> Result<Self> {
+        #[cfg(unix)]
+        if let Some(path) = &self.mcp_config {
+            return Ok(Self {
+                mcp_servers: crate::tools::mcp::native::load(path)?.into(),
+                ..self
+            });
+        }
+        Ok(self)
+    }
+
     pub(crate) fn accepts_image_prompts(&self) -> bool {
         self.provider
             .read_env_file()
@@ -424,29 +463,69 @@ impl SessionOptions {
         session_host(workspace, self.session_root.as_deref())
     }
 
-    pub(crate) fn prepare(&self, path: &Path) -> Result<(FrameworkRunner, AgentRunOptions)> {
+    pub(crate) fn supports_mcp_http(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.mcp_config.is_some()
+        }
+        #[cfg(not(unix))]
+        false
+    }
+
+    pub(crate) async fn prepare(
+        &self,
+        path: &Path,
+        client_mcp: &[serde_json::Value],
+    ) -> Result<(FrameworkRunner, AgentRunOptions)> {
+        #[cfg(unix)]
+        let mcp_servers = crate::tools::mcp::native::select(&self.mcp_servers, client_mcp)
+            .ok_or(McpServerNotAllowed)?;
+        #[cfg(not(unix))]
+        if !client_mcp.is_empty() {
+            return Err(McpServerNotAllowed.into());
+        }
         let project = ProjectContext::discover(path)
             .with_context(|| format!("discover project at `{}`", path.display()))?;
         // Read the base prompt before the runner is built so an unreadable
         // instructions file fails fast, before any session-root directories are
         // created on disk.
         let base_system = project.system_prompt()?;
-        let tool_ids = self.tool_options.tool_ids()?;
         let provider_env = self.provider.read_env_file()?;
         let models = self.provider.models(&provider_env)?;
         let model = models[0].clone();
         let session_root = resolve_session_root(&project.root, self.session_root.as_deref());
-        let runner = match self.provider.provider {
-            ProviderArg::Mock => {
-                FrameworkRunner::mock_for_project_with_session_root(&project.root, &session_root)?
-            }
-            ProviderArg::Qwen => {
-                qwen_runner(model.clone(), provider_env, &project.root, &session_root)?
-            }
-            ProviderArg::Anthropic => {
-                anthropic_runner(model.clone(), provider_env, &project.root, &session_root)?
-            }
+        let builder = match self.provider.provider {
+            ProviderArg::Mock => mock_builder(),
+            ProviderArg::Qwen => qwen_provider(model.clone(), provider_env)?,
+            ProviderArg::Anthropic => anthropic_provider(model.clone(), provider_env)?,
         };
+        let build_local = |builder| {
+            FrameworkRunner::from_builder_with_repo_tools_and_session_root(
+                builder,
+                &project.root,
+                &session_root,
+            )
+        };
+        #[cfg(unix)]
+        let (runner, imported) = if mcp_servers.is_empty() {
+            (build_local(builder)?, Vec::new())
+        } else {
+            use crate::tools::mcp::{MCP_SERVERS_TOOL_ID, MCP_TOOLS_TOOL_ID};
+            let runner = FrameworkRunner::with_native_mcp(
+                builder,
+                &project.root,
+                &session_root,
+                mcp_servers,
+            )
+            .await?;
+            let mut imported = runner.mcp_tool_ids();
+            imported.extend([MCP_SERVERS_TOOL_ID.to_owned(), MCP_TOOLS_TOOL_ID.to_owned()]);
+            (runner, imported)
+        };
+        #[cfg(not(unix))]
+        let (runner, imported) = (build_local(builder)?, Vec::new());
+        let tool_ids = resolve_tool_ids_with_extra(&self.tool_options.tools, &imported)
+            .map_err(anyhow::Error::msg)?;
         let runner = runner.with_session_settings(SessionSettings {
             workspace: project.root,
             models,
@@ -470,16 +549,16 @@ impl SessionOptions {
 }
 
 async fn run_prompt(args: RunArgs) -> Result<()> {
-    let (runner, mut options) = args.session.prepare(&args.path)?;
+    let session = args.session.with_host_mcp()?;
+    let (runner, mut options) = session.prepare(&args.path, &[]).await?;
     let runner = runner.with_configuration_overrides(ConfigChange {
-        model: args
-            .session
+        model: session
             .provider
             .model
             .as_ref()
             .map(|_| options.model.clone()),
-        effort: args.session.effort,
-        profile: args.session.tool_options.tool_profile,
+        effort: session.effort,
+        profile: session.tool_options.tool_profile,
     });
     let mut context = PromptContent::default();
     context.text(args.prompt);
@@ -508,9 +587,13 @@ async fn run_prompt(args: RunArgs) -> Result<()> {
         None => runner,
     };
     if matches!(args.format, OutputFormat::StreamJsonl) {
-        return stream_prompt(&runner, options, content).await;
+        let result = stream_prompt(&runner, options, content).await;
+        runner.close_tools().await;
+        return result;
     }
-    let report = runner.run_prompt_content(options, content).await?;
+    let report = runner.run_prompt_content(options, content).await;
+    runner.close_tools().await;
+    let report = report?;
 
     match args.format {
         OutputFormat::Human => render_human(&report.events),
@@ -581,12 +664,7 @@ fn resolve_session_root(project_root: &Path, session_root: Option<&Path>) -> Pat
     }
 }
 
-fn qwen_runner(
-    model: String,
-    env_file: ProviderEnvFile,
-    root: &Path,
-    session_root: &Path,
-) -> Result<FrameworkRunner> {
+fn qwen_provider(model: String, env_file: ProviderEnvFile) -> Result<AgenkitBuilder> {
     let api_key = env_file
         .api_key
         .or_else(|| std::env::var("QWEN_API_KEY").ok().map(SecretString::new))
@@ -595,23 +673,14 @@ fn qwen_runner(
         .base_url
         .or_else(|| std::env::var("QWEN_BASE_URL").ok())
         .context("QWEN_BASE_URL is not set")?;
-    FrameworkRunner::qwen_for_project_with_session_root(
-        QwenProviderConfig {
-            api_key,
-            base_url,
-            default_model: model,
-        },
-        root,
-        session_root,
-    )
+    Ok(qwen_builder(QwenProviderConfig {
+        api_key,
+        base_url,
+        default_model: model,
+    }))
 }
 
-fn anthropic_runner(
-    model: String,
-    env_file: ProviderEnvFile,
-    root: &Path,
-    session_root: &Path,
-) -> Result<FrameworkRunner> {
+fn anthropic_provider(model: String, env_file: ProviderEnvFile) -> Result<AgenkitBuilder> {
     let api_key = env_file
         .api_key
         .or_else(|| {
@@ -627,10 +696,9 @@ fn anthropic_runner(
     {
         provider = provider.with_base_url(base_url);
     }
-    let builder = Agenkit::builder()
+    Ok(Agenkit::builder()
         .provider(provider)
-        .default_model(ModelRef::new(model));
-    FrameworkRunner::from_builder_with_repo_tools_and_session_root(builder, root, session_root)
+        .default_model(ModelRef::new(model)))
 }
 
 fn namespaced_model(provider: &str, model: String) -> String {

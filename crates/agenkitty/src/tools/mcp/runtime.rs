@@ -101,6 +101,7 @@ struct McpRuntimeInner {
     /// Host approver for `Ask`-admitted tools without an approved current pin
     /// (M1d). `None` = fail closed, exactly the pre-approver semantics.
     approver: Option<Arc<dyn ToolApprover>>,
+    approve_each_call: bool,
 }
 
 impl std::fmt::Debug for McpRuntimeInner {
@@ -119,6 +120,7 @@ impl std::fmt::Debug for McpRuntimeInner {
 /// [`register_mcp_tools`](super::registry::register_mcp_tools).
 #[derive(Default)]
 struct McpRuntimeState {
+    turn_approver: Mutex<Option<Arc<dyn ToolApprover>>>,
     /// Pooled live connections keyed by `(server, principal)` (C1): a
     /// secret-bearing connection is never shared across caller identities.
     connections: Mutex<HashMap<PoolKey, Arc<McpConnection>>>,
@@ -206,6 +208,7 @@ impl McpRuntime {
                 secret_runtime: None,
                 http_resolver: None,
                 approver: None,
+                approve_each_call: false,
             }),
             state: Arc::new(McpRuntimeState::default()),
         })
@@ -251,9 +254,31 @@ impl McpRuntime {
         self
     }
 
+    /// Ask the host before each invocation of an imported tool admitted in `Ask` mode.
+    /// Definition pins still protect every call from a changed tool definition.
+    pub fn with_per_call_approval(mut self) -> Self {
+        Arc::make_mut(&mut self.inner).approve_each_call = true;
+        self
+    }
+
+    pub(crate) fn approve_each_call(&self) -> bool {
+        self.inner.approve_each_call
+    }
+
+    pub(crate) fn set_turn_approver(&self, approver: Option<Arc<dyn ToolApprover>>) {
+        if let Ok(mut slot) = self.state.turn_approver.lock() {
+            *slot = approver;
+        }
+    }
+
     /// The installed host approver, if any.
     pub(crate) fn approver(&self) -> Option<Arc<dyn ToolApprover>> {
-        self.inner.approver.clone()
+        self.state
+            .turn_approver
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .or_else(|| self.inner.approver.clone())
     }
 
     /// Resolve an `Ask` MCP tool through the host approver. This is the ONE
@@ -283,6 +308,7 @@ impl McpRuntime {
         // The caller's observer (the adapter carries its own; `mcp.call` uses
         // the runtime's), so the approval audit lands where that path records.
         observer: &McpObserver,
+        invocation: Option<(&str, &serde_json::Value)>,
     ) -> AgenkitResult<bool> {
         // The prompt carries the server + server-local tool name — the pin-store
         // key and audit subject — so they aren't passed separately.
@@ -294,18 +320,22 @@ impl McpRuntime {
         let Some(approver) = self.approver() else {
             return Ok(false);
         };
-        let request = ApprovalRequest::new(
-            tool_id,
-            format!("mcp tool `{tool_name}` on server `{server}` requires approval"),
-        )
-        .with_detail(serde_json::json!({
+        let mut detail = serde_json::json!({
             "server": prompt.server,
             "tool": prompt.tool,
             "description": prompt.description,
             "params_schema": prompt.params_schema,
             "transport": prompt.transport.summary(),
-        }));
-        match approver.approve(request).await {
+        });
+        let mut request = ApprovalRequest::new(
+            tool_id,
+            format!("mcp tool `{tool_name}` on server `{server}` requires approval"),
+        );
+        if let Some((id, args)) = invocation {
+            request = request.with_call_id(id);
+            detail["arguments"] = args.clone();
+        }
+        match approver.approve(request.with_detail(detail)).await {
             ApprovalDecision::Approved => {
                 self.ready_connection_as(server, principal).await?;
                 if self.pins().approve_if_current(server, tool_name, pin_hash) {

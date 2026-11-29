@@ -1540,6 +1540,112 @@ async fn connect_emits_framework_event_and_audit() {
 }
 
 #[tokio::test]
+async fn per_call_approval_uses_the_invocation_id_and_does_not_carry_across_turns() {
+    use agk::prelude::ModelRef;
+    use agk::server::{AgentConfig, AgentEvent, AgentSession};
+    use futures::StreamExt;
+    use serde_json::json;
+
+    struct OnceApprover(std::sync::Mutex<Vec<ApprovalRequest>>);
+
+    impl ToolApprover for OnceApprover {
+        fn approve<'a>(&'a self, request: ApprovalRequest) -> BoxFuture<'a, ApprovalDecision> {
+            Box::pin(async move {
+                let mut seen = self.0.lock().unwrap();
+                seen.push(request);
+                if seen.len() == 1 {
+                    ApprovalDecision::Approved
+                } else {
+                    ApprovalDecision::denied("fixture denied the next call")
+                }
+            })
+        }
+    }
+
+    let (_workspace, root) = workspace();
+    let approver = Arc::new(OnceApprover(std::sync::Mutex::new(Vec::new())));
+    let config = McpServerConfig {
+        trusted: true,
+        ..fixture_config(&[])
+    };
+    let runtime = Arc::new(
+        McpRuntime::new(vec![config])
+            .unwrap()
+            .with_root(root)
+            .with_approver(approver.clone())
+            .with_per_call_approval(),
+    );
+    runtime
+        .ensure_connected_as("fixture", &Principal::anonymous())
+        .await
+        .unwrap();
+    let model = ModelRef::new("local/default");
+    let tool = "mcp.fixture.alpha";
+    let builder = Agenkit::builder()
+        .provider(
+            MockProvider::new("local")
+                .on_prompt_tool("first MCP fixture", tool, json!({"text":"first echo"}))
+                .on_prompt_tool("second MCP fixture", tool, json!({"text":"second echo"})),
+        )
+        .default_model(model.clone());
+    let agenkit = register_mcp_tools(builder, runtime.clone())
+        .unwrap()
+        .build()
+        .unwrap();
+    let counter = std::sync::atomic::AtomicUsize::new(1);
+    let session = AgentSession::builder(&agenkit)
+        .config(
+            AgentConfig::new()
+                .model(model)
+                .tools(vec![tool.to_owned()])
+                .max_steps_per_turn(1),
+        )
+        .tool_invocation_ids(move || {
+            format!(
+                "fixture-call-{}",
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            )
+        })
+        .open(None)
+        .await
+        .unwrap();
+
+    let first: Vec<_> = session.prompt("first MCP fixture").collect().await;
+    let second: Vec<_> = session.prompt("second MCP fixture").collect().await;
+    let events = runtime.events();
+    assert!(first.iter().any(
+        |event| matches!(event, AgentEvent::ToolCompleted { id, .. } if id == "fixture-call-1")
+    ));
+    assert!(
+        second.iter().any(
+            |event| matches!(event, AgentEvent::ToolFailed { id, .. } if id == "fixture-call-2")
+        )
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == agenkitty::events::FrameworkEventKind::ToolBlocked)
+            .count(),
+        1
+    );
+    {
+        let seen = approver.0.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        for (request, (id, argument)) in seen.iter().zip([
+            ("fixture-call-1", "first echo"),
+            ("fixture-call-2", "second echo"),
+        ]) {
+            assert_eq!(request.call_id.as_deref(), Some(id));
+            assert_eq!(
+                request.detail.as_ref().unwrap()["arguments"]["text"],
+                argument
+            );
+        }
+    }
+    runtime.shutdown_all().await;
+}
+
+#[tokio::test]
 async fn successful_call_emits_started_and_completed_events() {
     use agenkitty::events::FrameworkEventKind;
 

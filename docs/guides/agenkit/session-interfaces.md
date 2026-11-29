@@ -70,15 +70,33 @@ Successful filesystem and patch edits report bounded UTF-8 snapshots as `tool_fi
 
 Each native turn sends one cumulative `session_usage` snapshot in headless JSONL. The totals separate user turns from compaction and include provider-reported cache reads and writes. For models with a known context window, ACP sends `usage_update` with estimated next-request context use and cumulative estimated cost when available. The `io.github.pigitdev.agk/usage` metadata entry carries the token totals. Clients can opt into that extension at initialization to receive totals for models with an unknown context-window size. `session/load` returns the latest recorded usage once. [ACP usage updates](https://agentclientprotocol.com/protocol/v1/prompt-turn)
 
+## Session-scoped MCP tools
+
+On Unix, launch `agk acp --mcp-config /path/to/host-mcp.json` or use `agk run --mcp-config /path/to/host-mcp.json`. AGK reads the operator-controlled file at startup using the framework's `mcpServers` JSON format. Relative config paths resolve from the AGK process's working directory.
+
+```json
+{
+  "mcpServers": {
+    "docs": {
+      "command": "/opt/bin/docs-mcp",
+      "args": ["--stdio"],
+      "allowedTools": ["search"]
+    }
+  }
+}
+```
+
+ACP clients can request a subset using exact server names and matching executable arguments or Streamable HTTP endpoints. An empty client list uses the host's configured servers. The host file supplies the transport and capabilities. Client-supplied environment variables and headers are rejected. Native sessions currently support endpoints that can connect without secret handles. Embedded hosts can wire a secret resolver through `McpRuntime`. [ACP session MCP servers](https://agentclientprotocol.com/protocol/v1/session-setup#mcp-servers)
+
+AGK exposes admitted tools under stable `mcp.*` IDs. Use `--tools` to narrow the set or the read-only profile to omit imported tools. Each `Ask` invocation goes through the ACP permission prompt or the CLI approver. Each open session owns its connections. Closing a session or cancelling its turn tears down those connections, and the next turn reconnects if needed. Changing the available server list on resume remains subject to the durable tool ceiling.
+
 ## Comparison with open-source coding agents
 
 This comparison covers the documented interfaces and AGK's local implementation. It measures feature coverage.
 
 | Agent | Headless and host interfaces | Tools and session features |
 | --- | --- | --- |
-| **AGK** | Streamed headless CLI, native ACP v1, Rust `FrameworkRunner` and `AgentSession`. | Workspace read, search, write, and patch tools. The framework also provides skills, session metadata, memory, artifacts, and opt-in process, network, and MCP registration. The runtime has steering, compaction, and branching APIs. ACP exposes text and image turns, replay, cancellation, and per-call permission decisions. |
+| **AGK** | Streamed headless CLI, native ACP v1, Rust `FrameworkRunner` and `AgentSession`. | Workspace read, search, write, and patch tools. The framework also provides skills, session metadata, memory, artifacts, and opt-in process and network tools. Native CLI and ACP sessions support host-configured MCP, text and image attachments, replay, cancellation, and per-call permission decisions. The runtime provides steering, compaction, and branching APIs. |
 | **OpenCode** | Non-interactive `run`, ACP, server, and SDK. [CLI](https://opencode.ai/docs/cli/commands/), [ACP](https://opencode.ai/docs/cli/acp/), [SDK](https://opencode.ai/docs/build/sdk/) | Rich editor integration with config options, attachments, MCP, usage, compaction, and child-session reporting. Its tool catalog includes shell, editing, web, browser, and subagents. [Tools](https://opencode.ai/docs/tools/), [ACP capabilities](https://opencode.ai/docs/cli/acp/#capabilities) |
 | **Codex** | `codex exec` with structured output, an SDK, and a bidirectional app-server protocol. [Integration surfaces](https://developers.openai.com/blog/codex-as-a-platform) | Persistent threads, turn steering and interruption, streamed command and file-change items, approval flows, and sandbox policy. [App server protocol](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md) |
 | **Pi** | CLI print and JSON modes, stdio RPC, and a TypeScript SDK. [CLI](https://docs.pi.dev/latest/cli), [RPC commands](https://docs.pi.dev/latest/rpc-commands) | Configurable coding tools, extensions, model selection, session branches, and compaction. Its RPC lets hosts steer the agent and invoke extension commands. [Extensions](https://docs.pi.dev/latest/extensions), [Session format](https://docs.pi.dev/latest/session-file-format) |
-
-The main remaining gap on AGK's command-line and ACP surfaces is session-scoped MCP setup.

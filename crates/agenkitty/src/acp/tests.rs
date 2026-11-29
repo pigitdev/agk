@@ -56,6 +56,7 @@ async fn tool_agent(dir: &Path) -> (Agent, String) {
             },
         )]),
         active: VecDeque::new(),
+        opening: HashSet::new(),
         steering: false,
         usage_extension: false,
         turn_sequence: 0,
@@ -271,6 +272,7 @@ async fn usage_updates_are_cumulative_and_replay_only_the_latest_snapshot() {
             },
         )]),
         active: VecDeque::new(),
+        opening: HashSet::new(),
         turn_sequence: 0,
         steering: false,
         usage_extension: false,
@@ -413,6 +415,7 @@ async fn image_prompts_reach_vision_models_and_survive_a_switch_to_text() {
             },
         )]),
         active: VecDeque::new(),
+        opening: HashSet::new(),
         turn_sequence: 0,
         steering: false,
         usage_extension: false,
@@ -585,6 +588,7 @@ async fn closing_a_session_cancels_pending_approval_and_preserves_the_thread() {
     assert!(
         agent
             .close_session(json!(31), &json!({"sessionId":session_id}))
+            .await
             .is_none()
     );
     assert!(!agent.sessions.contains_key(&session_id));

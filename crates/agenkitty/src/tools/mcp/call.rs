@@ -165,6 +165,7 @@ impl McpCallTool {
                                     prompt,
                                     principal,
                                     &self.runtime.observer(),
+                                    None,
                                 )
                                 .await?
                         }

@@ -104,4 +104,5 @@ pub use registration::{
     register_tools_with_all_runtimes_artifacts_and_skills, register_tools_with_runtimes,
     register_tools_with_secret_runtime, register_tools_with_session_runtime,
 };
+pub(crate) use selection::resolve_tool_ids_with_extra;
 pub use selection::{default_read_only_tool_ids, resolve_tool_ids};

@@ -27,6 +27,7 @@ pub mod common;
 pub mod config;
 pub mod handler;
 pub mod loader;
+pub(crate) mod native;
 pub mod oauth;
 pub mod observer;
 pub mod pins;

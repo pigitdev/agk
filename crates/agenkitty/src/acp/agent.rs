@@ -1,0 +1,632 @@
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
+
+use anyhow::Result;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
+
+use crate::args::{SessionOptions, canonical_workspace};
+use crate::attachments::{PromptContent, has_images, validate_inline_file_uri};
+use crate::sessions::SessionListFilter;
+use crate::settings::{ConfigChange, parse_choice};
+use crate::supervisor::{AgentRunOptions, FrameworkRunner};
+
+use super::approvals::ClientApprover;
+use super::replay;
+use super::rpc::{self, Request, error, success, update, write_frame};
+use super::turn::{Turn, Update};
+
+const SESSION_PAGE_SIZE: usize = 50;
+const STEER_CAPABILITY: &str = "io.github.pigitdev.agk/steering";
+const STEER_REQUEST: &str = "_io.github.pigitdev.agk/session/steer";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Workspace {
+    cwd: PathBuf,
+    #[serde(default)]
+    mcp_servers: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LoadSession {
+    session_id: String,
+    #[serde(flatten)]
+    workspace: Workspace,
+}
+
+#[derive(Clone, Copy)]
+enum OpenMode {
+    New,
+    Load,
+    Resume,
+}
+
+#[derive(Default, Deserialize)]
+struct ListSessions {
+    cwd: Option<PathBuf>,
+    cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetConfigOption {
+    session_id: String,
+    config_id: String,
+    value: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Prompt {
+    session_id: String,
+    prompt: Vec<PromptBlock>,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+enum PromptBlock {
+    Text {
+        text: String,
+    },
+    ResourceLink {
+        uri: String,
+        mime_type: Option<String>,
+    },
+    Resource {
+        resource: EmbeddedResource,
+    },
+    Image {
+        data: String,
+        mime_type: String,
+        uri: Option<String>,
+    },
+    #[serde(other)]
+    Unsupported,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EmbeddedResource {
+    uri: String,
+    mime_type: Option<String>,
+    text: Option<String>,
+    blob: Option<String>,
+}
+
+impl PromptBlock {
+    fn append(self, content: &mut PromptContent, runner: &FrameworkRunner) -> Result<()> {
+        match self {
+            Self::Text { text } => {
+                content.text(text);
+                Ok(())
+            }
+            Self::ResourceLink { uri, mime_type } => {
+                content.file_uri(runner.attachment_root()?, &uri, mime_type.as_deref())
+            }
+            Self::Resource { resource } => {
+                let uri = url::Url::parse(&resource.uri)?;
+                let root = (uri.scheme() == "file")
+                    .then(|| runner.attachment_root())
+                    .transpose()?;
+                match (resource.text, resource.blob) {
+                    (Some(text), None) => {
+                        content.embedded(&uri, resource.mime_type.as_deref(), text, root)
+                    }
+                    (None, Some(blob))
+                        if resource
+                            .mime_type
+                            .as_ref()
+                            .is_some_and(|mime| mime.starts_with("image/")) =>
+                    {
+                        if let Some(root) = root {
+                            validate_inline_file_uri(root, &uri)?;
+                        }
+                        content.image(resource.mime_type.as_deref().unwrap_or_default(), &blob)
+                    }
+                    (None, Some(blob)) => {
+                        content.embedded_blob(&uri, resource.mime_type.as_deref(), &blob, root)
+                    }
+                    _ => anyhow::bail!("embedded resource must contain text or a blob"),
+                }
+            }
+            Self::Image {
+                data,
+                mime_type,
+                uri,
+            } => {
+                if let Some(uri) = uri {
+                    let uri = url::Url::parse(&uri)?;
+                    if uri.scheme() == "file" {
+                        validate_inline_file_uri(runner.attachment_root()?, &uri)?;
+                    }
+                }
+                content.image(&mime_type, &data)
+            }
+            Self::Unsupported => anyhow::bail!("unsupported prompt content type"),
+        }
+    }
+}
+
+struct Session {
+    runner: FrameworkRunner,
+    options: AgentRunOptions,
+    configuration: Option<Value>,
+}
+
+struct Agent {
+    options: SessionOptions,
+    initialized: bool,
+    sessions: HashMap<String, Session>,
+    active: VecDeque<Turn>,
+    turn_sequence: u64,
+    steering: bool,
+    usage_extension: bool,
+}
+
+pub(crate) async fn run(options: SessionOptions) -> Result<()> {
+    serve(
+        BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        Agent {
+            options,
+            initialized: false,
+            sessions: HashMap::new(),
+            active: VecDeque::new(),
+            turn_sequence: 0,
+            steering: false,
+            usage_extension: false,
+        },
+    )
+    .await
+}
+
+async fn serve(
+    mut input: impl AsyncBufRead + Unpin,
+    mut output: impl AsyncWrite + Unpin,
+    mut agent: Agent,
+) -> Result<()> {
+    let mut frame = Vec::new();
+    loop {
+        tokio::select! {
+            ready = rpc::read_frame(&mut input, &mut frame) => {
+                if !ready? {
+                    for turn in &mut agent.active {
+                        turn.cancel();
+                    }
+                    let closing = futures::future::join_all(agent.active.drain(..).map(Turn::finish));
+                    let _ = tokio::time::timeout(Duration::from_secs(5), closing).await;
+                    return Ok(());
+                }
+                let request = serde_json::from_slice::<Value>(&frame);
+                frame.clear();
+                match request {
+                    Ok(value) if value["jsonrpc"] == "2.0" && value.get("method").is_none()
+                        && (value.get("result").is_some() || value.get("error").is_some()) => {
+                        if let Some(id) = value["id"].as_str() {
+                            agent.active.iter_mut().any(|turn| turn.permission_result(id, &value));
+                        }
+                    }
+                    Ok(value) => match serde_json::from_value::<Request>(value) {
+                        Ok(request) if request.valid() => agent.handle(request, &mut output).await?,
+                        _ => write_frame(&mut output, &error(Value::Null, -32600, "Invalid request")).await?,
+                    },
+                    Err(_) => write_frame(&mut output, &error(Value::Null, -32700, "Parse error")).await?,
+                }
+            }
+            (index, event) = std::future::poll_fn(|cx| {
+                for (index, turn) in agent.active.iter_mut().enumerate() {
+                    if let Poll::Ready(update) = turn.poll_next(cx) {
+                        return Poll::Ready((index, update));
+                    }
+                }
+                Poll::Pending
+            }) => {
+                let Some(mut turn) = agent.active.remove(index) else { continue };
+                match event {
+                    Update::Configuration(configuration) => {
+                        if let Some(session) = agent.sessions.get_mut(&turn.session_id)
+                            && session.configuration.as_ref() != Some(&configuration)
+                        {
+                            let message = update(&turn.session_id, json!({
+                                "sessionUpdate":"config_option_update", "configOptions":configuration,
+                            }));
+                            session.configuration = Some(configuration);
+                            write_frame(&mut output, &message).await?;
+                        }
+                    }
+                    Update::Event(event) => {
+                        if let Some(update) = turn.on_event(event) {
+                            write_frame(&mut output, &update).await?;
+                        }
+                    }
+                    Update::Permission(approval) => {
+                        let (pending, request) = turn.permission(approval);
+                        if let Some(update) = pending {
+                            write_frame(&mut output, &update).await?;
+                        }
+                        write_frame(&mut output, &request).await?;
+                    }
+                    Update::Finished => {
+                        let close_requests = std::mem::take(&mut turn.close_requests);
+                        write_frame(&mut output, &turn.finish().await).await?;
+                        for id in close_requests {
+                            write_frame(&mut output, &success(id, json!({}))).await?;
+                        }
+                        continue;
+                    }
+                }
+                // Give the other active sessions a chance to emit before this one.
+                agent.active.push_back(turn);
+            }
+        }
+    }
+}
+
+impl Agent {
+    async fn handle(
+        &mut self,
+        request: Request,
+        output: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<()> {
+        let Some(id) = request.id else {
+            if self.initialized
+                && request.method == "session/cancel"
+                && let Some(session_id) = request.params["sessionId"].as_str()
+                && let Some(turn) = self.active_turn(session_id)
+            {
+                turn.cancel();
+            }
+            return Ok(());
+        };
+        let params = request.params;
+        let response = match request.method.as_str() {
+            "initialize" if !self.initialized => self.initialize(id, &params),
+            _ if !self.initialized => error(id, -32600, "Initialize ACP first"),
+            "session/new" => self.open_session(id, params, OpenMode::New, output).await?,
+            "session/load" => {
+                self.open_session(id, params, OpenMode::Load, output)
+                    .await?
+            }
+            "session/resume" => {
+                self.open_session(id, params, OpenMode::Resume, output)
+                    .await?
+            }
+            "session/list" => self.list_sessions(id, params).await,
+            "session/set_config_option" => self.set_config_option(id, params).await,
+            STEER_REQUEST if self.steering => self.steer_session(id, &params),
+            "session/close" => {
+                let Some(response) = self.close_session(id, &params) else {
+                    return Ok(());
+                };
+                response
+            }
+            "session/prompt" => {
+                if let Some(response) = self.prompt(id, params) {
+                    write_frame(output, &response).await?;
+                }
+                return Ok(());
+            }
+            _ => error(id, -32601, "Method not supported"),
+        };
+        write_frame(output, &response).await
+    }
+
+    fn initialize(&mut self, id: Value, params: &Value) -> Value {
+        if params["protocolVersion"].as_u64().is_none() {
+            return error(id, -32602, "A protocolVersion is required");
+        }
+        self.initialized = true;
+        self.steering = params["clientCapabilities"]["_meta"][STEER_CAPABILITY] == true;
+        self.usage_extension = params["clientCapabilities"]["_meta"][rpc::USAGE_CAPABILITY] == true;
+        success(
+            id,
+            json!({
+                "protocolVersion": 1,
+                "agentInfo": {"name": "agk", "title": "AGK", "version": env!("CARGO_PKG_VERSION")},
+                "agentCapabilities": {
+                    "loadSession": true,
+                    "promptCapabilities": {"embeddedContext":true, "image":self.options.accepts_image_prompts()},
+                    "sessionCapabilities": {"list": {}, "resume": {}, "close": {}},
+                    "_meta": {(STEER_CAPABILITY): true, (rpc::USAGE_CAPABILITY):true}
+                },
+                "authMethods": []
+            }),
+        )
+    }
+
+    async fn open_session(
+        &mut self,
+        id: Value,
+        params: Value,
+        mode: OpenMode,
+        output: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<Value> {
+        let (existing_id, workspace) = if !matches!(mode, OpenMode::New) {
+            let Ok(params) = serde_json::from_value::<LoadSession>(params) else {
+                return Ok(error(id, -32602, "Invalid existing session parameters"));
+            };
+            (Some(params.session_id), params.workspace)
+        } else {
+            let Ok(workspace) = serde_json::from_value::<Workspace>(params) else {
+                return Ok(error(id, -32602, "Invalid session parameters"));
+            };
+            (None, workspace)
+        };
+        if !workspace.cwd.is_absolute() || !workspace.cwd.is_dir() {
+            return Ok(error(
+                id,
+                -32602,
+                "Session cwd must be an absolute directory",
+            ));
+        }
+        if !workspace.mcp_servers.is_empty() {
+            return Ok(error(
+                id,
+                -32602,
+                "AGK does not accept client-supplied MCP servers",
+            ));
+        }
+        let Ok((runner, mut options)) = self.options.prepare(&workspace.cwd) else {
+            return Ok(error(
+                id,
+                -32603,
+                "AGK workspace or provider configuration failed",
+            ));
+        };
+        let session_id = if let Some(session_id) = existing_id {
+            if self.active_turn(&session_id).is_some() {
+                return Ok(error(id, -32010, "Session already has an active turn"));
+            }
+            session_id
+        } else {
+            let Ok(session_id) = runner.create_session(&options).await else {
+                return Ok(error(id, -32603, "AGK could not create the session"));
+            };
+            session_id
+        };
+        options.thread_id = Some(session_id.clone());
+        let Ok(config_options) = runner.configuration_options(&options, None).await else {
+            return Ok(error(
+                id,
+                -32602,
+                "Session configuration unavailable for this workspace and provider",
+            ));
+        };
+        if matches!(mode, OpenMode::Load) {
+            let Ok((history, events)) = runner.session_replay(&session_id).await else {
+                return Ok(error(id, -32602, "Session unavailable in this workspace"));
+            };
+            replay::write_replay(output, &session_id, &history, &events, self.usage_extension)
+                .await?;
+        } else if matches!(mode, OpenMode::Resume)
+            && runner.resume_session(&session_id).await.is_err()
+        {
+            return Ok(error(id, -32602, "Session unavailable in this workspace"));
+        }
+        let mut result = match mode {
+            OpenMode::New => json!({"sessionId":session_id}),
+            OpenMode::Load | OpenMode::Resume => json!({}),
+        };
+        if let Some(config) = &config_options {
+            result["configOptions"] = config.clone();
+        }
+        self.sessions.insert(
+            session_id.clone(),
+            Session {
+                runner,
+                options,
+                configuration: config_options,
+            },
+        );
+        Ok(success(id, result))
+    }
+
+    async fn set_config_option(&mut self, id: Value, params: Value) -> Value {
+        let Ok(params) = serde_json::from_value::<SetConfigOption>(params) else {
+            return error(id, -32602, "Invalid session configuration parameters");
+        };
+        if self.active_turn(&params.session_id).is_some() {
+            return error(
+                id,
+                -32010,
+                "Wait for the active turn before changing settings",
+            );
+        }
+        let Some(session) = self.sessions.get_mut(&params.session_id) else {
+            return error(
+                id,
+                -32602,
+                "Create or load the session before changing settings",
+            );
+        };
+        let mut change = ConfigChange::default();
+        match params.config_id.as_str() {
+            "model" => change.model = Some(params.value),
+            "effort" => {
+                let Ok(effort) = parse_choice(&params.value) else {
+                    return error(id, -32602, "Unknown effort value");
+                };
+                change.effort = Some(effort);
+            }
+            "tools" => {
+                let Ok(profile) = parse_choice(&params.value) else {
+                    return error(id, -32602, "Unknown tool profile");
+                };
+                change.profile = Some(profile);
+            }
+            _ => return error(id, -32602, "Unknown session configuration option"),
+        }
+        match session
+            .runner
+            .configuration_options(&session.options, Some(&change))
+            .await
+        {
+            Ok(Some(config_options)) => {
+                session.configuration = Some(config_options.clone());
+                success(id, json!({"configOptions":config_options}))
+            }
+            _ => error(
+                id,
+                -32602,
+                "Setting is unavailable under the current model or workspace policy",
+            ),
+        }
+    }
+
+    fn active_turn(&mut self, session_id: &str) -> Option<&mut Turn> {
+        self.active
+            .iter_mut()
+            .find(|turn| turn.session_id == session_id)
+    }
+
+    fn steer_session(&mut self, id: Value, params: &Value) -> Value {
+        let (Some(session_id), Some(text)) =
+            (params["sessionId"].as_str(), params["text"].as_str())
+        else {
+            return error(id, -32602, "A sessionId and steering text are required");
+        };
+        if text.trim().is_empty() {
+            return error(id, -32602, "Steering text is empty");
+        }
+        match self
+            .active_turn(session_id)
+            .and_then(|turn| turn.steer(text.to_owned()))
+        {
+            Some(steer_id) => success(id, json!({"steerId": steer_id})),
+            None => error(id, -32010, "Session has no turn accepting steering"),
+        }
+    }
+
+    async fn list_sessions(&self, id: Value, params: Value) -> Value {
+        let params = if params.is_null() {
+            ListSessions::default()
+        } else {
+            let Ok(params) = serde_json::from_value::<ListSessions>(params) else {
+                return error(id, -32602, "Invalid session list parameters");
+            };
+            params
+        };
+        if params.cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
+            return error(id, -32602, "Session cwd must be an absolute directory");
+        }
+        let cwd = params.cwd.unwrap_or_else(|| PathBuf::from("."));
+        let Ok(cwd) = canonical_workspace(&cwd) else {
+            return error(id, -32602, "Session cwd must be an absolute directory");
+        };
+        let sessions = match self.options.session_host(&cwd) {
+            Ok(Some(host)) => {
+                let filter = SessionListFilter::local(Some(cwd.to_string_lossy().into_owned()));
+                match host.list_identities(filter).await {
+                    Ok(sessions) => sessions,
+                    Err(_) => return error(id, -32603, "AGK could not list sessions"),
+                }
+            }
+            Ok(None) => Vec::new(),
+            Err(_) => return error(id, -32603, "AGK could not open session metadata"),
+        };
+        let start = match params.cursor {
+            Some(cursor) => match sessions.binary_search_by(|entry| entry.thread_id.cmp(&cursor)) {
+                Ok(index) => index + 1,
+                Err(_) => return error(id, -32602, "Invalid session list cursor"),
+            },
+            None => 0,
+        };
+        let end = (start + SESSION_PAGE_SIZE).min(sessions.len());
+        let page = &sessions[start..end];
+        let entries: Vec<_> = page
+            .iter()
+            .map(|entry| json!({"sessionId": entry.thread_id, "cwd": cwd}))
+            .collect();
+        let mut result = json!({"sessions": entries});
+        if end < sessions.len() {
+            result["nextCursor"] = json!(sessions[end - 1].thread_id);
+        }
+        success(id, result)
+    }
+
+    fn close_session(&mut self, id: Value, params: &Value) -> Option<Value> {
+        let Some(session_id) = params["sessionId"].as_str().filter(|id| !id.is_empty()) else {
+            return Some(error(id, -32602, "A sessionId is required"));
+        };
+        self.sessions.remove(session_id);
+        if let Some(turn) = self.active_turn(session_id) {
+            turn.cancel();
+            turn.close_requests.push(id);
+            None
+        } else {
+            Some(success(id, json!({})))
+        }
+    }
+
+    fn prompt(&mut self, id: Value, params: Value) -> Option<Value> {
+        let Ok(prompt) = serde_json::from_value::<Prompt>(params) else {
+            return Some(error(id, -32602, "Invalid prompt parameters"));
+        };
+        let Some(session) = self.sessions.get(&prompt.session_id) else {
+            return Some(error(
+                id,
+                -32602,
+                "Create or load the session before prompting",
+            ));
+        };
+        if self
+            .active
+            .iter()
+            .any(|turn| turn.session_id == prompt.session_id)
+        {
+            return Some(error(id, -32010, "Session already has an active turn"));
+        }
+        let mut context = PromptContent::default();
+        for block in prompt.prompt {
+            if block.append(&mut context, &session.runner).is_err() {
+                return Some(error(
+                    id,
+                    -32602,
+                    "Prompt attachment exceeds limits or is unavailable in this workspace",
+                ));
+            }
+        }
+        let content = context.finish();
+        let images = has_images(&content);
+        if images && !self.options.accepts_image_prompts() {
+            return Some(error(
+                id,
+                -32602,
+                "Image prompts are unavailable under the host model configuration",
+            ));
+        }
+        if !images && content.as_text().trim().is_empty() {
+            return Some(error(id, -32602, "Prompt content is empty"));
+        }
+        let options = session.options.clone();
+        self.turn_sequence += 1;
+        let (approver, approvals) = tokio::sync::mpsc::channel(32);
+        let runner = session
+            .runner
+            .clone()
+            .with_approver(Arc::new(ClientApprover(approver)));
+        self.active.push_back(Turn::new(
+            prompt.session_id,
+            id,
+            self.turn_sequence,
+            runner.start_prompt_content(options, content),
+            approvals,
+            self.usage_extension,
+        ));
+        None
+    }
+}
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;

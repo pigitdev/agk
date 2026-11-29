@@ -4,6 +4,8 @@
 
 Run the checks in [README.md](README.md#development). Add `[lints] workspace = true` to each new Rust workspace member. Keep ast-grep examples in `lints/tests/` and include valid and invalid cases for each rule.
 
+Keep `mod.rs` files limited to out-of-line module declarations, imports, re-exports, documentation, and attributes. Put definitions, implementations, macros, and tests in named Rust files. The `rust-mod-declarations-only` ast-grep rule checks this in CI.
+
 ## Rust safety
 
 - Use safe Rust by default. The platform process code has block-local `unsafe_code` exceptions for sandbox setup and signal handling. Keep each block small and explain the invariant that makes it sound in a `// SAFETY:` comment. Keep post-fork operations async-signal-safe, and propagate confinement setup failures before executing the child.

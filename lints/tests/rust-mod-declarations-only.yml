@@ -1,0 +1,22 @@
+id: rust-mod-declarations-only
+valid:
+  - |
+    //! Tool exports.
+    #![allow(dead_code)]
+    #[cfg(unix)]
+    mod platform;
+    #[cfg(test)]
+    mod tests;
+    pub(crate) mod runtime;
+    use std::io;
+    pub use runtime::{run, Config};
+    extern crate alloc;
+invalid:
+  - 'pub fn run() {}'
+  - 'pub struct Config;'
+  - 'impl Config {}'
+  - 'type Id = u64;'
+  - 'const LIMIT: usize = 32;'
+  - 'mod tests {}'
+  - 'include!("implementation.rs");'
+  - 'macro_rules! example { () => {} }'

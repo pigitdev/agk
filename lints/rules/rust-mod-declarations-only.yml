@@ -1,0 +1,24 @@
+id: rust-mod-declarations-only
+language: Rust
+severity: error
+files:
+  - '**/mod.rs'
+message: Keep mod.rs limited to module declarations, imports, and re-exports.
+note: Move implementations and inline modules to named Rust files.
+rule:
+  kind: source_file
+  has:
+    not:
+      any:
+        - kind: use_declaration
+        - kind: extern_crate_declaration
+        - kind: attribute_item
+        - kind: inner_attribute_item
+        - kind: line_comment
+        - kind: block_comment
+        - all:
+            - kind: mod_item
+            - not:
+                has:
+                  field: body
+                  kind: declaration_list

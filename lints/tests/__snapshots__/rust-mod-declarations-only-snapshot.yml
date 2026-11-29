@@ -1,0 +1,82 @@
+id: rust-mod-declarations-only
+snapshots:
+  'const LIMIT: usize = 32;':
+    labels:
+    - source: 'const LIMIT: usize = 32;'
+      style: primary
+      start: 0
+      end: 24
+    - source: 'const LIMIT: usize = 32;'
+      style: secondary
+      start: 0
+      end: 24
+  impl Config {}:
+    labels:
+    - source: impl Config {}
+      style: primary
+      start: 0
+      end: 14
+    - source: impl Config {}
+      style: secondary
+      start: 0
+      end: 14
+  include!("implementation.rs");:
+    labels:
+    - source: include!("implementation.rs");
+      style: primary
+      start: 0
+      end: 30
+    - source: include!("implementation.rs");
+      style: secondary
+      start: 0
+      end: 30
+  macro_rules! example { () => {} }:
+    labels:
+    - source: macro_rules! example { () => {} }
+      style: primary
+      start: 0
+      end: 33
+    - source: macro_rules! example { () => {} }
+      style: secondary
+      start: 0
+      end: 33
+  mod tests {}:
+    labels:
+    - source: mod tests {}
+      style: primary
+      start: 0
+      end: 12
+    - source: mod tests {}
+      style: secondary
+      start: 0
+      end: 12
+  pub fn run() {}:
+    labels:
+    - source: pub fn run() {}
+      style: primary
+      start: 0
+      end: 15
+    - source: pub fn run() {}
+      style: secondary
+      start: 0
+      end: 15
+  pub struct Config;:
+    labels:
+    - source: pub struct Config;
+      style: primary
+      start: 0
+      end: 18
+    - source: pub struct Config;
+      style: secondary
+      start: 0
+      end: 18
+  type Id = u64;:
+    labels:
+    - source: type Id = u64;
+      style: primary
+      start: 0
+      end: 14
+    - source: type Id = u64;
+      style: secondary
+      start: 0
+      end: 14

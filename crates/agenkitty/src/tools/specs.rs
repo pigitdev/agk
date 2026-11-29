@@ -277,8 +277,8 @@ mod tests {
     use agenkitty_core::config::PolicyConfigSection;
 
     use super::super::{
-        default_read_only_tool_ids, is_known_tool_id, known_memory_tool_ids, known_patch_tool_ids,
-        known_secret_tool_ids, known_session_tool_ids,
+        default_read_only_tool_ids, known_memory_tool_ids, known_patch_tool_ids,
+        known_secret_tool_ids, known_session_tool_ids, selection::is_known_tool_id,
     };
     use super::*;
 

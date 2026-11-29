@@ -45,9 +45,11 @@ pub(super) async fn write_replay(
         let start = start.clamp(consumed, history.len());
         let end = end.clamp(start, history.len());
         let mut messages = history[start..end].iter();
-        for event in &events[event_at..until_event] {
+        // Only the start record with a history offset consumes the initial user message.
+        write_through(output, session_id, &mut messages, Role::User).await?;
+        for event in &events[event_at + 1..until_event] {
             match event.kind {
-                SessionEventKind::Started | SessionEventKind::Steered => {
+                SessionEventKind::Steered => {
                     write_through(output, session_id, &mut messages, Role::User).await?;
                 }
                 SessionEventKind::AssistantText => {

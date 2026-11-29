@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
 use agenkitty_core::{SessionEvent, SessionEventKind, SessionSourceRef};
-use agk_core::{Message, Role, SessionUsage, ToolFileChange};
+use agk_core::{ContentPart, Message, Role, SessionUsage, ToolFileChange};
 use anyhow::Result;
 use serde_json::{Value, json};
 use tokio::io::AsyncWrite;
 
+use crate::attachments::{decode_image, has_images};
 use crate::tools::session::redact_text_to_limit;
 
 use super::rpc::{file_changes, message_chunk, tool_update, update, usage_frame, write_frame};
@@ -104,6 +105,30 @@ async fn write_text(
         Role::Assistant => "agent_message_chunk",
         _ => return Ok(false),
     };
+    if message.role == Role::User && has_images(&message.content) {
+        let mut shown = false;
+        for part in &message.content.parts {
+            let chunk = match part {
+                ContentPart::Text { text } if !text.is_empty() => {
+                    message_chunk(kind, &redact_text_to_limit(text, 256 * 1024))
+                }
+                ContentPart::Media(media) => {
+                    let Some(data) = media
+                        .data_base64
+                        .as_deref()
+                        .filter(|data| decode_image(&media.media_type, data).is_ok())
+                    else {
+                        continue;
+                    };
+                    json!({"sessionUpdate":kind,"content":{"type":"image","mimeType":media.media_type,"data":data}})
+                }
+                _ => continue,
+            };
+            write_frame(output, &update(session_id, chunk)).await?;
+            shown = true;
+        }
+        return Ok(shown);
+    }
     let text = redact_text_to_limit(&message.text(), 256 * 1024);
     if text.is_empty() {
         return Ok(false);

@@ -775,6 +775,60 @@ async fn invalid_requests_do_not_create_or_replace_sessions() {
 }
 
 #[tokio::test]
+async fn headless_workspace_image_survives_acp_restart() {
+    use agk_primitives::base64_decode;
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a2+kAAAAASUVORK5CYII=";
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    std::fs::write(root.join("pixel.png"), base64_decode(PNG).unwrap()).unwrap();
+    let model = "local/claude-sonnet-4-6";
+    let run = Command::new(AGK)
+        .current_dir(&root)
+        .args([
+            "run",
+            "--model",
+            model,
+            "--image",
+            "pixel.png",
+            "--format",
+            "stream-jsonl",
+            "inspect the pixel",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stream = String::from_utf8(run.stdout).unwrap();
+    let session = stream
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|frame| frame["thread_id"].is_string())
+        .unwrap();
+    let mut client = Client::launch_with_args(&root, None, &["--model", model], TIMEOUT).await;
+    client
+        .send(
+            json!(4),
+            "session/load",
+            json!({"sessionId": session["thread_id"],"cwd":root}),
+        )
+        .await;
+    let (updates, response) = client.collect_until(4).await;
+    assert!(response["result"].is_object(), "{response}");
+    let image = json!({"type":"image","mimeType":"image/png","data":PNG});
+    assert!(
+        updates
+            .iter()
+            .any(|frame| frame["params"]["update"]["content"] == image)
+    );
+    client.shutdown().await;
+}
+
+#[tokio::test]
 async fn native_file_and_embedded_context_replay_and_reject_outside_workspace() {
     let work = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();

@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 
 use crate::args::{SessionOptions, canonical_workspace};
-use crate::attachments::PromptText;
+use crate::attachments::{PromptContent, has_images, validate_inline_file_uri};
 use crate::sessions::SessionListFilter;
 use crate::settings::{ConfigChange, parse_choice};
 use crate::supervisor::{AgentRunOptions, FrameworkRunner};
@@ -91,6 +91,11 @@ enum PromptBlock {
     Resource {
         resource: EmbeddedResource,
     },
+    Image {
+        data: String,
+        mime_type: String,
+        uri: Option<String>,
+    },
     #[serde(other)]
     Unsupported,
 }
@@ -100,7 +105,62 @@ enum PromptBlock {
 struct EmbeddedResource {
     uri: String,
     mime_type: Option<String>,
-    text: String,
+    text: Option<String>,
+    blob: Option<String>,
+}
+
+impl PromptBlock {
+    fn append(self, content: &mut PromptContent, runner: &FrameworkRunner) -> Result<()> {
+        match self {
+            Self::Text { text } => {
+                content.text(text);
+                Ok(())
+            }
+            Self::ResourceLink { uri, mime_type } => {
+                content.file_uri(runner.attachment_root()?, &uri, mime_type.as_deref())
+            }
+            Self::Resource { resource } => {
+                let uri = url::Url::parse(&resource.uri)?;
+                let root = (uri.scheme() == "file")
+                    .then(|| runner.attachment_root())
+                    .transpose()?;
+                match (resource.text, resource.blob) {
+                    (Some(text), None) => {
+                        content.embedded(&uri, resource.mime_type.as_deref(), text, root)
+                    }
+                    (None, Some(blob))
+                        if resource
+                            .mime_type
+                            .as_ref()
+                            .is_some_and(|mime| mime.starts_with("image/")) =>
+                    {
+                        if let Some(root) = root {
+                            validate_inline_file_uri(root, &uri)?;
+                        }
+                        content.image(resource.mime_type.as_deref().unwrap_or_default(), &blob)
+                    }
+                    (None, Some(blob)) => {
+                        content.embedded_blob(&uri, resource.mime_type.as_deref(), &blob, root)
+                    }
+                    _ => anyhow::bail!("embedded resource must contain text or a blob"),
+                }
+            }
+            Self::Image {
+                data,
+                mime_type,
+                uri,
+            } => {
+                if let Some(uri) = uri {
+                    let uri = url::Url::parse(&uri)?;
+                    if uri.scheme() == "file" {
+                        validate_inline_file_uri(runner.attachment_root()?, &uri)?;
+                    }
+                }
+                content.image(&mime_type, &data)
+            }
+            Self::Unsupported => anyhow::bail!("unsupported prompt content type"),
+        }
+    }
 }
 
 struct Session {
@@ -281,7 +341,7 @@ impl Agent {
                 "agentInfo": {"name": "agk", "title": "AGK", "version": env!("CARGO_PKG_VERSION")},
                 "agentCapabilities": {
                     "loadSession": true,
-                    "promptCapabilities": {"embeddedContext":true},
+                    "promptCapabilities": {"embeddedContext":true, "image":self.options.accepts_image_prompts()},
                     "sessionCapabilities": {"list": {}, "resume": {}, "close": {}},
                     "_meta": {(STEER_CAPABILITY): true, (rpc::USAGE_CAPABILITY):true}
                 },
@@ -532,32 +592,9 @@ impl Agent {
         {
             return Some(error(id, -32010, "Session already has an active turn"));
         }
-        let mut context = PromptText::default();
+        let mut context = PromptContent::default();
         for block in prompt.prompt {
-            let added = match block {
-                PromptBlock::Text { text } => {
-                    context.text(text);
-                    Ok(())
-                }
-                PromptBlock::ResourceLink { uri, mime_type } => session
-                    .runner
-                    .attachment_root()
-                    .and_then(|root| context.file_uri(root, &uri, mime_type.as_deref())),
-                PromptBlock::Resource { resource } => url::Url::parse(&resource.uri)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|uri| {
-                        let root = if uri.scheme() == "file" {
-                            Some(session.runner.attachment_root()?)
-                        } else {
-                            None
-                        };
-                        context.embedded(&uri, resource.mime_type.as_deref(), resource.text, root)
-                    }),
-                PromptBlock::Unsupported => {
-                    return Some(error(id, -32602, "Unsupported prompt content type"));
-                }
-            };
-            if added.is_err() {
+            if block.append(&mut context, &session.runner).is_err() {
                 return Some(error(
                     id,
                     -32602,
@@ -565,12 +602,19 @@ impl Agent {
                 ));
             }
         }
-        let text = context.finish();
-        if text.trim().is_empty() {
-            return Some(error(id, -32602, "Prompt text is empty"));
+        let content = context.finish();
+        let images = has_images(&content);
+        if images && !self.options.accepts_image_prompts() {
+            return Some(error(
+                id,
+                -32602,
+                "Image prompts are unavailable under the host model configuration",
+            ));
         }
-        let mut options = session.options.clone();
-        options.prompt = text;
+        if !images && content.as_text().trim().is_empty() {
+            return Some(error(id, -32602, "Prompt content is empty"));
+        }
+        let options = session.options.clone();
         self.turn_sequence += 1;
         let (approver, approvals) = tokio::sync::mpsc::channel(32);
         let runner = session
@@ -581,7 +625,7 @@ impl Agent {
             prompt.session_id,
             id,
             self.turn_sequence,
-            runner.start_prompt(options),
+            runner.start_prompt_content(options, content),
             approvals,
             self.usage_extension,
         ));

@@ -6,11 +6,11 @@ use std::sync::Arc;
 use agenkitty_core::{PolicyEvaluator, ToolProfile};
 use agk::server::{Agenkit, AgentEvent, AgentEventRedactor, SecretString};
 use agk_anthropic::AnthropicProvider;
-use agk_core::{ModelRef, Redactor, ThinkingLevel};
+use agk_core::{Content, ModelRef, Redactor, ThinkingLevel};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use crate::attachments::PromptText;
+use crate::attachments::{PromptContent, UnsupportedImageModel, has_images, model_accepts_images};
 use crate::events::{render_human, render_jsonl};
 use crate::policy::{AutoApprover, ToolApprover, TtyApprover};
 use crate::project::{ProjectContext, load_project_config};
@@ -80,6 +80,9 @@ struct RunArgs {
     /// Include a UTF-8 file from this workspace. Repeat for multiple files.
     #[arg(long, value_name = "PATH")]
     file: Vec<PathBuf>,
+    /// Include a workspace PNG, JPEG, GIF, or WebP image in a vision-capable turn.
+    #[arg(long, value_name = "PATH")]
+    image: Vec<PathBuf>,
     /// Prompt to send to the agent.
     prompt: String,
 }
@@ -411,6 +414,12 @@ async fn doctor(args: DoctorArgs) -> Result<()> {
 }
 
 impl SessionOptions {
+    pub(crate) fn accepts_image_prompts(&self) -> bool {
+        self.provider
+            .read_env_file()
+            .and_then(|env| self.provider.models(&env))
+            .is_ok_and(|models| models.iter().any(|model| model_accepts_images(model)))
+    }
     pub(crate) fn session_host(&self, workspace: &Path) -> Result<Option<SessionHost>> {
         session_host(workspace, self.session_root.as_deref())
     }
@@ -472,15 +481,18 @@ async fn run_prompt(args: RunArgs) -> Result<()> {
         effort: args.session.effort,
         profile: args.session.tool_options.tool_profile,
     });
-    let mut context = PromptText::default();
+    let mut context = PromptContent::default();
     context.text(args.prompt);
-    if !args.file.is_empty() {
+    if !args.file.is_empty() || !args.image.is_empty() {
         let root = runner.attachment_root()?;
         for file in args.file {
             context.file(root, &file)?;
         }
+        for image in args.image {
+            context.image_file(root, &image)?;
+        }
     }
-    options.prompt = context.finish();
+    let content = context.finish();
     options.thread_id = args.thread_id;
     // Approver selection: `--yes` auto-approves (the explicit opt-out for
     // CI/piped runs); otherwise prompt the operator when on a terminal;
@@ -496,9 +508,9 @@ async fn run_prompt(args: RunArgs) -> Result<()> {
         None => runner,
     };
     if matches!(args.format, OutputFormat::StreamJsonl) {
-        return stream_prompt(&runner, options).await;
+        return stream_prompt(&runner, options, content).await;
     }
-    let report = runner.run_prompt(options).await?;
+    let report = runner.run_prompt_content(options, content).await?;
 
     match args.format {
         OutputFormat::Human => render_human(&report.events),
@@ -516,13 +528,22 @@ async fn run_prompt(args: RunArgs) -> Result<()> {
     Ok(())
 }
 
-async fn stream_prompt(runner: &FrameworkRunner, mut options: AgentRunOptions) -> Result<()> {
+async fn stream_prompt(
+    runner: &FrameworkRunner,
+    mut options: AgentRunOptions,
+    content: Content,
+) -> Result<()> {
     let thread_id = match options.thread_id.take() {
         Some(id) => id,
-        None => runner.create_session(&options).await?,
+        None => {
+            if has_images(&content) && !model_accepts_images(&options.model) {
+                return Err(UnsupportedImageModel.into());
+            }
+            runner.create_session(&options).await?
+        }
     };
     options.thread_id = Some(thread_id.clone());
-    let mut run = runner.start_prompt(options);
+    let mut run = runner.start_prompt_content(options, content);
     let mut redactor = AgentEventRedactor::new(
         Redactor::new().secret_classifier(agenkitty_core::looks_like_secret),
     );

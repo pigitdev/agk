@@ -6,6 +6,7 @@ use agk_core::{AgentWireEvent, Redactor, WireStopReason};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use crate::attachments::UnsupportedImageModel;
 use crate::supervisor::LiveRun;
 
 use super::{approvals::Approval, rpc};
@@ -178,6 +179,13 @@ impl Turn {
     pub async fn finish(self) -> Value {
         let report = self.run.finish().await;
         let stop = match (report, self.cancelled, self.terminal) {
+            (Err(error), _, _) if error.is::<UnsupportedImageModel>() => {
+                return rpc::error(
+                    self.request_id,
+                    -32602,
+                    "The selected model does not support image attachments",
+                );
+            }
             (Ok(_), true, _) => "cancelled",
             (Ok(report), false, Some(reason)) if !report.failed() => match reason {
                 WireStopReason::Idle => "end_turn",

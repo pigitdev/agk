@@ -329,6 +329,209 @@ async fn usage_updates_are_cumulative_and_replay_only_the_latest_snapshot() {
 }
 
 #[tokio::test]
+async fn image_prompts_reach_vision_models_and_survive_a_switch_to_text() {
+    use std::sync::Mutex;
+
+    use agk::server::catalog::{Model, register};
+    use agk::server::{BoxFuture, GenerateRequest, GenerateResponse, Provider, ProviderContext};
+    use agk_core::{AgenkitResult, ContentPart};
+
+    struct RecordingProvider(Arc<Mutex<Vec<GenerateRequest>>>);
+
+    impl Provider for RecordingProvider {
+        fn id(&self) -> &str {
+            "local"
+        }
+
+        fn generate<'a>(
+            &'a self,
+            request: GenerateRequest,
+            _context: &'a ProviderContext,
+        ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>> {
+            self.0.lock().unwrap().push(request);
+            Box::pin(async { Ok(GenerateResponse::text("fixture answer")) })
+        }
+    }
+
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let vision = "local/vision-fixture";
+    let text_model = "local/text-fixture";
+    register(Model::new(vision, 8192, 1024)).unwrap();
+    register(Model {
+        vision: false,
+        ..Model::new(text_model, 8192, 1024)
+    })
+    .unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let builder = Agenkit::builder()
+        .provider(RecordingProvider(requests.clone()))
+        .default_model(ModelRef::new(vision));
+    let runner = FrameworkRunner::from_builder_with_repo_tools_and_session_root(
+        builder,
+        &root,
+        root.join("sessions"),
+    )
+    .unwrap()
+    .with_session_settings(SessionSettings {
+        workspace: root.clone(),
+        models: vec![vision.into(), text_model.into()],
+        default_effort: None,
+        default_profile: Default::default(),
+        overrides: Default::default(),
+    });
+    let mut options = AgentRunOptions {
+        agent_id: "fixture".into(),
+        model: vision.into(),
+        system: String::new(),
+        prompt: String::new(),
+        thread_id: None,
+        max_steps_per_turn: 3,
+        tool_ids: vec![],
+    };
+    let id = runner.create_session(&options).await.unwrap();
+    options.thread_id = Some(id.clone());
+    let mut agent = Agent {
+        options: TestArgs::parse_from([
+            "agk acp",
+            "--session-root",
+            "sessions",
+            "--model",
+            vision,
+            "--allow-model",
+            text_model,
+        ])
+        .session,
+        initialized: false,
+        sessions: HashMap::from([(
+            id.clone(),
+            Session {
+                runner,
+                options,
+                configuration: None,
+            },
+        )]),
+        active: VecDeque::new(),
+        turn_sequence: 0,
+        steering: false,
+        usage_extension: false,
+    };
+    let initialization = agent.initialize(json!(0), &json!({"protocolVersion":1}));
+    assert_eq!(
+        initialization["result"]["agentCapabilities"]["promptCapabilities"]["image"],
+        true
+    );
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a2+kAAAAASUVORK5CYII=";
+    let image = json!({"type":"image","mimeType":"image/png","data":PNG});
+    let examine = json!({"type":"text","text":"inspect this pixel"});
+    let send = |prompt: Vec<Value>| json!({"sessionId":id,"prompt":prompt});
+    let mut wrong_mime = image.clone();
+    wrong_mime["mimeType"] = json!("image/jpeg");
+    assert_eq!(
+        agent.prompt(json!(1), send(vec![wrong_mime])).unwrap()["error"]["code"],
+        -32602
+    );
+    assert!(
+        agent
+            .prompt(json!(2), send(vec![examine, image.clone()]))
+            .is_none()
+    );
+    assert_eq!(
+        finish_turn(agent.active.pop_front().unwrap()).await["result"]["stopReason"],
+        "end_turn"
+    );
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let parts = &requests[0].messages.last().unwrap().content.parts;
+        assert_eq!(parts[0].as_text(), Some("inspect this pixel"));
+        let ContentPart::Media(media) = &parts[1] else {
+            panic!("provider did not receive the image")
+        };
+        assert_eq!(media.media_type, "image/png");
+        assert_eq!(media.data_base64.as_deref(), Some(PNG));
+        assert!(media.url.is_none());
+    }
+
+    assert!(
+        agent
+            .set_config_option(
+                json!(3),
+                json!({"sessionId":id,"configId":"model","value":text_model})
+            )
+            .await["result"]
+            .is_object()
+    );
+    let rejected = json!({"type":"text","text":"this turn should never be stored"});
+    assert!(
+        agent
+            .prompt(json!(4), send(vec![rejected, image.clone()]))
+            .is_none()
+    );
+    assert_eq!(
+        finish_turn(agent.active.pop_front().unwrap()).await["error"]["code"],
+        -32602
+    );
+    let follow_up = json!({"type":"text","text":"follow up by text"});
+    assert!(agent.prompt(json!(5), send(vec![follow_up])).is_none());
+    assert_eq!(
+        finish_turn(agent.active.pop_front().unwrap()).await["result"]["stopReason"],
+        "end_turn"
+    );
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].model.as_str(), text_model);
+        let parts: Vec<_> = requests[1]
+            .messages
+            .iter()
+            .flat_map(|m| &m.content.parts)
+            .collect();
+        assert!(
+            parts
+                .iter()
+                .all(|part| !matches!(part, ContentPart::Media(_)))
+        );
+        assert!(
+            parts
+                .iter()
+                .any(|part| part.as_text() == Some("[Image from an earlier turn]"))
+        );
+    }
+
+    agent.sessions.clear();
+    let mut wire = Vec::new();
+    agent
+        .handle(
+            Request {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(6)),
+                method: "session/load".into(),
+                params: json!({"sessionId":id,"cwd":root}),
+            },
+            &mut wire,
+        )
+        .await
+        .unwrap();
+    let wire = String::from_utf8(wire).unwrap();
+    let blocks: Vec<_> = wire
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|frame| frame["params"]["update"]["sessionUpdate"] == "user_message_chunk")
+        .map(|frame| frame["params"]["update"]["content"].clone())
+        .collect();
+    assert_eq!(
+        blocks,
+        vec![
+            json!({"type":"text","text":"inspect this pixel"}),
+            image,
+            json!({"type":"text","text":"follow up by text"})
+        ]
+    );
+}
+
+#[tokio::test]
 async fn cancel_releases_the_writer_and_rejects_late_approval() {
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path().canonicalize().unwrap();

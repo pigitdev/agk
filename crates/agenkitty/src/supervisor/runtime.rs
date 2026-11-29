@@ -10,12 +10,13 @@ use agk::server::{
     AgentConfig, AgentEvent, AgentEventRedactor, AgentSession, AuthUser, MockProvider, Principal,
     SessionThreadStore, StopReason, ToolCall, ToolDecision,
 };
-use agk_core::{AgentThreadId, AgentWireEvent, Message, Redactor};
+use agk_core::{AgentThreadId, AgentWireEvent, Content, Message, Redactor};
 use agk_oai::OpenAiProvider;
 use agk_qwen::QwenProvider;
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 
+use crate::attachments::{UnsupportedImageModel, has_images, model_accepts_images};
 use crate::events::{FrameworkEvent, RunStatus};
 use crate::policy::{ToolApprover, no_approver_reason};
 use crate::project::load_project_config;
@@ -403,7 +404,15 @@ impl FrameworkRunner {
     /// events, collected. A host that shows the turn as it happens, or talks
     /// to it while it runs, uses [`start_prompt`](Self::start_prompt).
     pub async fn run_prompt(&self, options: AgentRunOptions) -> Result<AgentRunReport> {
-        self.run(options, None).await
+        self.run(options, None, None).await
+    }
+
+    pub(crate) async fn run_prompt_content(
+        &self,
+        options: AgentRunOptions,
+        content: Content,
+    ) -> Result<AgentRunReport> {
+        self.run(options, Some(content), None).await
     }
 
     /// Start one prompt and hand back the run while it goes: every
@@ -415,6 +424,18 @@ impl FrameworkRunner {
     /// task, so this needs a Tokio runtime. Dropping the run before it
     /// finishes requests cancellation of its turn.
     pub fn start_prompt(&self, options: AgentRunOptions) -> LiveRun {
+        self.start_turn(options, None)
+    }
+
+    pub(crate) fn start_prompt_content(
+        &self,
+        options: AgentRunOptions,
+        content: Content,
+    ) -> LiveRun {
+        self.start_turn(options, Some(content))
+    }
+
+    fn start_turn(&self, options: AgentRunOptions, content: Option<Content>) -> LiveRun {
         let (tx, events) = tokio::sync::mpsc::unbounded_channel();
         let (configuration_tx, configuration) = self
             .settings
@@ -428,7 +449,7 @@ impl FrameworkRunner {
             configuration_tx,
             handle: handle.clone(),
         };
-        let task = tokio::spawn(async move { runner.run(options, Some(live)).await });
+        let task = tokio::spawn(async move { runner.run(options, content, Some(live)).await });
         LiveRun {
             events,
             configuration,
@@ -477,6 +498,7 @@ impl FrameworkRunner {
     async fn run(
         &self,
         mut options: AgentRunOptions,
+        content: Option<Content>,
         mut live: Option<Live>,
     ) -> Result<AgentRunReport> {
         let (_turn_lock, saved) = match options.thread_id.as_deref() {
@@ -502,6 +524,9 @@ impl FrameworkRunner {
         } else {
             None
         };
+        if content.as_ref().is_some_and(has_images) && !model_accepts_images(&options.model) {
+            return Err(UnsupportedImageModel.into());
+        }
         let config = AgentConfig::new()
             .model(ModelRef::new(options.model.clone()))
             .system(options.system.clone())
@@ -709,7 +734,10 @@ impl FrameworkRunner {
         if let Some(live) = &live {
             live.handle.open(&session);
         }
-        let mut stream = session.prompt(options.prompt);
+        let mut stream = match content {
+            Some(content) => session.prompt_content(content),
+            None => session.prompt(options.prompt),
+        };
         if let Some(live) = &live {
             live.handle.started();
         }

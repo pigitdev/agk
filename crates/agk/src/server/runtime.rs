@@ -28,10 +28,11 @@ use tracing::Instrument as _;
 
 use crate::server::Principal;
 use agk_core::{
-    AgenkitError, AgenkitResult, AgentThreadId, AgentWireEvent, ArtifactRef, Content, CostEstimate,
-    MediaGroupRef, Message, ModelRef, Redactor, Role, RunId, SessionContextUsage, SessionUsage,
-    StepId, StepKind, StepStatus, ThinkingLevel, ThreadRetention, ToolCall, ToolDescriptor,
-    ToolFileChange, TraceId, Usage, WireArtifactOrigin, WireMediaMode, WireStopReason, events,
+    AgenkitError, AgenkitResult, AgentThreadId, AgentWireEvent, ArtifactRef, Content, ContentPart,
+    CostEstimate, MediaGroupRef, Message, ModelRef, Redactor, Role, RunId, SessionContextUsage,
+    SessionUsage, StepId, StepKind, StepStatus, ThinkingLevel, ThreadRetention, ToolCall,
+    ToolDescriptor, ToolFileChange, TraceId, Usage, WireArtifactOrigin, WireMediaMode,
+    WireStopReason, events,
 };
 use futures::future::BoxFuture;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -644,6 +645,19 @@ fn total_usage_cost(records: &[UsageRecord]) -> Option<CostEstimate> {
         .filter(|cost| cost.currency == first.currency)
         .fold(first.amount, |amount, cost| amount + cost.amount);
     Some(CostEstimate::new(first.currency.clone(), amount))
+}
+
+fn replace_history_images(messages: &mut [Message]) {
+    for message in messages
+        .iter_mut()
+        .filter(|message| message.role == Role::User)
+    {
+        for part in &mut message.content.parts {
+            if matches!(part, ContentPart::Media(media) if media.media_type.starts_with("image/")) {
+                *part = ContentPart::text("[Image from an earlier turn]");
+            }
+        }
+    }
 }
 
 /// Typed steering hooks (L3) — host-side closures that *steer* the loop. The
@@ -1313,8 +1327,22 @@ impl AgentSession {
     /// steering state. Await the stream to completion (or `abort`) before the
     /// next prompt.
     pub fn prompt(&self, text: impl Into<String>) -> UnboundedReceiverStream<AgentEvent> {
+        self.start_turn(Content::text(text), false)
+    }
+
+    /// Prompt with ordered text and media parts. For models without a
+    /// catalogued vision capability, earlier images become placeholders in the request.
+    /// The durable history and the new prompt retain their original parts.
+    pub fn prompt_content(&self, content: Content) -> UnboundedReceiverStream<AgentEvent> {
+        self.start_turn(content, true)
+    }
+
+    fn start_turn(
+        &self,
+        content: Content,
+        adapt_history: bool,
+    ) -> UnboundedReceiverStream<AgentEvent> {
         let (tx, rx) = unbounded_channel();
-        let text = text.into();
 
         // Single-active-turn guard: claim the turn lock, or reject.
         if self
@@ -1338,7 +1366,7 @@ impl AgentSession {
         tokio::spawn(
             async move {
                 let _ = tx.send(AgentEvent::Started);
-                let result = session.run_one_prompt(text, &tx).await;
+                let result = session.run_one_prompt(content, adapt_history, &tx).await;
                 // Release the turn lock and drop any steer left unconsumed, so it
                 // can't leak into the next prompt.
                 if let Ok(mut queue) = session.controls.queue.lock() {
@@ -1454,15 +1482,30 @@ impl AgentSession {
     /// reason or nothing more can be folded.
     async fn run_one_prompt(
         &self,
-        text: String,
+        content: Content,
+        adapt_history: bool,
         events: &UnboundedSender<AgentEvent>,
     ) -> AgenkitResult<StopReason> {
         // Seed the model context from the compacted history (W7) — already
         // `Vec<Message>` (full fidelity), so any persisted tool turns replay
         // verbatim — then append the new prompt.
         let mut messages: Vec<Message> = self.thread.active_history().await?;
+        let omit_historical_images = adapt_history
+            && !self
+                .config
+                .model
+                .as_ref()
+                .or(self.inner.default_model.as_ref())
+                .and_then(super::catalog::lookup)
+                .is_some_and(|model| model.vision);
+        if omit_historical_images {
+            if content.parts.iter().any(|part| matches!(part, ContentPart::Media(media) if media.media_type.starts_with("image/"))) {
+                return Err(AgenkitError::config("the selected model does not accept image input"));
+            }
+            replace_history_images(&mut messages);
+        }
         let mut persist_from = messages.len();
-        messages.push(Message::user(text.clone()));
+        messages.push(Message::user(content.clone()));
 
         // Persist the prompt UP FRONT so it survives a mid-turn error (the turn
         // below may fail before producing an answer — the question must not be
@@ -1472,7 +1515,7 @@ impl AgentSession {
             .append(
                 &self.thread.id,
                 self.thread.owner(),
-                vec![Message::user(text)],
+                vec![Message::user(content)],
             )
             .await?;
 
@@ -1521,6 +1564,9 @@ impl AgentSession {
                 return Ok(StopReason::ContextFull);
             }
             messages = self.thread.active_history().await?;
+            if omit_historical_images {
+                replace_history_images(&mut messages);
+            }
             persist_from = messages.len();
             // The kept messages end with tool results or a message of the
             // person's, which the model answers; a bare summary needs a nudge.

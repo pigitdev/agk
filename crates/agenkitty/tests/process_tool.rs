@@ -501,7 +501,7 @@ async fn egress_shim_is_the_only_route_out_of_the_namespace() {
     }
     const MARKER: &str = "EGRESS-MARKER-9f3c";
     let workspace = tempfile::tempdir().unwrap();
-    let shim_bin = env!("CARGO_BIN_EXE_agenkitty");
+    let shim_bin = env!("CARGO_BIN_EXE_agk");
 
     // Part A — CONTROL: plain `--unshare-net` (no proxy). Direct egress is dead.
     // A raw connect to an unroutable TEST-NET address (192.0.2.1, no DNS) fails

@@ -12,9 +12,9 @@ use crate::project::ProjectContext;
 use crate::supervisor::{AgentRunOptions, FrameworkRunner, QwenProviderConfig};
 use crate::tools::resolve_tool_ids;
 
-/// Agenkitty framework CLI.
+/// AGK command-line interface.
 #[derive(Debug, Parser)]
-#[command(name = "agenkitty")]
+#[command(name = "agk")]
 #[command(about = "Open agent framework on top of AGK")]
 pub struct Cli {
     #[command(subcommand)]
@@ -147,7 +147,7 @@ pub async fn run() -> Result<()> {
 async fn doctor(args: DoctorArgs) -> Result<()> {
     let project = ProjectContext::discover(&args.path)
         .with_context(|| format!("discover project at `{}`", args.path.display()))?;
-    println!("agenkitty doctor");
+    println!("agk doctor");
     println!("  root: {}", project.root.display());
     println!("  AGENTS.md: {}", yes_no(project.agents_md.is_some()));
     println!(

@@ -1,6 +1,6 @@
-//! `agenkitty skills` subcommand: exit-code matrix and JSON envelope
+//! `agk skills` subcommand: exit-code matrix and JSON envelope
 //! stability (RFC-121 binary execution mode, folded into the framework
-//! binary). Drives the real `agenkitty` binary via `CARGO_BIN_EXE`.
+//! binary). Drives the real `agk` binary via `CARGO_BIN_EXE`.
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -11,7 +11,7 @@ use std::process::{Command, Output};
 use tempfile::TempDir;
 
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_agenkitty"))
+    Command::new(env!("CARGO_BIN_EXE_agk"))
         .arg("skills")
         .args(args)
         .output()

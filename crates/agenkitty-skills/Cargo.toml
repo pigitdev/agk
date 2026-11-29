@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Agent Skills (agentskills.io) loader library for the Agenkitty framework: discovery, validation, and progressive-disclosure reads. The CLI surface is the `agenkitty skills` subcommand."
+description = "Agent Skills (agentskills.io) loader library for the Agenkitty framework: discovery, validation, and progressive-disclosure reads. The CLI surface is the `agk skills` subcommand."
 
 [dependencies]
 # `looks_like_secret` — the one shared secret-content classifier (F3). The

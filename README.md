@@ -2,16 +2,16 @@
 
 AGK is a Rust workspace for building and hosting agents. Agenkit provides the runtime, model providers, typed flows, and client-safe streams. Agenkitty builds on it with agent specifications, skills, tool policy, and a local command-line runner.
 
-The workspace builds independently from Pocopine. Use `agk` for the runtime, `agk-core` for shared contracts, and `agk-anthropic`, `agk-oai`, or `agk-qwen` for providers. Cargo packages and the CLI in the Agenkitty family keep their `agenkitty` names.
+The workspace builds independently from Pocopine. Use `agk` for the runtime, `agk-core` for shared contracts, and `agk-anthropic`, `agk-oai`, or `agk-qwen` for providers. The `agenkitty` package provides the `agk` executable.
 
 ## Get started
 
 ```sh
 cargo run --locked -p agk --example summarize
-cargo run --locked -p agenkitty --bin agenkitty -- --help
+cargo run --locked -p agenkitty --bin agk -- --help
 ```
 
-The summary example uses a mock model and needs no API key. See the [Agenkit guide](docs/guides/agenkit/README.md) for runtime setup and the [Qwen example](examples/agenkitty-qwen/README.md) for running the Agenkitty CLI with a provider.
+The summary example uses a mock model and needs no API key. See the [Agenkit guide](docs/guides/agenkit/README.md) for runtime setup and the [Qwen example](examples/agenkitty-qwen/README.md) for running the `agk` CLI with a provider.
 
 ## Host integration
 

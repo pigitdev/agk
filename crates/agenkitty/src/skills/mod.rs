@@ -1,4 +1,4 @@
-//! `agenkitty skills` — the loader's CLI surface (RFC-121 binary execution
+//! `agk skills` — the loader's CLI surface (RFC-121 binary execution
 //! mode, folded into the framework binary). The model-facing tool family
 //! lives separately at [`crate::tools::skills`]; this module is the
 //! operator-facing surface.

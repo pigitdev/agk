@@ -48,7 +48,7 @@ pub struct SandboxPolicy {
     /// control. `None` = no proxy lockdown.
     pub egress_proxy_uds: Option<PathBuf>,
     /// Binary providing the `__egress-shim` entrypoint (Tier-2). `None` uses
-    /// `current_exe()` — correct when the running binary is the agenkitty CLI; a
+    /// `current_exe()` — correct when the running binary is the `agk` CLI; a
     /// downstream host that embeds agenkitty as a library must point this at an
     /// agenkitty binary.
     pub egress_shim_path: Option<PathBuf>,

@@ -39,7 +39,7 @@ pub struct ProcessToolConfig {
     /// backend). Prevents a direct-socket bypass, not just well-behaved clients.
     pub egress_proxy_uds: Option<PathBuf>,
     /// Binary providing the `__egress-shim` entrypoint for Tier-2. `None` uses the
-    /// running executable (correct when it is the agenkitty CLI); set this when
+    /// running executable (correct when it is the `agk` CLI); set this when
     /// embedding agenkitty as a library in another binary.
     pub egress_shim_path: Option<PathBuf>,
     /// Optional secret-handle runtime shared with `secret.*` tools. When set,

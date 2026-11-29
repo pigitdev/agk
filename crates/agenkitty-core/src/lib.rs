@@ -3,7 +3,7 @@
 //! This crate contains portable data types only: agent specs, framework events,
 //! policy/capability decisions, sandbox descriptions, and tool-use planning
 //! contracts. Host execution, filesystem access, provider credentials, and
-//! process control stay in the `agenkitty` binary crate.
+//! process control stay in the `agenkitty` crate, which also provides the `agk` CLI.
 
 pub mod config;
 pub mod events;

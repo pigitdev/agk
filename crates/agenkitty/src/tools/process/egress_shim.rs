@@ -1,7 +1,7 @@
 //! In-namespace egress relay shim (Tier-2 bypass-prevention).
 //!
 //! Invoked as the bubblewrap `--unshare-net` entrypoint via the hidden
-//! `agenkitty __egress-shim` subcommand. Inside that namespace there is **no
+//! `agk __egress-shim` subcommand. Inside that namespace there is **no
 //! internet route**; the host egress proxy's Unix socket is bound in. This shim
 //! listens on loopback, splices each connection to that UDS (→ the allowlisted
 //! proxy), sets `HTTP_PROXY` to its own loopback address, and runs the real

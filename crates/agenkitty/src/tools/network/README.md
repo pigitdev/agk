@@ -191,7 +191,7 @@ and `net.fetch` share one policy + one guard.
   `ProcessToolConfig::egress_proxy_uds` (or `SandboxPolicy::with_egress_proxy_uds`)
   to a UDS the proxy serves (`EgressProxy::bind_uds`). The child then runs under
   bwrap `--unshare-net` (no internet route at all) with that UDS bound in, wrapped
-  by an **in-namespace relay shim** (`agenkitty __egress-shim`): the shim runs a
+  by an **in-namespace relay shim** (`agk __egress-shim`): the shim runs a
   loopback→UDS relay, exports `HTTP_PROXY=http://127.0.0.1:<p>`, and execs the real
   command — so *nothing but the allowlisted proxy is reachable*, even for a
   non-cooperating binary. `deny_inet()` keeps loopback INET open here; the

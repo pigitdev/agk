@@ -9,7 +9,7 @@
 //! - **Library**: embed [`SkillLoader`] / [`SkillCatalog`] directly. Sync,
 //!   deterministic, no runtime dependencies; every output is sanitized and
 //!   byte-bounded by construction.
-//! - **CLI**: the `agenkitty skills` subcommand (in the `agenkitty` binary)
+//! - **CLI**: the `agk skills` subcommand
 //!   exposes the same loader as `validate` / `list` / `inspect` / `index`
 //!   with stable versioned JSON output.
 //!

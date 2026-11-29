@@ -1,6 +1,6 @@
 # Agenkitty Qwen Example
 
-This example runs `agenkitty` against Qwen through the OpenAI-compatible
+This example runs `agk` against Qwen through the OpenAI-compatible
 provider.
 
 The committed `.env` file contains placeholders only. For a real run, copy it

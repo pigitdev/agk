@@ -16,8 +16,15 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup show
       - run: cargo fmt --all -- --check
+      - name: Install ast-grep
+        run: npm install --global @ast-grep/cli@0.43.0
+      - name: Check Rust safety rules
+        run: |
+          ast-grep test
+          ast-grep scan
+      - run: cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
+      - run: cargo clippy --workspace --all-features --all-targets --locked --target wasm32-unknown-unknown -- -D warnings
       - run: cargo test --workspace --all-features --locked
-      - run: cargo check --workspace --all-features --locked --target wasm32-unknown-unknown
       - name: Verify independent dependencies
         run: |
           cargo metadata --format-version 1 --locked | python3 -c '

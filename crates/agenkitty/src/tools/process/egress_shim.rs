@@ -95,8 +95,9 @@ fn exit_code_preserving_signal(status: std::process::ExitStatus) -> i32 {
     }
     if let Some(raw) = status.signal() {
         if let Ok(sig) = nix::sys::signal::Signal::try_from(raw) {
-            // SAFETY: the shim exists only to mirror the child's termination —
-            // restore the default disposition and re-raise so we die by `sig`.
+            #[allow(unsafe_code, reason = "Mirror the child process's terminating signal")]
+            // SAFETY: `sig` is a validated signal, and `SigDfl` installs the
+            // OS default disposition without registering a Rust callback.
             unsafe {
                 let _ = nix::sys::signal::signal(sig, nix::sys::signal::SigHandler::SigDfl);
             }

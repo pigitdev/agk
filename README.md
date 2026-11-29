@@ -21,10 +21,17 @@ AGK emits structured events on `agk.trace` and operational logs on `agk.log`. Ru
 
 ## Development
 
+Install ast-grep with `npm install --global @ast-grep/cli@0.43.0`. CI uses the same version.
+
 ```sh
 cargo fmt --all -- --check
+ast-grep test
+ast-grep scan
+cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
+cargo clippy --workspace --all-features --all-targets --locked --target wasm32-unknown-unknown -- -D warnings
 cargo test --workspace --all-features --locked
-cargo check --workspace --all-features --locked --target wasm32-unknown-unknown
 ```
+
+See [AGENTS.md](AGENTS.md#rust-safety) for the workspace's Rust safety rules.
 
 Agents and providers run on the host. The shared contract crates also compile for WebAssembly. The workspace uses the MIT or Apache-2.0 license. The original Pocopine RFCs in `rfcs/` document the design before extraction.

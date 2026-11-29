@@ -13,3 +13,6 @@ description = "Dependency-light, wasm-friendly contract and payload types for AG
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[lints]
+workspace = true

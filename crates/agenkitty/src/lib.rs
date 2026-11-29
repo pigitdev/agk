@@ -7,9 +7,8 @@
 //! Orchestration and production host infrastructure are intentionally kept out
 //! of this crate and provided by downstream hosts.
 //!
-//! `unsafe` is permitted but must be local, minimal, and carry a `// SAFETY:`
-//! note (e.g. post-fork `pre_exec` resource limits in the process tool). A
-//! capable host harness cannot enforce kernel-level sandboxing without it.
+//! The workspace denies unsafe code by default. The process sandbox's
+//! platform calls carry block-local exceptions and `// SAFETY:` notes.
 
 pub use agenkitty_core::*;
 

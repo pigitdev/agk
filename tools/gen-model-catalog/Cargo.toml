@@ -9,3 +9,6 @@ description = "Dev tool: codegen the agenkit model catalog from LiteLLM's model_
 
 [dependencies]
 serde_json = { workspace = true }
+
+[lints]
+workspace = true

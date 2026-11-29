@@ -1,0 +1,13 @@
+id: rust-unsafe-boundary
+valid:
+  - 'fn f() { read_value(); }'
+  - 'fn f() { println!("unsafe { read_value() }"); }'
+  - 'impl Send for Wrapper {}'
+  - 'trait Check {}'
+invalid:
+  - 'fn f() { unsafe { read_value(); } }'
+  - 'pub unsafe fn read_value() {}'
+  - 'unsafe impl Send for Wrapper {}'
+  - 'pub unsafe trait Check {}'
+  - 'unsafe extern "C" { fn read_value(); }'
+  - '#[unsafe(no_mangle)] fn read_value() {}'

@@ -29,3 +29,6 @@ tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }
 wiremock = "0.6"
 # A structured-output type for the forced-tool / streaming tests.
 schemars = "0.8"
+
+[lints]
+workspace = true

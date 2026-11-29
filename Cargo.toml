@@ -20,6 +20,16 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/pigitdev/agk"
 
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+disallowed_methods = "deny"
+missing_safety_doc = "deny"
+undocumented_unsafe_blocks = "deny"
+
 [workspace.dependencies]
 agk-primitives = { path = "crates/agk-primitives", version = "0.2.0" }
 agenkitty-core = { path = "crates/agenkitty-core", version = "0.2.0" }

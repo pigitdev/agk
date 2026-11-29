@@ -123,12 +123,32 @@ async fn unsupported_protocol_version_is_a_config_error() {
 
 #[tokio::test]
 async fn child_env_is_scrubbed() {
-    let (_dir, root) = workspace();
-    // A canary in THIS process's environment must not leak into the child.
-    // SAFETY: test-only; the var name is unique to this test.
-    unsafe { std::env::set_var("MCP_LEAK_CANARY", "leaked-secret-value") };
+    const CANARY: &str = "MCP_LEAK_CANARY";
+    const VALUE: &str = "leaked-secret-value";
+    const FIXTURE_HOST: &str = "AGK_TEST_MCP_ENV_SCRUB_HOST";
 
-    let config = fixture_config(&["--reflect-env", "MCP_LEAK_CANARY,PATH"]);
+    if std::env::var_os(FIXTURE_HOST).is_none() {
+        // Give the fixture host its ambient canary at process launch. The test
+        // harness has other threads that may read the parent's environment.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "child_env_is_scrubbed"])
+            .env(FIXTURE_HOST, "1")
+            .env(CANARY, VALUE)
+            .output()
+            .expect("run the environment-scrubbing test in its fixture host");
+        assert!(
+            output.status.success(),
+            "fixture host failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    assert_eq!(std::env::var(CANARY).as_deref(), Ok(VALUE));
+    let (_dir, root) = workspace();
+    let reflect_env = format!("{CANARY},PATH");
+    let config = fixture_config(&["--reflect-env", &reflect_env]);
     let conn = McpConnection::connect(&config, &root, &host_path())
         .await
         .expect("connect should succeed");
@@ -137,11 +157,11 @@ async fn child_env_is_scrubbed() {
 
     // env_clear means the child never inherited the canary.
     assert!(
-        instructions.contains("env:MCP_LEAK_CANARY=__unset__"),
+        instructions.contains(&format!("env:{CANARY}=__unset__")),
         "child must not inherit the host env: {instructions:?}"
     );
     assert!(
-        !instructions.contains("leaked-secret-value"),
+        !instructions.contains(VALUE),
         "the secret value must not reach the child: {instructions:?}"
     );
     // PATH is the explicit host-provided one, not whatever the child would

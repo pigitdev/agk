@@ -264,10 +264,14 @@ pub(crate) fn prepare_command(
         SandboxBackend::InProcess => Some(SandboxInstaller::build(sandbox)?),
         SandboxBackend::Bubblewrap => Some(SandboxInstaller::seccomp_only(sandbox)?),
     };
+    #[allow(
+        unsafe_code,
+        reason = "Install resource limits and confinement before exec"
+    )]
     // SAFETY: the closure runs in the forked child after `fork(2)` and before
-    // `execvp(2)`. It performs only `setrlimit(2)` and the pre-built sandbox's
-    // enforcement syscalls (Landlock `restrict_self`, seccomp `apply`) —
-    // async-signal-safe, no allocation, no locks — and returns an `io::Error` on
+    // `execvp(2)`. It applies resource limits, configures Linux dumpability,
+    // and installs the pre-built sandbox using post-fork-safe operations.
+    // There is no allocation or locking. It returns an `io::Error` on
     // failure so the spawn fails closed rather than running an unconfined child.
     unsafe {
         cmd.pre_exec(move || {

@@ -47,3 +47,6 @@ tracing-subscriber = { workspace = true, features = ["registry", "std"] }
 wiremock = "0.6"
 # Temp dirs for the durable JSONL session-store tests (W7).
 tempfile = "3"
+
+[lints]
+workspace = true

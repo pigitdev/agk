@@ -29,3 +29,6 @@ tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }
 wiremock = "0.6"
 # A structured-output type for the partial-object streaming test.
 schemars = "0.8"
+
+[lints]
+workspace = true

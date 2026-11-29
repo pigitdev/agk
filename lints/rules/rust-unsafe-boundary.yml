@@ -1,0 +1,20 @@
+id: rust-unsafe-boundary
+language: Rust
+severity: error
+message: Keep unsafe Rust in the platform process boundary.
+note: Use a safe API where possible. The two platform files are still subject to the compiler's block-local unsafe exceptions and Clippy's safety comments.
+ignores:
+  - crates/agenkitty/src/tools/process/common.rs
+  - crates/agenkitty/src/tools/process/egress_shim.rs
+rule:
+  any:
+    - kind: unsafe_block
+    - all:
+        - any:
+            - kind: function_modifiers
+            - kind: impl_item
+            - kind: trait_item
+            - kind: foreign_mod_item
+            - kind: attribute
+        - has:
+            regex: '^unsafe$'

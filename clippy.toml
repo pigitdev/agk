@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "std::env::set_var", reason = "Pass configuration explicitly or set the environment on a child Command." },
+    { path = "std::env::remove_var", reason = "Remove variables on a child Command without mutating the host environment." },
+]

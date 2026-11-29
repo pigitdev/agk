@@ -412,6 +412,7 @@ async fn run_loop<A: AiAgent>(
                 ToolErrorMode::Propagate,
                 &observer,
                 artifact_dispatch.as_ref(),
+                None,
             )
             .await?,
         );

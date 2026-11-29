@@ -35,6 +35,7 @@ use agk_core::{
 };
 use futures::future::BoxFuture;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use super::agenkit::{Agenkit, AgenkitInner};
@@ -614,20 +615,26 @@ pub(crate) struct Hooks {
         Option<Arc<dyn for<'a> Fn(&'a ToolCall) -> BoxFuture<'a, ToolDecision> + Send + Sync>>,
 }
 
-/// A handle to cancel a running turn. Cloneable; calling [`abort`](AbortHandle::abort)
-/// stops the loop at the next step boundary (between model/tool calls).
-#[derive(Clone)]
-pub struct AbortHandle(Arc<std::sync::atomic::AtomicBool>);
+/// A handle to cancel a running turn. Cancellation interrupts provider work and
+/// prevents new steps from starting.
+#[derive(Clone, Default)]
+pub struct AbortHandle(watch::Sender<bool>);
 
 impl AbortHandle {
     /// Request cancellation of the in-flight turn.
     pub fn abort(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.0.send_replace(true);
     }
 
     /// Whether cancellation has been requested.
     pub fn is_aborted(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Relaxed)
+        *self.0.borrow()
+    }
+
+    /// Wait until the turn has been asked to cancel.
+    pub async fn cancelled(&self) {
+        let mut signal = self.0.subscribe();
+        let _ = signal.wait_for(|&aborted| aborted).await;
     }
 }
 
@@ -637,13 +644,13 @@ impl AbortHandle {
 #[derive(Clone, Default)]
 pub(crate) struct TurnControls {
     queue: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
-    abort: Arc<std::sync::atomic::AtomicBool>,
+    abort: AbortHandle,
     hooks: Hooks,
 }
 
 impl TurnControls {
     fn aborted(&self) -> bool {
-        self.abort.load(std::sync::atomic::Ordering::Relaxed)
+        self.abort.is_aborted()
     }
 
     /// Pop the next steered follow-up message, if any.
@@ -831,7 +838,7 @@ impl AgentLoop {
             // are read before the next model call.
             let mut after_tools = false;
             for _ in 0..self.config.max_steps_per_turn.max(1) {
-                // Abort is checked between steps (cancels after the current call).
+                // Check cancellation before starting another step.
                 // A dropped event receiver is treated the same: the consumer left,
                 // so stop rather than make paid model/tool calls nobody reads.
                 if controls.aborted() || events.is_closed() {
@@ -868,8 +875,20 @@ impl AgentLoop {
                 // Streamed: each text fragment reaches the firehose as an
                 // `AssistantDelta` (via the observer) while the step assembles
                 // the full response for the transcript.
-                let mut response =
-                    run_model_step_streamed(&provider, request, &cx, &model, &observer).await?;
+                let cancelled = async {
+                    tokio::select! {
+                        () = controls.abort.cancelled() => {},
+                        () = events.closed() => {},
+                    }
+                };
+                let mut response = match run_model_step_streamed(
+                    &provider, request, &cx, &model, &observer, cancelled,
+                )
+                .await
+                {
+                    Err(AgenkitError::Cancelled) => return Ok(StopReason::Aborted),
+                    result => result?,
+                };
                 // RFC-122 §4.1 capture rule: inline model media goes through
                 // the sink (or fails loudly) BEFORE anything persists/streams;
                 // the message keeps only the url-form ref.
@@ -917,6 +936,7 @@ impl AgentLoop {
                         ToolErrorMode::FeedBack,
                         &observer,
                         artifact_dispatch.as_ref(),
+                        Some(&controls.abort),
                     )
                     .await?,
                 );
@@ -965,6 +985,10 @@ struct RuntimeObserver<'a> {
 impl LoopObserver for RuntimeObserver<'_> {
     fn model_request(&self, model: &ModelRef) -> Option<StepId> {
         self.trace.model_request(model)
+    }
+
+    fn model_cancelled(&self, step: Option<StepId>, model: &ModelRef) {
+        self.trace.model_cancelled(step, model);
     }
 
     fn assistant_delta(&self, delta: &str) {
@@ -1120,9 +1144,9 @@ impl AgentSession {
         }
     }
 
-    /// A handle to cancel the running turn (stops at the next step boundary).
+    /// A handle to cancel the running turn.
     pub fn abort_handle(&self) -> AbortHandle {
-        AbortHandle(self.controls.abort.clone())
+        self.controls.abort.clone()
     }
 
     /// The durable thread id (persist this to resume the conversation later).
@@ -1218,7 +1242,7 @@ impl AgentSession {
         // Reset abort SYNCHRONOUSLY (before the task is spawned), so an `abort()`
         // the caller issues right after `prompt()` targets THIS turn and can't be
         // clobbered by a reset inside the spawned task.
-        self.controls.abort.store(false, Ordering::Relaxed);
+        self.controls.abort.0.send_replace(false);
 
         let session = self.clone();
         // Carry the caller's span into the task so the `ai.turn` opened
@@ -1389,6 +1413,9 @@ impl AgentSession {
             let produced = messages.len() > persist_from + 1;
             self.persist_turn(&messages[persist_from + 1..]).await?;
             self.record_usage(UsageSource::Turn, &model, usage).await;
+            if reason == StopReason::Aborted || self.controls.aborted() || events.is_closed() {
+                return Ok(StopReason::Aborted);
+            }
 
             // Compact if the (now longer) history would overflow the window,
             // and always when the turn stopped because it did.
@@ -2546,9 +2573,7 @@ mod tests {
             AgentConfig::new(),
         );
         let controls = TurnControls::default();
-        controls
-            .abort
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        controls.abort.abort();
         let (tx, mut rx) = unbounded_channel();
         let mut messages = vec![Message::user("hi")];
 
@@ -2557,6 +2582,112 @@ mod tests {
         assert_eq!(stop, StopReason::Aborted);
         // Aborted before the model call → no assistant text was produced.
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_pending_model_call_allows_the_thread_to_resume() {
+        use crate::server::{GenerateRequest, GenerateResponse, Provider, ProviderContext};
+        use tokio::sync::Notify;
+
+        struct PendingFirstCall(Arc<Notify>);
+        impl Provider for PendingFirstCall {
+            fn id(&self) -> &str {
+                "local"
+            }
+
+            fn generate<'a>(
+                &'a self,
+                request: GenerateRequest,
+                _context: &'a ProviderContext,
+            ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>> {
+                Box::pin(async move {
+                    if request
+                        .messages
+                        .last()
+                        .is_some_and(|m| m.text() == "interrupt me")
+                    {
+                        self.0.notify_one();
+                        return std::future::pending().await;
+                    }
+                    Ok(GenerateResponse::text("resumed"))
+                })
+            }
+        }
+
+        let started = Arc::new(Notify::new());
+        let agenkit = Agenkit::builder()
+            .provider(PendingFirstCall(started.clone()))
+            .default_model(ModelRef::new("local/default"))
+            .build()
+            .unwrap();
+        let session = AgentSession::builder(&agenkit).open(None).await.unwrap();
+        let turn = session.prompt("interrupt me");
+        tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        session.abort_handle().abort();
+        let events: Vec<_> =
+            tokio::time::timeout(std::time::Duration::from_secs(2), turn.collect())
+                .await
+                .unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                AgentEvent::Started,
+                AgentEvent::Stopped {
+                    reason: StopReason::Aborted
+                }
+            ]
+        ));
+        let resumed: Vec<_> = session.prompt("continue").collect().await;
+        assert!(matches!(
+            resumed.last(),
+            Some(AgentEvent::Stopped {
+                reason: StopReason::Idle
+            })
+        ));
+        let messages = session.history().await.unwrap();
+        assert_eq!(
+            messages.iter().map(Message::text).collect::<Vec<_>>(),
+            ["interrupt me", "continue", "resumed"]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_pending_tool_gate_records_a_blocked_result() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let agenkit = runtime();
+        let gate_started = started.clone();
+        let session = AgentSession::builder(&agenkit)
+            .config(AgentConfig::new().tools(["echo"]))
+            .before_tool_call(move |_| {
+                gate_started.notify_one();
+                Box::pin(std::future::pending())
+            })
+            .open(None)
+            .await
+            .unwrap();
+        let turn = session.prompt("use the tool");
+        tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        session.abort_handle().abort();
+        let events: Vec<_> =
+            tokio::time::timeout(std::time::Duration::from_secs(2), turn.collect())
+                .await
+                .unwrap();
+        assert!(events.iter().any(|event| matches!(event, AgentEvent::ToolBlocked { reason, .. } if reason == "turn cancelled")));
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Stopped {
+                reason: StopReason::Aborted
+            })
+        ));
+        let history = session.history().await.unwrap();
+        assert_eq!(
+            history[1].tool_calls[0].id.as_str(),
+            history[2].tool_call_id.as_deref().unwrap()
+        );
     }
 
     #[tokio::test]
@@ -2680,9 +2811,7 @@ mod tests {
                 queue.push_back("and c.rs".to_string());
             }
             if self.abort {
-                self.controls
-                    .abort
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                self.controls.abort.abort();
             }
             Box::pin(async move { Ok(EchoOut { echoed: input.text }) })
         }

@@ -1,6 +1,7 @@
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll};
 
 use agk::prelude::{Agenkit, AgenkitBuilder, ModelRef};
 use agk::server::SecretString;
@@ -406,7 +407,7 @@ impl FrameworkRunner {
     /// [`finish`](LiveRun::finish) for the same report
     /// [`run_prompt`](Self::run_prompt) returns. The turn runs on a spawned
     /// task, so this needs a Tokio runtime. Dropping the run before it
-    /// finishes aborts its turn at the next step boundary.
+    /// finishes requests cancellation of its turn.
     pub fn start_prompt(&self, options: AgentRunOptions) -> LiveRun {
         let (tx, events) = tokio::sync::mpsc::unbounded_channel();
         let handle = RunHandle::default();
@@ -843,6 +844,10 @@ impl LiveRun {
         self.events.recv().await
     }
 
+    pub(crate) fn poll_next_event(&mut self, cx: &mut TaskContext<'_>) -> Poll<Option<AgentEvent>> {
+        self.events.poll_recv(cx)
+    }
+
     /// The run's controls, to keep where the events are not read.
     pub fn handle(&self) -> RunHandle {
         self.handle.clone()
@@ -887,7 +892,7 @@ impl RunHandle {
     /// host sends what no `Steered` reported as the next prompt.
     pub fn steer(&self, text: impl Into<String>) -> bool {
         let mut c = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if c.ended {
+        if c.ended || c.aborted {
             return false;
         }
         match &c.session {
@@ -897,8 +902,7 @@ impl RunHandle {
         true
     }
 
-    /// Stop the turn at the next step boundary (between model and tool
-    /// calls); its last event is [`AgentEvent::Stopped`] with
+    /// Cancel the turn; its last event is [`AgentEvent::Stopped`] with
     /// [`StopReason::Aborted`].
     pub fn abort(&self) {
         let mut c = self.0.lock().unwrap_or_else(|p| p.into_inner());

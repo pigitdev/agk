@@ -4,9 +4,10 @@ mod approvals;
 mod rpc;
 mod turn;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use agk_core::Role;
@@ -25,6 +26,8 @@ use self::rpc::{Request, error, message_chunk, success, update, write_frame};
 use self::turn::{Turn, Update};
 
 const SESSION_PAGE_SIZE: usize = 50;
+const STEER_CAPABILITY: &str = "io.github.pigitdev.agk/steering";
+const STEER_REQUEST: &str = "_io.github.pigitdev.agk/session/steer";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -81,15 +84,23 @@ struct Agent {
     options: SessionOptions,
     initialized: bool,
     sessions: HashMap<String, Session>,
-    active: Option<Turn>,
+    active: VecDeque<Turn>,
     turn_sequence: u64,
+    steering: bool,
 }
 
 pub(crate) async fn run(options: SessionOptions) -> Result<()> {
     serve(
         BufReader::new(tokio::io::stdin()),
         tokio::io::stdout(),
-        options,
+        Agent {
+            options,
+            initialized: false,
+            sessions: HashMap::new(),
+            active: VecDeque::new(),
+            turn_sequence: 0,
+            steering: false,
+        },
     )
     .await
 }
@@ -97,24 +108,18 @@ pub(crate) async fn run(options: SessionOptions) -> Result<()> {
 async fn serve(
     mut input: impl AsyncBufRead + Unpin,
     mut output: impl AsyncWrite + Unpin,
-    options: SessionOptions,
+    mut agent: Agent,
 ) -> Result<()> {
-    let mut agent = Agent {
-        options,
-        initialized: false,
-        sessions: HashMap::new(),
-        active: None,
-        turn_sequence: 0,
-    };
     let mut frame = Vec::new();
     loop {
         tokio::select! {
             ready = rpc::read_frame(&mut input, &mut frame) => {
                 if !ready? {
-                    if let Some(mut turn) = agent.active.take() {
+                    for turn in &mut agent.active {
                         turn.cancel();
-                        let _ = tokio::time::timeout(Duration::from_secs(5), turn.finish()).await;
                     }
+                    let closing = futures::future::join_all(agent.active.drain(..).map(Turn::finish));
+                    let _ = tokio::time::timeout(Duration::from_secs(5), closing).await;
                     return Ok(());
                 }
                 let request = serde_json::from_slice::<Value>(&frame);
@@ -122,8 +127,8 @@ async fn serve(
                 match request {
                     Ok(value) if value["jsonrpc"] == "2.0" && value.get("method").is_none()
                         && (value.get("result").is_some() || value.get("error").is_some()) => {
-                        if let Some(turn) = &mut agent.active && let Some(id) = value["id"].as_str() {
-                            turn.permission_result(id, &value);
+                        if let Some(id) = value["id"].as_str() {
+                            agent.active.iter_mut().any(|turn| turn.permission_result(id, &value));
                         }
                     }
                     Ok(value) => match serde_json::from_value::<Request>(value) {
@@ -133,37 +138,39 @@ async fn serve(
                     Err(_) => write_frame(&mut output, &error(Value::Null, -32700, "Parse error")).await?,
                 }
             }
-            event = async {
-                match agent.active.as_mut() {
-                    Some(turn) => turn.next().await,
-                    None => std::future::pending().await,
+            (index, event) = std::future::poll_fn(|cx| {
+                for (index, turn) in agent.active.iter_mut().enumerate() {
+                    if let Poll::Ready(update) = turn.poll_next(cx) {
+                        return Poll::Ready((index, update));
+                    }
                 }
-            } => {
+                Poll::Pending
+            }) => {
+                let Some(mut turn) = agent.active.remove(index) else { continue };
                 match event {
                     Update::Event(event) => {
-                        if let Some(update) = agent.active.as_mut().and_then(|turn| turn.on_event(event)) {
+                        if let Some(update) = turn.on_event(event) {
                             write_frame(&mut output, &update).await?;
                         }
                     }
                     Update::Permission(approval) => {
-                        if let Some(turn) = &mut agent.active {
-                            let (pending, request) = turn.permission(approval);
-                            if let Some(update) = pending {
-                                write_frame(&mut output, &update).await?;
-                            }
-                            write_frame(&mut output, &request).await?;
+                        let (pending, request) = turn.permission(approval);
+                        if let Some(update) = pending {
+                            write_frame(&mut output, &update).await?;
                         }
+                        write_frame(&mut output, &request).await?;
                     }
                     Update::Finished => {
-                        if let Some(mut turn) = agent.active.take() {
-                            let close_requests = std::mem::take(&mut turn.close_requests);
-                            write_frame(&mut output, &turn.finish().await).await?;
-                            for id in close_requests {
-                                write_frame(&mut output, &success(id, json!({}))).await?;
-                            }
+                        let close_requests = std::mem::take(&mut turn.close_requests);
+                        write_frame(&mut output, &turn.finish().await).await?;
+                        for id in close_requests {
+                            write_frame(&mut output, &success(id, json!({}))).await?;
                         }
+                        continue;
                     }
                 }
+                // Give the other active sessions a chance to emit before this one.
+                agent.active.push_back(turn);
             }
         }
     }
@@ -178,8 +185,8 @@ impl Agent {
         let Some(id) = request.id else {
             if self.initialized
                 && request.method == "session/cancel"
-                && let Some(turn) = &mut self.active
-                && request.params["sessionId"].as_str() == Some(&turn.session_id)
+                && let Some(session_id) = request.params["sessionId"].as_str()
+                && let Some(turn) = self.active_turn(session_id)
             {
                 turn.cancel();
             }
@@ -199,6 +206,7 @@ impl Agent {
                     .await?
             }
             "session/list" => self.list_sessions(id, params).await,
+            STEER_REQUEST if self.steering => self.steer_session(id, &params),
             "session/close" => {
                 let Some(response) = self.close_session(id, &params) else {
                     return Ok(());
@@ -221,6 +229,7 @@ impl Agent {
             return error(id, -32602, "A protocolVersion is required");
         }
         self.initialized = true;
+        self.steering = params["clientCapabilities"]["_meta"][STEER_CAPABILITY] == true;
         success(
             id,
             json!({
@@ -228,7 +237,8 @@ impl Agent {
                 "agentInfo": {"name": "agk", "title": "AGK", "version": env!("CARGO_PKG_VERSION")},
                 "agentCapabilities": {
                     "loadSession": true,
-                    "sessionCapabilities": {"list": {}, "resume": {}, "close": {}}
+                    "sessionCapabilities": {"list": {}, "resume": {}, "close": {}},
+                    "_meta": {(STEER_CAPABILITY): true}
                 },
                 "authMethods": []
             }),
@@ -275,11 +285,7 @@ impl Agent {
             ));
         };
         let session_id = if let Some(session_id) = existing_id {
-            if self
-                .active
-                .as_ref()
-                .is_some_and(|turn| turn.session_id == session_id)
-            {
+            if self.active_turn(&session_id).is_some() {
                 return Ok(error(id, -32010, "Session already has an active turn"));
             }
             if matches!(mode, OpenMode::Load) {
@@ -318,6 +324,30 @@ impl Agent {
                 OpenMode::Load | OpenMode::Resume => json!({}),
             },
         ))
+    }
+
+    fn active_turn(&mut self, session_id: &str) -> Option<&mut Turn> {
+        self.active
+            .iter_mut()
+            .find(|turn| turn.session_id == session_id)
+    }
+
+    fn steer_session(&mut self, id: Value, params: &Value) -> Value {
+        let (Some(session_id), Some(text)) =
+            (params["sessionId"].as_str(), params["text"].as_str())
+        else {
+            return error(id, -32602, "A sessionId and steering text are required");
+        };
+        if text.trim().is_empty() {
+            return error(id, -32602, "Steering text is empty");
+        }
+        match self
+            .active_turn(session_id)
+            .and_then(|turn| turn.steer(text.to_owned()))
+        {
+            Some(steer_id) => success(id, json!({"steerId": steer_id})),
+            None => error(id, -32010, "Session has no turn accepting steering"),
+        }
     }
 
     async fn list_sessions(&self, id: Value, params: Value) -> Value {
@@ -372,11 +402,7 @@ impl Agent {
             return Some(error(id, -32602, "A sessionId is required"));
         };
         self.sessions.remove(session_id);
-        if let Some(turn) = self
-            .active
-            .as_mut()
-            .filter(|turn| turn.session_id == session_id)
-        {
+        if let Some(turn) = self.active_turn(session_id) {
             turn.cancel();
             turn.close_requests.push(id);
             None
@@ -396,12 +422,12 @@ impl Agent {
                 "Create or load the session before prompting",
             ));
         };
-        if self.active.is_some() {
-            return Some(error(
-                id,
-                -32010,
-                "An AGK prompt is already active on this connection",
-            ));
+        if self
+            .active
+            .iter()
+            .any(|turn| turn.session_id == prompt.session_id)
+        {
+            return Some(error(id, -32010, "Session already has an active turn"));
         }
         let mut chunks = Vec::new();
         for block in prompt.prompt {
@@ -424,7 +450,7 @@ impl Agent {
             .runner
             .clone()
             .with_approver(Arc::new(ClientApprover(approver)));
-        self.active = Some(Turn::new(
+        self.active.push_back(Turn::new(
             prompt.session_id,
             id,
             self.turn_sequence,

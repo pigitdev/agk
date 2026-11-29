@@ -12,7 +12,7 @@ struct TestArgs {
     session: SessionOptions,
 }
 
-async fn tool_turn(dir: &Path) -> (Agent, String) {
+async fn tool_agent(dir: &Path) -> (Agent, String) {
     let transcript = dir.join("sessions");
     let builder = Agenkit::builder()
         .provider(MockProvider::new("local").on_prompt_tool(
@@ -35,22 +35,22 @@ async fn tool_turn(dir: &Path) -> (Agent, String) {
     };
     let id = runner.create_session(&options).await.unwrap();
     options.thread_id = Some(id.clone());
-    let mut agent = Agent {
+    let agent = Agent {
         options: TestArgs::parse_from(["agk acp"]).session,
         initialized: true,
-        sessions: HashMap::from([(
-            id.clone(),
-            Session {
-                runner: runner.clone(),
-                options: options.clone(),
-            },
-        )]),
-        active: None,
+        sessions: HashMap::from([(id.clone(), Session { runner, options })]),
+        active: VecDeque::new(),
+        steering: false,
         turn_sequence: 0,
     };
+    (agent, id)
+}
+
+async fn tool_turn(dir: &Path) -> (Agent, String) {
+    let (mut agent, id) = tool_agent(dir).await;
     let response = agent.prompt(
         json!(12),
-        json!({"sessionId": id, "prompt": [{"type": "text", "text": options.prompt}]}),
+        json!({"sessionId": id, "prompt": [{"type": "text", "text": "write a fixture"}]}),
     );
     assert!(response.is_none());
     (agent, id)
@@ -59,7 +59,7 @@ async fn tool_turn(dir: &Path) -> (Agent, String) {
 async fn next_permission(turn: &mut Turn) -> (Option<Value>, Value) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            match turn.next().await {
+            match std::future::poll_fn(|cx| turn.poll_next(cx)).await {
                 Update::Event(event) => {
                     turn.on_event(event);
                 }
@@ -75,7 +75,7 @@ async fn next_permission(turn: &mut Turn) -> (Option<Value>, Value) {
 async fn finish_turn(mut turn: Turn) -> Value {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            match turn.next().await {
+            match std::future::poll_fn(|cx| turn.poll_next(cx)).await {
                 Update::Event(event) => {
                     turn.on_event(event);
                 }
@@ -93,7 +93,7 @@ async fn allow_once_runs_the_correlated_tool() {
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path().canonicalize().unwrap();
     let (mut agent, id) = tool_turn(&root).await;
-    let turn = agent.active.as_mut().unwrap();
+    let turn = agent.active.front_mut().unwrap();
     let (_, request) = next_permission(turn).await;
     assert_eq!(request["method"], "session/request_permission");
     assert_eq!(request["params"]["sessionId"], id);
@@ -108,7 +108,7 @@ async fn allow_once_runs_the_correlated_tool() {
             "result": {"outcome": {"outcome": "selected", "optionId": "allow-once"}}
         }),
     );
-    let response = finish_turn(agent.active.take().unwrap()).await;
+    let response = finish_turn(agent.active.pop_front().unwrap()).await;
     assert_eq!(response["result"]["stopReason"], "max_turn_requests");
     assert_eq!(
         std::fs::read_to_string(root.join("fixture.txt")).unwrap(),
@@ -121,7 +121,7 @@ async fn cancel_releases_the_writer_and_rejects_late_approval() {
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path().canonicalize().unwrap();
     let (mut agent, id) = tool_turn(&root).await;
-    let (_, permission) = next_permission(agent.active.as_mut().unwrap()).await;
+    let (_, permission) = next_permission(agent.active.front_mut().unwrap()).await;
 
     let other =
         FrameworkRunner::mock_for_project_with_session_root(&root, root.join("sessions")).unwrap();
@@ -145,13 +145,13 @@ async fn cancel_releases_the_writer_and_rejects_late_approval() {
         )
         .await
         .unwrap();
-    agent.active.as_mut().unwrap().permission_result(
+    agent.active.front_mut().unwrap().permission_result(
         permission["id"].as_str().unwrap(),
         &json!({
             "result": {"outcome": {"outcome": "selected", "optionId": "allow-once"}}
         }),
     );
-    let response = finish_turn(agent.active.take().unwrap()).await;
+    let response = finish_turn(agent.active.pop_front().unwrap()).await;
     assert_eq!(response["id"], 12);
     assert_eq!(response["result"]["stopReason"], "cancelled");
     assert!(!root.join("fixture.txt").exists());
@@ -163,7 +163,7 @@ async fn closing_a_session_cancels_pending_approval_and_preserves_the_thread() {
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path().canonicalize().unwrap();
     let (mut agent, session_id) = tool_turn(&root).await;
-    let (_, permission) = next_permission(agent.active.as_mut().unwrap()).await;
+    let (_, permission) = next_permission(agent.active.front_mut().unwrap()).await;
     let session = agent.sessions[&session_id].runner.clone();
 
     assert!(
@@ -172,7 +172,7 @@ async fn closing_a_session_cancels_pending_approval_and_preserves_the_thread() {
             .is_none()
     );
     assert!(!agent.sessions.contains_key(&session_id));
-    let mut turn = agent.active.take().unwrap();
+    let mut turn = agent.active.pop_front().unwrap();
     turn.permission_result(
         permission["id"].as_str().unwrap(),
         &json!({"result":{"outcome":{"outcome":"selected","optionId":"allow-once"}}}),
@@ -181,4 +181,152 @@ async fn closing_a_session_cancels_pending_approval_and_preserves_the_thread() {
     assert_eq!(finish_turn(turn).await["result"]["stopReason"], "cancelled");
     assert!(!root.join("fixture.txt").exists());
     session.resume_session(&session_id).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_waiting_approval_does_not_block_other_sessions_and_steering_is_confirmed() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let (mut agent, first_id) = tool_agent(&root).await;
+    agent.initialized = false;
+    agent
+        .sessions
+        .get_mut(&first_id)
+        .unwrap()
+        .options
+        .max_steps_per_turn = 2;
+    let runner =
+        FrameworkRunner::mock_for_project_with_session_root(&root, root.join("sessions")).unwrap();
+    let mut options = agent.sessions[&first_id].options.clone();
+    options.tool_ids.clear();
+    let second_id = runner.create_session(&options).await.unwrap();
+    options.thread_id = Some(second_id.clone());
+    agent
+        .sessions
+        .insert(second_id.clone(), Session { runner, options });
+
+    let (client, server) = tokio::io::duplex(16_384);
+    let (input, output) = tokio::io::split(server);
+    let server = tokio::spawn(serve(BufReader::new(input), output, agent));
+    let (client_reader, mut writer) = tokio::io::split(client);
+    let mut reader = BufReader::new(client_reader);
+    async fn receive(reader: &mut (impl AsyncBufRead + Unpin)) -> Value {
+        let mut frame = Vec::new();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), rpc::read_frame(reader, &mut frame))
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        serde_json::from_slice(&frame).unwrap()
+    }
+    fn request(id: u32, method: &str, params: Value) -> Value {
+        json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+    }
+
+    write_frame(
+        &mut writer,
+        &request(
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities":{"_meta":{(STEER_CAPABILITY):true}}
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        receive(&mut reader).await["result"]["agentCapabilities"]["_meta"][STEER_CAPABILITY],
+        true
+    );
+    let first = json!({"sessionId":first_id,"prompt":[{"type":"text","text":"write a fixture"}]});
+    write_frame(&mut writer, &request(2, "session/prompt", first.clone()))
+        .await
+        .unwrap();
+    let permission = loop {
+        let frame = receive(&mut reader).await;
+        if frame["method"] == "session/request_permission" {
+            break frame;
+        }
+        assert_eq!(frame["params"]["sessionId"], first_id);
+    };
+    write_frame(&mut writer, &request(3, "session/prompt", first))
+        .await
+        .unwrap();
+    assert_eq!(receive(&mut reader).await["error"]["code"], -32010);
+    write_frame(
+        &mut writer,
+        &request(
+            4,
+            "session/prompt",
+            json!({
+                "sessionId":second_id,"prompt":[{"type":"text","text":"independent turn"}]
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    loop {
+        let frame = receive(&mut reader).await;
+        if frame["id"] == 4 {
+            assert_eq!(frame["result"]["stopReason"], "end_turn");
+            break;
+        }
+        assert_eq!(frame["params"]["sessionId"], second_id);
+    }
+    assert!(!root.join("fixture.txt").exists());
+
+    write_frame(
+        &mut writer,
+        &request(
+            5,
+            STEER_REQUEST,
+            json!({"sessionId":first_id,"text":"Include a summary"}),
+        ),
+    )
+    .await
+    .unwrap();
+    let steer = receive(&mut reader).await;
+    assert_eq!(steer["id"], 5);
+    let steer_id = steer["result"]["steerId"].as_u64().unwrap();
+    write_frame(
+        &mut writer,
+        &success(
+            permission["id"].clone(),
+            json!({
+                "outcome":{"outcome":"selected","optionId":"allow-once"}
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let mut confirmed = false;
+    loop {
+        let frame = receive(&mut reader).await;
+        if frame["id"] == 2 {
+            assert_eq!(frame["result"]["stopReason"], "end_turn");
+            break;
+        }
+        assert_eq!(frame["params"]["sessionId"], first_id);
+        if frame["method"] == turn::STEER_NOTIFICATION {
+            assert!(!confirmed);
+            assert_eq!(frame["params"]["steerId"], steer_id);
+            assert_eq!(frame["params"]["text"], "Include a summary");
+            confirmed = true;
+        }
+    }
+    assert!(confirmed);
+    assert_eq!(
+        std::fs::read_to_string(root.join("fixture.txt")).unwrap(),
+        "approved fixture"
+    );
+    drop(writer);
+    drop(reader);
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }

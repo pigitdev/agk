@@ -31,6 +31,7 @@ use super::provider::{
     FinishReason, GenerateRequest, GenerateResponse, Provider, ProviderContext, StreamChunk,
 };
 use super::run::RunState;
+use super::runtime::AbortHandle;
 
 /// A `before_tool_call` hook's decision for one tool call (L3). Mirrors the
 /// (parked) WIT `hook-decision` so the extension world projects onto it.
@@ -83,6 +84,8 @@ pub(crate) trait LoopObserver {
     fn assistant_delta(&self, _delta: &str) {}
     /// The model responded (`usage` = token accounting, if the provider gave it).
     fn model_response(&self, _step: Option<StepId>, _model: &ModelRef, _usage: Option<Usage>) {}
+    /// The conversational turn cancelled the model request.
+    fn model_cancelled(&self, _step: Option<StepId>, _model: &ModelRef) {}
     /// A tool is about to run; returns the trace step it opened.
     fn tool_started(&self, _call: &ToolCall) -> Option<StepId> {
         None
@@ -146,6 +149,7 @@ pub(crate) async fn run_model_step_streamed(
     cx: &ProviderContext,
     model: &ModelRef,
     observer: &(dyn LoopObserver + Sync),
+    cancelled: impl Future<Output = ()> + Send,
 ) -> AgenkitResult<GenerateResponse> {
     // RFC-122 §4.1 replay: persisted assistant artifact refs become text
     // placeholders before any wire sees them.
@@ -156,7 +160,7 @@ pub(crate) async fn run_model_step_streamed(
         span.record("agk.ai.step_id", step.as_str());
     }
 
-    let result: AgenkitResult<GenerateResponse> = async {
+    let generate = async {
         // Honor the declared streaming capability: stream natively when supported,
         // else adapt a one-shot generation to the streaming contract (§D13).
         let mut stream = if provider.capabilities().streaming {
@@ -216,8 +220,15 @@ pub(crate) async fn run_model_step_streamed(
             finish_reason,
         })
     }
-    .instrument(span.clone())
-    .await;
+    .instrument(span.clone());
+    let result = tokio::select! {
+        biased;
+        () = cancelled => {
+            span.in_scope(|| observer.model_cancelled(step.clone(), model));
+            Err(AgenkitError::Cancelled)
+        },
+        result = generate => result,
+    };
     super::spans::close(&span, &result);
     let response = result?;
     if let Some(usage) = response.usage {
@@ -245,6 +256,7 @@ pub(crate) async fn dispatch_tool_calls<H>(
     error_mode: ToolErrorMode,
     observer: &(dyn LoopObserver + Sync),
     artifacts: Option<&ArtifactDispatch>,
+    abort: Option<&AbortHandle>,
 ) -> AgenkitResult<Vec<Message>>
 where
     H: for<'a> Fn(&'a ToolCall) -> BoxFuture<'a, ToolDecision> + ?Sized,
@@ -329,9 +341,20 @@ where
         // the `ToolStarted`/`ToolBlocked` events carry), and is async so an
         // approval gate can await a human decision. Absent on the typed run
         // (`None`).
-        let decision = match before_tool_call {
-            Some(hook) => hook(call).await,
-            None => ToolDecision::Proceed,
+        let decide = async {
+            match before_tool_call {
+                Some(hook) => hook(call).await,
+                None => ToolDecision::Proceed,
+            }
+        };
+        let decision = if let Some(abort) = abort {
+            tokio::select! {
+                biased;
+                () = abort.cancelled() => ToolDecision::Block { reason: "turn cancelled".to_owned() },
+                decision = decide => decision,
+            }
+        } else {
+            decide.await
         };
 
         let result_text = match decision {
@@ -415,6 +438,22 @@ impl LoopObserver for TraceObserver<'_> {
                 .with_model(model.clone()),
         );
         Some(step)
+    }
+
+    fn model_cancelled(&self, step: Option<StepId>, model: &ModelRef) {
+        let mut cancelled = self
+            .run
+            .event(
+                events::AI_MODEL_FAILED,
+                StepKind::Generation,
+                StepStatus::Cancelled,
+            )
+            .with_parent(self.agent_step.clone())
+            .with_model(model.clone());
+        if let Some(step) = step {
+            cancelled = cancelled.with_step(step);
+        }
+        self.run.emit(cancelled);
     }
 
     fn model_response(&self, step: Option<StepId>, model: &ModelRef, usage: Option<Usage>) {

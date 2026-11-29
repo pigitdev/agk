@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::task::{Context, Poll};
 
 use agk::server::{AgentEvent, AgentEventRedactor};
 use agk_core::{AgentWireEvent, Redactor, WireStopReason};
@@ -8,6 +9,8 @@ use tokio::sync::mpsc;
 use crate::supervisor::LiveRun;
 
 use super::{approvals::Approval, rpc};
+
+pub(super) const STEER_NOTIFICATION: &str = "_io.github.pigitdev.agk/session/steered";
 
 pub(super) struct Turn {
     pub session_id: String,
@@ -23,6 +26,8 @@ pub(super) struct Turn {
     sent_text_delta: bool,
     redactor: AgentEventRedactor,
     calls: HashSet<String>,
+    steer_sequence: u64,
+    pending_steers: VecDeque<u64>,
 }
 
 pub(super) enum Update {
@@ -55,6 +60,8 @@ impl Turn {
                 Redactor::new().secret_classifier(agenkitty_core::looks_like_secret),
             ),
             calls: HashSet::new(),
+            steer_sequence: 0,
+            pending_steers: VecDeque::new(),
         }
     }
 
@@ -66,11 +73,23 @@ impl Turn {
         self.pending.clear();
     }
 
-    pub async fn next(&mut self) -> Update {
-        tokio::select! {
-            event = self.run.next_event() => event.map_or(Update::Finished, Update::Event),
-            Some(approval) = self.approvals.recv() => Update::Permission(approval),
+    pub fn steer(&mut self, text: String) -> Option<u64> {
+        if !self.run.handle().steer(text) {
+            return None;
         }
+        self.steer_sequence += 1;
+        self.pending_steers.push_back(self.steer_sequence);
+        Some(self.steer_sequence)
+    }
+
+    pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Update> {
+        if let Poll::Ready(event) = self.run.poll_next_event(cx) {
+            return Poll::Ready(event.map_or(Update::Finished, Update::Event));
+        }
+        if let Poll::Ready(Some(approval)) = self.approvals.poll_recv(cx) {
+            return Poll::Ready(Update::Permission(approval));
+        }
+        Poll::Pending
     }
 
     pub fn permission(&mut self, approval: Approval) -> (Option<Value>, Value) {
@@ -95,10 +114,12 @@ impl Turn {
         (pending, request)
     }
 
-    pub fn permission_result(&mut self, id: &str, response: &Value) {
+    pub fn permission_result(&mut self, id: &str, response: &Value) -> bool {
         if let Some(approval) = self.pending.remove(id) {
             approval.resolve(response);
+            return true;
         }
+        false
     }
 
     pub fn on_event(&mut self, event: AgentEvent) -> Option<Value> {
@@ -115,6 +136,13 @@ impl Turn {
                     return None;
                 }
                 rpc::message_chunk("agent_message_chunk", &text)
+            }
+            AgentWireEvent::Steered { text } => {
+                let steer_id = self.pending_steers.pop_front()?;
+                return Some(json!({
+                    "jsonrpc": "2.0", "method": STEER_NOTIFICATION,
+                    "params": {"sessionId": self.session_id, "steerId": steer_id, "text": text}
+                }));
             }
             AgentWireEvent::ToolStarted { id, tool, .. } => {
                 self.tool_update(id, tool, "in_progress")

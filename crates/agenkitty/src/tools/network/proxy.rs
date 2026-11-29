@@ -173,7 +173,7 @@ impl EgressProxy {
             Ok(target) => target,
             Err(err) => {
                 tracing::warn!(
-                    target: "pocopine.log",
+                    target: "agk.log",
                     proxy = "egress",
                     host = %host,
                     port,
@@ -204,7 +204,7 @@ impl EgressProxy {
         };
 
         tracing::info!(
-            target: "pocopine.log",
+            target: "agk.log",
             proxy = "egress",
             host = %host,
             port,
@@ -277,7 +277,7 @@ async fn write_status<S: AsyncWrite + Unpin>(stream: &mut S, status: &str) -> st
 mod tests {
     use std::net::IpAddr;
 
-    use pocopine_agenkit::server::BoxFuture;
+    use agk::server::BoxFuture;
 
     use super::super::error::NetErrorCode;
     use super::*;

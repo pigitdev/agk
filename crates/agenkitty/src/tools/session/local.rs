@@ -8,8 +8,8 @@ use agenkitty_core::{
     SessionArtifactLink, SessionCheckpoint, SessionClosure, SessionEvent, SessionIdentity,
     SessionNote, SessionSourceRef, SessionStoreKind, SessionSummary,
 };
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult};
-use pocopine_crypto::sha256_hex;
+use agk_core::{AgenkitError, AgenkitResult};
+use agk_primitives::sha256_hex;
 use serde::{Deserialize, Serialize};
 
 use super::common::{

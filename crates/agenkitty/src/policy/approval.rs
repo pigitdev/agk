@@ -35,7 +35,7 @@ impl ToolApprover for AutoApprover {
         // The request still routes through here (and is auditable), it is just
         // answered "approved" without a human.
         tracing::info!(
-            target: "pocopine.log",
+            target: "agk.log",
             tool = %request.tool_id,
             "auto-approved (--yes)"
         );

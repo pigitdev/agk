@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use pocopine_agenkit::server::AgenkitBuilder;
+use agk::server::AgenkitBuilder;
 
 use super::common::SkillRuntime;
 use super::read::{SKILL_READ_TOOL_ID, SkillReadTool};
@@ -68,8 +68,8 @@ mod tests {
 
     #[test]
     fn skill_tools_are_read_only() {
-        use pocopine_agenkit::server::AiTool;
-        use pocopine_agenkit_core::ToolSideEffectPolicy::ReadOnly;
+        use agk::server::AiTool;
+        use agk_core::ToolSideEffectPolicy::ReadOnly;
 
         assert_eq!(SkillUseTool::descriptor().side_effect, ReadOnly);
         assert_eq!(SkillReadTool::descriptor().side_effect, ReadOnly);

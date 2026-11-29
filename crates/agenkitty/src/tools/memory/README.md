@@ -90,7 +90,7 @@ are deferred adapters.
 
 ## Observability
 
-Each mutating verb emits one `tracing` event (`target: "pocopine.log"`, per
+Each mutating verb emits one `tracing` event (`target: "agk.log"`, per
 RFC-069) carrying **id / scope / kind / version / outcome only** — never the
 title, body, tags, or reason.
 

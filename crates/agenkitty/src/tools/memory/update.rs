@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use pocopine_agenkit::server::{AiTool, AiToolContext, BoxFuture};
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use agk::server::{AiTool, AiToolContext, BoxFuture};
+use agk_core::{AgenkitError, AgenkitResult, ToolDescriptor};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -54,7 +54,7 @@ impl MemoryUpdateTool {
             .await?;
 
         tracing::info!(
-            target: "pocopine.log",
+            target: "agk.log",
             tool = MEMORY_UPDATE_TOOL_ID,
             id = %updated.id,
             scope = updated.scope.as_str(),

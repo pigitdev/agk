@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - run: cargo fmt --all -- --check
+      - run: cargo test --workspace --all-features --locked
+      - run: cargo check --workspace --all-features --locked --target wasm32-unknown-unknown
+      - name: Verify independent dependencies
+        run: |
+          cargo metadata --format-version 1 --locked | python3 -c '
+          import json, sys
+          metadata = json.load(sys.stdin)
+          members = set(metadata["workspace_members"])
+          offenders = [package["id"] for package in metadata["packages"]
+                       if package["id"] not in members
+                       and (package["name"].startswith("pocopine")
+                            or "mambisi/pocopine" in (package["source"] or "").lower())]
+          if offenders:
+              sys.exit("Unexpected Pocopine dependencies: " + ", ".join(offenders))'

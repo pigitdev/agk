@@ -9,9 +9,9 @@
 
 use std::collections::HashSet;
 
-use pocopine_agenkit::server::SecretString;
-use pocopine_agenkit_core::AgenkitError;
-use pocopine_crypto::sha256_hex;
+use agk::server::SecretString;
+use agk_core::AgenkitError;
+use agk_primitives::sha256_hex;
 use rmcp::ServiceError;
 use rmcp::model::ErrorCode;
 use serde_json::{Map, Value};

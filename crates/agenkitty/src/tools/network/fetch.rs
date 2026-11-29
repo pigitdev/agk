@@ -7,8 +7,8 @@
 //! layer: content-type gating, HTML→markdown (`fast_html2md`), and char-offset
 //! pagination.
 
-use pocopine_agenkit::server::{AiTool, AiToolContext, BoxFuture, Principal, SecretString};
-use pocopine_agenkit_core::{AgenkitResult, ToolDescriptor};
+use agk::server::{AiTool, AiToolContext, BoxFuture, Principal, SecretString};
+use agk_core::{AgenkitResult, ToolDescriptor};
 use reqwest::header::HeaderName;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -103,10 +103,10 @@ impl NetFetchTool {
         );
         let truncated = response.truncated || page_truncated;
 
-        // One event per call (RFC-069 `pocopine.log`): host + outcome only —
+        // One event per call (RFC-069 `agk.log`): host + outcome only —
         // never the full URL (a query can carry secrets), headers, or body.
         tracing::info!(
-            target: "pocopine.log",
+            target: "agk.log",
             tool = NET_FETCH_TOOL_ID,
             host = %response.origin_host,
             status = response.status.as_u16(),

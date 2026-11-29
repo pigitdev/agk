@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use pocopine_agenkit::server::{AiTool, AiToolContext, BoxFuture};
-use pocopine_agenkit_core::{AgenkitResult, ToolDescriptor};
+use agk::server::{AiTool, AiToolContext, BoxFuture};
+use agk_core::{AgenkitResult, ToolDescriptor};
 
 use super::operation::{PatchInput, PatchOutput, apply_prepared, output_for, prepare_patch};
 use crate::tools::fs::common::canonical_root;

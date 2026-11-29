@@ -15,8 +15,8 @@
 
 use std::sync::Arc;
 
-use pocopine_agenkit::server::{AiTool, AiToolContext, BoxFuture};
-use pocopine_agenkit_core::{AgenkitResult, ToolDescriptor};
+use agk::server::{AiTool, AiToolContext, BoxFuture};
+use agk_core::{AgenkitResult, ToolDescriptor};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

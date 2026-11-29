@@ -10,8 +10,8 @@
 //! allowlisted AND resolves entirely to non-blocked (public) addresses, so
 //! surfacing those addresses is safe.
 
-use pocopine_agenkit::server::{AiTool, AiToolContext, BoxFuture};
-use pocopine_agenkit_core::{AgenkitResult, ToolDescriptor};
+use agk::server::{AiTool, AiToolContext, BoxFuture};
+use agk_core::{AgenkitResult, ToolDescriptor};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -55,7 +55,7 @@ impl NetResolveTool {
             .collect();
         // Host + count only (never the full URL — a query can carry secrets).
         tracing::info!(
-            target: "pocopine.log",
+            target: "agk.log",
             tool = NET_RESOLVE_TOOL_ID,
             host = %target.host(),
             addresses = addresses.len(),
@@ -118,8 +118,8 @@ mod tests {
     use super::super::error::NetErrorCode;
     use super::super::ssrf::Resolve;
     use super::*;
-    use pocopine_agenkit::server::BoxFuture;
-    use pocopine_agenkit_core::ToolSideEffectPolicy;
+    use agk::server::BoxFuture;
+    use agk_core::ToolSideEffectPolicy;
     use std::net::IpAddr;
 
     /// A resolver returning fixed addresses for any host.

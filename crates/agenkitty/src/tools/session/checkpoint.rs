@@ -4,8 +4,8 @@ use agenkitty_core::{
     SessionCheckpoint, SessionCheckpointKind, SessionEvent, SessionEventKind, SessionEventPolicy,
     SessionEventRange, SessionSourceRef,
 };
-use pocopine_agenkit::server::{AiTool, AiToolContext, BoxFuture};
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use agk::server::{AiTool, AiToolContext, BoxFuture};
+use agk_core::{AgenkitError, AgenkitResult, ToolDescriptor};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -319,7 +319,7 @@ mod tests {
         SessionMetadataStore,
     };
     use agenkitty_core::{SessionIdentity, SessionStoreKind};
-    use pocopine_agenkit_core::ToolSideEffectPolicy;
+    use agk_core::ToolSideEffectPolicy;
 
     fn identity() -> SessionIdentity {
         SessionIdentity {

@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use pocopine_agenkit::server::{Principal, SecretString};
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult};
+use agk::server::{Principal, SecretString};
+use agk_core::{AgenkitError, AgenkitResult};
 
 use crate::policy::{
     ApprovalDecision, ApprovalRequest, ToolApprover, ToolMode, no_approver_reason,
@@ -265,7 +265,7 @@ impl SecretRuntime {
         };
 
         tracing::info!(
-            target: "pocopine.log",
+            target: "agk.log",
             tool = SECRET_REQUEST_TOOL_ID,
             secret_ref = grant.secret_ref.as_str(),
             target_tool = grant.target_tool.as_str(),
@@ -352,7 +352,7 @@ impl SecretRuntime {
         let changed = !record.revoked;
         record.revoked = true;
         tracing::info!(
-            target: "pocopine.log",
+            target: "agk.log",
             tool = SECRET_REVOKE_TOOL_ID,
             handle_id,
             secret_ref = record.grant.secret_ref.as_str(),
@@ -464,7 +464,7 @@ fn audit_use(
     outcome: &'static str,
 ) {
     tracing::info!(
-        target: "pocopine.log",
+        target: "agk.log",
         tool = SECRET_USE_TOOL_ID,
         secret_ref = record.grant.secret_ref.as_str(),
         target_tool = record.grant.target_tool.as_str(),
@@ -483,7 +483,7 @@ fn audit_use_denied(
     outcome: &'static str,
 ) {
     tracing::info!(
-        target: "pocopine.log",
+        target: "agk.log",
         tool = SECRET_USE_TOOL_ID,
         target_tool,
         principal = principal_key(principal),
@@ -510,7 +510,7 @@ pub fn current_time_ms() -> u64 {
 mod tests {
     use std::sync::Arc;
 
-    use pocopine_agenkit::server::{AuthUser, Principal, SecretString};
+    use agk::server::{AuthUser, Principal, SecretString};
 
     use super::*;
     use crate::tools::secrets::{
@@ -681,7 +681,7 @@ mod tests {
     #[tokio::test]
     async fn approval_detail_carries_every_security_relevant_field() {
         use crate::policy::{ApprovalDecision, ApprovalRequest, ToolApprover};
-        use pocopine_agenkit::server::BoxFuture;
+        use agk::server::BoxFuture;
 
         // A recording approver captures the detail the operator would see.
         struct Recorder(std::sync::Mutex<Option<ApprovalRequest>>);

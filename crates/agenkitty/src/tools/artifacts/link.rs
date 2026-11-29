@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use agenkitty_core::SessionSourceRef;
-use pocopine_agenkit::server::{AiTool, AiToolContext, BoxFuture};
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use agk::server::{AiTool, AiToolContext, BoxFuture};
+use agk_core::{AgenkitError, AgenkitResult, ToolDescriptor};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -86,7 +86,7 @@ impl ArtifactLinkTool {
             .await?;
 
         tracing::info!(
-            target: "pocopine.log",
+            target: "agk.log",
             tool = ARTIFACT_LINK_TOOL_ID,
             id = %stored.id,
             scope = stored.scope.as_str(),

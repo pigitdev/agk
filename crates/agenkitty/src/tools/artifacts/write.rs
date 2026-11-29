@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use agenkitty_core::SessionSourceRef;
-use pocopine_agenkit::server::{AiTool, AiToolContext, BoxFuture};
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult, ToolDescriptor};
-use pocopine_codec::base64_decode;
+use agk::server::{AiTool, AiToolContext, BoxFuture};
+use agk_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use agk_primitives::base64_decode;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -103,7 +103,7 @@ impl ArtifactWriteTool {
         // Observability per RFC-069: id/scope/size/outcome only — never the
         // content or name.
         tracing::info!(
-            target: "pocopine.log",
+            target: "agk.log",
             tool = ARTIFACT_WRITE_TOOL_ID,
             id = %stored.id,
             scope = stored.scope.as_str(),
@@ -231,7 +231,7 @@ mod tests {
     #[tokio::test]
     async fn base64_content_decodes_through_the_codec() {
         let runtime = Arc::new(ArtifactRuntime::in_memory());
-        let encoded = pocopine_codec::base64_encode(&[0xff, 0x00, 0x01]);
+        let encoded = agk_primitives::base64_encode(&[0xff, 0x00, 0x01]);
         let out = ArtifactWriteTool::new(runtime.clone())
             .run(input(
                 &runtime,

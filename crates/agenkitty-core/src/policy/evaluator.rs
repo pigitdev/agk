@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use pocopine_agenkit_core::ToolCall;
+use agk_core::ToolCall;
 
 use super::decision::{PolicyDecision, ToolMode};
 use crate::config::PolicyConfigSection;

@@ -11,8 +11,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use pocopine_agenkit::server::{AiTool, AiToolContext, BoxFuture, Principal};
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use agk::server::{AiTool, AiToolContext, BoxFuture, Principal};
+use agk_core::{AgenkitError, AgenkitResult, ToolDescriptor};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -152,10 +152,10 @@ impl NetDownloadTool {
             )
             .await?;
 
-        // RFC-069 `pocopine.log`: outcome only — never the full URL (queries
+        // RFC-069 `agk.log`: outcome only — never the full URL (queries
         // can carry secrets), headers, or bytes.
         tracing::info!(
-            target: "pocopine.log",
+            target: "agk.log",
             tool = NET_DOWNLOAD_TOOL_ID,
             host = %response.origin_host,
             status = response.status.as_u16(),
@@ -245,7 +245,7 @@ pub struct NetDownloadOutput {
 mod tests {
     use std::net::IpAddr;
 
-    use pocopine_agenkit::server::BoxFuture;
+    use agk::server::BoxFuture;
 
     use super::super::error::NetResult;
     use super::*;

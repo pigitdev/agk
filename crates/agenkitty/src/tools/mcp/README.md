@@ -122,7 +122,7 @@ let builder = register_mcp_tools(builder, runtime)?; // register adapters + verb
 
 Every connect and every call emits a `FrameworkEvent`
 (`ToolStarted`/`ToolCompleted`/`ToolFailed`/`ToolBlocked`) and an in-memory,
-session-scoped **audit** row; structured `tracing` goes to `target: "pocopine.log"`
+session-scoped **audit** row; structured `tracing` goes to `target: "agk.log"`
 (RFC-069). The audit trail covers **connect / call / approval / hash-change**.
 
 ```rust

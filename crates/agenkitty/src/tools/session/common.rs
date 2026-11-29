@@ -10,8 +10,8 @@ use agenkitty_core::{
     SessionClosure, SessionEvent, SessionEventKind, SessionEventPolicy, SessionIdentity,
     SessionNote, SessionSourceRef, SessionStoreKind, SessionSummary,
 };
-use pocopine_agenkit::server::session::ThreadId;
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult, Redactor};
+use agk::server::session::ThreadId;
+use agk_core::{AgenkitError, AgenkitResult, Redactor};
 use serde_json::{Map, Value};
 
 pub type SessionMetadataFuture<'a, T> = Pin<Box<dyn Future<Output = AgenkitResult<T>> + Send + 'a>>;

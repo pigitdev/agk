@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use agenkitty_core::SessionSourceRef;
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult};
+use agk_core::{AgenkitError, AgenkitResult};
 
 use crate::tools::memory::{
     MemoryEntry, MemoryEntryView, MemoryKind, MemoryRelationKind, MemoryRetention, MemoryScope,

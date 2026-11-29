@@ -19,10 +19,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use agk::server::{BoxFuture, Principal, SecretString};
+use agk_core::{AgenkitError, AgenkitResult};
 use futures::StreamExt;
 use hickory_resolver::TokioResolver;
-use pocopine_agenkit::server::{BoxFuture, Principal, SecretString};
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult};
 use reqwest::StatusCode;
 use reqwest::header::{HeaderName, LOCATION};
 use reqwest::redirect::Policy;

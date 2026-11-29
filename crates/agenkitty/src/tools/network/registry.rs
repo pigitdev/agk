@@ -7,8 +7,8 @@
 //! so they are not part of any default tool set. `net.download` additionally
 //! needs an [`ArtifactRuntime`] to store into.
 
-use pocopine_agenkit::server::AgenkitBuilder;
-use pocopine_agenkit_core::AgenkitResult;
+use agk::server::AgenkitBuilder;
+use agk_core::AgenkitResult;
 use std::sync::Arc;
 
 use super::download::{NET_DOWNLOAD_TOOL_ID, NetDownloadTool};

@@ -41,9 +41,8 @@ request uses to resume — treat it like a session reference.
 A thread is bound to the principal that created it. The store enforces this:
 reads and appends require the **same owner**, so one caller can never read or
 inject into another caller's thread (§D5/§D10). Because flows run under the
-caller principal (scoped by the [server plugin](../server/server-plugins.md), or
-read directly from a server-supplied [`RequestContext`](../server/server-functions.md)),
-this happens automatically — you don't pass identity around.
+caller principal, the host supplies it using `.principal(...)` or `with_principal`.
+The runtime propagates that identity to thread reads and writes.
 
 ```mermaid
 graph LR
@@ -114,7 +113,7 @@ lists; for any other model (a gateway's, a local one) describe it once at
 startup, and compaction and cost metering use it:
 
 ```rust
-use pocopine_agenkit::server::catalog::{self, Model};
+use agk::server::catalog::{self, Model};
 
 // Sizes only; otherwise it is treated like a model the catalog does not list.
 catalog::register(Model::new("ollama/qwen3-coder", 65_536, 8_192))?;
@@ -131,7 +130,7 @@ durability, back the same `SessionThreadStore` with a durable `SessionStore`:
 
 ```rust
 use std::sync::Arc;
-use pocopine_agenkit::server::{SessionThreadStore, session::SqliteSessionStore};
+use agk::server::{SessionThreadStore, session::SqliteSessionStore};
 
 Agenkit::builder()
     .provider(provider)
@@ -164,7 +163,7 @@ share one blob):
 
 ```rust
 use std::sync::Arc;
-use pocopine_agenkit::server::session::{
+use agk::server::session::{
     ExternalizingSessionStore, FsBlobStore, SqliteSessionStore,
 };
 

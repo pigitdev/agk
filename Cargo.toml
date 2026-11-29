@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/agk-primitives",
+    "crates/agenkitty",
+    "crates/agenkitty-core",
+    "crates/agenkitty-skills",
+    "crates/agk",
+    "crates/agk-anthropic",
+    "crates/agk-core",
+    "crates/agk-macros",
+    "crates/agk-oai",
+    "crates/agk-qwen",
+    "tools/gen-model-catalog",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/pigitdev/agk"
+
+[workspace.dependencies]
+agk-primitives = { path = "crates/agk-primitives", version = "0.2.0" }
+agenkitty-core = { path = "crates/agenkitty-core", version = "0.2.0" }
+agenkitty-skills = { path = "crates/agenkitty-skills", version = "0.2.0" }
+agk = { path = "crates/agk", version = "0.2.0" }
+agk-anthropic = { path = "crates/agk-anthropic", version = "0.2.0" }
+agk-core = { path = "crates/agk-core", version = "0.2.0" }
+agk-macros = { path = "crates/agk-macros", version = "0.2.0" }
+agk-oai = { path = "crates/agk-oai", version = "0.2.0" }
+agk-qwen = { path = "crates/agk-qwen", version = "0.2.0" }
+proc-macro2 = "1"
+quote = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+syn = { version = "2", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false }

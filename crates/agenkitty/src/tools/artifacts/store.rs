@@ -4,8 +4,8 @@
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult};
-use pocopine_codec::base64_encode;
+use agk_core::{AgenkitError, AgenkitResult};
+use agk_primitives::base64_encode;
 
 use super::common::{
     ArtifactContentWindow, ArtifactDraft, ArtifactEncoding, ArtifactFuture, ArtifactMetadata,

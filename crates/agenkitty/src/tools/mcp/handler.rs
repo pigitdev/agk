@@ -118,7 +118,7 @@ impl ClientHandler for McpClientHandler {
         _context: RequestContext<RoleClient>,
     ) -> impl Future<Output = Result<CreateMessageResult, McpError>> + MaybeSendFuture + '_ {
         tracing::warn!(
-            target: "pocopine.log",
+            target: "agk.log",
             server = self.server_name.as_str(),
             "mcp server requested sampling/createMessage; denied (v1 policy, T8)"
         );
@@ -131,7 +131,7 @@ impl ClientHandler for McpClientHandler {
         _context: RequestContext<RoleClient>,
     ) -> impl Future<Output = Result<ElicitResult, McpError>> + MaybeSendFuture + '_ {
         tracing::warn!(
-            target: "pocopine.log",
+            target: "agk.log",
             server = self.server_name.as_str(),
             "mcp server requested elicitation/create; declined (v1 policy, T9)"
         );
@@ -158,7 +158,7 @@ impl ClientHandler for McpClientHandler {
         // the returned future is polled.
         self.note_tools_list_changed();
         tracing::warn!(
-            target: "pocopine.log",
+            target: "agk.log",
             server = self.server_name.as_str(),
             "mcp server sent tools/list_changed; bumped generation — re-discover + re-pin \
              before next dispatch (not auto-adopting, T2)"

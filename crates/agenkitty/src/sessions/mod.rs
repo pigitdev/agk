@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 pub use agenkitty_core::sessions::*;
-use pocopine_agenkit::server::AgentSession;
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult};
+use agk::server::AgentSession;
+use agk_core::{AgenkitError, AgenkitResult};
 
 use crate::tools::session::{
     SessionEventFilter, SessionMetadataStore, current_time_ms, redact_artifact_link,
@@ -283,9 +283,9 @@ mod tests {
     use super::*;
     use crate::tools::session::InMemorySessionMetadataStore;
     use agenkitty_core::SessionArtifactLink;
+    use agk::prelude::{Agenkit, ModelRef};
+    use agk::server::{AgentConfig, AuthUser, MockProvider, Principal};
     use futures::StreamExt;
-    use pocopine_agenkit::prelude::{Agenkit, ModelRef};
-    use pocopine_agenkit::server::{AgentConfig, AuthUser, MockProvider, Principal};
 
     fn identity(thread_id: &str, principal_key: &str, project_id: Option<&str>) -> SessionIdentity {
         SessionIdentity {

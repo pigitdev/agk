@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use agenkitty_core::SessionSourceRef;
-use pocopine_agenkit::server::{AiTool, AiToolContext, BoxFuture};
-use pocopine_agenkit_core::{AgenkitResult, ToolDescriptor};
+use agk::server::{AiTool, AiToolContext, BoxFuture};
+use agk_core::{AgenkitResult, ToolDescriptor};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -56,7 +56,7 @@ impl MemoryWriteTool {
         // Observability per RFC-069: id/scope/kind/outcome only — never the
         // title, body, tags, or reason.
         tracing::info!(
-            target: "pocopine.log",
+            target: "agk.log",
             tool = MEMORY_WRITE_TOOL_ID,
             id = %stored.id,
             scope = stored.scope.as_str(),

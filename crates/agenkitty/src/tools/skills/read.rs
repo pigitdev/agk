@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use agenkitty_skills::ReadOpts;
-use pocopine_agenkit::server::{AiTool, AiToolContext, BoxFuture};
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use agk::server::{AiTool, AiToolContext, BoxFuture};
+use agk_core::{AgenkitError, AgenkitResult, ToolDescriptor};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -55,7 +55,7 @@ impl SkillReadTool {
             )
             .map_err(map_skill_error)?;
         tracing::info!(
-            target: "pocopine.log",
+            target: "agk.log",
             skill = %input.name,
             digest = %digest,
             bytes_read = chunk.bytes_read,

@@ -26,8 +26,8 @@
 
 use std::sync::Arc;
 
-use pocopine_agenkit::server::{AiTool, AiToolContext, BoxFuture, Principal, SecretString};
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use agk::server::{AiTool, AiToolContext, BoxFuture, Principal, SecretString};
+use agk_core::{AgenkitError, AgenkitResult, ToolDescriptor};
 use rmcp::model::{GetPromptResult, ReadResourceResult, ResourceContents, Role};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

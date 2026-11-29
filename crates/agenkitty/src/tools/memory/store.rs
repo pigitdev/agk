@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use agenkitty_core::looks_like_secret;
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult};
+use agk_core::{AgenkitError, AgenkitResult};
 use serde::{Deserialize, Serialize};
 
 use super::common::{

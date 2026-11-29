@@ -2,7 +2,7 @@
 
 The session framework is Agenkitty's public contract for durable agent
 identity, model-safe introspection, resumable local runs, and provenance. It
-sits on top of `pocopine-agenkit::server::AgentSession`: Agenkit owns the
+sits on top of `agk::server::AgentSession`: Agenkit owns the
 conversation transcript and branchable thread log, while Agenkitty stores
 bounded metadata beside that transcript.
 
@@ -299,7 +299,7 @@ Local JSONL safety properties:
 - Metadata roots and logs must not be symlinks.
 - Log paths are kept under the configured root.
 - Filenames are `session-<sha256(thread_id)>.jsonl`, using
-  `pocopine-crypto::sha256_hex`.
+  `agk-primitives::sha256_hex`.
 - Hash-based lowercase filenames avoid path traversal and case-insensitive
   filesystem collisions.
 - Reads reload the backing log so another store/process can append metadata and

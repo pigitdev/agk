@@ -10,10 +10,8 @@
 
 use std::sync::Arc;
 
-use pocopine_agenkit::server::{
-    AiRetriever, BoxFuture, DynTool, RetrievalContext, retriever_as_tool,
-};
-use pocopine_agenkit_core::{
+use agk::server::{AiRetriever, BoxFuture, DynTool, RetrievalContext, retriever_as_tool};
+use agk_core::{
     AgenkitResult, Content, RetrievalHit, RetrievalSet, RetrieverDescriptor, SourceRef,
 };
 use schemars::JsonSchema;
@@ -127,7 +125,7 @@ pub struct MemoryRetrieveQuery {
 mod tests {
     use super::*;
     use crate::tools::memory::common::{MemoryEntry, MemoryRetention, MemorySource};
-    use pocopine_agenkit_core::ToolSideEffectPolicy;
+    use agk_core::ToolSideEffectPolicy;
 
     fn context() -> CurrentMemoryContext {
         CurrentMemoryContext {

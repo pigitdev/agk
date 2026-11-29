@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use pocopine_agenkit::server::{AiTool, AiToolContext, BoxFuture};
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use agk::server::{AiTool, AiToolContext, BoxFuture};
+use agk_core::{AgenkitError, AgenkitResult, ToolDescriptor};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -51,7 +51,7 @@ impl SkillUseTool {
         // Observability per RFC-069: name/digest/outcome/sizes only — never
         // the body or the arguments.
         tracing::info!(
-            target: "pocopine.log",
+            target: "agk.log",
             skill = %body.name,
             digest = %digest,
             body_bytes = body.body.len(),

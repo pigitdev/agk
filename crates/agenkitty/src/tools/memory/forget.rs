@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use pocopine_agenkit::server::{AiTool, AiToolContext, BoxFuture};
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use agk::server::{AiTool, AiToolContext, BoxFuture};
+use agk_core::{AgenkitError, AgenkitResult, ToolDescriptor};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -43,7 +43,7 @@ impl MemoryForgetTool {
             .await?;
 
         tracing::info!(
-            target: "pocopine.log",
+            target: "agk.log",
             tool = MEMORY_FORGET_TOOL_ID,
             id = %tombstone.id,
             scope = tombstone.scope.as_str(),

@@ -1,17 +1,17 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result};
-use futures::StreamExt;
-use pocopine_agenkit::prelude::{Agenkit, AgenkitBuilder, ModelRef};
-use pocopine_agenkit::server::SecretString;
-use pocopine_agenkit::server::session::JsonlSessionStore;
-use pocopine_agenkit::server::{
+use agk::prelude::{Agenkit, AgenkitBuilder, ModelRef};
+use agk::server::SecretString;
+use agk::server::session::JsonlSessionStore;
+use agk::server::{
     AgentConfig, AgentEvent, AgentSession, AuthUser, MockProvider, Principal, SessionThreadStore,
     StopReason, ToolCall, ToolDecision,
 };
-use pocopine_agenkit_core::AgentThreadId;
-use pocopine_agenkit_oai::OpenAiProvider;
+use agk_core::AgentThreadId;
+use agk_oai::OpenAiProvider;
+use anyhow::{Context, Result};
+use futures::StreamExt;
 
 use crate::events::{FrameworkEvent, RunStatus};
 use crate::policy::{ToolApprover, no_approver_reason};
@@ -669,7 +669,7 @@ impl FrameworkRunner {
         // discard the report: log and return it anyway.
         if let Err(err) = self.finalize_run(&thread_id).await {
             tracing::warn!(
-                target: "pocopine.log",
+                target: "agk.log",
                 thread_id = %thread_id,
                 error = %err,
                 "run-end artifact linking failed; report is still returned"

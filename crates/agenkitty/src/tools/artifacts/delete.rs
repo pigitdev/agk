@@ -4,8 +4,8 @@
 
 use std::sync::Arc;
 
-use pocopine_agenkit::server::{AiTool, AiToolContext, BoxFuture};
-use pocopine_agenkit_core::{AgenkitResult, ToolDescriptor};
+use agk::server::{AiTool, AiToolContext, BoxFuture};
+use agk_core::{AgenkitResult, ToolDescriptor};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -31,7 +31,7 @@ impl ArtifactDeleteTool {
         let deleted = self.runtime.store().delete(&input.id, &accessible).await?;
 
         tracing::info!(
-            target: "pocopine.log",
+            target: "agk.log",
             tool = ARTIFACT_DELETE_TOOL_ID,
             id = %deleted.id,
             scope = deleted.scope.as_str(),

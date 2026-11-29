@@ -158,7 +158,7 @@ a colliding request env key and never lands on `bwrap`'s argv.
 
 ## Observability
 
-Each verb emits one `tracing` event (`target: "pocopine.log"`, per RFC-069) with
+Each verb emits one `tracing` event (`target: "agk.log"`, per RFC-069) with
 the **program name + outcome only** — exit code, signal, `timed_out`, duration,
 handle id. Never arguments or output (which can carry sensitive data); in shell
 mode the program is logged as `/bin/sh`, not the script.

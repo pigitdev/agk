@@ -18,9 +18,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use agk::server::SecretString;
+use agk_core::{AgenkitError, AgenkitResult};
 use http::{HeaderName, HeaderValue};
-use pocopine_agenkit::server::SecretString;
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult};
 use rmcp::ServiceExt;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, GetPromptRequestParams, GetPromptResult, Implementation,
@@ -589,7 +589,7 @@ impl McpConnection {
         let tools = bound_tools(&config.name, raw_tools, &secret_values);
 
         tracing::info!(
-            target: "pocopine.log",
+            target: "agk.log",
             server = config.name.as_str(),
             transport = transport_kind,
             protocol_version = protocol_version.as_str(),
@@ -894,7 +894,7 @@ fn configured_roots(config: &McpServerConfig, root: &Path) -> Vec<Root> {
             Ok(canonical) => canonical,
             Err(_) => {
                 tracing::warn!(
-                    target: "pocopine.log",
+                    target: "agk.log",
                     server = config.name.as_str(),
                     fs_root = entry.as_str(),
                     "mcp fs_root could not be resolved; not advertised to the server"
@@ -904,7 +904,7 @@ fn configured_roots(config: &McpServerConfig, root: &Path) -> Vec<Root> {
         };
         if !canonical.starts_with(root) {
             tracing::warn!(
-                target: "pocopine.log",
+                target: "agk.log",
                 server = config.name.as_str(),
                 fs_root = entry.as_str(),
                 "mcp fs_root escapes the project root; not advertised to the server"
@@ -914,7 +914,7 @@ fn configured_roots(config: &McpServerConfig, root: &Path) -> Vec<Root> {
         match Url::from_file_path(&canonical) {
             Ok(url) => roots.push(Root::new(url.to_string())),
             Err(()) => tracing::warn!(
-                target: "pocopine.log",
+                target: "agk.log",
                 server = config.name.as_str(),
                 fs_root = entry.as_str(),
                 "mcp fs_root is not a valid file:// path; not advertised to the server"
@@ -938,7 +938,7 @@ fn bound_tools(server: &str, raw: Vec<Tool>, secrets: &[SecretString]) -> Vec<Mc
     let total = raw.len();
     if total > MAX_TOOLS {
         tracing::warn!(
-            target: "pocopine.log",
+            target: "agk.log",
             server,
             total,
             cap = MAX_TOOLS,
@@ -960,7 +960,7 @@ fn bound_tools(server: &str, raw: Vec<Tool>, secrets: &[SecretString]) -> Vec<Mc
                 Ok(def) => Some(def),
                 Err(reason) => {
                     tracing::warn!(
-                        target: "pocopine.log",
+                        target: "agk.log",
                         server,
                         tool = safe_name.as_str(),
                         reason = reason.as_str(),
@@ -978,7 +978,7 @@ mod tests {
     use super::*;
     use crate::tools::mcp::config::{CapabilitySet, NetworkCapability};
     use crate::tools::network::NetResult;
-    use pocopine_agenkit::server::BoxFuture;
+    use agk::server::BoxFuture;
     use std::net::IpAddr;
 
     /// A resolver that must never be consulted: the HTTP gating tests all reject
@@ -1331,7 +1331,7 @@ mod tests {
         // for a DIFFERENT server (a confused-deputy / passthrough token mistakenly
         // configured here) is refused BEFORE any request is sent — the resolver
         // (UnusedResolver) is never consulted.
-        use pocopine_codec::base64url_encode;
+        use agk_primitives::base64url_encode;
         let header = base64url_encode(br#"{"alg":"RS256","typ":"JWT"}"#);
         let payload = base64url_encode(
             serde_json::json!({ "aud": "https://evil.example.com/mcp", "sub": "x" })

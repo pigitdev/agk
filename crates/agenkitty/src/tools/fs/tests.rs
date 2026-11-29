@@ -458,8 +458,8 @@ fn fs_remove_directory_needs_recursive_when_non_empty() {
 
 #[test]
 fn fs_mutating_descriptors_are_side_effecting() {
-    use pocopine_agenkit::server::AiTool;
-    use pocopine_agenkit_core::ToolSideEffectPolicy;
+    use agk::server::AiTool;
+    use agk_core::ToolSideEffectPolicy;
 
     let descriptors = [
         FsWriteTool::descriptor(),

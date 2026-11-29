@@ -2,7 +2,7 @@
 //!
 //! Portable contracts live in `agenkitty-core`. This crate adds local runtime
 //! wiring, project instruction discovery, event rendering, provider setup, and
-//! a small CLI that can drive `pocopine-agenkit::server::AgentSession`.
+//! a small CLI that can drive `agk::server::AgentSession`.
 //!
 //! Orchestration and production host infrastructure are intentionally kept out
 //! of this crate and provided by downstream hosts.

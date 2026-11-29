@@ -20,11 +20,11 @@ use agenkitty::tools::{
     SecretMetadata, SecretRuntime, SecretScope, register_process_tools,
     register_process_tools_with, register_secret_tools,
 };
-use futures::StreamExt;
-use pocopine_agenkit::prelude::{Agenkit, ModelRef};
-use pocopine_agenkit::server::{
+use agk::prelude::{Agenkit, ModelRef};
+use agk::server::{
     AgentConfig, AgentEvent, AgentSession, AuthUser, MockProvider, Principal, SecretString,
 };
+use futures::StreamExt;
 use serde_json::{Value, json};
 
 // --- harness -------------------------------------------------------------

@@ -5,8 +5,8 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use pocopine_agenkit::server::{AiTool, AiToolContext, BoxFuture, Principal, SecretString};
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use agk::server::{AiTool, AiToolContext, BoxFuture, Principal, SecretString};
+use agk_core::{AgenkitError, AgenkitResult, ToolDescriptor};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
@@ -226,7 +226,7 @@ impl ProcessRunTool {
             input.command.first().map(String::as_str).unwrap_or("")
         };
         tracing::info!(
-            target: "pocopine.log",
+            target: "agk.log",
             tool = PROCESS_RUN_TOOL_ID,
             program = logged_program,
             exit_code = ?exit_code,
@@ -673,7 +673,7 @@ mod tests {
 mod sandbox_tests {
     use std::collections::BTreeMap;
 
-    use pocopine_agenkit::server::SecretString;
+    use agk::server::SecretString;
 
     use super::{ProcessRunInput, ProcessRunTool};
     use crate::tools::process::{SandboxBackend, SandboxPolicy};

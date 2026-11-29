@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agenkitty_core::SessionSourceRef;
-use pocopine_agenkit::server::session::ThreadId;
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult};
+use agk::server::session::ThreadId;
+use agk_core::{AgenkitError, AgenkitResult};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -61,7 +61,7 @@ impl ArtifactScope {
 }
 
 /// How `artifact.write` content is encoded on the wire. Text is primary;
-/// binary rides as base64 (decoded through `pocopine-codec` at the tool edge).
+/// binary rides as base64 (decoded through `agk-primitives` at the tool edge).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactEncoding {
@@ -81,7 +81,7 @@ pub struct ArtifactMetadata {
     pub media_type: String,
     /// Content size in bytes (the linked file's size for references).
     pub size: u64,
-    /// Lowercase hex SHA-256 of the contents (via `pocopine-crypto`).
+    /// Lowercase hex SHA-256 of the contents (via `agk-primitives`).
     pub sha256: String,
     pub scope: ArtifactScope,
     /// Caller-derived isolation namespace — never taken from the model.
@@ -412,7 +412,7 @@ pub fn reject_secret_like_content(contents: &[u8]) -> AgenkitResult<()> {
 
 /// Compute the canonical artifact content hash (lowercase hex SHA-256).
 pub fn content_hash(contents: &[u8]) -> String {
-    pocopine_crypto::sha256_hex(contents)
+    agk_primitives::sha256_hex(contents)
 }
 
 #[cfg(test)]

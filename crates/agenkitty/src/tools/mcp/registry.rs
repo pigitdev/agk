@@ -9,8 +9,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use pocopine_agenkit::server::AgenkitBuilder;
-use pocopine_agenkit_core::AgenkitResult;
+use agk::server::AgenkitBuilder;
+use agk_core::AgenkitResult;
 
 use crate::policy::ToolMode;
 
@@ -31,7 +31,7 @@ use super::verbs::{McpServersTool, McpToolsTool};
 /// This registers, against the runtime's **already-connected** servers (call
 /// [`McpRuntime::connect_all`](super::runtime::McpRuntime::connect_all) first):
 /// - each discovered remote tool as a namespaced `mcp.<server>.<tool>`
-///   [`McpToolAdapter`] (an erased [`DynTool`](pocopine_agenkit::server::DynTool)
+///   [`McpToolAdapter`] (an erased [`DynTool`](agk::server::DynTool)
 ///   registered via [`AgenkitBuilder::tool_dyn`]); and
 /// - the agent-facing `mcp.servers` / `mcp.tools` discovery verbs.
 ///
@@ -79,7 +79,7 @@ pub fn register_mcp_tools(
             // surfaced to the model (capability pre-filter, D5/D12).
             if mode == ToolMode::Deny {
                 tracing::debug!(
-                    target: "pocopine.log",
+                    target: "agk.log",
                     server = server.as_str(),
                     tool = tool.name.as_str(),
                     "mcp tool denied by capability admission; not registered"
@@ -100,7 +100,7 @@ pub fn register_mcp_tools(
             if mode == ToolMode::Allow {
                 if status == PinStatus::Changed {
                     tracing::warn!(
-                        target: "pocopine.log",
+                        target: "agk.log",
                         server = server.as_str(),
                         tool = tool.name.as_str(),
                         "allowlisted mcp tool definition changed since a prior sighting; \
@@ -143,7 +143,7 @@ pub fn register_mcp_tools(
             ) {
                 Ok(adapter) => builder = builder.tool_dyn(Arc::new(adapter)),
                 Err(err) => tracing::warn!(
-                    target: "pocopine.log",
+                    target: "agk.log",
                     server = server.as_str(),
                     tool = tool.name.as_str(),
                     error = %err,

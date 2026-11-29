@@ -39,7 +39,7 @@ read-only tool set.
   no existence oracle.
 - **Bounded everywhere.** Writes cap at 4 MiB; reads return windows of at most
   64 KiB (paginate with `offset`); binary windows return base64 (through
-  `pocopine-codec`). Hashing goes through `pocopine-crypto`.
+  `agk-primitives`). Hashing goes through `agk-primitives`.
 - **Secret-safe.** Content that looks like credential material is rejected
   (the conservative predicate shared with memory); secrets belong to the
   secrets tool. Traces log ids/sizes/outcomes, never content or names.

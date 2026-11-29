@@ -1,16 +1,11 @@
 [package]
 name = "agenkitty"
+default-run = "agenkitty"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Agenkitty framework: reusable agent specs, policy, events, and local AgentSession wiring on top of Pocopine Agenkit."
-
-# Not part of the binary release: `pocopine-cli` is the only dist'd app, and
-# this crate's second [[bin]] is a test fixture that must never ship. Drop
-# this (and scope `binaries` to just "agenkitty") to distribute the agent CLI.
-[package.metadata.dist]
-dist = false
+description = "Agenkitty framework: reusable agent specs, policy, events, and local AgentSession wiring on top of AGK."
 
 [[bin]]
 name = "agenkitty"
@@ -45,10 +40,10 @@ fast_html2md = "0.0"
 ipnet = "2"
 # Unguessable process-handle ids (cross-session isolation).
 rand = "0.8"
-pocopine-agenkit = { workspace = true }
-pocopine-agenkit-core = { workspace = true }
-pocopine-agenkit-oai = { workspace = true }
-pocopine-crypto = { workspace = true }
+agk = { workspace = true }
+agk-core = { workspace = true }
+agk-oai = { workspace = true }
+agk-primitives = { workspace = true }
 # MCP tool family: official Rust SDK. Pinned exact (breaking minors ~2-3 wks).
 # We inject OUR OWN transports (sandboxed stdio + SSRF/egress-guarded HTTP), so
 # default features (which pull rmcp's own child-process spawn + reqwest client)
@@ -64,9 +59,6 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 # crate + version rmcp uses, so the `Sse` / `SseError` types unify).
 http = "1"
 sse-stream = "0.2"
-# Base64url decode for OAuth JWT access-token audience validation (RFC 8707 /
-# T7 — route base64 through the shared codec crate per the house rule).
-pocopine-codec = { workspace = true }
 schemars = "0.8"
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -90,10 +82,10 @@ libc = "0.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tempfile = "3"
-pocopine-agenkit = { workspace = true }
+agk = { workspace = true }
 futures = "0.3"
 serde_json = { workspace = true }
 tokio = { version = "1", features = ["macros", "rt", "time"] }
 # no-env-filter so the capture isn't limited to the crate's own target (our
-# events use the RFC-069 `pocopine.log` target).
+# events use the RFC-069 `agk.log` target).
 tracing-test = { version = "0.2", features = ["no-env-filter"] }

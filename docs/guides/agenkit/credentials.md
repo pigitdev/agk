@@ -1,6 +1,6 @@
 ---
 title: "Provider credentials"
-description: "How Agenkit authenticates to model providers: the env default, per-user keys (BYOK) via a ProviderCredentials store, and OAuth (auth-code + PKCE). Pocopine resolves and refreshes credentials but never stores them (§D10)."
+description: "Configure provider credentials from the environment, per-user keys, or OAuth with a host-owned token store."
 ---
 
 # Provider credentials
@@ -52,13 +52,13 @@ let agenkit = Agenkit::builder()
 ## 2. Per-user keys (BYOK)
 
 Implement `ProviderCredentials` and key on the caller `Principal`. The store
-lives in *your* app (a DB, a secrets manager); pocopine just calls it.
+lives in *your* app (a DB, a secrets manager); AGK calls it at runtime.
 
 ```rust
-use pocopine_agenkit::server::{
+use agk::server::{
     BoxFuture, Principal, ProviderCredential, ProviderCredentials,
 };
-use pocopine_agenkit_core::AgenkitResult;
+use agk_core::AgenkitResult;
 
 struct PerUserKeys { /* a handle to your store */ }
 
@@ -88,11 +88,8 @@ The principal is the one in scope for the request (set by the
 
 ## 3. OAuth (auth-code + PKCE)
 
-For providers behind OAuth, pocopine drives the full flow. Tokens still live in
-*your* store — pocopine refreshes them.
-
-**Configure** the provider's endpoints (pocopine doesn't hardcode third-party
-OAuth URLs):
+AGK exchanges and refreshes provider tokens. Your application supplies the
+provider endpoints and stores the tokens.
 
 ```rust
 let config = OAuthConfig::public(
@@ -111,26 +108,14 @@ let auth = begin_authorization(&config)?;
 redirect(&auth.authorize_url);
 ```
 
-**Complete** it at your callback `#[server]` fn — verify `state`, exchange the
-code, and save the token in your store:
-
-```rust
-#[server(guard = pocopine::auth::require_login)]
-pub async fn oauth_callback(code: String, state: String) -> ServerResult<()> {
-    let (verifier, expected_state) = load_session()?;       // your store
-    if state != expected_state { return Err(ServerError::bad_request("bad state")); }
-    let token = complete_authorization(&config(), &code, &verifier).await
-        .map_err(|e| to_server_error(&e))?;
-    save_oauth_token(current_principal(), token).await?;    // your store
-    Ok(())
-}
-```
+**Complete** it in your authenticated callback. Load the verifier and expected
+state from the caller's session, verify the returned `state`, then call
+`complete_authorization(&config, &code, &verifier).await`. Save the resulting
+token in the caller's store.
 
 **Use** it — `OAuthCredentials` loads the principal's token, refreshes it when
 near expiry (saving the result through your `OAuthTokenStore`), and resolves it
-to a `Bearer`. The store keys on an opaque `subject` string (the user id), so
-the flow + store live in the provider-neutral `pocopine-auth-oauth` crate and
-the same OAuth machinery can later back a "Sign in with X" login:
+to a `Bearer`. The store uses the caller’s user ID as its opaque subject key.
 
 ```rust
 impl OAuthTokenStore for MyTokenStore {
@@ -159,7 +144,7 @@ credential.
 | A credential never reaches the client | host-only types, not serializable; never in `FlowStreamEvent` / trace fields |
 | A secret never lands in a log or panic | `SecretString` redacts `Debug`/`Display`, zeroizes on drop |
 | A token-endpoint error never echoes the body | `to_server_error`-style collapse to a stable kind (the body can quote a code/secret) |
-| Pocopine is not a secret vault | the app owns the store; pocopine resolves + refreshes only |
+| The app owns the token store | AGK resolves and refreshes provider credentials |
 
 Deploy-time host credentials (`credentials.toml`, used to authenticate the
 *deploy* process to Railway/Render/…) are a **separate** concern and never mix

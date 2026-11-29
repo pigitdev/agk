@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use agenkitty_core::config::SkillsConfigSection;
 use agenkitty_skills::{LoadedSkill, SkillCatalog, SkillError, SkillLimits, SkillLoader};
-use pocopine_agenkit::server::session::ThreadId;
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult};
+use agk::server::session::ThreadId;
+use agk_core::{AgenkitError, AgenkitResult};
 use serde_json::{Map, Value};
 
 /// Caller identity resolved from a runtime-injected `context_token`.
@@ -77,7 +77,7 @@ impl SkillRuntime {
         // Observability per RFC-069: counts only — never names, descriptions,
         // or paths beyond the project root already in scope.
         tracing::info!(
-            target: "pocopine.log",
+            target: "agk.log",
             skills = catalog.len(),
             shadowed = catalog.shadowed().len(),
             diagnostics = catalog.diagnostics().len(),

@@ -17,8 +17,8 @@ use agenkitty::tools::mcp::{
     McpToolAdapter, McpToolsTool, McpTransportConfig, NetworkCapability, PinStatus,
     register_mcp_tools,
 };
-use pocopine_agenkit::prelude::Agenkit;
-use pocopine_agenkit::server::{AuthUser, BoxFuture, MockProvider, Principal, SecretString};
+use agk::prelude::Agenkit;
+use agk::server::{AuthUser, BoxFuture, MockProvider, Principal, SecretString};
 use tempfile::TempDir;
 
 /// A scripted approver: answers every request with the configured decision and

@@ -22,8 +22,8 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::LazyLock;
 
+use agk::server::BoxFuture;
 use ipnet::IpNet;
-use pocopine_agenkit::server::BoxFuture;
 use url::{Host, Url};
 
 use super::error::{NetError, NetResult};

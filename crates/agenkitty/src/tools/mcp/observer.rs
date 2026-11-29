@@ -22,7 +22,7 @@
 
 use std::sync::Mutex;
 
-use pocopine_agenkit_core::AgenkitError;
+use agk_core::AgenkitError;
 use serde::{Deserialize, Serialize};
 
 use crate::events::FrameworkEvent;
@@ -172,7 +172,7 @@ impl McpObserver {
             tool: None,
             detail: None,
         });
-        tracing::debug!(target: "pocopine.log", server, "mcp connect started");
+        tracing::debug!(target: "agk.log", server, "mcp connect started");
     }
 
     /// Record a successful connect.
@@ -196,7 +196,7 @@ impl McpObserver {
             )),
         });
         tracing::info!(
-            target: "pocopine.log",
+            target: "agk.log",
             server,
             transport,
             protocol_version,
@@ -219,7 +219,7 @@ impl McpObserver {
             tool: None,
             detail: Some(detail),
         });
-        tracing::warn!(target: "pocopine.log", server, kind = error.kind(), "mcp connect failed");
+        tracing::warn!(target: "agk.log", server, kind = error.kind(), "mcp connect failed");
     }
 
     // --- call --------------------------------------------------------------
@@ -234,7 +234,7 @@ impl McpObserver {
             tool: Some(tool.to_string()),
             detail: None,
         });
-        tracing::debug!(target: "pocopine.log", tool_id = id, server, tool, "mcp call started");
+        tracing::debug!(target: "agk.log", tool_id = id, server, tool, "mcp call started");
     }
 
     /// Record a completed call.
@@ -247,7 +247,7 @@ impl McpObserver {
             tool: Some(tool.to_string()),
             detail: None,
         });
-        tracing::debug!(target: "pocopine.log", tool_id = id, server, tool, "mcp call completed");
+        tracing::debug!(target: "agk.log", tool_id = id, server, tool, "mcp call completed");
     }
 
     /// Record a failed call (the error message is bounded + redacted).
@@ -262,7 +262,7 @@ impl McpObserver {
             detail: Some(detail),
         });
         tracing::warn!(
-            target: "pocopine.log",
+            target: "agk.log",
             tool_id = id,
             server,
             tool,
@@ -283,7 +283,7 @@ impl McpObserver {
             tool: Some(tool.to_string()),
             detail: Some(detail),
         });
-        tracing::warn!(target: "pocopine.log", tool_id = id, server, tool, "mcp call blocked by policy");
+        tracing::warn!(target: "agk.log", tool_id = id, server, tool, "mcp call blocked by policy");
     }
 
     // --- approval / hash change -------------------------------------------
@@ -304,7 +304,7 @@ impl McpObserver {
             detail: Some(detail),
         });
         tracing::info!(
-            target: "pocopine.log",
+            target: "agk.log",
             server,
             tool,
             "mcp tool dispatched while unapproved; approval requested (awaiting host decision)"
@@ -320,7 +320,7 @@ impl McpObserver {
             tool: Some(tool.to_string()),
             detail: None,
         });
-        tracing::info!(target: "pocopine.log", server, tool, "mcp tool definition approved");
+        tracing::info!(target: "agk.log", server, tool, "mcp tool definition approved");
     }
 
     /// Record a pin observation on re-discovery (`tools/list_changed`): a

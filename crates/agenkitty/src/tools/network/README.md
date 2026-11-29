@@ -126,7 +126,7 @@ advisories exploited. Internal hostnames (`localhost`, `*.internal`, `*.lan`,
 | Content type | `text/*`, `text/html`, `application/json` only; HTML → markdown; binary rejected (`unsupported_content_type`). |
 | Budgets | connect 5 s / total 30 s timeouts; optional per-registration request budget (`max_requests`). |
 | Secrets | credential headers (`Authorization`, …) carried as `SecretString`, sent **only to the origin host**, dropped on cross-host redirect, never echoed to output/traces/logs. |
-| Observability | one `tracing` event per call (`target: "pocopine.log"`, RFC-069) with host + status + truncation only — never the URL, headers, or body. |
+| Observability | one `tracing` event per call (`target: "agk.log"`, RFC-069) with host + status + truncation only — never the URL, headers, or body. |
 
 **Secure by default:** `NetPolicy::default()` denies every host; a host opts in
 specific domains.
@@ -146,7 +146,7 @@ let policy = NetPolicy::allow(["docs.rs"])      // or NetPolicy::new(allow, bloc
 Credential headers are injected on the tool, never via the model's JSON:
 
 ```rust
-use pocopine_agenkit::server::SecretString;
+use agk::server::SecretString;
 use reqwest::header::AUTHORIZATION;
 
 let tool = NetFetchTool::new(policy)?

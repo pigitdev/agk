@@ -17,9 +17,9 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use agk::server::SecretString;
+use agk_core::{AgenkitError, AgenkitResult};
 use nix::sys::signal::Signal;
-use pocopine_agenkit::server::SecretString;
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::task::JoinHandle;
@@ -249,7 +249,7 @@ where
                 }
             }
         }
-        tracing::debug!(target: "pocopine.log", server = server.as_str(), "mcp server stderr closed");
+        tracing::debug!(target: "agk.log", server = server.as_str(), "mcp server stderr closed");
     })
 }
 

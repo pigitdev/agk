@@ -14,7 +14,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult};
+use agk_core::{AgenkitError, AgenkitResult};
 use serde::{Deserialize, Serialize};
 
 use super::common::{

@@ -1,5 +1,5 @@
 use agenkitty_core::{SessionEventRange, SessionSourceRef};
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult};
+use agk_core::{AgenkitError, AgenkitResult};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 

@@ -5,9 +5,7 @@ description: "FlowStreamEvent is client-safe by construction; StreamMode caps wh
 
 # Streams & secrets
 
-A flow can stream progress to the browser. The design guarantees that nothing
-sensitive crosses the wire — but only if you understand what's safe and don't
-route around it (§D8/§D10).
+Use the public stream to forward a flow’s output and progress through your host transport.
 
 ## `FlowStreamEvent` is client-safe by construction
 
@@ -37,9 +35,7 @@ Reasoning text crosses the wire only when **both** hold:
    `Flow::expose_reasoning`. A flow that never opts in can't have its reasoning
    extracted by any caller.
 2. **The caller requests it** (per call) — `.request_reasoning(true)` on the flow
-   call. A `#[server]` fn wires this from the client's request (a query flag), so
-   a "thinking panel" is shown when the client asks for it and the author allowed
-   it.
+   call. The host can pass this choice from the client request.
 
 The effective exposure is the **AND** of the two; either off → `ThinkingDelta`
 carries only its char count. Everything else in the right-hand column (prompts,
@@ -50,15 +46,12 @@ tool args, retrieved content, credentials) stays redacted regardless.
 #[ai_flow(public, reasoning, stream = "output_deltas")]
 async fn answer(input: Question, ctx: AiFlowContext) -> AgenkitResult<String> { … }
 
-// The streaming #[server] fn relays the client's choice:
-#[server(public)]
-async fn answer_stream(input: Question, show_thinking: bool)
-    -> StreamServerResult<FlowStreamEvent>
-{
-    active_plugin::<Agenkit>().unwrap()
-        .flow(Answer).input(input)
-        .request_reasoning(show_thinking) // caller half of the gate
-        .stream()
+fn answer_stream(
+    runtime: &Agenkit,
+    input: Question,
+    show_thinking: bool,
+) -> Result<PublicFlowStream, PublicFlowError> {
+    runtime.flow(Answer).input(input).request_reasoning(show_thinking).stream()
 }
 ```
 
@@ -100,32 +93,18 @@ async fn summarize(input: SummarizeInput, ctx: AiFlowContext) -> AgenkitResult<S
 
 ## Streaming a flow
 
-A flow streams to the browser through a normal **streaming `#[server]` fn**
-(RFC-107) that returns `StreamServerResult<FlowStreamEvent>`. The macro emits the
-SSE handler and the typed client stub, so there is no route to mount:
+Call `.stream()` to obtain a `PublicFlowStream`. It admits flows marked `.public()`
+and filters every event to the flow's declared stream mode and reasoning policy.
+The host forwards the resulting `FlowStreamEvent`s through its chosen transport.
 
 ```rust
-#[server(public)]
-pub async fn summarize_stream(input: SummarizeInput) -> StreamServerResult<FlowStreamEvent> {
-    active_plugin::<Agenkit>().unwrap().flow(Summarize).input(input).stream()
+use futures::StreamExt;
+
+let mut events = agenkit.flow(Summarize).input(input).stream()?;
+while let Some(event) = events.next().await {
+    let event = event?;
+    // Forward the event through the host transport.
 }
-```
-
-`.stream()` enforces the same boundary as a unary flow call, plus one extra gate:
-
-- **Only `public` flows are reachable.** A flow not marked `.public()` is
-  indistinguishable from an unknown one — internal flows are never exposed
-  by id (§D9).
-- **One redaction chokepoint.** Every event passes through `stream_filter` as
-  the last transform before the wire; it enforces the `StreamMode` clamp and is
-  the single place that decides what crosses. A new `FlowStreamEvent` variant
-  won't compile until its visibility is classified there.
-
-The client consumes it through the macro-generated stub:
-
-```rust
-let mut events = summarize_stream(input).await?;     // ServerStream<FlowStreamEvent>
-while let Some(event) = events.next().await { /* event: ServerResult<FlowStreamEvent> */ }
 ```
 
 A **trusted, in-process** consumer that wants the typed result *and* the events on
@@ -142,18 +121,16 @@ let _final = agenkit.flow(Summarize).input(input).stream_into(tx).await?; // rx 
 ## Errors never leak internals
 
 A provider error can quote a host, a status, even a credential in its message.
-`to_server_error` collapses everything that could carry internals (provider,
+`PublicFlowError::from(&error)` collapses everything that could carry internals (provider,
 config, budget, cancellation, reducer errors) to a **stable kind only** —
 `"ai error (provider)"` — and maps validation/tool-policy errors to
 `bad_request` / `forbidden`. The same holds on the stream: a failure surfaces as
 `FlowFailed { error_kind }`, never the message.
 
 ```rust
-#[server(public)]
-pub async fn summarize(input: In) -> ServerResult<Out> {
-    active_plugin::<Agenkit>().unwrap()
-        .flow(Summarize).input(input).run().await
-        .map_err(|e| to_server_error(&e))   // ← internals dropped here
+async fn summarize(runtime: &Agenkit, input: In) -> Result<Out, PublicFlowError> {
+    runtime.flow(Summarize).input(input).run().await
+        .map_err(|error| PublicFlowError::from(&error))
 }
 ```
 

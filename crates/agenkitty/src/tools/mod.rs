@@ -17,8 +17,8 @@ pub mod specs;
 use std::path::Path;
 use std::sync::Arc;
 
-use pocopine_agenkit::server::AgenkitBuilder;
-use pocopine_agenkit_core::AgenkitResult;
+use agk::server::AgenkitBuilder;
+use agk_core::AgenkitResult;
 
 pub use agenkitty_core::tools::*;
 pub use artifacts::{

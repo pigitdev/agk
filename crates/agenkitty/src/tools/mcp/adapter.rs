@@ -27,13 +27,13 @@
 //!   **redacted** with the resolved principal's own secret values before it
 //!   crosses to the model or the trace (D9).
 //!
-//! [`AgenkitBuilder::tool_dyn`]: pocopine_agenkit::server::AgenkitBuilder::tool_dyn
-//! [`AiTool`]: pocopine_agenkit::server::AiTool
+//! [`AgenkitBuilder::tool_dyn`]: agk::server::AgenkitBuilder::tool_dyn
+//! [`AiTool`]: agk::server::AiTool
 
 use std::sync::Arc;
 
-use pocopine_agenkit::server::{AiToolContext, BoxFuture, DynTool, Principal, SecretString};
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult, SchemaRef, ToolDescriptor};
+use agk::server::{AiToolContext, BoxFuture, DynTool, Principal, SecretString};
+use agk_core::{AgenkitError, AgenkitResult, SchemaRef, ToolDescriptor};
 use serde_json::{Map, Value, json};
 
 use crate::policy::ToolMode;

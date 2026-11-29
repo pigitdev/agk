@@ -9,14 +9,14 @@
 //! tool keeps zero Rust HTTP deps); `--input <file>` reads a vendored/pinned
 //! copy. It writes two generated files into the catalog dir — `id.rs` (the
 //! `Model` descriptors) and `models.rs` (the typed `models::*` handles) —
-//! consumed by `pocopine_agenkit::server::catalog`. Host-only dev tool — never
+//! consumed by `agk::server::catalog`. Host-only dev tool — never
 //! built for wasm (see the workspace `metadata.hosts` list).
 //!
 //! Refresh workflow (e.g. a scheduled CI job that opens a PR):
 //! ```text
 //! curl -fsSL <litellm-url> -o /tmp/litellm.json
 //! cargo run -p gen-model-catalog -- --input /tmp/litellm.json
-//! cargo fmt && cargo test -p pocopine-agenkit
+//! cargo fmt && cargo test -p agk
 //! ```
 
 use std::fs;
@@ -26,7 +26,7 @@ use serde_json::{Map, Value};
 
 const DEFAULT_URL: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
-const DEFAULT_OUT_DIR: &str = "crates/pocopine-agenkit/src/server/catalog";
+const DEFAULT_OUT_DIR: &str = "crates/agk/src/server/catalog";
 const PROVIDERS: &[&str] = &["anthropic", "byteplus", "openai", "qwen"];
 
 /// One mapped catalog entry (provider/model with our normalized fields).
@@ -298,7 +298,7 @@ fn render_models(entries: &[Entry], consts: &[(String, String)], s: &mut String)
     s.push_str("/// the catalog doesn't index still uses `ModelRef::new(\"provider/model\")`.\n");
     s.push_str("#[rustfmt::skip]\n");
     s.push_str("pub mod models {\n");
-    s.push_str("    use pocopine_agenkit_core::ModelRef;\n");
+    s.push_str("    use agk_core::ModelRef;\n");
 
     // Stable provider order; entries are already sorted by id.
     for &provider in PROVIDERS {

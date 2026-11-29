@@ -2,9 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use agk::server::SecretString;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use pocopine_agenkit::server::SecretString;
 
 use crate::events::{EventFormat, render_human, render_jsonl};
 use crate::policy::{AutoApprover, ToolApprover, TtyApprover};
@@ -15,7 +15,7 @@ use crate::tools::resolve_tool_ids;
 /// Agenkitty framework CLI.
 #[derive(Debug, Parser)]
 #[command(name = "agenkitty")]
-#[command(about = "Open agent framework on top of Pocopine Agenkit")]
+#[command(about = "Open agent framework on top of AGK")]
 pub struct Cli {
     #[command(subcommand)]
     command: Command,

@@ -44,7 +44,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult};
+use agk_core::{AgenkitError, AgenkitResult};
 
 use crate::policy::ToolMode;
 

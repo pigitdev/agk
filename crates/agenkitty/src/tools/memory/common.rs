@@ -3,7 +3,7 @@
 //!
 //! Memory stores *semantic* knowledge derived from sessions, tools, user input,
 //! and artifacts. It is deliberately separate from
-//! `pocopine_agenkit::server::session::SessionStore` (transcript records) and the
+//! `agk::server::session::SessionStore` (transcript records) and the
 //! Agenkitty `session` metadata store (notes/summaries/checkpoints). Memory
 //! entries cite session provenance through `agenkitty_core::SessionSourceRef`
 //! rather than copying transcript payloads.
@@ -17,8 +17,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use agenkitty_core::SessionSourceRef;
 use agenkitty_core::looks_like_secret;
-use pocopine_agenkit::server::session::ThreadId;
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult};
+use agk::server::session::ThreadId;
+use agk_core::{AgenkitError, AgenkitResult};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};

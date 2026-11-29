@@ -1,7 +1,7 @@
 use std::path::Path;
 
-use pocopine_agenkit::server::AgenkitBuilder;
-use pocopine_agenkit_core::AgenkitResult;
+use agk::server::AgenkitBuilder;
+use agk_core::AgenkitResult;
 
 use super::apply::{PATCH_APPLY_TOOL_ID, PatchApplyTool};
 use super::preview::{PATCH_PREVIEW_TOOL_ID, PatchPreviewTool};

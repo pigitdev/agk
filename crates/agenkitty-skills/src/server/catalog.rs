@@ -40,7 +40,7 @@ pub struct LoadedSkill {
     pub digest: [u8; 32],
     /// Set when an earlier root claimed the same name.
     pub shadowed_by: Option<PathBuf>,
-    /// Hex form of `digest`, computed once at discovery via pocopine-crypto.
+    /// Hex form of `digest`, computed once at discovery via agk-primitives.
     pub(crate) digest_hex: String,
     pub(crate) body: String,
     pub(crate) resources: Vec<String>,

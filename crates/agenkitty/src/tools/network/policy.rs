@@ -3,7 +3,7 @@
 //! unconditional SSRF deny-list (private / metadata / internal targets) lives in
 //! [`super::ssrf`] and always applies regardless of policy.
 
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult};
+use agk_core::{AgenkitError, AgenkitResult};
 
 use super::ssrf::normalize_host;
 

@@ -14,9 +14,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
+use agk::server::{Principal, SecretString};
+use agk_core::{AgenkitError, AgenkitResult};
 use http::HeaderName;
-use pocopine_agenkit::server::{Principal, SecretString};
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult};
 use url::Url;
 
 use crate::policy::{ApprovalDecision, ApprovalRequest, ToolApprover, ToolMode};
@@ -709,7 +709,7 @@ impl McpRuntime {
             if status == PinStatus::Changed {
                 self.state.observer.hash_change(name, &tool.name, status);
                 tracing::warn!(
-                    target: "pocopine.log",
+                    target: "agk.log",
                     server = name,
                     tool = tool.name.as_str(),
                     "mcp connection's tool definition differs from the approved pin; \
@@ -735,7 +735,7 @@ impl McpRuntime {
         for name in names {
             if let Err(err) = self.ensure_connected_as(&name, principal).await {
                 tracing::warn!(
-                    target: "pocopine.log",
+                    target: "agk.log",
                     server = name.as_str(),
                     error = %err,
                     "mcp server failed to connect; skipping"
@@ -984,7 +984,7 @@ impl McpRuntime {
         let present: HashSet<String> = fresh.iter().map(|tool| tool.name.clone()).collect();
         for revoked in self.state.pins.revoke_missing(name, &present) {
             tracing::warn!(
-                target: "pocopine.log",
+                target: "agk.log",
                 server = name,
                 tool = revoked.as_str(),
                 "mcp tool disappeared on tools/list_changed; approval revoked"
@@ -997,7 +997,7 @@ impl McpRuntime {
             self.state.observer.hash_change(name, &tool.name, status);
             if status == PinStatus::Changed {
                 tracing::warn!(
-                    target: "pocopine.log",
+                    target: "agk.log",
                     server = name,
                     tool = tool.name.as_str(),
                     "mcp tool definition changed on tools/list_changed; \
@@ -1060,7 +1060,7 @@ async fn close_or_drop(connection: Arc<McpConnection>) {
         Ok(owned) => {
             if let Err(err) = owned.close().await {
                 tracing::warn!(
-                    target: "pocopine.log",
+                    target: "agk.log",
                     error = %err,
                     "mcp connection close failed during teardown"
                 );

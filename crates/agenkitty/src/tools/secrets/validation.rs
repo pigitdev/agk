@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult};
+use agk_core::{AgenkitError, AgenkitResult};
 
 /// Validate a model-requested environment variable name used as a destination
 /// for a secret handle. Dynamic-loader variables and `PATH` can subvert command

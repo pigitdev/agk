@@ -5,7 +5,7 @@
 //! can assert the precise reason a request was refused. [`NetError`] maps to an
 //! [`AgenkitError`] at the tool boundary.
 
-use pocopine_agenkit_core::AgenkitError;
+use agk_core::AgenkitError;
 
 /// Convenient `Result` alias for the network tools' internal plumbing.
 pub type NetResult<T> = Result<T, NetError>;

@@ -12,7 +12,7 @@
 //! context plumbing; `store` holds the in-memory backend + shared window/link
 //! helpers; `local` is the durable backend (JSONL metadata log +
 //! content-addressed blobs); `write`/`read`/`list`/`link`/`delete` are the
-//! model-facing [`AiTool`](pocopine_agenkit::server::AiTool)s, wired through
+//! model-facing [`AiTool`](agk::server::AiTool)s, wired through
 //! `registry`.
 
 mod common;

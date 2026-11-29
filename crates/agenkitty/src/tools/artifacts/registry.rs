@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use pocopine_agenkit::server::AgenkitBuilder;
+use agk::server::AgenkitBuilder;
 
 use super::common::ArtifactRuntime;
 use super::delete::{ARTIFACT_DELETE_TOOL_ID, ArtifactDeleteTool};

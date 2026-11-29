@@ -5,9 +5,9 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use agk::server::{AiTool, AiToolContext, BoxFuture, Principal, SecretString};
+use agk_core::{AgenkitError, AgenkitResult, ToolDescriptor};
 use nix::sys::signal::Signal;
-use pocopine_agenkit::server::{AiTool, AiToolContext, BoxFuture, Principal, SecretString};
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult, ToolDescriptor};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -295,7 +295,7 @@ impl ProcessSpawnTool {
         };
 
         tracing::info!(
-            target: "pocopine.log",
+            target: "agk.log",
             tool = PROCESS_SPAWN_TOOL_ID,
             handle_id = handle_id.as_str(),
             pid,
@@ -642,7 +642,7 @@ impl ProcessKillTool {
         let (stderr, _) = drain_stream(&entry.stderr, READ_MAX_BYTES, &entry.redact_secrets);
 
         tracing::info!(
-            target: "pocopine.log",
+            target: "agk.log",
             tool = PROCESS_KILL_TOOL_ID,
             handle_id = input.handle_id.as_str(),
             exit_code = ?exit_code,
@@ -891,7 +891,7 @@ mod tests {
     /// knowing its (predictable) handle id.
     #[tokio::test]
     async fn handles_are_isolated_per_owner() {
-        use pocopine_agenkit::server::AuthUser;
+        use agk::server::AuthUser;
 
         let (table, spawn) = spawn_tool();
         let alice = Principal::from_user(AuthUser::new("alice"));
@@ -936,7 +936,7 @@ mod tests {
     }
 
     fn owner_alice() -> Principal {
-        use pocopine_agenkit::server::AuthUser;
+        use agk::server::AuthUser;
         Principal::from_user(AuthUser::new("alice"))
     }
 }

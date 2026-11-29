@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use pocopine_agenkit::server::AgenkitBuilder;
+use agk::server::AgenkitBuilder;
 
 use super::checkpoint::{SESSION_CHECKPOINT_TOOL_ID, SessionCheckpointTool};
 use super::common::SessionRuntime;

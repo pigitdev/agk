@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use pocopine_agenkit::server::AgenkitBuilder;
+use agk::server::AgenkitBuilder;
 
 use super::common::MemoryRuntime;
 use super::forget::{MEMORY_FORGET_TOOL_ID, MemoryForgetTool};
@@ -83,8 +83,8 @@ mod tests {
 
     #[test]
     fn mutating_tools_are_side_effecting() {
-        use pocopine_agenkit::server::AiTool;
-        use pocopine_agenkit_core::ToolSideEffectPolicy::{ReadOnly, SideEffecting};
+        use agk::server::AiTool;
+        use agk_core::ToolSideEffectPolicy::{ReadOnly, SideEffecting};
 
         assert_eq!(MemorySearchTool::descriptor().side_effect, ReadOnly);
         assert_eq!(MemoryReadTool::descriptor().side_effect, ReadOnly);

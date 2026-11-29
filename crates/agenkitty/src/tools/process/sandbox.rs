@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult};
+use agk_core::{AgenkitError, AgenkitResult};
 
 /// How the policy is enforced.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -376,11 +376,11 @@ mod linux {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
+    use agk_core::{AgenkitError, AgenkitResult};
     use landlock::{
         ABI, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
         RulesetCreated, RulesetCreatedAttr,
     };
-    use pocopine_agenkit_core::{AgenkitError, AgenkitResult};
     use seccompiler::{
         BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
         SeccompRule, TargetArch,
@@ -562,7 +562,7 @@ mod linux {
 
 #[cfg(not(target_os = "linux"))]
 mod other {
-    use pocopine_agenkit_core::AgenkitResult;
+    use agk_core::AgenkitResult;
 
     use super::SandboxPolicy;
 

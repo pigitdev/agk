@@ -1,4 +1,4 @@
-use pocopine_agenkit_core::{ToolCall, ToolDescriptor, ToolResult, ToolSideEffectPolicy};
+use agk_core::{ToolCall, ToolDescriptor, ToolResult, ToolSideEffectPolicy};
 use serde::{Deserialize, Serialize};
 
 use crate::policy::{CapabilitySet, PolicyDecision, ToolMode};
@@ -184,7 +184,7 @@ fn default_lifecycle() -> ToolLifecycle {
 
 #[cfg(test)]
 mod tests {
-    use pocopine_agenkit_core::{ToolCall, ToolResult};
+    use agk_core::{ToolCall, ToolResult};
     use serde_json::json;
 
     use super::*;
@@ -196,7 +196,7 @@ mod tests {
         let selection = ToolSelection {
             tool_id: "fs.search".to_string(),
             reason: "Need to inspect existing tool APIs".to_string(),
-            evidence: vec!["pocopine-agenkit has ToolRegistry".to_string()],
+            evidence: vec!["agk has ToolRegistry".to_string()],
             confidence: Some(0.9),
         };
         let request = ToolUseRequest::new(call, selection, &spec);

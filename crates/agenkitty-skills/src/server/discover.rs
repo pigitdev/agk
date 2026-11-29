@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use agenkitty_core::secrets::looks_like_secret;
-use pocopine_crypto::{sha256, sha256_hex};
+use agk_primitives::{sha256, sha256_hex};
 
 use super::catalog::{LoadedSkill, SkillCatalog};
 use super::frontmatter::parse_skill_file;

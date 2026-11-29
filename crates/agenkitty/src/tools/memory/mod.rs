@@ -7,7 +7,7 @@
 //! Layering: `common` defines the types, the [`MemoryStore`] trait, the
 //! bounded-text/secret helpers, and the [`MemoryRuntime`] context plumbing;
 //! `store` holds the default in-memory backend; `search`/`read`/`write`/
-//! `update`/`forget` are the model-facing [`AiTool`](pocopine_agenkit::server::AiTool)s,
+//! `update`/`forget` are the model-facing [`AiTool`](agk::server::AiTool)s,
 //! wired through `registry`. `local` provides the durable JSONL backend and
 //! `retriever` provides deterministic flow-side retrieval.
 

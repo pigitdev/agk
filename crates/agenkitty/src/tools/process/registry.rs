@@ -2,8 +2,8 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use pocopine_agenkit::server::AgenkitBuilder;
-use pocopine_agenkit_core::AgenkitResult;
+use agk::server::AgenkitBuilder;
+use agk_core::AgenkitResult;
 
 use super::common::canonical_root;
 use super::handle::{

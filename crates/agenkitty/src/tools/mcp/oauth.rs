@@ -24,8 +24,8 @@
 use serde_json::Value;
 use url::Url;
 
-use pocopine_agenkit_core::AgenkitError;
-use pocopine_codec::base64url_decode;
+use agk_core::AgenkitError;
+use agk_primitives::base64url_decode;
 
 /// The reason an OAuth credential was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,7 +243,7 @@ pub fn validate_bearer_credential(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pocopine_codec::base64url_encode;
+    use agk_primitives::base64url_encode;
 
     fn jwt_with_aud(aud: Value) -> String {
         let header = base64url_encode(br#"{"alg":"RS256","typ":"JWT"}"#);

@@ -1,20 +1,18 @@
 ---
 title: "AI (Agenkit)"
-description: "Author traceable, principal-scoped generative-AI flows in Pocopine: the Agenkit runtime, the #[ai_tool]/#[ai_flow] macros, the flow context (ai/step/retrieve/agent/parallel/reduce), and the #[server] boundary."
+description: "Author principal-scoped flows, register tools, and expose client-safe streams with AGK."
 ---
 
 # Agenkit
 
-Agenkit is Pocopine's generative-AI runtime. You configure it **once**, author
-**flows** (typed input → typed output, with a declared context manifest and one
-correlated trace tree), and call them from plain [`#[server]`](../server/server-functions.md)
-functions. The runtime owns the parts that are easy to get wrong: provider
-fan-out, structured-output coaxing, redacted progress streams, and
-principal-scoped tools.
+Agenkit is AGK's generative AI runtime. Configure providers and tools once,
+register typed flows, and call them from your CLI, worker, or request handler.
+The runtime traces provider calls, tool execution, and client-safe streams
+under the host-supplied caller identity.
 
 ```mermaid
 graph LR
-  app["#[server] fn<br/>(the endpoint)"] -->|active_plugin::#lt;Agenkit#gt;| AK["Agenkit"]
+  app["Host application"] --> AK["Agenkit"]
   AK --> FL["flow(Marker)<br/>typed input/output"]
   FL --> CTX["AiFlowContext"]
   CTX --> AI["ctx.ai() · generate"]
@@ -27,35 +25,32 @@ graph LR
   CTX -.->|one trace tree + redacted stream| app
 ```
 
-> **The mental model.** A flow is *internal logic*, not an endpoint. The
-> `#[server]` fn is the boundary; the flow runs inside it under the caller's
-> principal. Everything the flow touches goes **through `ctx`** so it lands in
-> the trace tree and the context manifest — see [Traceable flow
-> design](./traceable-flows.md).
+The host owns the request boundary. A flow runs under the caller's principal.
+Keep flow work in `ctx` so it appears in the trace tree and context manifest.
+See [Traceable flow design](./traceable-flows.md).
 
 ## Install & configure
 
-Agenkit ships as its own crates; apps depend on them directly (they are not
-re-exported through the `pocopine` umbrella while the surface settles).
+Add `agk` and the provider crate your application uses. For a sibling checkout:
 
 ```toml
 # Cargo.toml
 [dependencies]
-pocopine-agenkit = { path = "../../crates/pocopine-agenkit" }
+agk = { path = "../agk/crates/agk" }
 # Recommended provider — native Claude Messages API:
-pocopine-agenkit-anthropic = { path = "../../crates/pocopine-agenkit-anthropic" }
+agk-anthropic = { path = "../agk/crates/agk-anthropic" }
 # first-party Qwen / DashScope compatible-mode provider:
-# pocopine-agenkit-qwen = { path = "../../crates/pocopine-agenkit-qwen" }
+# agk-qwen = { path = "../agk/crates/agk-qwen" }
 # or the OpenAI-compatible provider (OpenAI, OpenRouter, Together, vLLM, …):
-# pocopine-agenkit-oai = { path = "../../crates/pocopine-agenkit-oai" }
+# agk-oai = { path = "../agk/crates/agk-oai" }
 ```
 
 Configure the runtime once (§D3). Credentials are read from the environment,
 server-side only — they never reach app code or the client bundle (§D10).
 
 ```rust
-use pocopine_agenkit::prelude::*;
-use pocopine_agenkit_anthropic::AnthropicProvider;
+use agk::prelude::*;
+use agk_anthropic::AnthropicProvider;
 
 fn agenkit() -> Agenkit {
     Agenkit::builder()
@@ -80,8 +75,8 @@ the fn (PascalCase). `#[ai_flow]` does the same for a flow body, generating a
 marker that carries the flow's id and typed input/output.
 
 ```rust
-use pocopine_agenkit::prelude::*;
-use pocopine_agenkit::{ai_flow, ai_tool};
+use agk::prelude::*;
+use agk::{ai_flow, ai_tool};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
@@ -117,9 +112,7 @@ defaults to the fn name; override with `id = "…"`. The generated marker is the
 PascalCase of the fn name, so **the fn name must not collide with its
 input/output type names** (rename the fn or set `id`).
 
-> Prefer the macros, but they are pure sugar — `Flow::new(id, body)` and a
-> hand-written `impl AiTool` work identically. `.poco` templates are never
-> involved; flows are plain Rust.
+You can also use `Flow::new(id, body)` and implement `AiTool` directly.
 
 ## Calling a flow
 
@@ -142,40 +135,27 @@ time (a dev runner, a telemetry console); you pick the output type:
 let value: serde_json::Value = agenkit().flow("summarize").input(input).run().await?;
 ```
 
-Both builders also expose `.principal(p)` (override the ambient caller identity,
-for tests) and `.stream(sink)` (emit a redacted progress stream — see
-[Streams & secrets](./streaming-and-secrets.md)).
+Both builders accept `.principal(p)` to supply the caller identity explicitly.
+`.stream()` produces a [client-safe stream](./streaming-and-secrets.md).
 
-## Exposing a flow: the `#[server]` boundary
+## Exposing a flow through your host
 
-A flow is internal; a `#[server]` fn is the endpoint. Install the Agenkit server
-plugin and reach the runtime with `active_plugin`:
+Authenticate the request in the host, then construct an AGK `Principal` from
+the verified identity. Pass it to the flow or use `with_principal` to scope a
+whole async operation. Convert internal errors before returning them to a client.
 
 ```rust
-use pocopine_server::{Server, active_plugin};
-use pocopine_agenkit::server::{Agenkit, agenkit_server_plugin, to_server_error};
+use agk::server::{Agenkit, Principal, PublicFlowError};
 
-// Wire the runtime + the principal-scoping layer in one call.
-Server::new(router)
-    .with_auth(my_auth)
-    .plugin(agenkit_server_plugin(agenkit()))
-    .serve(addr).await?;
-
-#[server(public)]
-pub async fn summarize(input: SummarizeInput) -> ServerResult<Summary> {
-    active_plugin::<Agenkit>().expect("agenkit_server_plugin installed")
-        .flow(Summarize).input(input).run().await
-        .map_err(|e| to_server_error(&e))
+async fn summarize_request(
+    runtime: &Agenkit,
+    caller: Principal,
+    input: SummarizeInput,
+) -> Result<Summary, PublicFlowError> {
+    runtime.flow(Summarize).principal(caller).input(input).run().await
+        .map_err(|error| PublicFlowError::from(&error))
 }
 ```
-
-The plugin installs a tower layer that scopes the request `Principal` for the
-whole request, so the flow's tools, retrieval, and threads run under the caller.
-Handlers that need the identity directly can also accept a server-supplied
-`RequestContext` or `Extension<Principal>` parameter; see
-[`Server functions`](../server/server-functions.md).
-[`to_server_error`](./streaming-and-secrets.md#errors-never-leak-internals) maps
-an `AgenkitError` to a client-safe `ServerError`, dropping provider internals.
 
 ## The flow context
 
@@ -229,5 +209,5 @@ let answer: Answer = ctx.agent::<Researcher>().input(question).run().await?;
   fail-closed / budget rules a host applies on top.
 
 The canonical, compiles-on-every-commit example is
-`crates/pocopine-agenkit/examples/summarize.rs`
-(`cargo run -p pocopine-agenkit --example summarize`).
+`crates/agk/examples/summarize.rs`
+(`cargo run -p agk --example summarize`).

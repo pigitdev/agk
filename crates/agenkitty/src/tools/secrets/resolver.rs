@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 
-use pocopine_agenkit::server::{Principal, SecretString};
-use pocopine_agenkit_core::AgenkitResult;
+use agk::server::{Principal, SecretString};
+use agk_core::AgenkitResult;
 
 use super::types::SecretMetadata;
 

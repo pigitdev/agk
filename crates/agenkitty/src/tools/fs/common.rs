@@ -3,7 +3,7 @@ use std::fs::{self, FileType, Metadata};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
-use pocopine_agenkit_core::{AgenkitError, AgenkitResult};
+use agk_core::{AgenkitError, AgenkitResult};
 use schemars::JsonSchema;
 use serde::Serialize;
 

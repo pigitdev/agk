@@ -3,18 +3,20 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use agenkitty_core::{PolicyEvaluator, ToolProfile};
 use agk::server::{Agenkit, AgentEvent, AgentEventRedactor, SecretString};
 use agk_anthropic::AnthropicProvider;
-use agk_core::{ModelRef, Redactor};
+use agk_core::{ModelRef, Redactor, ThinkingLevel};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::events::{render_human, render_jsonl};
 use crate::policy::{AutoApprover, ToolApprover, TtyApprover};
-use crate::project::ProjectContext;
+use crate::project::{ProjectContext, load_project_config};
 use crate::sessions::{SessionExportOptions, SessionHost, SessionListFilter};
+use crate::settings::{ConfigChange, SessionSettings, effort_options, parse_choice, profile_tools};
 use crate::supervisor::{AgentRunOptions, FrameworkRunner, QwenProviderConfig};
-use crate::tools::{LocalJsonlSessionMetadataStore, resolve_tool_ids};
+use crate::tools::{LocalJsonlSessionMetadataStore, builtin_tool_specs, resolve_tool_ids};
 
 /// AGK command-line interface.
 #[derive(Debug, Parser)]
@@ -35,6 +37,10 @@ enum Command {
     Acp(SessionOptions),
     /// Inspect durable sessions in a workspace as JSON.
     Session(SessionArgs),
+    /// List models configured for the selected provider as JSON.
+    Models(ProviderOptions),
+    /// List available local tools and their effective workspace policy as JSON.
+    Tools(ToolsArgs),
     /// Inspect, validate, and render Agent Skills (RFC-121) without a run.
     Skills(crate::skills::SkillsArgs),
     /// Internal: the bubblewrap egress-proxy entrypoint. Not a user command — it
@@ -98,6 +104,24 @@ enum SessionCommand {
 
 #[derive(Debug, Args)]
 pub(crate) struct SessionOptions {
+    #[command(flatten)]
+    provider: ProviderOptions,
+    #[command(flatten)]
+    tool_options: ToolOptions,
+    /// Reasoning effort for a new session, or an explicit override for a headless turn.
+    #[arg(long, value_parser = parse_choice::<ThinkingLevel>)]
+    effort: Option<ThinkingLevel>,
+    /// Agent id persisted on the thread.
+    #[arg(long, default_value = "agenkitty")]
+    agent_id: String,
+    /// Durable session root for transcript and Agenkitty metadata. Relative
+    /// paths are resolved against the project root.
+    #[arg(long, value_name = "PATH")]
+    session_root: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct ProviderOptions {
     /// Provider selection.
     #[arg(long, default_value = "mock")]
     provider: ProviderArg,
@@ -108,23 +132,31 @@ pub(crate) struct SessionOptions {
     /// Provider-qualified model alias or a bare model ID for the selected provider.
     #[arg(long)]
     model: Option<String>,
+    /// Additional selectable models for this provider. Repeat or separate with commas.
+    #[arg(long, value_delimiter = ',')]
+    allow_model: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct ToolOptions {
     /// Comma-separated tool ids to expose to the agent. Use `none` to disable
     /// tools for a run. The default matches `default_read_only_tool_ids`,
     /// including the skill tools — the `## Skills` prompt part is gated on
     /// `skill.use` being present here.
-    #[arg(
-        long,
-        value_delimiter = ',',
-        default_value = "fs.search,fs.list,fs.read,fs.stat,fs.exists,session.info,session.events,skill.use,skill.read"
-    )]
+    #[arg(long, value_delimiter = ',')]
     tools: Vec<String>,
-    /// Agent id persisted on the thread.
-    #[arg(long, default_value = "agenkitty")]
-    agent_id: String,
-    /// Durable session root for transcript and Agenkitty metadata. Relative
-    /// paths are resolved against the project root.
-    #[arg(long, value_name = "PATH")]
-    session_root: Option<PathBuf>,
+    /// Select configured, read-only, or none from the host tool list.
+    #[arg(long, value_parser = parse_choice::<ToolProfile>)]
+    tool_profile: Option<ToolProfile>,
+}
+
+#[derive(Debug, Args)]
+struct ToolsArgs {
+    /// Workspace directory.
+    #[arg(long, default_value = ".")]
+    path: PathBuf,
+    #[command(flatten)]
+    options: ToolOptions,
 }
 
 #[cfg(unix)]
@@ -145,6 +177,77 @@ enum ProviderArg {
     Anthropic,
 }
 
+impl ProviderArg {
+    fn model_namespace(self) -> &'static str {
+        match self {
+            Self::Mock => "local",
+            Self::Qwen => "qwen",
+            Self::Anthropic => "anthropic",
+        }
+    }
+
+    fn env_prefix(self) -> Option<&'static str> {
+        match self {
+            Self::Mock => None,
+            Self::Qwen => Some("QWEN_"),
+            Self::Anthropic => Some("ANTHROPIC_"),
+        }
+    }
+
+    fn default_model(self) -> &'static str {
+        match self {
+            Self::Mock => "default",
+            Self::Qwen => "qwen-plus",
+            Self::Anthropic => "claude-sonnet-4-6",
+        }
+    }
+}
+
+impl ProviderOptions {
+    fn read_env_file(&self) -> Result<ProviderEnvFile> {
+        match self.provider.env_prefix() {
+            Some(prefix) => read_provider_env_file(self.env_file.as_deref(), prefix),
+            None => Ok(ProviderEnvFile::default()),
+        }
+    }
+
+    fn models(&self, env: &ProviderEnvFile) -> Result<Vec<String>> {
+        let model = self
+            .model
+            .clone()
+            .or_else(|| env.model.clone())
+            .or_else(|| {
+                self.provider
+                    .env_prefix()
+                    .and_then(|prefix| std::env::var(format!("{prefix}MODEL")).ok())
+            })
+            .unwrap_or_else(|| self.provider.default_model().to_owned());
+        let provider = self.provider.model_namespace();
+        let mut models = Vec::new();
+        for model in std::iter::once(model).chain(self.allow_model.iter().cloned()) {
+            let model = namespaced_model(provider, model);
+            anyhow::ensure!(
+                model
+                    .split_once('/')
+                    .is_some_and(|(namespace, id)| namespace == provider
+                        && !id.is_empty()
+                        && !id.chars().any(char::is_whitespace)),
+                "invalid model alias for the selected provider"
+            );
+            if !models.contains(&model) {
+                models.push(model);
+            }
+        }
+        Ok(models)
+    }
+}
+
+impl ToolOptions {
+    fn tool_ids(&self) -> Result<Vec<String>> {
+        resolve_tool_ids(&self.tools).map_err(|err| anyhow::anyhow!(err))
+    }
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum OutputFormat {
     Human,
@@ -159,6 +262,8 @@ pub async fn run() -> Result<()> {
         Command::Run(args) => run_prompt(args).await,
         Command::Acp(options) => crate::acp::run(options).await,
         Command::Session(args) => inspect_session(args).await,
+        Command::Models(options) => list_models(options),
+        Command::Tools(args) => list_tools(args),
         Command::Skills(args) => {
             // The skills CLI carries its own 0/1/2 exit-code contract
             // (success / findings / usage), so it exits directly instead of
@@ -172,6 +277,45 @@ pub async fn run() -> Result<()> {
             std::process::exit(code);
         }
     }
+}
+
+fn list_models(options: ProviderOptions) -> Result<()> {
+    let env = options.read_env_file()?;
+    let entries: Vec<_> = options.models(&env)?.into_iter().enumerate().map(|(index, model)| {
+        let metadata = agk::server::catalog::lookup(&ModelRef::new(model.clone()));
+        serde_json::json!({"id":model,"default":index == 0,"effort_options":effort_options(&model),"metadata":metadata})
+    }).collect();
+    println!("{}", serde_json::to_string_pretty(&entries)?);
+    Ok(())
+}
+
+fn list_tools(args: ToolsArgs) -> Result<()> {
+    let root = canonical_workspace(&args.path)?;
+    let specs: Vec<_> = builtin_tool_specs()
+        .into_iter()
+        .filter(|spec| resolve_tool_ids(std::slice::from_ref(&spec.descriptor.id)).is_ok())
+        .collect();
+    let policy = PolicyEvaluator::new(load_project_config(&root)?.policy, specs.iter().cloned());
+    let allowlist = args.options.tool_ids()?;
+    let enabled = profile_tools(
+        &allowlist,
+        args.options.tool_profile.unwrap_or_default(),
+        &policy,
+    );
+    let tools: Vec<_> = specs
+        .into_iter()
+        .map(|spec| {
+            serde_json::json!({
+                "id":spec.descriptor.id,
+                "description":spec.descriptor.description,
+                "class":spec.class,
+                "policy":policy.effective_mode(&spec),
+                "enabled":enabled.contains(&spec.descriptor.id),
+            })
+        })
+        .collect();
+    println!("{}", serde_json::to_string_pretty(&tools)?);
+    Ok(())
 }
 
 async fn inspect_session(args: SessionArgs) -> Result<()> {
@@ -191,12 +335,16 @@ async fn inspect_session(args: SessionArgs) -> Result<()> {
         }
         SessionCommand::Show { thread_id } | SessionCommand::Export { thread_id } => {
             let host = host.context("session not found in this workspace")?;
-            let identity = host
-                .open_local(thread_id, Some(&project_id))
+            let (identity, configuration) = host
+                .open_local_configured(thread_id, Some(&project_id))
                 .await?
                 .context("session not found in this workspace")?;
             if matches!(&args.command, SessionCommand::Show { .. }) {
-                serde_json::to_value(identity)?
+                let mut record = serde_json::to_value(identity)?;
+                if let Some(config) = configuration {
+                    record["configuration"] = serde_json::to_value(config)?;
+                }
+                record
             } else {
                 serde_json::to_value(
                     host.export(thread_id, SessionExportOptions::default())
@@ -270,38 +418,35 @@ impl SessionOptions {
         // instructions file fails fast, before any session-root directories are
         // created on disk.
         let base_system = project.system_prompt()?;
-        let tool_ids = resolve_tool_ids(&self.tools).map_err(|err| anyhow::anyhow!(err))?;
+        let tool_ids = self.tool_options.tool_ids()?;
+        let provider_env = self.provider.read_env_file()?;
+        let models = self.provider.models(&provider_env)?;
+        let model = models[0].clone();
         let session_root = resolve_session_root(&project.root, self.session_root.as_deref());
-        let (runner, model) = match self.provider {
-            ProviderArg::Mock => (
-                FrameworkRunner::mock_for_project_with_session_root(&project.root, &session_root)?,
-                self.model
-                    .clone()
-                    .unwrap_or_else(|| "local/default".to_string()),
-            ),
-            ProviderArg::Qwen => qwen_runner(
-                self.model.clone(),
-                self.env_file.clone(),
-                &project.root,
-                &session_root,
-            )?,
-            ProviderArg::Anthropic => anthropic_runner(
-                self.model.clone(),
-                self.env_file.as_deref(),
-                &project.root,
-                &session_root,
-            )?,
+        let runner = match self.provider.provider {
+            ProviderArg::Mock => {
+                FrameworkRunner::mock_for_project_with_session_root(&project.root, &session_root)?
+            }
+            ProviderArg::Qwen => {
+                qwen_runner(model.clone(), provider_env, &project.root, &session_root)?
+            }
+            ProviderArg::Anthropic => {
+                anthropic_runner(model.clone(), provider_env, &project.root, &session_root)?
+            }
         };
-        // The skill index (RFC-121 level 1) rides as a fourth system-prompt part,
-        // rendered from the same runtime view the skill.* tools enforce and
-        // gated on the skill tools actually being in the run's tool set.
-        let system = runner.compose_system_prompt(&base_system, &tool_ids);
+        let runner = runner.with_session_settings(SessionSettings {
+            workspace: project.root,
+            models,
+            default_effort: self.effort,
+            default_profile: self.tool_options.tool_profile.unwrap_or_default(),
+            overrides: ConfigChange::default(),
+        });
         Ok((
             runner,
             AgentRunOptions {
                 agent_id: self.agent_id.clone(),
                 model,
-                system,
+                system: base_system,
                 prompt: String::new(),
                 thread_id: None,
                 max_steps_per_turn: 8,
@@ -313,6 +458,16 @@ impl SessionOptions {
 
 async fn run_prompt(args: RunArgs) -> Result<()> {
     let (runner, mut options) = args.session.prepare(&args.path)?;
+    let runner = runner.with_configuration_overrides(ConfigChange {
+        model: args
+            .session
+            .provider
+            .model
+            .as_ref()
+            .map(|_| options.model.clone()),
+        effort: args.session.effort,
+        profile: args.session.tool_options.tool_profile,
+    });
     options.prompt = args.prompt;
     options.thread_id = args.thread_id;
     // Approver selection: `--yes` auto-approves (the explicit opt-out for
@@ -394,13 +549,11 @@ fn resolve_session_root(project_root: &Path, session_root: Option<&Path>) -> Pat
 }
 
 fn qwen_runner(
-    model: Option<String>,
-    env_file: Option<PathBuf>,
+    model: String,
+    env_file: ProviderEnvFile,
     root: &Path,
     session_root: &Path,
-) -> Result<(FrameworkRunner, String)> {
-    let env_file = read_provider_env_file(env_file.as_deref(), "QWEN_")?;
-    let model = qwen_model_ref(model, &env_file);
+) -> Result<FrameworkRunner> {
     let api_key = env_file
         .api_key
         .or_else(|| std::env::var("QWEN_API_KEY").ok().map(SecretString::new))
@@ -409,32 +562,23 @@ fn qwen_runner(
         .base_url
         .or_else(|| std::env::var("QWEN_BASE_URL").ok())
         .context("QWEN_BASE_URL is not set")?;
-    let runner = FrameworkRunner::qwen_for_project_with_session_root(
+    FrameworkRunner::qwen_for_project_with_session_root(
         QwenProviderConfig {
             api_key,
             base_url,
-            default_model: model.clone(),
+            default_model: model,
         },
         root,
         session_root,
-    )?;
-    Ok((runner, model))
+    )
 }
 
 fn anthropic_runner(
-    model: Option<String>,
-    env_file: Option<&Path>,
+    model: String,
+    env_file: ProviderEnvFile,
     root: &Path,
     session_root: &Path,
-) -> Result<(FrameworkRunner, String)> {
-    let env_file = read_provider_env_file(env_file, "ANTHROPIC_")?;
-    let model = namespaced_model(
-        "anthropic",
-        model
-            .or(env_file.model)
-            .or_else(|| std::env::var("ANTHROPIC_MODEL").ok())
-            .unwrap_or_else(|| "claude-sonnet-4-6".to_owned()),
-    );
+) -> Result<FrameworkRunner> {
     let api_key = env_file
         .api_key
         .or_else(|| {
@@ -452,21 +596,8 @@ fn anthropic_runner(
     }
     let builder = Agenkit::builder()
         .provider(provider)
-        .default_model(ModelRef::new(model.clone()));
-    let runner = FrameworkRunner::from_builder_with_repo_tools_and_session_root(
-        builder,
-        root,
-        session_root,
-    )?;
-    Ok((runner, model))
-}
-
-fn qwen_model_ref(model: Option<String>, env_file: &ProviderEnvFile) -> String {
-    let model = model
-        .or_else(|| env_file.model.clone())
-        .or_else(|| std::env::var("QWEN_MODEL").ok())
-        .unwrap_or_else(|| "qwen-plus".to_string());
-    namespaced_model("qwen", model)
+        .default_model(ModelRef::new(model));
+    FrameworkRunner::from_builder_with_repo_tools_and_session_root(builder, root, session_root)
 }
 
 fn namespaced_model(provider: &str, model: String) -> String {
@@ -531,7 +662,10 @@ fn unquote_env_value(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{namespaced_model, parse_provider_env_file, qwen_model_ref, resolve_session_root};
+    use super::{
+        ProviderArg, ProviderOptions, namespaced_model, parse_provider_env_file,
+        resolve_session_root,
+    };
     use std::path::Path;
 
     #[test]
@@ -549,11 +683,15 @@ mod tests {
     #[test]
     fn qwen_model_ref_prefers_explicit_then_env_file_model() {
         let env = parse_provider_env_file("QWEN_MODEL=qwen-max", "QWEN_").unwrap();
-        assert_eq!(qwen_model_ref(None, &env), "qwen/qwen-max");
-        assert_eq!(
-            qwen_model_ref(Some("qwen-turbo".to_string()), &env),
-            "qwen/qwen-turbo"
-        );
+        let mut provider = ProviderOptions {
+            provider: ProviderArg::Qwen,
+            model: None,
+            env_file: None,
+            allow_model: Vec::new(),
+        };
+        assert_eq!(provider.models(&env).unwrap(), ["qwen/qwen-max"]);
+        provider.model = Some("qwen-turbo".to_owned());
+        assert_eq!(provider.models(&env).unwrap(), ["qwen/qwen-turbo"]);
     }
 
     #[test]

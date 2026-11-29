@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use agenkitty_core::{
     FrameworkEvent, FrameworkEventKind, RunStatus, SessionArtifactLink, SessionCheckpoint,
-    SessionClosure, SessionEvent, SessionEventKind, SessionEventPolicy, SessionIdentity,
-    SessionNote, SessionSourceRef, SessionStoreKind, SessionSummary,
+    SessionClosure, SessionConfiguration, SessionEvent, SessionEventKind, SessionEventPolicy,
+    SessionIdentity, SessionNote, SessionSourceRef, SessionStoreKind, SessionSummary,
 };
 use agk::server::session::ThreadId;
 use agk_core::{AgenkitError, AgenkitResult, Redactor};
@@ -97,6 +97,32 @@ pub trait SessionMetadataStore: Send + Sync + 'static {
         &'a self,
         thread_id: &'a str,
     ) -> SessionMetadataFuture<'a, Option<SessionIdentity>>;
+
+    /// Updates the local session identity and its settings as one record.
+    fn upsert_configured_identity(
+        &self,
+        identity: SessionIdentity,
+        configuration: SessionConfiguration,
+    ) -> SessionMetadataFuture<'_, SessionIdentity> {
+        let _ = (identity, configuration);
+        Box::pin(async {
+            Err(AgenkitError::config(
+                "session store does not support configuration",
+            ))
+        })
+    }
+
+    fn configured_identity<'a>(
+        &'a self,
+        thread_id: &'a str,
+    ) -> SessionMetadataFuture<'a, Option<(SessionIdentity, Option<SessionConfiguration>)>> {
+        Box::pin(async move {
+            Ok(self
+                .identity(thread_id)
+                .await?
+                .map(|identity| (identity, None)))
+        })
+    }
 
     fn list_identities<'a>(&'a self) -> SessionMetadataFuture<'a, Vec<SessionIdentity>>;
 
@@ -189,6 +215,7 @@ pub struct InMemorySessionMetadataStore {
 #[derive(Default)]
 struct StoredSession {
     identity: Option<SessionIdentity>,
+    configuration: Option<SessionConfiguration>,
     events: Vec<SessionEvent>,
     notes: Vec<SessionNote>,
     next_note_seq: u64,
@@ -207,6 +234,35 @@ impl InMemorySessionMetadataStore {
 }
 
 impl SessionMetadataStore for InMemorySessionMetadataStore {
+    fn upsert_configured_identity(
+        &self,
+        identity: SessionIdentity,
+        configuration: SessionConfiguration,
+    ) -> SessionMetadataFuture<'_, SessionIdentity> {
+        Box::pin(async move {
+            let mut sessions = self.sessions.lock().map_err(lock_err)?;
+            let entry = sessions.entry(identity.thread_id.clone()).or_default();
+            entry.identity = Some(identity.clone());
+            entry.configuration = Some(configuration);
+            Ok(identity)
+        })
+    }
+
+    fn configured_identity<'a>(
+        &'a self,
+        thread_id: &'a str,
+    ) -> SessionMetadataFuture<'a, Option<(SessionIdentity, Option<SessionConfiguration>)>> {
+        Box::pin(async move {
+            let sessions = self.sessions.lock().map_err(lock_err)?;
+            Ok(sessions.get(thread_id).and_then(|session| {
+                session
+                    .identity
+                    .clone()
+                    .map(|identity| (identity, session.configuration.clone()))
+            }))
+        })
+    }
+
     fn upsert_identity<'a>(
         &'a self,
         identity: SessionIdentity,

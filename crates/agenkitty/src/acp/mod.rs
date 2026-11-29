@@ -18,6 +18,7 @@ use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 
 use crate::args::{SessionOptions, canonical_workspace};
 use crate::sessions::SessionListFilter;
+use crate::settings::{ConfigChange, parse_choice};
 use crate::supervisor::{AgentRunOptions, FrameworkRunner};
 use crate::tools::session::redact_text_to_limit;
 
@@ -60,6 +61,14 @@ struct ListSessions {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct SetConfigOption {
+    session_id: String,
+    config_id: String,
+    value: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Prompt {
     session_id: String,
     prompt: Vec<PromptBlock>,
@@ -78,6 +87,7 @@ enum PromptBlock {
 struct Session {
     runner: FrameworkRunner,
     options: AgentRunOptions,
+    configuration: Option<Value>,
 }
 
 struct Agent {
@@ -148,6 +158,17 @@ async fn serve(
             }) => {
                 let Some(mut turn) = agent.active.remove(index) else { continue };
                 match event {
+                    Update::Configuration(configuration) => {
+                        if let Some(session) = agent.sessions.get_mut(&turn.session_id)
+                            && session.configuration.as_ref() != Some(&configuration)
+                        {
+                            let message = update(&turn.session_id, json!({
+                                "sessionUpdate":"config_option_update", "configOptions":configuration,
+                            }));
+                            session.configuration = Some(configuration);
+                            write_frame(&mut output, &message).await?;
+                        }
+                    }
                     Update::Event(event) => {
                         if let Some(update) = turn.on_event(event) {
                             write_frame(&mut output, &update).await?;
@@ -206,6 +227,7 @@ impl Agent {
                     .await?
             }
             "session/list" => self.list_sessions(id, params).await,
+            "session/set_config_option" => self.set_config_option(id, params).await,
             STEER_REQUEST if self.steering => self.steer_session(id, &params),
             "session/close" => {
                 let Some(response) = self.close_session(id, &params) else {
@@ -288,25 +310,6 @@ impl Agent {
             if self.active_turn(&session_id).is_some() {
                 return Ok(error(id, -32010, "Session already has an active turn"));
             }
-            if matches!(mode, OpenMode::Load) {
-                let Ok(history) = runner.session_history(&session_id).await else {
-                    return Ok(error(id, -32602, "Session unavailable in this workspace"));
-                };
-                for message in history {
-                    let kind = match message.role {
-                        Role::User => "user_message_chunk",
-                        Role::Assistant => "agent_message_chunk",
-                        _ => continue,
-                    };
-                    let text = redact_text_to_limit(&message.text(), 256 * 1024);
-                    if !text.is_empty() {
-                        write_frame(output, &update(&session_id, message_chunk(kind, &text)))
-                            .await?;
-                    }
-                }
-            } else if runner.resume_session(&session_id).await.is_err() {
-                return Ok(error(id, -32602, "Session unavailable in this workspace"));
-            }
             session_id
         } else {
             let Ok(session_id) = runner.create_session(&options).await else {
@@ -315,15 +318,101 @@ impl Agent {
             session_id
         };
         options.thread_id = Some(session_id.clone());
-        self.sessions
-            .insert(session_id.clone(), Session { runner, options });
-        Ok(success(
-            id,
-            match mode {
-                OpenMode::New => json!({"sessionId": session_id}),
-                OpenMode::Load | OpenMode::Resume => json!({}),
+        let Ok(config_options) = runner.configuration_options(&options, None).await else {
+            return Ok(error(
+                id,
+                -32602,
+                "Session configuration unavailable for this workspace and provider",
+            ));
+        };
+        if matches!(mode, OpenMode::Load) {
+            let Ok(history) = runner.session_history(&session_id).await else {
+                return Ok(error(id, -32602, "Session unavailable in this workspace"));
+            };
+            for message in history {
+                let kind = match message.role {
+                    Role::User => "user_message_chunk",
+                    Role::Assistant => "agent_message_chunk",
+                    _ => continue,
+                };
+                let text = redact_text_to_limit(&message.text(), 256 * 1024);
+                if !text.is_empty() {
+                    write_frame(output, &update(&session_id, message_chunk(kind, &text))).await?;
+                }
+            }
+        } else if matches!(mode, OpenMode::Resume)
+            && runner.resume_session(&session_id).await.is_err()
+        {
+            return Ok(error(id, -32602, "Session unavailable in this workspace"));
+        }
+        let mut result = match mode {
+            OpenMode::New => json!({"sessionId":session_id}),
+            OpenMode::Load | OpenMode::Resume => json!({}),
+        };
+        if let Some(config) = &config_options {
+            result["configOptions"] = config.clone();
+        }
+        self.sessions.insert(
+            session_id.clone(),
+            Session {
+                runner,
+                options,
+                configuration: config_options,
             },
-        ))
+        );
+        Ok(success(id, result))
+    }
+
+    async fn set_config_option(&mut self, id: Value, params: Value) -> Value {
+        let Ok(params) = serde_json::from_value::<SetConfigOption>(params) else {
+            return error(id, -32602, "Invalid session configuration parameters");
+        };
+        if self.active_turn(&params.session_id).is_some() {
+            return error(
+                id,
+                -32010,
+                "Wait for the active turn before changing settings",
+            );
+        }
+        let Some(session) = self.sessions.get_mut(&params.session_id) else {
+            return error(
+                id,
+                -32602,
+                "Create or load the session before changing settings",
+            );
+        };
+        let mut change = ConfigChange::default();
+        match params.config_id.as_str() {
+            "model" => change.model = Some(params.value),
+            "effort" => {
+                let Ok(effort) = parse_choice(&params.value) else {
+                    return error(id, -32602, "Unknown effort value");
+                };
+                change.effort = Some(effort);
+            }
+            "tools" => {
+                let Ok(profile) = parse_choice(&params.value) else {
+                    return error(id, -32602, "Unknown tool profile");
+                };
+                change.profile = Some(profile);
+            }
+            _ => return error(id, -32602, "Unknown session configuration option"),
+        }
+        match session
+            .runner
+            .configuration_options(&session.options, Some(&change))
+            .await
+        {
+            Ok(Some(config_options)) => {
+                session.configuration = Some(config_options.clone());
+                success(id, json!({"configOptions":config_options}))
+            }
+            _ => error(
+                id,
+                -32602,
+                "Setting is unavailable under the current model or workspace policy",
+            ),
+        }
     }
 
     fn active_turn(&mut self, session_id: &str) -> Option<&mut Turn> {

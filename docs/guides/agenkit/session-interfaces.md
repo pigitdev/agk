@@ -24,6 +24,20 @@ cargo test --locked -p agenkitty --test acp_cli live_provider_smoke_runs_acp_and
 
 The `session` commands print JSON and read metadata without selecting a provider. `show` prints the session identity. `export` includes session metadata and up to 1,000 recent redacted events. Discovery and resume use the workspace recorded when the session was created. Pass the same `--session-root` when working with a custom store.
 
+## Model and tool settings
+
+```sh
+agk models --provider qwen --model qwen-plus --allow-model qwen3.5-plus
+agk tools --path /absolute/workspace --tools fs.read,fs.write --tool-profile read-only
+agk run --provider qwen --allow-model qwen3.5-plus --thread-id THREAD_ID 'Continue'
+```
+
+`agk models` lists the configured provider’s default model and any `--allow-model` alternatives, with their available reasoning settings. It reads local configuration without a network call. `agk tools` lists built-in tools available to the CLI, their workspace policy, and which ones the selected host allowlist and profile expose. The profiles are `configured`, `read-only`, and `none`.
+
+ACP returns `configOptions` on new, load, and resume. Use `session/set_config_option` between turns to select a model, an available reasoning level, or a tool profile. A headless run resumes those choices from the same thread. Explicit headless `--model`, `--effort`, and `--tool-profile` update them for that turn and save them for later turns. Keep the provider and model allowlist consistent across entry points. `agk session show THREAD_ID` includes the saved configuration. [ACP configuration options](https://agentclientprotocol.com/protocol/v1/session-config-options)
+
+On resume, AGK intersects the saved tool list with the host allowlist and the latest workspace policy. If a tool was removed from the saved list and becomes available again, choosing the profile explicitly makes it selectable. Workspace approval rules still govern each tool call. When another process changes a saved setting, ACP reports the resulting configuration at the start of the next turn.
+
 ## ACP client configuration
 
 Launch `agk acp` as a custom stdio agent. Pass the same provider and storage options you would pass to `agk run`. The client supplies the working directory in `session/new` and `session/load`. This is an example for Zed. [Zed external agents](https://zed.dev/docs/ai/external-agents)
@@ -57,4 +71,4 @@ This comparison covers the documented interfaces and AGK's local implementation.
 | **Codex** | `codex exec` with structured output, an SDK, and a bidirectional app-server protocol. [Integration surfaces](https://developers.openai.com/blog/codex-as-a-platform) | Persistent threads, turn steering and interruption, streamed command and file-change items, approval flows, and sandbox policy. [App server protocol](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md) |
 | **Pi** | CLI print and JSON modes, stdio RPC, and a TypeScript SDK. [CLI](https://docs.pi.dev/latest/cli), [RPC commands](https://docs.pi.dev/latest/rpc-commands) | Configurable coding tools, extensions, model selection, session branches, and compaction. Its RPC lets hosts steer the agent and invoke extension commands. [Extensions](https://docs.pi.dev/latest/extensions), [Session format](https://docs.pi.dev/latest/session-file-format) |
 
-The main gaps on AGK's command-line and ACP surfaces are model and tool selection from the client, richer prompt attachments, and structured diff and usage events. The Rust core already has tool policies and usage accounting that those surfaces can reuse.
+The main gaps on AGK's command-line and ACP surfaces are richer prompt attachments, structured diff and usage events, and session-scoped MCP setup. The Rust core already has usage accounting that those surfaces can reuse.

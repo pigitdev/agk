@@ -38,7 +38,14 @@ async fn tool_agent(dir: &Path) -> (Agent, String) {
     let agent = Agent {
         options: TestArgs::parse_from(["agk acp"]).session,
         initialized: true,
-        sessions: HashMap::from([(id.clone(), Session { runner, options })]),
+        sessions: HashMap::from([(
+            id.clone(),
+            Session {
+                runner,
+                options,
+                configuration: None,
+            },
+        )]),
         active: VecDeque::new(),
         steering: false,
         turn_sequence: 0,
@@ -60,6 +67,7 @@ async fn next_permission(turn: &mut Turn) -> (Option<Value>, Value) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match std::future::poll_fn(|cx| turn.poll_next(cx)).await {
+                Update::Configuration(_) => continue,
                 Update::Event(event) => {
                     turn.on_event(event);
                 }
@@ -76,6 +84,7 @@ async fn finish_turn(mut turn: Turn) -> Value {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match std::future::poll_fn(|cx| turn.poll_next(cx)).await {
+                Update::Configuration(_) => continue,
                 Update::Event(event) => {
                     turn.on_event(event);
                 }
@@ -201,9 +210,14 @@ async fn a_waiting_approval_does_not_block_other_sessions_and_steering_is_confir
     options.tool_ids.clear();
     let second_id = runner.create_session(&options).await.unwrap();
     options.thread_id = Some(second_id.clone());
-    agent
-        .sessions
-        .insert(second_id.clone(), Session { runner, options });
+    agent.sessions.insert(
+        second_id.clone(),
+        Session {
+            runner,
+            options,
+            configuration: None,
+        },
+    );
 
     let (client, server) = tokio::io::duplex(16_384);
     let (input, output) = tokio::io::split(server);

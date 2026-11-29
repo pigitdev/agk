@@ -21,9 +21,10 @@ pub use policy::{
     ApprovalDecision, ApprovalRequest, CapabilitySet, PolicyDecision, PolicyEvaluator, ToolMode,
 };
 pub use sessions::{
-    SessionArtifactLink, SessionCheckpoint, SessionCheckpointKind, SessionClosure, SessionEvent,
-    SessionEventCursor, SessionEventKind, SessionEventPolicy, SessionEventRange, SessionExport,
-    SessionIdentity, SessionNote, SessionSourceRef, SessionStoreKind, SessionSummary,
+    SessionArtifactLink, SessionCheckpoint, SessionCheckpointKind, SessionClosure,
+    SessionConfiguration, SessionEvent, SessionEventCursor, SessionEventKind, SessionEventPolicy,
+    SessionEventRange, SessionExport, SessionIdentity, SessionNote, SessionSourceRef,
+    SessionStoreKind, SessionSummary, ToolProfile,
 };
 pub use supervisor::{AgentSpec, BudgetSpec, SandboxSpec, WorkspaceSpec};
 pub use tools::{

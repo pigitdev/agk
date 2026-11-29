@@ -1,6 +1,24 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Native session choices saved between CLI and ACP turns.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionConfiguration {
+    pub model: String,
+    pub effort: agk_core::ThinkingLevel,
+    pub tool_profile: ToolProfile,
+    pub tool_ids: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolProfile {
+    #[default]
+    Configured,
+    ReadOnly,
+    None,
+}
+
 /// Durable identity for an Agenkitty session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionIdentity {

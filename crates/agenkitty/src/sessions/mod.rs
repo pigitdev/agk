@@ -133,15 +133,19 @@ impl SessionHost {
         self.store.identity(thread_id).await
     }
 
-    pub(crate) async fn open_local(
+    pub(crate) async fn open_local_configured(
         &self,
         thread_id: &str,
         project_id: Option<&str>,
-    ) -> AgenkitResult<Option<SessionIdentity>> {
-        Ok(self.open(thread_id).await?.filter(|identity| {
-            identity.project_id.as_deref() == project_id
-                && identity.principal_key.as_deref() == Some(LOCAL_PRINCIPAL)
-        }))
+    ) -> AgenkitResult<Option<(SessionIdentity, Option<SessionConfiguration>)>> {
+        Ok(self
+            .store
+            .configured_identity(thread_id)
+            .await?
+            .filter(|(identity, _)| {
+                identity.project_id.as_deref() == project_id
+                    && identity.principal_key.as_deref() == Some(LOCAL_PRINCIPAL)
+            }))
     }
 
     pub async fn export(

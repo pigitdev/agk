@@ -20,6 +20,7 @@ use crate::events::{FrameworkEvent, RunStatus};
 use crate::policy::{ToolApprover, no_approver_reason};
 use crate::project::load_project_config;
 use crate::sessions::{LOCAL_PRINCIPAL, SessionHost, project_id_from_root};
+use crate::settings::{ConfigChange, SessionSettings};
 #[cfg(unix)]
 use crate::tools::ProcessTable;
 use crate::tools::session::{redact_json_value, redact_text_to_limit};
@@ -34,7 +35,7 @@ use crate::tools::{
 use agenkitty_core::config::PolicyConfigSection;
 use agenkitty_core::{
     ApprovalDecision, ApprovalRequest, PolicyDecision, PolicyEvaluator, SessionArtifactLink,
-    SessionIdentity, SessionSourceRef, SessionStoreKind,
+    SessionConfiguration, SessionIdentity, SessionSourceRef, SessionStoreKind,
 };
 
 #[derive(Clone, Debug)]
@@ -94,6 +95,7 @@ pub struct FrameworkRunner {
     /// The host approver for `Ask` decisions (M1d). `None` = headless: every
     /// Ask fails closed.
     approver: Option<Arc<dyn ToolApprover>>,
+    settings: Option<SessionSettings>,
 }
 
 /// The evaluator for runners without a project config: every tool's
@@ -153,6 +155,7 @@ impl FrameworkRunner {
             turn_lock_root: None,
             policy: default_policy(),
             approver: None,
+            settings: None,
         }
     }
 
@@ -227,6 +230,7 @@ impl FrameworkRunner {
             turn_lock_root: None,
             policy: default_policy(),
             approver: None,
+            settings: None,
         })
     }
 
@@ -296,6 +300,7 @@ impl FrameworkRunner {
             turn_lock_root: None,
             policy,
             approver: None,
+            settings: None,
         })
     }
 
@@ -353,6 +358,7 @@ impl FrameworkRunner {
             turn_lock_root: Some(session_root.join("turn-locks")),
             policy,
             approver: None,
+            settings: None,
         })
     }
 
@@ -409,33 +415,87 @@ impl FrameworkRunner {
     /// finishes requests cancellation of its turn.
     pub fn start_prompt(&self, options: AgentRunOptions) -> LiveRun {
         let (tx, events) = tokio::sync::mpsc::unbounded_channel();
+        let (configuration_tx, configuration) = self
+            .settings
+            .as_ref()
+            .map(|_| tokio::sync::oneshot::channel())
+            .unzip();
         let handle = RunHandle::default();
         let runner = self.clone();
         let live = Live {
             tx,
+            configuration_tx,
             handle: handle.clone(),
         };
         let task = tokio::spawn(async move { runner.run(options, Some(live)).await });
         LiveRun {
             events,
+            configuration,
             handle,
             task: Some(task),
         }
     }
 
-    async fn run(&self, options: AgentRunOptions, live: Option<Live>) -> Result<AgentRunReport> {
-        let _turn_lock = match options.thread_id.as_deref() {
+    pub(crate) fn with_session_settings(mut self, settings: SessionSettings) -> Self {
+        self.settings = Some(settings);
+        self
+    }
+
+    pub(crate) fn with_configuration_overrides(mut self, overrides: ConfigChange) -> Self {
+        if let Some(settings) = &mut self.settings {
+            settings.overrides = overrides;
+        }
+        self
+    }
+
+    fn current_policy(&self) -> Result<Arc<PolicyEvaluator>> {
+        match &self.settings {
+            Some(settings) => Ok(Arc::new(PolicyEvaluator::new(
+                load_project_config(&settings.workspace)?.policy,
+                builtin_tool_specs(),
+            ))),
+            None => Ok(self.policy.clone()),
+        }
+    }
+
+    async fn run(
+        &self,
+        mut options: AgentRunOptions,
+        mut live: Option<Live>,
+    ) -> Result<AgentRunReport> {
+        let (_turn_lock, saved) = match options.thread_id.as_deref() {
             Some(id) => {
                 let lock = self.lock_turn(id)?;
-                self.owned_session_identity(id).await?;
-                lock
+                let (identity, saved) = self.owned_session_configuration(id).await?;
+                let saved = saved.or_else(|| {
+                    self.settings
+                        .as_ref()
+                        .map(|settings| settings.legacy_configuration(&identity))
+                });
+                (lock, saved)
             }
-            None => None,
+            None => (None, None),
+        };
+        let policy = self.current_policy()?;
+        let configuration = if let Some(settings) = &self.settings {
+            let config = settings.resolve(&options, saved, &settings.overrides, &policy)?;
+            options.model.clone_from(&config.model);
+            options.tool_ids.clone_from(&config.tool_ids);
+            options.system = self.compose_system_prompt(&options.system, &options.tool_ids);
+            Some(config)
+        } else {
+            None
         };
         let config = AgentConfig::new()
             .model(ModelRef::new(options.model.clone()))
             .system(options.system.clone())
             .tools(options.tool_ids.clone())
+            .thinking(
+                configuration
+                    .as_ref()
+                    .map(|config| config.effort)
+                    .unwrap_or_default(),
+            )
             .max_steps_per_turn(options.max_steps_per_turn);
         let current_session: Arc<Mutex<Option<CurrentSessionContext>>> = Arc::new(Mutex::new(None));
         let current_memory: Arc<Mutex<Option<CurrentMemoryContext>>> = Arc::new(Mutex::new(None));
@@ -450,7 +510,7 @@ impl FrameworkRunner {
         let current_memory_for_hook = current_memory.clone();
         let current_artifact_for_hook = current_artifact.clone();
         let current_skill_for_hook = current_skill.clone();
-        let policy_for_hook = self.policy.clone();
+        let policy_for_hook = policy;
         let approver_for_hook = self.approver.clone();
         let builder = AgentSession::builder(&self.agenkit)
             .agent_id(options.agent_id.clone())
@@ -568,7 +628,19 @@ impl FrameworkRunner {
         } else {
             None
         };
-        let identity = self.persist_identity(&thread_id, &options).await?;
+        let config_options = self
+            .settings
+            .as_ref()
+            .zip(configuration.as_ref())
+            .map(|(settings, configuration)| settings.config_options(configuration));
+        let identity = self
+            .persist_identity(&thread_id, &options, configuration)
+            .await?;
+        if let Some(config_options) = config_options
+            && let Some(sender) = live.as_mut().and_then(|live| live.configuration_tx.take())
+        {
+            let _ = sender.send(config_options);
+        }
         let report_identity = identity.clone();
         if let Ok(mut current) = current_session.lock() {
             *current = Some(CurrentSessionContext { identity });
@@ -679,14 +751,53 @@ impl FrameworkRunner {
     }
 
     pub(crate) async fn create_session(&self, options: &AgentRunOptions) -> Result<String> {
+        let configuration = if let Some(settings) = &self.settings {
+            let policy = self.current_policy()?;
+            Some(settings.resolve(options, None, &settings.overrides, &policy)?)
+        } else {
+            None
+        };
         let session = AgentSession::builder(&self.agenkit)
             .agent_id(options.agent_id.clone())
             .principal(local_principal())
             .open(None)
             .await?;
         let id = session.id().as_str().to_owned();
-        self.persist_identity(&id, options).await?;
+        self.persist_identity(&id, options, configuration).await?;
         Ok(id)
+    }
+
+    pub(crate) async fn configuration_options(
+        &self,
+        options: &AgentRunOptions,
+        change: Option<&ConfigChange>,
+    ) -> Result<Option<serde_json::Value>> {
+        let Some(settings) = &self.settings else {
+            return Ok(None);
+        };
+        let id = options
+            .thread_id
+            .as_deref()
+            .context("session id is required")?;
+        let _turn_lock = self.lock_turn(id)?;
+        let (mut identity, saved) = self.owned_session_configuration(id).await?;
+        let saved = saved.unwrap_or_else(|| settings.legacy_configuration(&identity));
+        let store = self.session_runtime.store();
+        let policy = self.current_policy()?;
+        let config = settings.resolve(
+            options,
+            Some(saved),
+            change.unwrap_or(&ConfigChange::default()),
+            &policy,
+        )?;
+        let response = settings.config_options(&config);
+        if change.is_some() {
+            identity.model.clone_from(&config.model);
+            identity.tool_ids.clone_from(&config.tool_ids);
+            identity.last_active_at_ms = current_time_ms();
+            store.upsert_configured_identity(identity, config).await?;
+        }
+        Ok(Some(response))
     }
 
     pub(crate) async fn session_history(&self, id: &str) -> Result<Vec<Message>> {
@@ -704,8 +815,15 @@ impl FrameworkRunner {
     }
 
     async fn owned_session_identity(&self, id: &str) -> Result<SessionIdentity> {
+        Ok(self.owned_session_configuration(id).await?.0)
+    }
+
+    async fn owned_session_configuration(
+        &self,
+        id: &str,
+    ) -> Result<(SessionIdentity, Option<SessionConfiguration>)> {
         SessionHost::new(self.session_runtime.store().clone())
-            .open_local(id, self.project_id.as_deref())
+            .open_local_configured(id, self.project_id.as_deref())
             .await?
             .context("session not found in this workspace")
     }
@@ -722,6 +840,7 @@ impl FrameworkRunner {
         &self,
         thread_id: &str,
         options: &AgentRunOptions,
+        configuration: Option<SessionConfiguration>,
     ) -> Result<SessionIdentity> {
         let now = current_time_ms();
         let existing_identity = self.session_runtime.store().identity(thread_id).await?;
@@ -737,11 +856,16 @@ impl FrameworkRunner {
         let identity = SessionIdentity {
             thread_id: thread_id.to_owned(),
             agent_id: options.agent_id.clone(),
-            model: options.model.clone(),
+            model: configuration
+                .as_ref()
+                .map_or_else(|| options.model.clone(), |config| config.model.clone()),
             run_id: None,
             turn_id: None,
             principal_key: Some(LOCAL_PRINCIPAL.to_owned()),
-            tool_ids: options.tool_ids.clone(),
+            tool_ids: configuration.as_ref().map_or_else(
+                || options.tool_ids.clone(),
+                |config| config.tool_ids.clone(),
+            ),
             max_steps_per_turn: options.max_steps_per_turn,
             capture_policy: "full".to_string(),
             transcript_store: self.transcript_store,
@@ -750,11 +874,11 @@ impl FrameworkRunner {
             last_active_at_ms: now,
             project_id,
         };
-        self.session_runtime
-            .store()
-            .upsert_identity(identity.clone())
-            .await?;
-        Ok(identity)
+        let store = self.session_runtime.store();
+        match configuration {
+            Some(config) => Ok(store.upsert_configured_identity(identity, config).await?),
+            None => Ok(store.upsert_identity(identity).await?),
+        }
     }
 
     fn lock_turn(&self, thread_id: &str) -> Result<Option<File>> {
@@ -828,6 +952,7 @@ impl FrameworkRunner {
 /// What a live run sends to its host while it goes.
 struct Live {
     tx: tokio::sync::mpsc::UnboundedSender<AgentEvent>,
+    configuration_tx: Option<tokio::sync::oneshot::Sender<serde_json::Value>>,
     handle: RunHandle,
 }
 
@@ -835,11 +960,23 @@ struct Live {
 /// they happen, and its controls.
 pub struct LiveRun {
     events: tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+    configuration: Option<tokio::sync::oneshot::Receiver<serde_json::Value>>,
     handle: RunHandle,
     task: Option<tokio::task::JoinHandle<Result<AgentRunReport>>>,
 }
 
 impl LiveRun {
+    pub(crate) fn poll_configuration(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<serde_json::Value>> {
+        let Some(receiver) = &mut self.configuration else {
+            return Poll::Ready(None);
+        };
+        let result = std::task::ready!(std::pin::Pin::new(receiver).poll(cx));
+        self.configuration = None;
+        Poll::Ready(result.ok())
+    }
     /// The next event of the turn, as it happens; `None` once the turn has
     /// ended (its last event is [`AgentEvent::Stopped`] or
     /// [`AgentEvent::Failed`]) or the run could not start (see
@@ -1094,6 +1231,70 @@ mod tests {
             events.push(event);
         }
         events
+    }
+
+    #[tokio::test]
+    async fn saved_effort_and_model_reach_the_provider_on_the_next_turn() {
+        use agk::server::{
+            BoxFuture, GenerateRequest, GenerateResponse, Provider, ProviderContext,
+        };
+        use agk_core::{AgenkitResult, ThinkingLevel};
+
+        struct RecordingProvider(Arc<Mutex<Option<GenerateRequest>>>);
+        impl Provider for RecordingProvider {
+            fn id(&self) -> &str {
+                "anthropic"
+            }
+
+            fn generate<'a>(
+                &'a self,
+                request: GenerateRequest,
+                _context: &'a ProviderContext,
+            ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>> {
+                *self.0.lock().unwrap() = Some(request);
+                Box::pin(async { Ok(GenerateResponse::text("done")) })
+            }
+        }
+
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let last = Arc::new(Mutex::new(None));
+        let default_model = "anthropic/claude-haiku-4-5";
+        let chosen_model = "anthropic/claude-sonnet-4-6";
+        let builder = Agenkit::builder()
+            .provider(RecordingProvider(last.clone()))
+            .default_model(ModelRef::new(default_model));
+        let runner = FrameworkRunner::from_builder_with_repo_tools_and_session_root(
+            builder,
+            root,
+            root.join("sessions"),
+        )
+        .unwrap()
+        .with_session_settings(SessionSettings {
+            workspace: root.to_path_buf(),
+            models: vec![default_model.into(), chosen_model.into()],
+            default_effort: None,
+            default_profile: Default::default(),
+            overrides: ConfigChange::default(),
+        });
+        let mut options = live_options("fixture", &[]);
+        options.model = default_model.into();
+        options.thread_id = Some(runner.create_session(&options).await.unwrap());
+        runner
+            .configuration_options(
+                &options,
+                Some(&ConfigChange {
+                    model: Some(chosen_model.into()),
+                    effort: Some(ThinkingLevel::High),
+                    profile: None,
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!runner.run_prompt(options).await.unwrap().failed());
+        let request = last.lock().unwrap().take().unwrap();
+        assert_eq!(request.model.as_str(), chosen_model);
+        assert_eq!(request.thinking, ThinkingLevel::High);
     }
 
     #[cfg(unix)]

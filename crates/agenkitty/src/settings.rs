@@ -1,0 +1,199 @@
+use std::path::PathBuf;
+
+use agenkitty_core::{
+    PolicyEvaluator, SessionConfiguration, SessionIdentity, ToolMode, ToolProfile,
+};
+use agk::server::catalog;
+use agk_core::{ModelRef, ThinkingLevel, ToolSideEffectPolicy};
+use anyhow::{Result, ensure};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::supervisor::AgentRunOptions;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ConfigChange {
+    pub model: Option<String>,
+    pub effort: Option<ThinkingLevel>,
+    pub profile: Option<ToolProfile>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SessionSettings {
+    pub workspace: PathBuf,
+    pub models: Vec<String>,
+    pub default_effort: Option<ThinkingLevel>,
+    pub default_profile: ToolProfile,
+    pub overrides: ConfigChange,
+}
+
+impl SessionSettings {
+    pub fn legacy_configuration(&self, identity: &SessionIdentity) -> SessionConfiguration {
+        let model = if identity.model.contains('/') {
+            identity.model.clone()
+        } else {
+            self.models
+                .iter()
+                .find(|model| {
+                    model
+                        .split_once('/')
+                        .is_some_and(|(_, id)| id == identity.model)
+                })
+                .cloned()
+                .unwrap_or_else(|| identity.model.clone())
+        };
+        SessionConfiguration {
+            model,
+            effort: ThinkingLevel::Off,
+            tool_profile: ToolProfile::Configured,
+            tool_ids: identity.tool_ids.clone(),
+        }
+    }
+
+    pub fn resolve(
+        &self,
+        options: &AgentRunOptions,
+        saved: Option<SessionConfiguration>,
+        change: &ConfigChange,
+        policy: &PolicyEvaluator,
+    ) -> Result<SessionConfiguration> {
+        let model = change
+            .model
+            .clone()
+            .or_else(|| saved.as_ref().map(|config| config.model.clone()))
+            .unwrap_or_else(|| options.model.clone());
+        ensure!(
+            self.models.contains(&model),
+            "session model is outside the host model list"
+        );
+
+        let supported = effort_levels(&model);
+        let effort = match change
+            .effort
+            .or_else(|| saved.is_none().then_some(self.default_effort).flatten())
+        {
+            Some(effort) => {
+                ensure!(
+                    supported.contains(&effort),
+                    "reasoning effort is unavailable for the selected model"
+                );
+                effort
+            }
+            None => {
+                let preferred = saved
+                    .as_ref()
+                    .map(|config| config.effort)
+                    .unwrap_or_default();
+                if supported.contains(&preferred) {
+                    preferred
+                } else {
+                    ThinkingLevel::Off
+                }
+            }
+        };
+        let tool_profile = change.profile.unwrap_or_else(|| {
+            saved
+                .as_ref()
+                .map_or(self.default_profile, |config| config.tool_profile)
+        });
+        let mut tool_ids = profile_tools(&options.tool_ids, tool_profile, policy);
+        // The saved set is a ceiling on automatic resume. A new explicit
+        // profile selection can opt back into tools allowed by the host today.
+        if change.profile.is_none()
+            && let Some(saved) = saved
+        {
+            tool_ids.retain(|id| saved.tool_ids.contains(id));
+        }
+        Ok(SessionConfiguration {
+            model,
+            effort,
+            tool_profile,
+            tool_ids,
+        })
+    }
+
+    pub fn config_options(&self, config: &SessionConfiguration) -> Value {
+        let models: Vec<_> = self
+            .models
+            .iter()
+            .map(|model| json!({"value":model,"name":model}))
+            .collect();
+        let mut controls = vec![json!({
+            "id":"model","name":"Model","type":"select","category":"model",
+            "currentValue":config.model,"options":models
+        })];
+        let efforts = effort_levels(&config.model);
+        if efforts.len() > 1 {
+            controls.push(json!({
+                "id":"effort", "name":"Reasoning effort", "type":"select", "category":"thought_level",
+                "currentValue":config.effort, "options":effort_options(&config.model)
+            }));
+        }
+        controls.push(json!({
+            "id":"tools", "name":"Tool profile", "type":"select", "category":"mode",
+            "currentValue":config.tool_profile,
+            "options":[
+                {"value":ToolProfile::Configured,"name":"Configured tools"},
+                {"value":ToolProfile::ReadOnly,"name":"Read-only tools"},
+                {"value":ToolProfile::None,"name":"No tools"}
+            ]
+        }));
+        json!(controls)
+    }
+}
+
+pub(crate) fn profile_tools(
+    ids: &[String],
+    profile: ToolProfile,
+    policy: &PolicyEvaluator,
+) -> Vec<String> {
+    ids.iter()
+        .filter(|id| {
+            policy.spec(id).is_some_and(|spec| {
+                policy.effective_mode(spec) != ToolMode::Deny
+                    && match profile {
+                        ToolProfile::Configured => true,
+                        ToolProfile::ReadOnly => {
+                            spec.class == agenkitty_core::ToolClass::Read
+                                && spec.descriptor.side_effect == ToolSideEffectPolicy::ReadOnly
+                        }
+                        ToolProfile::None => false,
+                    }
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+pub(crate) fn effort_levels(model: &str) -> &'static [ThinkingLevel] {
+    use ThinkingLevel::{High, Low, Medium, Off};
+    if !catalog::lookup(&ModelRef::new(model)).is_some_and(|model| model.reasoning) {
+        return &[Off];
+    }
+    match model.split_once('/').map(|(provider, _)| provider) {
+        Some("qwen") => &[Off, Medium],
+        Some("anthropic") => &[Off, Low, Medium, High],
+        _ => &[Off],
+    }
+}
+
+pub(crate) fn effort_options(model: &str) -> Vec<Value> {
+    effort_levels(model)
+        .iter()
+        .map(|level| {
+            let name = match level {
+                ThinkingLevel::Off => "Provider default",
+                ThinkingLevel::Minimal => "Minimal",
+                ThinkingLevel::Low => "Low",
+                ThinkingLevel::Medium if model.starts_with("qwen/") => "Thinking on",
+                ThinkingLevel::Medium => "Medium",
+                ThinkingLevel::High => "High",
+            };
+            json!({"value":level,"name":name})
+        })
+        .collect()
+}
+
+pub(crate) fn parse_choice<T: DeserializeOwned>(value: &str) -> Result<T, String> {
+    serde_json::from_value(json!(value)).map_err(|error| error.to_string())
+}

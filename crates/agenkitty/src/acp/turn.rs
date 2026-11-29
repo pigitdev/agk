@@ -31,6 +31,7 @@ pub(super) struct Turn {
 }
 
 pub(super) enum Update {
+    Configuration(Value),
     Event(AgentEvent),
     Permission(Approval),
     Finished,
@@ -83,6 +84,9 @@ impl Turn {
     }
 
     pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Update> {
+        if let Some(configuration) = std::task::ready!(self.run.poll_configuration(cx)) {
+            return Poll::Ready(Update::Configuration(configuration));
+        }
         if let Poll::Ready(event) = self.run.poll_next_event(cx) {
             return Poll::Ready(event.map_or(Update::Finished, Update::Event));
         }

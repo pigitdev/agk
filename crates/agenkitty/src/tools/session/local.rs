@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use agenkitty_core::{
-    SessionArtifactLink, SessionCheckpoint, SessionClosure, SessionEvent, SessionIdentity,
-    SessionNote, SessionSourceRef, SessionStoreKind, SessionSummary,
+    SessionArtifactLink, SessionCheckpoint, SessionClosure, SessionConfiguration, SessionEvent,
+    SessionIdentity, SessionNote, SessionSourceRef, SessionStoreKind, SessionSummary,
 };
 use agk_core::{AgenkitError, AgenkitResult};
 use agk_primitives::sha256_hex;
@@ -27,6 +27,7 @@ pub struct LocalJsonlSessionMetadataStore {
 #[derive(Clone, Debug, Default)]
 struct StoredSession {
     identity: Option<SessionIdentity>,
+    configuration: Option<SessionConfiguration>,
     events: Vec<SessionEvent>,
     notes: Vec<SessionNote>,
     summaries: Vec<SessionSummary>,
@@ -38,13 +39,29 @@ struct StoredSession {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum LocalMetadataRecord {
-    Identity { identity: SessionIdentity },
-    Event { event: SessionEvent },
-    Note { note: SessionNote },
-    Summary { summary: SessionSummary },
-    Checkpoint { checkpoint: SessionCheckpoint },
-    ArtifactLink { link: SessionArtifactLink },
-    Closure { closure: SessionClosure },
+    Identity {
+        identity: SessionIdentity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        configuration: Option<SessionConfiguration>,
+    },
+    Event {
+        event: SessionEvent,
+    },
+    Note {
+        note: SessionNote,
+    },
+    Summary {
+        summary: SessionSummary,
+    },
+    Checkpoint {
+        checkpoint: SessionCheckpoint,
+    },
+    ArtifactLink {
+        link: SessionArtifactLink,
+    },
+    Closure {
+        closure: SessionClosure,
+    },
 }
 
 impl LocalJsonlSessionMetadataStore {
@@ -71,6 +88,22 @@ impl LocalJsonlSessionMetadataStore {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    fn write_identity(
+        &self,
+        identity: SessionIdentity,
+        configuration: Option<SessionConfiguration>,
+    ) -> AgenkitResult<SessionIdentity> {
+        self.with_loaded_session_mut(&identity.thread_id, |_| {
+            Ok((
+                identity.clone(),
+                LocalMetadataRecord::Identity {
+                    identity: identity.clone(),
+                    configuration,
+                },
+            ))
+        })
     }
 
     fn load_session(&self, thread_id: &str) -> AgenkitResult<Option<StoredSession>> {
@@ -171,9 +204,11 @@ impl LocalJsonlSessionMetadataStore {
         line.push('\n');
         let mut file = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(&path)
             .map_err(io_err)?;
+        repair_log_tail(&mut file).map_err(io_err)?;
         file.write_all(line.as_bytes()).map_err(io_err)?;
         file.flush().map_err(io_err)?;
         Ok(())
@@ -202,15 +237,15 @@ impl LocalJsonlSessionMetadataStore {
             Err(err) => return Err(io_err(err)),
         }
 
-        let body = fs::read_to_string(path).map_err(io_err)?;
-        let ended_with_newline = body.ends_with('\n');
-        let lines = body.lines().collect::<Vec<_>>();
+        let body = fs::read(path).map_err(io_err)?;
+        let ended_with_newline = body.ends_with(b"\n");
+        let lines = body.split(|byte| *byte == b'\n').collect::<Vec<_>>();
         let mut session = StoredSession::default();
         for (index, line) in lines.iter().enumerate() {
-            if line.trim().is_empty() {
+            if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            let record: LocalMetadataRecord = match serde_json::from_str(line) {
+            let record: LocalMetadataRecord = match serde_json::from_slice(line) {
                 Ok(record) => record,
                 Err(_) if !ended_with_newline && index + 1 == lines.len() => break,
                 Err(err) => {
@@ -229,20 +264,59 @@ impl LocalJsonlSessionMetadataStore {
     }
 }
 
+/// Keep complete records and remove a partial write before appending again.
+fn repair_log_tail(file: &mut fs::File) -> std::io::Result<()> {
+    let mut last = [0];
+    if file.seek(SeekFrom::End(0))? == 0 {
+        return Ok(());
+    }
+    file.seek(SeekFrom::End(-1))?;
+    file.read_exact(&mut last)?;
+    if last == [b'\n'] {
+        return Ok(());
+    }
+    file.rewind()?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)?;
+    let start = data
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |index| index + 1);
+    if serde_json::from_slice::<LocalMetadataRecord>(&data[start..]).is_ok() {
+        file.write_all(b"\n")
+    } else {
+        file.set_len(start as u64)
+    }
+}
+
 impl SessionMetadataStore for LocalJsonlSessionMetadataStore {
     fn upsert_identity<'a>(
         &'a self,
         identity: SessionIdentity,
     ) -> SessionMetadataFuture<'a, SessionIdentity> {
+        Box::pin(async move { self.write_identity(identity, None) })
+    }
+
+    fn upsert_configured_identity(
+        &self,
+        identity: SessionIdentity,
+        configuration: SessionConfiguration,
+    ) -> SessionMetadataFuture<'_, SessionIdentity> {
+        Box::pin(async move { self.write_identity(identity, Some(configuration)) })
+    }
+
+    fn configured_identity<'a>(
+        &'a self,
+        thread_id: &'a str,
+    ) -> SessionMetadataFuture<'a, Option<(SessionIdentity, Option<SessionConfiguration>)>> {
         Box::pin(async move {
-            let thread_id = identity.thread_id.clone();
-            self.with_loaded_session_mut(&thread_id, |_| {
-                Ok((
-                    identity.clone(),
-                    LocalMetadataRecord::Identity {
-                        identity: identity.clone(),
-                    },
-                ))
+            self.with_loaded_session(thread_id, |session| {
+                session.and_then(|session| {
+                    session
+                        .identity
+                        .clone()
+                        .map(|identity| (identity, session.configuration.clone()))
+                })
             })
         })
     }
@@ -550,7 +624,15 @@ impl SessionMetadataStore for LocalJsonlSessionMetadataStore {
 
 fn apply_record(session: &mut StoredSession, record: LocalMetadataRecord) {
     match record {
-        LocalMetadataRecord::Identity { identity } => session.identity = Some(identity),
+        LocalMetadataRecord::Identity {
+            identity,
+            configuration,
+        } => {
+            session.identity = Some(identity);
+            if let Some(configuration) = configuration {
+                session.configuration = Some(configuration);
+            }
+        }
         LocalMetadataRecord::Event { event } => session.events.push(event),
         LocalMetadataRecord::Note { note } => session.notes.push(note),
         LocalMetadataRecord::Summary { summary } => {

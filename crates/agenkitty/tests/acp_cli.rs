@@ -288,7 +288,7 @@ async fn native_acp_and_headless_cli_share_a_durable_thread() {
         )
         .await;
     let (history, response) = restarted.collect_until(3).await;
-    assert_eq!(response["result"], json!({}));
+    assert!(response["result"]["configOptions"].is_array());
     let messages: Vec<_> = history
         .iter()
         .map(|message| {
@@ -321,7 +321,7 @@ async fn native_acp_and_headless_cli_share_a_durable_thread() {
         .await;
     let (history, response) = restarted.collect_until(10).await;
     assert!(history.is_empty(), "resume must not replay the transcript");
-    assert_eq!(response["result"], json!({}));
+    assert!(response["result"]["configOptions"].is_array());
     restarted
         .send(
             json!(4),
@@ -349,6 +349,262 @@ async fn session_command(cwd: &Path, session_root: Option<&Path>, args: &[&str])
         String::from_utf8_lossy(&result.stderr)
     );
     serde_json::from_slice(&result.stdout).unwrap()
+}
+
+fn selected(response: &Value, config: &str) -> Value {
+    response["result"]["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|option| option["id"] == config)
+        .unwrap()["currentValue"]
+        .clone()
+}
+
+#[tokio::test]
+async fn legacy_sessions_keep_their_tool_ceiling_and_recover_a_torn_metadata_write() {
+    use agenkitty::{AgentRunOptions, FrameworkRunner};
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let root = cwd.join(".agenkitty/sessions");
+    let runner = FrameworkRunner::mock_for_project_with_session_root(&cwd, &root).unwrap();
+    let report = runner
+        .run_prompt(AgentRunOptions {
+            agent_id: "fixture".into(),
+            model: "local/default".into(),
+            system: String::new(),
+            prompt: "legacy fixture".into(),
+            thread_id: None,
+            max_steps_per_turn: 1,
+            tool_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let session_id = &report.thread_id;
+    let before = session_command(&cwd, None, &["show", session_id]).await;
+    assert!(before.get("configuration").is_none());
+
+    let mut client = Client::launch(&cwd, None).await;
+    client
+        .send(
+            json!(1),
+            "session/resume",
+            json!({"sessionId":session_id,"cwd":cwd}),
+        )
+        .await;
+    assert_eq!(selected(&client.read().await, "tools"), "configured");
+    client
+        .send(
+            json!(2),
+            "session/prompt",
+            json!({"sessionId":session_id,"prompt":[{"type":"text","text":"resume legacy"}]}),
+        )
+        .await;
+    assert_eq!(
+        client.collect_until(2).await.1["result"]["stopReason"],
+        "end_turn"
+    );
+    let after = session_command(&cwd, None, &["show", session_id]).await;
+    assert_eq!(after["configuration"]["tool_ids"], json!([]));
+
+    let path = root
+        .join("metadata")
+        .read_dir()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(b"{\"kind\":\"identity\",\"partial\":\"\xc3")
+        .unwrap();
+    client
+        .send(
+            json!(3),
+            "session/set_config_option",
+            json!({"sessionId":session_id,"configId":"tools","value":"none"}),
+        )
+        .await;
+    assert_eq!(selected(&client.read().await, "tools"), "none");
+    let updated = session_command(&cwd, None, &["show", session_id]).await;
+    assert_eq!(updated["configuration"]["tool_profile"], "none");
+    assert!(
+        session_command(&cwd, None, &["export", session_id]).await["total_events"]
+            .as_u64()
+            .unwrap()
+            > 1
+    );
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn model_and_tool_settings_follow_the_thread_between_acp_and_headless_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let args = ["--allow-model", "editor", "--tools", "fs.read,fs.write"];
+    let mut client = Client::launch_with_args(&cwd, None, &args, TIMEOUT).await;
+    client
+        .send(json!(1), "session/new", json!({"cwd":cwd}))
+        .await;
+    let created = client.read().await;
+    let session_id = created["result"]["sessionId"].as_str().unwrap();
+    assert_eq!(selected(&created, "model"), "local/default");
+    for (config, value) in [
+        ("model", "local/unknown"),
+        ("effort", "high"),
+        ("tools", "unrestricted"),
+    ] {
+        client
+            .send(
+                json!(2),
+                "session/set_config_option",
+                json!({"sessionId":session_id,"configId":config,"value":value}),
+            )
+            .await;
+        assert_eq!(client.read().await["error"]["code"], -32602);
+    }
+    for (config, value) in [("model", "local/editor"), ("tools", "read-only")] {
+        client
+            .send(
+                json!(3),
+                "session/set_config_option",
+                json!({"sessionId":session_id,"configId":config,"value":value}),
+            )
+            .await;
+        assert_eq!(selected(&client.read().await, config), value);
+    }
+    let record = session_command(&cwd, None, &["show", session_id]).await;
+    assert_eq!(record["configuration"]["model"], "local/editor");
+    assert_eq!(record["configuration"]["tool_ids"], json!(["fs.read"]));
+
+    let run = |overrides: &[&str]| {
+        let mut command = Command::new(AGK);
+        command
+            .arg("run")
+            .args(args)
+            .args(overrides)
+            .args(["--thread-id", session_id, "--path"])
+            .arg(&cwd)
+            .arg("headless fixture");
+        command
+    };
+    assert!(run(&[]).output().await.unwrap().status.success());
+    let resumed = session_command(&cwd, None, &["show", session_id]).await;
+    assert_eq!(resumed["model"], "local/editor");
+    assert_eq!(resumed["tool_ids"], json!(["fs.read"]));
+
+    assert!(
+        run(&["--model", "default", "--tool-profile", "none"])
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
+    client
+        .send(
+            json!(4),
+            "session/prompt",
+            json!({"sessionId":session_id,"prompt":[{"type":"text","text":"read saved settings"}]}),
+        )
+        .await;
+    let (updates, result) = client.collect_until(4).await;
+    assert_eq!(result["result"]["stopReason"], "end_turn");
+    let changed = &updates[0]["params"]["update"];
+    assert_eq!(changed["sessionUpdate"], "config_option_update");
+    let wrapped = json!({"result":changed});
+    assert_eq!(selected(&wrapped, "model"), "local/default");
+    assert_eq!(selected(&wrapped, "tools"), "none");
+    client.shutdown().await;
+
+    let mut restarted = Client::launch_with_args(&cwd, None, &args, TIMEOUT).await;
+    restarted
+        .send(
+            json!(5),
+            "session/resume",
+            json!({"sessionId":session_id,"cwd":cwd}),
+        )
+        .await;
+    let resumed = restarted.read().await;
+    assert_eq!(resumed["id"], 5);
+    assert_eq!(selected(&resumed, "tools"), "none");
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn tool_profiles_respect_current_workspace_policy_and_the_saved_ceiling() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let files = ["--tools", "fs.read,fs.write"];
+    let mut client = Client::launch_with_args(&cwd, None, &files, TIMEOUT).await;
+    let session_id = client.open(&cwd).await;
+    let config = cwd.join(".agenkitty/config.toml");
+    std::fs::write(&config, "[policy]\nwrite_mode = \"deny\"\n").unwrap();
+
+    let model_list = Command::new(AGK)
+        .args([
+            "models",
+            "--provider",
+            "qwen",
+            "--model",
+            "qwen3.5-plus",
+            "--allow-model",
+            "qwen-plus",
+        ])
+        .env_remove("QWEN_API_KEY")
+        .output()
+        .await
+        .unwrap();
+    assert!(model_list.status.success());
+    let models: Value = serde_json::from_slice(&model_list.stdout).unwrap();
+    assert_eq!(models[0]["id"], "qwen/qwen3.5-plus");
+    assert_eq!(models[0]["effort_options"][1]["value"], "medium");
+    assert_eq!(models[1]["id"], "qwen/qwen-plus");
+
+    let tool_list = Command::new(AGK)
+        .arg("tools")
+        .args(files)
+        .arg("--path")
+        .arg(&cwd)
+        .output()
+        .await
+        .unwrap();
+    assert!(tool_list.status.success());
+    let tools: Vec<Value> = serde_json::from_slice(&tool_list.stdout).unwrap();
+    let write = tools.iter().find(|tool| tool["id"] == "fs.write").unwrap();
+    assert_eq!(write["policy"], "deny");
+    assert_eq!(write["enabled"], false);
+
+    for (request, policy) in [(1, "deny"), (2, "allow")] {
+        std::fs::write(&config, format!("[policy]\nwrite_mode = \"{policy}\"\n")).unwrap();
+        client.send(json!(request),"session/prompt",json!({"sessionId":session_id,"prompt":[{"type":"text","text":"current tool policy fixture"}]})).await;
+        assert_eq!(
+            client.collect_until(request).await.1["result"]["stopReason"],
+            "end_turn"
+        );
+        assert_eq!(
+            session_command(&cwd, None, &["show", &session_id]).await["tool_ids"],
+            json!(["fs.read"])
+        );
+    }
+    client
+        .send(
+            json!(3),
+            "session/set_config_option",
+            json!({"sessionId":session_id,"configId":"tools","value":"configured"}),
+        )
+        .await;
+    assert_eq!(selected(&client.read().await, "tools"), "configured");
+    assert_eq!(
+        session_command(&cwd, None, &["show", &session_id]).await["tool_ids"],
+        json!(["fs.read", "fs.write"])
+    );
+    client.shutdown().await;
 }
 
 #[tokio::test]

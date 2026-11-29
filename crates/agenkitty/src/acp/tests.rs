@@ -56,6 +56,7 @@ async fn tool_agent(dir: &Path) -> (Agent, String) {
         )]),
         active: VecDeque::new(),
         steering: false,
+        usage_extension: false,
         turn_sequence: 0,
     };
     (agent, id)
@@ -215,6 +216,116 @@ async fn replay_uses_the_live_invocation_ids_and_keeps_tool_events_in_turn_order
         assert_eq!(updates[first + 2]["toolCallId"], ids[turn]);
         assert_eq!(updates[first + 2]["status"], status);
     }
+}
+
+#[tokio::test]
+async fn usage_updates_are_cumulative_and_replay_only_the_latest_snapshot() {
+    use agk::server::catalog::{Model, register};
+    use agk_core::Usage;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let model = "local/usage-fixture";
+    register(Model::new(model, 8192, 1024)).unwrap();
+    let provider = MockProvider::new("local")
+        .default_text("answer")
+        .with_usage(Usage::new(10, 5).with_cache(6, 2));
+    let builder = Agenkit::builder()
+        .provider(provider)
+        .default_model(ModelRef::new(model));
+    let runner = FrameworkRunner::from_builder_with_repo_tools_and_session_root(
+        builder,
+        &root,
+        root.join("sessions"),
+    )
+    .unwrap()
+    .with_session_settings(SessionSettings {
+        workspace: root.clone(),
+        models: vec![model.to_owned()],
+        default_effort: None,
+        default_profile: Default::default(),
+        overrides: Default::default(),
+    });
+    let mut options = AgentRunOptions {
+        agent_id: "fixture".into(),
+        model: model.into(),
+        system: String::new(),
+        prompt: String::new(),
+        thread_id: None,
+        max_steps_per_turn: 3,
+        tool_ids: vec![],
+    };
+    let id = runner.create_session(&options).await.unwrap();
+    options.thread_id = Some(id.clone());
+    let mut agent = Agent {
+        options: TestArgs::parse_from(["agk acp", "--session-root", "sessions", "--model", model])
+            .session,
+        initialized: true,
+        sessions: HashMap::from([(
+            id.clone(),
+            Session {
+                runner,
+                options,
+                configuration: None,
+            },
+        )]),
+        active: VecDeque::new(),
+        turn_sequence: 0,
+        steering: false,
+        usage_extension: false,
+    };
+    let mut latest = None;
+    for turn in 1..=2 {
+        assert!(
+            agent
+                .prompt(
+                    json!(turn),
+                    json!({"sessionId":id,"prompt":[{"type":"text","text":"usage fixture"}]})
+                )
+                .is_none()
+        );
+        let (updates, terminal) = finish_with_updates(agent.active.pop_front().unwrap()).await;
+        assert_eq!(terminal["result"]["stopReason"], "end_turn");
+        let updates: Vec<_> = updates
+            .into_iter()
+            .filter(|frame| frame["params"]["update"]["sessionUpdate"] == "usage_update")
+            .collect();
+        assert_eq!(updates.len(), 1);
+        let record = &updates[0]["params"]["update"];
+        assert_eq!(record["size"], 8192);
+        assert!(record["used"].as_u64().unwrap() > 0);
+        let tokens = &record["_meta"][rpc::USAGE_CAPABILITY]["turns"];
+        assert_eq!(tokens["input_tokens"], 10 * turn);
+        assert_eq!(tokens["cache_read_tokens"], 6 * turn);
+        assert_eq!(tokens["cache_creation_tokens"], 2 * turn);
+        latest = updates.into_iter().next();
+    }
+
+    agent.sessions.clear();
+    let mut wire = Vec::new();
+    agent
+        .handle(
+            Request {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(3)),
+                method: "session/load".into(),
+                params: json!({"sessionId":id,"cwd":root}),
+            },
+            &mut wire,
+        )
+        .await
+        .unwrap();
+    let frames: Vec<Value> = String::from_utf8(wire)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(frames.last().unwrap()["id"], 3);
+    let usage: Vec<_> = frames
+        .into_iter()
+        .filter(|frame| frame["params"]["update"]["sessionUpdate"] == "usage_update")
+        .collect();
+    assert_eq!(usage, vec![latest.unwrap()]);
 }
 
 #[tokio::test]

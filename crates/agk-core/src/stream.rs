@@ -349,6 +349,8 @@ pub enum AgentWireEvent {
         /// How many messages were folded into the summary.
         folded: u64,
     },
+    /// The latest cumulative usage snapshot for the durable session.
+    SessionUsage { usage: crate::SessionUsage },
     /// Terminal: the turn finished successfully.
     Stopped {
         /// Why the turn ended.

@@ -1,14 +1,14 @@
 use std::collections::{HashMap, HashSet};
 
 use agenkitty_core::{SessionEvent, SessionEventKind, SessionSourceRef};
-use agk_core::{Message, Role, ToolFileChange};
+use agk_core::{Message, Role, SessionUsage, ToolFileChange};
 use anyhow::Result;
 use serde_json::{Value, json};
 use tokio::io::AsyncWrite;
 
 use crate::tools::session::redact_text_to_limit;
 
-use super::rpc::{file_changes, message_chunk, tool_update, update, write_frame};
+use super::rpc::{file_changes, message_chunk, tool_update, update, usage_frame, write_frame};
 
 /// Replay transcript text and tool events in each recorded turn's order.
 pub(super) async fn write_replay(
@@ -16,6 +16,7 @@ pub(super) async fn write_replay(
     session_id: &str,
     history: &[Message],
     events: &[SessionEvent],
+    usage_extension: bool,
 ) -> Result<()> {
     let turns: Vec<_> = events
         .iter()
@@ -62,6 +63,19 @@ pub(super) async fn write_replay(
             write_text(output, session_id, message).await?;
         }
         consumed = end;
+    }
+    let latest = events
+        .iter()
+        .rev()
+        .find(|event| event.kind == SessionEventKind::SessionUsage)
+        .and_then(|event| {
+            serde_json::from_value::<SessionUsage>(event.payload.as_ref()?.get("usage")?.clone())
+                .ok()
+        });
+    if let Some(usage) = latest
+        && let Some(frame) = usage_frame(session_id, &usage, usage_extension)
+    {
+        write_frame(output, &frame).await?;
     }
     Ok(())
 }

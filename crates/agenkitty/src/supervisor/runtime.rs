@@ -709,19 +709,29 @@ impl FrameworkRunner {
             {
                 processes.reap_thread(session.id()).await;
             }
-            if let Some(mapped) = map_agent_event(event.clone()) {
-                self.session_runtime
-                    .store()
-                    .append_event(
-                        &thread_id,
-                        session_event_from_framework(&mapped, current_time_ms()),
-                    )
-                    .await?;
-                events.push(mapped);
+            if self.settings.is_some()
+                && matches!(
+                    event,
+                    AgentEvent::Stopped { .. } | AgentEvent::Failed { .. }
+                )
+            {
+                match session.usage_snapshot().await {
+                    Ok(usage) => {
+                        self.publish_event(
+                            &thread_id,
+                            AgentEvent::SessionUsage { usage },
+                            live.as_ref(),
+                            &mut events,
+                        )
+                        .await?
+                    }
+                    Err(error) => {
+                        tracing::warn!(target: "agk.log", error_kind = error.kind(), "session usage snapshot unavailable")
+                    }
+                }
             }
-            if let Some(live) = &live {
-                let _ = live.tx.send(event);
-            }
+            self.publish_event(&thread_id, event, live.as_ref(), &mut events)
+                .await?;
         }
         if let Some(live) = &live {
             live.handle.detach();
@@ -760,6 +770,29 @@ impl FrameworkRunner {
             session: report_identity,
             events,
         })
+    }
+
+    async fn publish_event(
+        &self,
+        thread_id: &str,
+        event: AgentEvent,
+        live: Option<&Live>,
+        events: &mut Vec<FrameworkEvent>,
+    ) -> Result<()> {
+        if let Some(mapped) = map_agent_event(event.clone()) {
+            self.session_runtime
+                .store()
+                .append_event(
+                    thread_id,
+                    session_event_from_framework(&mapped, current_time_ms()),
+                )
+                .await?;
+            events.push(mapped);
+        }
+        if let Some(live) = live {
+            let _ = live.tx.send(event);
+        }
+        Ok(())
     }
 
     pub(crate) async fn create_session(&self, options: &AgentRunOptions) -> Result<String> {
@@ -836,6 +869,7 @@ impl FrameworkRunner {
                         SessionEventKind::ToolFileChanges,
                         SessionEventKind::ToolFailed,
                         SessionEventKind::ToolBlocked,
+                        SessionEventKind::SessionUsage,
                     ],
                     ..SessionEventFilter::default()
                 },
@@ -1189,6 +1223,7 @@ fn map_agent_event(event: AgentEvent) -> Option<FrameworkEvent> {
         }
         AgentEvent::Steered { text } => FrameworkEvent::steered(redact_text_to_limit(&text, 4096)),
         AgentEvent::Compacted { folded } => FrameworkEvent::compacted(folded),
+        AgentEvent::SessionUsage { usage } => FrameworkEvent::session_usage(usage),
         AgentEvent::Stopped { reason } => FrameworkEvent::stopped(match reason {
             StopReason::Idle => RunStatus::Idle,
             StopReason::MaxSteps => RunStatus::MaxSteps,

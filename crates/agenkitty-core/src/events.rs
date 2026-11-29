@@ -1,4 +1,4 @@
-use agk_core::ToolFileChange;
+use agk_core::{SessionUsage, ToolFileChange};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -24,6 +24,17 @@ pub struct FrameworkEvent {
 }
 
 impl FrameworkEvent {
+    pub fn session_usage(usage: SessionUsage) -> Self {
+        Self {
+            kind: FrameworkEventKind::SessionUsage,
+            message: None,
+            tool: None,
+            call_id: None,
+            source_refs: Vec::new(),
+            payload: Some(serde_json::json!({"usage":usage})),
+        }
+    }
+
     pub fn started(message: impl Into<String>) -> Self {
         Self {
             kind: FrameworkEventKind::Started,
@@ -185,6 +196,7 @@ pub enum FrameworkEventKind {
     ToolBlocked,
     Steered,
     Compacted,
+    SessionUsage,
     Stopped { status: RunStatus },
     Failed,
     Unknown,

@@ -90,6 +90,28 @@ impl CostEstimate {
     }
 }
 
+/// Cumulative accounting and current context-window use for an agent thread.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SessionUsage {
+    /// Model calls for user turns, including cache reads and writes.
+    pub turns: Usage,
+    /// Model calls made to compact the conversation.
+    pub compaction: Usage,
+    /// Estimated context usage for the next request, if the model is sized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<SessionContextUsage>,
+    /// Estimated cumulative cost of turns and compactions with known pricing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<CostEstimate>,
+}
+
+/// Estimated input usage and total size of the active model's context window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionContextUsage {
+    pub used: u64,
+    pub size: u32,
+}
+
 /// A single neutral trace event. The facade translates it to an
 /// `ObservedEvent` with the matching event-name constant and `agk.trace`
 /// target.

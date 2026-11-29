@@ -275,6 +275,12 @@ async fn native_acp_and_headless_cli_share_a_durable_thread() {
     assert_eq!(events.last().unwrap()["event"], "stopped");
 
     let mut restarted = Client::launch(&cwd, None).await;
+    let usage: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"] == "session_usage")
+        .collect();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0]["usage"]["turns"]["output_tokens"], 16);
     restarted.send(json!(8), "session/list", json!({})).await;
     assert_eq!(
         restarted.read().await["result"]["sessions"],

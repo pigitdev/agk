@@ -64,6 +64,8 @@ Each native tool invocation has an opaque ID shared by permission requests, live
 
 Successful filesystem and patch edits report bounded UTF-8 snapshots as `tool_file_changes` in headless JSONL and as ACP diffs on the tool call. AGK sends up to 16 changes per call, with up to 8 KiB of text per snapshot and a 64 KiB total payload budget. The same snapshots are replayed after restart. Workspace read policy controls capture, and only successful edits with different before-and-after contents produce diffs. [ACP diff content](https://agentclientprotocol.com/protocol/v1/tool-calls)
 
+Each native turn sends one cumulative `session_usage` snapshot in headless JSONL. The totals separate user turns from compaction and include provider-reported cache reads and writes. For models with a known context window, ACP sends `usage_update` with estimated next-request context use and cumulative estimated cost when available. The `io.github.pigitdev.agk/usage` metadata entry carries the token totals. Clients can opt into that extension at initialization to receive totals for models with an unknown context-window size. `session/load` returns the latest recorded usage once. [ACP usage updates](https://agentclientprotocol.com/protocol/v1/prompt-turn)
+
 ## Comparison with open-source coding agents
 
 This comparison covers the documented interfaces and AGK's local implementation. It measures feature coverage.
@@ -75,4 +77,4 @@ This comparison covers the documented interfaces and AGK's local implementation.
 | **Codex** | `codex exec` with structured output, an SDK, and a bidirectional app-server protocol. [Integration surfaces](https://developers.openai.com/blog/codex-as-a-platform) | Persistent threads, turn steering and interruption, streamed command and file-change items, approval flows, and sandbox policy. [App server protocol](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md) |
 | **Pi** | CLI print and JSON modes, stdio RPC, and a TypeScript SDK. [CLI](https://docs.pi.dev/latest/cli), [RPC commands](https://docs.pi.dev/latest/rpc-commands) | Configurable coding tools, extensions, model selection, session branches, and compaction. Its RPC lets hosts steer the agent and invoke extension commands. [Extensions](https://docs.pi.dev/latest/extensions), [Session format](https://docs.pi.dev/latest/session-file-format) |
 
-The main gaps on AGK's command-line and ACP surfaces are richer prompt attachments, structured diff and usage events, and session-scoped MCP setup. The Rust core already has usage accounting that those surfaces can reuse.
+The main gaps on AGK's command-line and ACP surfaces are richer prompt attachments and session-scoped MCP setup.

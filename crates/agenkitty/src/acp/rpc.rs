@@ -1,6 +1,6 @@
-use agk_core::ToolFileChange;
 use std::collections::HashSet;
 
+use agk_core::{SessionUsage, ToolFileChange};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -70,6 +70,31 @@ pub(super) fn update(session_id: &str, update: Value) -> Value {
 
 pub(super) fn message_chunk(kind: &str, text: &str) -> Value {
     json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}})
+}
+
+pub(super) const USAGE_CAPABILITY: &str = "io.github.pigitdev.agk/usage";
+
+pub(super) fn usage_frame(
+    session_id: &str,
+    usage: &SessionUsage,
+    extension: bool,
+) -> Option<Value> {
+    if let Some(context) = usage.context {
+        let mut payload = json!({
+            "sessionUpdate": "usage_update", "used": context.used, "size":context.size,
+            "_meta": { (USAGE_CAPABILITY): {"turns":usage.turns,"compaction":usage.compaction} },
+        });
+        if let Some(cost) = &usage.cost {
+            payload["cost"] = json!(cost);
+        }
+        return Some(update(session_id, payload));
+    }
+    extension.then(|| {
+        json!({
+            "jsonrpc":"2.0", "method":"_io.github.pigitdev.agk/session/usage",
+            "params":{"sessionId":session_id,"usage":usage},
+        })
+    })
 }
 
 pub(super) fn file_changes(id: &str, changes: &[ToolFileChange]) -> Option<Value> {

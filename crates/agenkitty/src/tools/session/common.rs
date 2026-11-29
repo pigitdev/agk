@@ -705,6 +705,7 @@ pub fn session_event_from_framework(event: &FrameworkEvent, timestamp_ms: u64) -
         FrameworkEventKind::ToolBlocked => SessionEventKind::ToolBlocked,
         FrameworkEventKind::Steered => SessionEventKind::Steered,
         FrameworkEventKind::Compacted => SessionEventKind::Compacted,
+        FrameworkEventKind::SessionUsage => SessionEventKind::SessionUsage,
         FrameworkEventKind::Stopped { .. } => SessionEventKind::Stopped,
         FrameworkEventKind::Failed => SessionEventKind::Failed,
         FrameworkEventKind::Unknown => SessionEventKind::Unknown,

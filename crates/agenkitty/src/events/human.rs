@@ -47,6 +47,16 @@ pub fn render_human(events: &[FrameworkEvent]) {
                 println!("steered: {}", event.message.as_deref().unwrap_or(""))
             }
             FrameworkEventKind::Compacted => println!("session compacted"),
+            FrameworkEventKind::SessionUsage => {
+                if let Some(usage) = event.payload.as_ref().and_then(|payload| {
+                    serde_json::from_value::<agk_core::SessionUsage>(payload["usage"].clone()).ok()
+                }) {
+                    println!(
+                        "{} tokens processed",
+                        usage.turns.merge(usage.compaction).total()
+                    );
+                }
+            }
             FrameworkEventKind::Stopped { status } => println!("stopped: {status:?}"),
             FrameworkEventKind::Failed => {
                 println!("failed: {}", event.message.as_deref().unwrap_or("unknown"))

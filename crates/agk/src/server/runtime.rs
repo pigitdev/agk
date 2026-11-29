@@ -29,9 +29,9 @@ use tracing::Instrument as _;
 use crate::server::Principal;
 use agk_core::{
     AgenkitError, AgenkitResult, AgentThreadId, AgentWireEvent, ArtifactRef, Content, CostEstimate,
-    MediaGroupRef, Message, ModelRef, Redactor, Role, RunId, StepId, StepKind, StepStatus,
-    ThinkingLevel, ThreadRetention, ToolCall, ToolDescriptor, ToolFileChange, TraceId, Usage,
-    WireArtifactOrigin, WireMediaMode, WireStopReason, events,
+    MediaGroupRef, Message, ModelRef, Redactor, Role, RunId, SessionContextUsage, SessionUsage,
+    StepId, StepKind, StepStatus, ThinkingLevel, ThreadRetention, ToolCall, ToolDescriptor,
+    ToolFileChange, TraceId, Usage, WireArtifactOrigin, WireMediaMode, WireStopReason, events,
 };
 use futures::future::BoxFuture;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -196,6 +196,8 @@ pub enum AgentEvent {
         /// How many messages were folded into the summary.
         folded: u64,
     },
+    /// The latest cumulative accounting snapshot for a host-observed turn.
+    SessionUsage { usage: SessionUsage },
     /// Terminal: the turn finished successfully.
     Stopped {
         /// Why the turn ended.
@@ -447,6 +449,9 @@ fn redact_agent_event(event: &AgentEvent, redactor: &Redactor) -> AgentWireEvent
                 })
                 .collect(),
         },
+        AgentEvent::SessionUsage { usage } => AgentWireEvent::SessionUsage {
+            usage: usage.clone(),
+        },
         AgentEvent::ToolFailed { id, tool, error } => AgentWireEvent::ToolFailed {
             id: id.clone(),
             tool: tool.clone(),
@@ -630,6 +635,15 @@ struct UsageRecord {
 impl UsageRecord {
     /// The discriminator value for a usage entry.
     const KIND: &'static str = "usage";
+}
+
+fn total_usage_cost(records: &[UsageRecord]) -> Option<CostEstimate> {
+    let mut costs = records.iter().filter_map(|record| record.cost.as_ref());
+    let first = costs.next()?;
+    let amount = costs
+        .filter(|cost| cost.currency == first.currency)
+        .fold(first.amount, |amount, cost| amount + cost.amount);
+    Some(CostEstimate::new(first.currency.clone(), amount))
 }
 
 /// Typed steering hooks (L3) — host-side closures that *steer* the loop. The
@@ -1244,19 +1258,48 @@ impl AgentSession {
     /// provenance, or no catalog pricing for the model). Entries in a currency
     /// other than the first seen are skipped rather than summed as if fungible.
     pub async fn cost(&self) -> AgenkitResult<Option<CostEstimate>> {
-        let mut amount = 0.0;
-        let mut currency: Option<String> = None;
-        for record in self.usage_records().await? {
-            let Some(cost) = record.cost else { continue };
-            match &currency {
-                Some(seen) if *seen != cost.currency => continue, // don't add a different currency
-                _ => {
-                    currency.get_or_insert(cost.currency);
-                    amount += cost.amount;
-                }
-            }
+        Ok(total_usage_cost(&self.usage_records().await?))
+    }
+
+    /// Read cumulative usage from durable provenance and estimate the next
+    /// request's input size from the current compacted history and config.
+    pub async fn usage_snapshot(&self) -> AgenkitResult<SessionUsage> {
+        let records = self.usage_records().await?;
+        let mut usage = SessionUsage {
+            cost: total_usage_cost(&records),
+            ..SessionUsage::default()
+        };
+        for record in records {
+            let amount = match record.source {
+                UsageSource::Turn => &mut usage.turns,
+                UsageSource::Compaction => &mut usage.compaction,
+            };
+            *amount = amount.merge(record.usage);
         }
-        Ok(currency.map(|currency| CostEstimate::new(currency, amount)))
+        let model = self
+            .config
+            .model
+            .as_ref()
+            .or(self.inner.default_model.as_ref());
+        if let Some(model) = model
+            .and_then(super::catalog::lookup)
+            .filter(|model| model.context_window > 0)
+        {
+            let tools: Vec<_> = self
+                .config
+                .tool_ids
+                .iter()
+                .filter_map(|id| self.inner.tools.get(id).map(|tool| tool.descriptor()))
+                .collect();
+            let fixed =
+                super::overflow::estimate_fixed_tokens(self.config.system.as_deref(), &tools);
+            let messages = self.thread.active_history().await?;
+            usage.context = Some(SessionContextUsage {
+                used: super::overflow::estimate_input_tokens(&messages).saturating_add(fixed),
+                size: model.context_window,
+            });
+        }
+        Ok(usage)
     }
 
     /// Prompt the conversation: run one turn and stream its [`AgentEvent`]s. The
@@ -3497,7 +3540,7 @@ mod tests {
             .provider(
                 MockProvider::new("openai")
                     .default_text(huge)
-                    .with_usage(agk_core::Usage::new(1_000, 500)),
+                    .with_usage(agk_core::Usage::new(1_000, 500).with_cache(150, 20)),
             )
             .default_model(ModelRef::new("openai/gpt-3.5-turbo"))
             .build()
@@ -3518,6 +3561,17 @@ mod tests {
             records = records.iter().map(|r| r.source).collect::<Vec<_>>()
         );
         assert_eq!(compactions[0].usage.input_tokens, 1_000);
+        let use_per_call = Usage::new(1_000, 500).with_cache(150, 20);
+        let snapshot = session.usage_snapshot().await.unwrap();
+        assert_eq!(snapshot.turns, use_per_call.merge(use_per_call));
+        assert_eq!(snapshot.compaction, use_per_call);
+        assert!(snapshot.context.unwrap().size > 0);
+        assert_eq!(snapshot.cost, session.cost().await.unwrap());
+        let reopened = AgentSession::builder(&agenkit)
+            .open_existing(session.id().clone())
+            .await
+            .unwrap();
+        assert_eq!(reopened.usage_snapshot().await.unwrap(), snapshot);
         assert!(
             compactions[0].cost.is_some(),
             "compaction should carry a catalog cost like any other call"

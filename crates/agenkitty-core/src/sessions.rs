@@ -137,6 +137,7 @@ pub enum SessionEventKind {
     /// A message steered into the running turn reached the model.
     Steered,
     Compacted,
+    SessionUsage,
     Stopped,
     Failed,
     NoteCreated,
@@ -165,6 +166,7 @@ impl SessionEventKind {
             Self::ToolBlocked => "tool_blocked",
             Self::Steered => "steered",
             Self::Compacted => "compacted",
+            Self::SessionUsage => "session_usage",
             Self::Stopped => "stopped",
             Self::Failed => "failed",
             Self::NoteCreated => "note_created",
@@ -209,6 +211,7 @@ impl<'de> Deserialize<'de> for SessionEventKind {
             "tool_blocked" => Self::ToolBlocked,
             "steered" => Self::Steered,
             "compacted" => Self::Compacted,
+            "session_usage" => Self::SessionUsage,
             "stopped" => Self::Stopped,
             "failed" => Self::Failed,
             "note_created" => Self::NoteCreated,

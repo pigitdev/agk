@@ -28,6 +28,7 @@ pub(super) struct Turn {
     calls: HashSet<String>,
     steer_sequence: u64,
     pending_steers: VecDeque<u64>,
+    usage_extension: bool,
 }
 
 pub(super) enum Update {
@@ -44,6 +45,7 @@ impl Turn {
         sequence: u64,
         run: LiveRun,
         approvals: mpsc::Receiver<Approval>,
+        usage_extension: bool,
     ) -> Self {
         Self {
             session_id,
@@ -63,6 +65,7 @@ impl Turn {
             calls: HashSet::new(),
             steer_sequence: 0,
             pending_steers: VecDeque::new(),
+            usage_extension,
         }
     }
 
@@ -124,7 +127,7 @@ impl Turn {
     }
 
     pub fn on_event(&mut self, event: AgentEvent) -> Option<Value> {
-        if self.cancelled {
+        if self.cancelled && !matches!(event, AgentEvent::SessionUsage { .. }) {
             return None;
         }
         let update = match self.redactor.redact(&event)? {
@@ -153,6 +156,9 @@ impl Turn {
             }
             AgentWireEvent::ToolFileChanges { id, changes, .. } => {
                 rpc::file_changes(&id, &changes)?
+            }
+            AgentWireEvent::SessionUsage { usage } => {
+                return rpc::usage_frame(&self.session_id, &usage, self.usage_extension);
             }
             AgentWireEvent::ToolBlocked { id, tool, .. }
             | AgentWireEvent::ToolFailed { id, tool, .. } => self.tool_update(id, tool, "failed"),

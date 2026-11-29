@@ -96,6 +96,7 @@ struct Agent {
     active: VecDeque<Turn>,
     turn_sequence: u64,
     steering: bool,
+    usage_extension: bool,
 }
 
 pub(crate) async fn run(options: SessionOptions) -> Result<()> {
@@ -109,6 +110,7 @@ pub(crate) async fn run(options: SessionOptions) -> Result<()> {
             active: VecDeque::new(),
             turn_sequence: 0,
             steering: false,
+            usage_extension: false,
         },
     )
     .await
@@ -251,6 +253,7 @@ impl Agent {
         }
         self.initialized = true;
         self.steering = params["clientCapabilities"]["_meta"][STEER_CAPABILITY] == true;
+        self.usage_extension = params["clientCapabilities"]["_meta"][rpc::USAGE_CAPABILITY] == true;
         success(
             id,
             json!({
@@ -259,7 +262,7 @@ impl Agent {
                 "agentCapabilities": {
                     "loadSession": true,
                     "sessionCapabilities": {"list": {}, "resume": {}, "close": {}},
-                    "_meta": {(STEER_CAPABILITY): true}
+                    "_meta": {(STEER_CAPABILITY): true, (rpc::USAGE_CAPABILITY):true}
                 },
                 "authMethods": []
             }),
@@ -328,7 +331,8 @@ impl Agent {
             let Ok((history, events)) = runner.session_replay(&session_id).await else {
                 return Ok(error(id, -32602, "Session unavailable in this workspace"));
             };
-            replay::write_replay(output, &session_id, &history, &events).await?;
+            replay::write_replay(output, &session_id, &history, &events, self.usage_extension)
+                .await?;
         } else if matches!(mode, OpenMode::Resume)
             && runner.resume_session(&session_id).await.is_err()
         {
@@ -534,6 +538,7 @@ impl Agent {
             self.turn_sequence,
             runner.start_prompt(options),
             approvals,
+            self.usage_extension,
         ));
         None
     }

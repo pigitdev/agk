@@ -81,4 +81,4 @@ pub use stream::{AgentWireEvent, FlowStreamEvent, ToolFileChange, WireStopReason
 pub use thread::{AgentThreadDescriptor, ThreadCheckpoint, ThreadMessage};
 pub use tool::{ToolCall, ToolDescriptor, ToolResult};
 pub use tool_name::{ToolNameMap, sanitize_tool_name};
-pub use trace::{CostEstimate, TraceEvent, TraceSpan, Usage};
+pub use trace::{CostEstimate, SessionContextUsage, SessionUsage, TraceEvent, TraceSpan, Usage};

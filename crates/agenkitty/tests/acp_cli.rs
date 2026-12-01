@@ -146,8 +146,8 @@ impl Client {
 #[ignore = "requires live provider credentials and uses paid API calls"]
 async fn live_provider_smoke_runs_acp_and_headless() {
     let provider = std::env::var("AGK_LIVE_PROVIDER")
-        .expect("select qwen or anthropic with AGK_LIVE_PROVIDER");
-    assert!(matches!(provider.as_str(), "qwen" | "anthropic"));
+        .expect("select qwen, anthropic, or gemini with AGK_LIVE_PROVIDER");
+    assert!(matches!(provider.as_str(), "qwen" | "anthropic" | "gemini"));
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().canonicalize().unwrap();
     let args = ["--provider", &provider, "--tools", "none"];
@@ -207,6 +207,126 @@ async fn live_provider_smoke_runs_acp_and_headless() {
         "live headless response did not remember the fixture codeword"
     );
     assert_eq!(events.last().unwrap()["event"], "stopped");
+}
+
+#[tokio::test]
+async fn gemini_tool_signature_stays_private_across_acp_and_headless_replay() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let server = MockServer::start().await;
+    let signature = "fixture-gemini-replay-state";
+    let tool_call = json!({"index":0,"id":"fixture-call","type":"function",
+        "function":{"name":"fs_read","arguments":"{\"path\":\"fixture.txt\"}"},
+        "extra_content":{"google":{"thought_signature":signature}}
+    });
+    Mock::given(method("POST"))
+        .and(path("/v1beta/openai/chat/completions"))
+        .and(header("authorization", "Bearer fixture-gemini-key"))
+        .respond_with(move |request: &Request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let delta = if body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| message["role"] == "tool")
+            {
+                json!({"content":"signed fixture was read"})
+            } else {
+                json!({"tool_calls":[tool_call]})
+            };
+            let event = json!({"choices":[{"delta":delta}]});
+            ResponseTemplate::new(200).set_body_raw(
+                format!("data: {event}\n\ndata: [DONE]\n\n"),
+                "text/event-stream",
+            )
+        })
+        .mount(&server)
+        .await;
+    std::fs::write(cwd.join("fixture.txt"), "fixture content").unwrap();
+    let env_file = cwd.join("gemini.env");
+    std::fs::write(
+        &env_file,
+        format!("GEMINI_API_KEY=fixture-gemini-key\nGEMINI_MODEL=gemini-4-hydrogen\nGEMINI_BASE_URL={}/v1beta/openai\n", server.uri()),
+    )
+    .unwrap();
+    let args = [
+        "--provider",
+        "gemini",
+        "--env-file",
+        env_file.to_str().unwrap(),
+        "--tools",
+        "fs.read",
+        "--effort",
+        "low",
+    ];
+    let mut client = Client::launch_with_args(&cwd, None, &args, TIMEOUT).await;
+    let id = client.open(&cwd).await;
+    client
+        .send(
+            json!(2),
+            "session/prompt",
+            json!({
+                "sessionId":id,"prompt":[{"type":"text","text":"read fixture.txt"}]
+            }),
+        )
+        .await;
+    let (acp, result) = client.collect_until(2).await;
+    assert_eq!(result["result"]["stopReason"], "end_turn");
+    let acp = serde_json::to_string(&acp).unwrap();
+    assert!(acp.contains("signed fixture was read"));
+    assert!(!acp.contains(signature));
+    client.shutdown().await;
+
+    let run = Command::new(AGK)
+        .arg("run")
+        .args(args)
+        .args(["--thread-id", &id, "--format", "stream-jsonl", "--path"])
+        .arg(&cwd)
+        .arg("continue with the fixture result")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let headless = String::from_utf8(run.stdout).unwrap();
+    assert!(headless.contains(&id) && headless.contains("signed fixture was read"));
+    assert!(!headless.contains(signature));
+    let export = session_command(&cwd, None, &["export", &id]).await;
+    assert!(!export.to_string().contains(signature));
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    for request in &requests[1..] {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["model"], "gemini-4-hydrogen");
+        assert_eq!(body["reasoning_effort"], "low");
+        let messages = body["messages"].as_array().unwrap();
+        let call = messages
+            .iter()
+            .find(|message| message["tool_calls"].is_array())
+            .unwrap();
+        assert_eq!(
+            call["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            signature
+        );
+        let result = messages
+            .iter()
+            .find(|message| message["role"] == "tool")
+            .unwrap();
+        assert_eq!(result["tool_call_id"], "fixture-call");
+        assert!(
+            result["content"]
+                .as_str()
+                .unwrap()
+                .contains("fixture content")
+        );
+    }
 }
 
 #[tokio::test]

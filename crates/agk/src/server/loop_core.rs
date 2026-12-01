@@ -289,17 +289,12 @@ pub(crate) async fn dispatch_tool_calls(
     ));
 
     for provider_call in &response.tool_calls {
-        let invocation;
-        let call = match controls.invocation_ids {
-            Some(next_id) => {
-                invocation = ToolCall {
-                    id: next_id(),
-                    ..provider_call.clone()
-                };
-                &invocation
-            }
-            None => provider_call,
-        };
+        // Keep provider replay state in the transcript, outside dispatch and hooks.
+        let id = controls
+            .invocation_ids
+            .map_or_else(|| provider_call.id.clone(), |next_id| next_id());
+        let invocation = ToolCall::new(id, &provider_call.tool_id, provider_call.args.clone());
+        let call = &invocation;
         // Enforce the explicit tool allowlist (§D5/§D10), then that the tool
         // exists. Both refuse to run the call; what differs is whether
         // refusing should end the run.

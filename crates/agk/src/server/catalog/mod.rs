@@ -14,9 +14,9 @@
 //!   each `id` referencing a [`models`] const) plus the typed [`models`] const
 //!   handles themselves.
 //!
-//! The descriptors and handles are derived from LiteLLM's open price/capability
-//! data by `tools/gen-model-catalog` and committed to the repo (git-tracked), so
-//! there is no hand-built fallback. Refresh with `cargo run -p gen-model-catalog`.
+//! The generated descriptors and handles are derived from LiteLLM's open
+//! price/capability data. Refresh with `cargo run -p gen-model-catalog`.
+//! `gemini.rs` adds model presets sourced from Google's model documentation.
 //!
 //! Downstream consumers (cost metering, context-overflow detection) call
 //! [`lookup`]; an unknown alias resolves to `None` and those features degrade
@@ -27,6 +27,7 @@
 // purpose (the generated `generated.rs` sits alongside it).
 #[allow(clippy::module_inception)]
 mod catalog;
+mod gemini;
 mod generated;
 mod generation;
 

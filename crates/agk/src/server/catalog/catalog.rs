@@ -117,13 +117,14 @@ impl Model {
     }
 }
 
-/// The catalog, lazily built from the generated (LiteLLM-derived) descriptors.
-/// There is no hand-built fallback: the generated data is committed to the repo
-/// (git-tracked), so it is always present — a model it doesn't list resolves to
-/// `None` and cost/context features degrade gracefully.
+/// The catalog, built from the committed LiteLLM descriptors and Gemini presets.
 fn catalog() -> &'static [Model] {
     static CATALOG: OnceLock<Vec<Model>> = OnceLock::new();
-    CATALOG.get_or_init(super::generated::generated)
+    CATALOG.get_or_init(|| {
+        let mut models = super::generated::generated();
+        models.extend(super::gemini::models());
+        models
+    })
 }
 
 /// Models registered at runtime ([`register`]), one per alias. Each
@@ -133,7 +134,7 @@ fn registered() -> &'static RwLock<Vec<&'static Model>> {
     REGISTERED.get_or_init(|| RwLock::new(Vec::new()))
 }
 
-/// All models in the generated catalog, in catalog order. Models added with
+/// All built-in models, in catalog order. Models added with
 /// [`register`] are not listed here; [`lookup`] finds them.
 pub fn all() -> &'static [Model] {
     catalog()

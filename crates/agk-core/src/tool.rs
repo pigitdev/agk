@@ -62,6 +62,21 @@ pub struct ToolCall {
     pub tool_id: String,
     /// The arguments, validated against the tool's input schema before use.
     pub args: serde_json::Value,
+    /// Opaque provider state serialized only with the durable call history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replay: Option<ToolCallReplay>,
+}
+
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct ToolCallReplay {
+    scope: String,
+    token: String,
+}
+
+impl std::fmt::Debug for ToolCallReplay {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("[redacted]")
+    }
 }
 
 impl ToolCall {
@@ -71,7 +86,28 @@ impl ToolCall {
             id: id.into(),
             tool_id: tool_id.into(),
             args,
+            replay: None,
         }
+    }
+
+    /// Attach opaque replay state to this call for one provider scope.
+    pub fn with_replay_token(mut self, scope: impl Into<String>, token: impl Into<String>) -> Self {
+        self.replay = Some(ToolCallReplay {
+            scope: scope.into(),
+            token: token.into(),
+        });
+        self
+    }
+
+    /// Read replay state for the scope that issued the call.
+    pub fn replay_token(&self, scope: &str) -> Option<&str> {
+        let replay = self.replay.as_ref()?;
+        (replay.scope == scope).then_some(replay.token.as_str())
+    }
+
+    /// Strip provider state before exposing or redacting the call.
+    pub fn clear_replay_token(&mut self) {
+        self.replay = None;
     }
 }
 

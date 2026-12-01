@@ -585,6 +585,7 @@ fn redact_tool_payloads(messages: Vec<Message>) -> Vec<Message> {
                 // both would otherwise persist in the clear.
                 for call in &mut m.tool_calls {
                     call.args = serde_json::json!({ "redacted": true });
+                    call.clear_replay_token();
                 }
                 m.content = Content::text("[redacted]");
             }
@@ -3758,11 +3759,10 @@ mod tests {
                     ContentPart::text("calling echo with key-123"),
                     ContentPart::thinking("the key is key-123", Some("sig-123".to_string())),
                 ]),
-                vec![ToolCall::new(
-                    "c1",
-                    "echo",
-                    serde_json::json!({ "text": "key-123" }),
-                )],
+                vec![
+                    ToolCall::new("c1", "echo", serde_json::json!({ "text": "key-123" }))
+                        .with_replay_token("gemini-scope", "internal-signature"),
+                ],
             ),
             Message::tool_result("c1", "{\"echoed\":\"key-123\"}"),
         ];
@@ -3771,6 +3771,7 @@ mod tests {
         // The tool-call turn: args redacted AND the content (narration + signature)
         // gone — but the call structure stays for replay coherence.
         assert_eq!(redacted[0].tool_calls.len(), 1);
+        assert_eq!(redacted[0].tool_calls[0].replay_token("gemini-scope"), None);
         assert!(
             redacted[0].tool_calls[0]
                 .args

@@ -37,7 +37,7 @@ use agk::server::{
     BoxFuture, BoxStream, GenerateRequest, GenerateResponse, Provider, ProviderCapabilities,
     ProviderContext, ProviderCredential, StreamChunk,
 };
-use agk_core::{AgenkitError, AgenkitResult, SseFraming, ToolCall, ToolNameMap};
+use agk_core::{AgenkitError, AgenkitResult, ModelRef, SseFraming, ToolCall, ToolNameMap};
 use futures::StreamExt;
 use serde::Deserialize;
 use tokio::sync::mpsc::UnboundedSender;
@@ -47,6 +47,9 @@ use wire::{ChatRequest, ChatResponse, StreamEvent};
 
 /// The default OpenAI API base URL.
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+
+/// Google's OpenAI-compatible Gemini API endpoint.
+pub const GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
 
 /// Default total timeout for a non-streaming request (streaming is never
 /// capped — an SSE stream is long-lived by design).
@@ -95,6 +98,7 @@ pub struct OpenAiProvider {
     credential: ProviderCredential,
     base_url: String,
     organization: Option<String>,
+    gemini_tool_signatures: bool,
     /// Use native strict `json_schema` structured output (vs `json_object`).
     strict_schema: bool,
     /// Which output-token field to send; `None` auto-derives from `base_url`.
@@ -131,6 +135,7 @@ impl OpenAiProvider {
             credential: ProviderCredential::api_key(api_key),
             base_url: DEFAULT_BASE_URL.to_string(),
             organization: None,
+            gemini_tool_signatures: false,
             strict_schema: true,
             max_tokens_param: None,
             thinking_param: ThinkingParam::ReasoningEffort,
@@ -144,6 +149,14 @@ impl OpenAiProvider {
                 .connect_timeout(Duration::from_secs(15))
                 .build()
                 .unwrap_or_default(),
+        }
+    }
+
+    /// Configure the shared Chat Completions adapter for Gemini.
+    pub fn gemini(api_key: impl Into<String>) -> Self {
+        Self {
+            gemini_tool_signatures: true,
+            ..Self::new("gemini", api_key).with_base_url(GEMINI_BASE_URL)
         }
     }
 
@@ -212,6 +225,21 @@ impl OpenAiProvider {
 
     fn endpoint(&self) -> String {
         format!("{}/chat/completions", self.base_url.trim_end_matches('/'))
+    }
+
+    fn tool_replay_scope(&self, model: &ModelRef) -> Option<String> {
+        if !self.gemini_tool_signatures && self.base_url.trim_end_matches('/') != GEMINI_BASE_URL {
+            return None;
+        }
+        let key = match &self.credential {
+            ProviderCredential::ApiKey(key) | ProviderCredential::Bearer(key) => key,
+            _ => return None,
+        };
+        // Bind private replay state to the same destination, model and credential.
+        // Only the digest is persisted. A BYOK or destination change drops the state.
+        let key_digest = agk_primitives::sha256_hex(key.expose().as_bytes());
+        let scope = format!("gemini\0{}\0{model}\0{key_digest}", self.endpoint());
+        Some(agk_primitives::sha256_hex(scope.as_bytes()))
     }
 
     /// The output-token field to send: an explicit override, else
@@ -301,12 +329,14 @@ impl OpenAiProvider {
 
     async fn chat(&self, request: GenerateRequest) -> AgenkitResult<GenerateResponse> {
         let names = ToolNameMap::from_descriptors(&request.tools);
+        let scope = self.tool_replay_scope(&request.model);
         let wire = ChatRequest::from_agenkit(
             &request,
             false,
             self.strict_schema,
             self.max_tokens_param(),
             self.thinking_param,
+            scope.as_deref(),
         )?;
         let response = self
             .send_with_retry(&wire, Some(self.request_timeout))
@@ -316,7 +346,7 @@ impl OpenAiProvider {
         })?;
         serde_json::from_str::<ChatResponse>(&body)
             .map_err(|err| AgenkitError::provider(format!("invalid response shape: {err}")))?
-            .into_agenkit(&names)
+            .into_agenkit(&names, scope.as_deref())
     }
 
     /// Read the SSE stream into `tx`, forwarding text deltas and accumulating
@@ -327,12 +357,14 @@ impl OpenAiProvider {
         tx: UnboundedSender<AgenkitResult<StreamChunk>>,
     ) -> AgenkitResult<()> {
         let names = ToolNameMap::from_descriptors(&request.tools);
+        let scope = self.tool_replay_scope(&request.model);
         let wire = ChatRequest::from_agenkit(
             &request,
             true,
             self.strict_schema,
             self.max_tokens_param(),
             self.thinking_param,
+            scope.as_deref(),
         )?;
         // No total timeout on a stream; retry only the connect/status handshake.
         let response = self.send_with_retry(&wire, None).await?;
@@ -352,7 +384,7 @@ impl OpenAiProvider {
                 if handle_event(&data, &mut tools, &mut thinking, &tx) {
                     // Terminal `[DONE]`: emit the accumulated reasoning + tool calls.
                     emit_thinking(thinking, &tx);
-                    emit_tool_calls(tools, &tx, &names);
+                    emit_tool_calls(tools, &tx, &names, scope.as_deref());
                     return Ok(());
                 }
             }
@@ -363,7 +395,7 @@ impl OpenAiProvider {
             handle_event(&data, &mut tools, &mut thinking, &tx);
         }
         emit_thinking(thinking, &tx);
-        emit_tool_calls(tools, &tx, &names);
+        emit_tool_calls(tools, &tx, &names, scope.as_deref());
         Ok(())
     }
 }
@@ -415,6 +447,9 @@ fn apply_event(
         }
         for delta in choice.delta.tool_calls {
             let acc = tools.entry(delta.index).or_default();
+            if acc.signature.is_none() {
+                acc.signature = wire::thought_signature(&delta.extra_content).map(str::to_owned);
+            }
             // Some OpenAI-compatible gateways (observed with Kimi Code on
             // DashScope) repeat `id: ""` and `function.name: ""` on every
             // argument fragment after sending the real values in the first
@@ -496,6 +531,7 @@ struct ToolAccumulator {
     id: String,
     name: String,
     arguments: String,
+    signature: Option<String>,
 }
 
 /// Emit the accumulated reasoning (W4) as an internal `Thinking` chunk; the
@@ -514,6 +550,7 @@ fn emit_tool_calls(
     tools: BTreeMap<u32, ToolAccumulator>,
     tx: &UnboundedSender<AgenkitResult<StreamChunk>>,
     names: &ToolNameMap,
+    scope: Option<&str>,
 ) {
     for (_, acc) in tools {
         // Empty (zero-argument tool) or truncated args default to `{}`, not
@@ -527,7 +564,9 @@ fn emit_tool_calls(
         };
         // Reverse the outbound name sanitization so dispatch finds the real tool.
         let name = names.resolve(&acc.name);
-        let _ = tx.send(Ok(StreamChunk::ToolCall(ToolCall::new(acc.id, name, args))));
+        let call =
+            wire::with_tool_signature(ToolCall::new(acc.id, name, args), scope, acc.signature);
+        let _ = tx.send(Ok(StreamChunk::ToolCall(call)));
     }
 }
 
@@ -648,9 +687,10 @@ mod tests {
                 id: "call_1".to_string(),
                 name: "now".to_string(),
                 arguments: String::new(), // a zero-argument tool call
+                signature: None,
             },
         );
-        emit_tool_calls(tools, &tx, &ToolNameMap::default());
+        emit_tool_calls(tools, &tx, &ToolNameMap::default(), None);
         let Ok(StreamChunk::ToolCall(call)) = rx.try_recv().unwrap() else {
             panic!("expected a tool call");
         };
@@ -669,11 +709,12 @@ mod tests {
                 id: "call_1".to_string(),
                 name: "weather_lookup".to_string(),
                 arguments: "{}".to_string(),
+                signature: None,
             },
         );
         let names =
             ToolNameMap::from_descriptors(&[agk_core::ToolDescriptor::new("weather.lookup", "w")]);
-        emit_tool_calls(tools, &tx, &names);
+        emit_tool_calls(tools, &tx, &names, None);
         let Ok(StreamChunk::ToolCall(call)) = rx.try_recv().unwrap() else {
             panic!("expected a tool call");
         };

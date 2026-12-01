@@ -92,6 +92,7 @@ tokio = { version = "1", features = ["macros", "rt", "time"] }
 # no-env-filter so the capture isn't limited to the crate's own target (our
 # events use the RFC-069 `agk.log` target).
 tracing-test = { version = "0.2", features = ["no-env-filter"] }
+wiremock = "0.6"
 
 [lints]
 workspace = true

@@ -7,6 +7,7 @@ use agenkitty_core::{PolicyEvaluator, ToolProfile};
 use agk::server::{Agenkit, AgenkitBuilder, AgentEvent, AgentEventRedactor, SecretString};
 use agk_anthropic::AnthropicProvider;
 use agk_core::{Content, ModelRef, Redactor, ThinkingLevel};
+use agk_oai::OpenAiProvider;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -160,8 +161,8 @@ struct ProviderOptions {
     /// Provider selection.
     #[arg(long, default_value = "mock")]
     provider: ProviderArg,
-    /// Read provider settings from a dotenv-style file. Uses QWEN_ or
-    /// ANTHROPIC_ variables for the selected provider.
+    /// Read provider settings from a dotenv-style file. Uses QWEN_,
+    /// ANTHROPIC_, or GEMINI_ variables for the selected provider.
     #[arg(long, value_name = "PATH")]
     env_file: Option<PathBuf>,
     /// Provider-qualified model alias or a bare model ID for the selected provider.
@@ -210,6 +211,7 @@ enum ProviderArg {
     Mock,
     Qwen,
     Anthropic,
+    Gemini,
 }
 
 impl ProviderArg {
@@ -218,6 +220,7 @@ impl ProviderArg {
             Self::Mock => "local",
             Self::Qwen => "qwen",
             Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
         }
     }
 
@@ -226,6 +229,7 @@ impl ProviderArg {
             Self::Mock => None,
             Self::Qwen => Some("QWEN_"),
             Self::Anthropic => Some("ANTHROPIC_"),
+            Self::Gemini => Some("GEMINI_"),
         }
     }
 
@@ -234,6 +238,7 @@ impl ProviderArg {
             Self::Mock => "default",
             Self::Qwen => "qwen-plus",
             Self::Anthropic => "claude-sonnet-4-6",
+            Self::Gemini => "gemini-4-hydrogen",
         }
     }
 }
@@ -498,6 +503,7 @@ impl SessionOptions {
             ProviderArg::Mock => mock_builder(),
             ProviderArg::Qwen => qwen_provider(model.clone(), provider_env)?,
             ProviderArg::Anthropic => anthropic_provider(model.clone(), provider_env)?,
+            ProviderArg::Gemini => gemini_provider(model.clone(), provider_env)?,
         };
         let build_local = |builder| {
             FrameworkRunner::from_builder_with_repo_tools_and_session_root(
@@ -693,6 +699,23 @@ fn anthropic_provider(model: String, env_file: ProviderEnvFile) -> Result<Agenki
     if let Some(base_url) = env_file
         .base_url
         .or_else(|| std::env::var("ANTHROPIC_BASE_URL").ok())
+    {
+        provider = provider.with_base_url(base_url);
+    }
+    Ok(Agenkit::builder()
+        .provider(provider)
+        .default_model(ModelRef::new(model)))
+}
+
+fn gemini_provider(model: String, env_file: ProviderEnvFile) -> Result<AgenkitBuilder> {
+    let api_key = env_file
+        .api_key
+        .or_else(|| std::env::var("GEMINI_API_KEY").ok().map(SecretString::new))
+        .context("GEMINI_API_KEY is not set")?;
+    let mut provider = OpenAiProvider::gemini(api_key.expose());
+    if let Some(base_url) = env_file
+        .base_url
+        .or_else(|| std::env::var("GEMINI_BASE_URL").ok())
     {
         provider = provider.with_base_url(base_url);
     }

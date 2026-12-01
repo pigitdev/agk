@@ -5,7 +5,7 @@
 use agk::server::{
     Agenkit, AiFlowContext, Flow, GenerateRequest, Provider, ProviderContext, StreamChunk, models,
 };
-use agk_core::{AgenkitResult, FlowStreamEvent, Message, ThinkingLevel, ToolDescriptor};
+use agk_core::{AgenkitResult, FlowStreamEvent, Message, ModelRef, ThinkingLevel, ToolDescriptor};
 use agk_oai::{MaxTokensParam, OpenAiProvider};
 use futures::StreamExt;
 use serde::Deserialize;
@@ -56,6 +56,98 @@ async fn maps_text_completion_and_sends_bearer_auth() {
         .unwrap();
     assert_eq!(response.text_output(), "uploads use presigned URLs");
     assert_eq!(response.usage.unwrap().total(), 12);
+}
+
+#[tokio::test]
+async fn gemini_replays_only_the_signature_scoped_to_this_request() {
+    let server = MockServer::start().await;
+    let base_url = format!("{}/v1", server.uri());
+    let signature = "fixture-thought-signature";
+    let tool_call = json!({
+        "id":"call-1", "type":"function", "function":{"name":"lookup", "arguments":"{}"},
+        "extra_content":{"google":{"thought_signature":signature, "ignored":true}}
+    });
+    Mock::given(method("POST"))
+        .respond_with(move |request: &Request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            if body["stream"] == true {
+                let mut delta = tool_call.clone();
+                delta["index"] = json!(0);
+                delta["function"]["arguments"] = json!("{");
+                let first = json!({"choices":[{"delta":{"tool_calls":[delta]}}]});
+                let second = json!({"choices":[{"delta":{"tool_calls":[{
+                    "index":0, "function":{"arguments":"}"}
+                }]}}]});
+                return ResponseTemplate::new(200).set_body_raw(
+                    format!("data: {first}\n\ndata: {second}\n\ndata: [DONE]\n\n"),
+                    "text/event-stream",
+                );
+            }
+            ResponseTemplate::new(200).set_body_json(json!({
+                "choices":[{"message":{"tool_calls":[tool_call]},"finish_reason":"tool_calls"}]
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    let model = ModelRef::new("gemini/gemini-4-hydrogen");
+    let request = GenerateRequest {
+        model: model.clone(),
+        tools: vec![ToolDescriptor::new("lookup", "Look up the fixture")],
+        ..text_request("look it up")
+    };
+    let provider = OpenAiProvider::gemini("fixture-key").with_base_url(&base_url);
+    let context = ProviderContext::default();
+    let first = provider.generate(request.clone(), &context).await.unwrap();
+    let mut stream = provider.generate_stream(request.clone(), &context);
+    let StreamChunk::ToolCall(streamed) = stream.next().await.unwrap().unwrap() else {
+        panic!("expected a tool call");
+    };
+    assert_eq!(first.tool_calls, [streamed]);
+    assert!(!format!("{:?}", first.tool_calls).contains(signature));
+
+    let message = Message::assistant_tool_calls("", first.tool_calls);
+    let stored = serde_json::to_string(&message).unwrap();
+    let mut follow_up = request;
+    follow_up
+        .messages
+        .push(serde_json::from_str(&stored).unwrap());
+    follow_up
+        .messages
+        .push(Message::tool_result("call-1", "42"));
+    provider
+        .generate(follow_up.clone(), &context)
+        .await
+        .unwrap();
+    OpenAiProvider::gemini("other-key")
+        .with_base_url(&base_url)
+        .generate(follow_up.clone(), &context)
+        .await
+        .unwrap();
+    OpenAiProvider::new("openai", "fixture-key")
+        .with_base_url(&base_url)
+        .generate(follow_up.clone(), &context)
+        .await
+        .unwrap();
+    follow_up.model = ModelRef::new("gemini/gemini-3.8-flash");
+    provider.generate(follow_up, &context).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 6);
+    for (index, request) in requests[2..].iter().enumerate() {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        let call = &body["messages"][1]["tool_calls"][0];
+        assert_eq!(call["id"], "call-1");
+        assert_eq!(call["function"]["arguments"], "{}");
+        if index == 0 {
+            assert_eq!(
+                call["extra_content"],
+                json!({"google":{"thought_signature":signature}})
+            );
+        } else {
+            assert!(call.get("extra_content").is_none());
+        }
+    }
 }
 
 #[tokio::test]

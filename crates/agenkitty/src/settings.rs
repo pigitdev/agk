@@ -172,7 +172,7 @@ pub(crate) fn effort_levels(model: &str) -> &'static [ThinkingLevel] {
     }
     match model.split_once('/').map(|(provider, _)| provider) {
         Some("qwen") => &[Off, Medium],
-        Some("anthropic") => &[Off, Low, Medium, High],
+        Some("anthropic" | "gemini") => &[Off, Low, Medium, High],
         _ => &[Off],
     }
 }

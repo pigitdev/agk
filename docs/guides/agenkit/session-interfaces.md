@@ -16,7 +16,17 @@ agk session export THREAD_ID --path /absolute/workspace
 
 For Qwen, select `--provider qwen` and provide `QWEN_API_KEY` and the `QWEN_BASE_URL` for your Alibaba Model Studio account. For Claude, select `--provider anthropic` and provide `ANTHROPIC_API_KEY`. `ANTHROPIC_BASE_URL` is optional and defaults to Anthropic’s API. Both providers read their settings from the environment or a dotenv file passed with `--env-file`. Use `--model`, `QWEN_MODEL`, or `ANTHROPIC_MODEL` to select a model. [Alibaba Model Studio Chat API](https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope), [Claude model IDs](https://platform.claude.com/docs/en/about-claude/models/model-ids-and-versions)
 
-With credentials in the environment, run the opt-in test with `AGK_LIVE_PROVIDER=qwen` or `AGK_LIVE_PROVIDER=anthropic`. It sends two small prompts and verifies that an ACP session can resume headlessly on the same thread.
+For Gemini, select `--provider gemini` and provide `GEMINI_API_KEY` in the environment or a dotenv file passed with `--env-file`. The preset uses the shared `agk-oai` adapter and defaults to `gemini-4-hydrogen`. Use `--model` or `GEMINI_MODEL` to select a model. AGK supplies context, image, and reasoning metadata for Gemini 4 Hydrogen and Gemini 3.8 Flash. `GEMINI_BASE_URL` can point the preset at a configured compatible endpoint. Rust hosts can use `agk_oai::OpenAiProvider::gemini`. [Google’s OpenAI compatibility docs](https://aistudio.google.com/docs/openai)
+
+```sh
+agk models --provider gemini --allow-model gemini-3.8-flash
+agk run --provider gemini --effort low 'Summarize this repository'
+agk acp --provider gemini --effort low
+```
+
+Gemini attaches opaque thought signatures to some tool calls. AGK saves them with the tool calls in the private transcript and returns them to the same endpoint, model, and credential on follow-up requests. ACP updates, headless events, and session exports omit these signatures. [Google’s thought signature docs](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking/thought-signatures)
+
+With credentials in the environment, set `AGK_LIVE_PROVIDER` to `qwen`, `anthropic`, or `gemini` and run the opt-in test. It sends two small prompts and verifies that an ACP session can resume headlessly on the same thread.
 
 ```sh
 cargo test --locked -p agenkitty --test acp_cli live_provider_smoke_runs_acp_and_headless -- --ignored

@@ -49,6 +49,7 @@ dependencies = [
  "tracing",
  "tracing-test",
  "url",
+ "wiremock",
 ]
 
 [[package]]
@@ -135,6 +136,7 @@ version = "0.2.0"
 dependencies = [
  "agk",
  "agk-core",
+ "agk-primitives",
  "futures",
  "reqwest",
  "schemars",

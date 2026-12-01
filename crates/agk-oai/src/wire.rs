@@ -10,6 +10,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::{MaxTokensParam, ThinkingParam};
 
+pub(crate) fn thought_signature(extra_content: &serde_json::Value) -> Option<&str> {
+    extra_content
+        .get("google")?
+        .get("thought_signature")?
+        .as_str()
+        .filter(|signature| !signature.is_empty())
+}
+
+pub(crate) fn with_tool_signature(
+    call: ToolCall,
+    scope: Option<&str>,
+    signature: Option<String>,
+) -> ToolCall {
+    match (scope, signature) {
+        (Some(scope), Some(signature)) => call.with_replay_token(scope, signature),
+        _ => call,
+    }
+}
+
 /// Whether a model is reasoning-capable per the W1 catalog. Only such models get
 /// a `reasoning_effort`; everything else ignores [`ThinkingLevel`]. An unknown
 /// alias (e.g. an OpenRouter model the catalog doesn't index) is treated as
@@ -103,6 +122,7 @@ impl ChatRequest {
         strict_schema: bool,
         max_tokens_param: MaxTokensParam,
         thinking_param: ThinkingParam,
+        tool_replay_scope: Option<&str>,
     ) -> AgenkitResult<Self> {
         request.ensure_media_support()?;
         request.ensure_tool_support()?;
@@ -151,7 +171,7 @@ impl ChatRequest {
             request
                 .messages
                 .iter()
-                .map(|message| WireMessage::from_message(message, &names)),
+                .map(|message| WireMessage::from_message(message, &names, tool_replay_scope)),
         );
         // o-series / gpt-5-class models reject `max_tokens`; compatible gateways
         // reject `max_completion_tokens`. Send exactly the one the endpoint wants.
@@ -431,7 +451,11 @@ impl WireMessage {
         }
     }
 
-    pub(crate) fn from_message(message: &Message, names: &ToolNameMap) -> Self {
+    pub(crate) fn from_message(
+        message: &Message,
+        names: &ToolNameMap,
+        tool_replay_scope: Option<&str>,
+    ) -> Self {
         let role = match message.role {
             Role::System => "system",
             Role::User => "user",
@@ -441,7 +465,7 @@ impl WireMessage {
         let tool_calls = message
             .tool_calls
             .iter()
-            .map(|call| WireToolCall::from_tool_call(call, names))
+            .map(|call| WireToolCall::from_tool_call(call, names, tool_replay_scope))
             .collect();
         let content = if message.content.is_empty() && !message.tool_calls.is_empty() {
             None
@@ -463,10 +487,12 @@ pub(crate) struct WireToolCall {
     #[serde(rename = "type")]
     pub(crate) kind: &'static str,
     pub(crate) function: WireFunctionCall,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extra_content: Option<serde_json::Value>,
 }
 
 impl WireToolCall {
-    fn from_tool_call(call: &ToolCall, names: &ToolNameMap) -> Self {
+    fn from_tool_call(call: &ToolCall, names: &ToolNameMap, scope: Option<&str>) -> Self {
         Self {
             id: call.id.clone(),
             kind: "function",
@@ -476,6 +502,9 @@ impl WireToolCall {
                 name: names.wire(&call.tool_id),
                 arguments: serde_json::to_string(&call.args).unwrap_or_else(|_| "{}".to_string()),
             },
+            extra_content: scope.and_then(|scope| call.replay_token(scope)).map(
+                |signature| serde_json::json!({ "google": { "thought_signature": signature } }),
+            ),
         }
     }
 }
@@ -543,7 +572,11 @@ pub(crate) struct ChatResponse {
 }
 
 impl ChatResponse {
-    pub(crate) fn into_agenkit(self, names: &ToolNameMap) -> AgenkitResult<GenerateResponse> {
+    pub(crate) fn into_agenkit(
+        self,
+        names: &ToolNameMap,
+        tool_replay_scope: Option<&str>,
+    ) -> AgenkitResult<GenerateResponse> {
         let choice = self
             .choices
             .into_iter()
@@ -566,7 +599,7 @@ impl ChatResponse {
             .message
             .tool_calls
             .into_iter()
-            .map(|call| call.into_call(names))
+            .map(|call| call.into_call(names, tool_replay_scope))
             .collect();
         let finish_reason = finish_reason(choice.finish_reason.as_deref());
         let usage = self.usage.map(WireUsage::into_usage);
@@ -604,10 +637,12 @@ pub(crate) struct ChoiceMessage {
 pub(crate) struct ResponseToolCall {
     pub(crate) id: String,
     pub(crate) function: ResponseFunction,
+    #[serde(default)]
+    extra_content: serde_json::Value,
 }
 
 impl ResponseToolCall {
-    fn into_call(self, names: &ToolNameMap) -> ToolCall {
+    fn into_call(self, names: &ToolNameMap, scope: Option<&str>) -> ToolCall {
         // Empty (zero-argument tool) or unparseable args default to `{}`, not
         // `null` — a struct-typed tool input deserializes from `{}` but not from
         // `null`, so `null` would turn a valid no-arg call into a cryptic
@@ -618,7 +653,11 @@ impl ResponseToolCall {
         } else {
             serde_json::from_str(&self.function.arguments).unwrap_or_else(|_| serde_json::json!({}))
         };
-        ToolCall::new(self.id, names.resolve(&self.function.name), args)
+        with_tool_signature(
+            ToolCall::new(self.id, names.resolve(&self.function.name), args),
+            scope,
+            thought_signature(&self.extra_content).map(str::to_owned),
+        )
     }
 }
 
@@ -708,6 +747,8 @@ pub(crate) struct StreamToolCallDelta {
     pub(crate) id: Option<String>,
     #[serde(default)]
     pub(crate) function: Option<StreamFunctionDelta>,
+    #[serde(default)]
+    pub(crate) extra_content: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -765,6 +806,7 @@ mod tests {
             false,
             MaxTokensParam::MaxTokens,
             ThinkingParam::ReasoningEffort,
+            None,
         )
         .unwrap();
         let body = serde_json::to_value(&wire).unwrap();
@@ -796,6 +838,7 @@ mod tests {
             true,
             MaxTokensParam::MaxTokens,
             ThinkingParam::ReasoningEffort,
+            None,
         )
         .unwrap();
         assert!(matches!(
@@ -808,6 +851,7 @@ mod tests {
             true,
             MaxTokensParam::MaxTokens,
             ThinkingParam::ReasoningEffort,
+            None,
         )
         .unwrap();
         assert!(matches!(
@@ -830,6 +874,7 @@ mod tests {
             false,
             MaxTokensParam::MaxTokens,
             ThinkingParam::ReasoningEffort,
+            None,
         );
         assert!(result.is_err());
     }
@@ -850,6 +895,7 @@ mod tests {
             false,
             MaxTokensParam::MaxTokens,
             ThinkingParam::ReasoningEffort,
+            None,
         )
         .unwrap();
         let body = serde_json::to_value(&wire).unwrap();
@@ -862,6 +908,7 @@ mod tests {
             false,
             MaxTokensParam::MaxTokens,
             ThinkingParam::EnableThinking,
+            None,
         )
         .unwrap();
         let body = serde_json::to_value(&wire).unwrap();
@@ -896,6 +943,7 @@ mod tests {
                     false,
                     MaxTokensParam::MaxTokens,
                     param,
+                    None,
                 )
                 .unwrap();
                 let body = serde_json::to_value(&wire).unwrap();
@@ -936,6 +984,7 @@ mod tests {
             false,
             MaxTokensParam::MaxTokens,
             ThinkingParam::ReasoningEffort,
+            None,
         )
         .unwrap();
         let body = serde_json::to_value(&wire).unwrap();
@@ -970,6 +1019,7 @@ mod tests {
             false,
             MaxTokensParam::MaxTokens,
             ThinkingParam::ReasoningEffort,
+            None,
         )
         .unwrap();
         let body = serde_json::to_value(&wire).unwrap();
@@ -1000,6 +1050,7 @@ mod tests {
             false,
             MaxTokensParam::MaxTokens,
             ThinkingParam::ReasoningEffort,
+            None,
         );
         assert!(result.is_err());
     }

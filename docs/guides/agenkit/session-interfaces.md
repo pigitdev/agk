@@ -26,6 +26,8 @@ agk acp --provider gemini --effort low
 
 Gemini attaches opaque thought signatures to some tool calls. AGK saves them with the tool calls in the private transcript and returns them to the same endpoint, model, and credential on follow-up requests. ACP updates, headless events, and session exports omit these signatures. [Google’s thought signature docs](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking/thought-signatures)
 
+Use `agk decide` for typed predicate, choice, and rubric questions over shared input. [AGK Decisions](decisions.md)
+
 With credentials in the environment, set `AGK_LIVE_PROVIDER` to `qwen`, `anthropic`, or `gemini` and run the opt-in test. It sends two small prompts and verifies that an ACP session can resume headlessly on the same thread.
 
 ```sh

@@ -405,6 +405,15 @@ pub trait Provider: Send + Sync + 'static {
         cx: &'a ProviderContext,
     ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>>;
 
+    /// Evaluate closed-set questions if the configured endpoint supports decisions.
+    fn decide<'a>(
+        &'a self,
+        _request: &'a agk_core::DecisionRequest,
+        _cx: &'a ProviderContext,
+    ) -> BoxFuture<'a, AgenkitResult<agk_core::DecisionResponse>> {
+        Box::pin(async { Err(AgenkitError::config("provider does not support decisions")) })
+    }
+
     /// Stream a generation as incremental [`StreamChunk`]s.
     ///
     /// The default is a one-shot fallback over [`Provider::generate`], so a

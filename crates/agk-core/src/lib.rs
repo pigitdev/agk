@@ -34,6 +34,7 @@
 pub mod agent;
 pub mod artifact;
 pub mod content;
+mod decision;
 pub mod embed;
 pub mod enums;
 pub mod error;
@@ -59,6 +60,10 @@ pub use artifact::{
     as_artifact_ref,
 };
 pub use content::{Content, ContentPart, MediaPart, Message};
+pub use decision::{
+    DecisionAnswer, DecisionChoice, DecisionQuestion, DecisionQuestionKind, DecisionRequest,
+    DecisionResponse,
+};
 pub use embed::{EmbedderDescriptor, Embedding, EmbeddingBatch};
 pub use enums::{
     BranchFailurePolicy, ParallelJoin, ReducerKind, ResourceKind, Role, StepKind, StepStatus,

@@ -11,8 +11,9 @@ use std::sync::Arc;
 use tracing::Instrument as _;
 
 use agk_core::{
-    AgenkitError, AgenkitResult, Content, ContentPart, FlowStreamEvent, Message, ModelRef, Role,
-    StepId, StepKind, StepStatus, ThinkingLevel, TraceEvent, Usage, events,
+    AgenkitError, AgenkitResult, Content, ContentPart, DecisionRequest, DecisionResponse,
+    FlowStreamEvent, Message, ModelRef, Role, StepId, StepKind, StepStatus, ThinkingLevel,
+    TraceEvent, Usage, events,
 };
 use futures::StreamExt;
 use schemars::JsonSchema;
@@ -267,6 +268,72 @@ impl Ai {
                 .with_error(error.clone()),
             ),
         });
+        result
+    }
+
+    /// Evaluate the request's named questions without executing a tool or action.
+    /// The request supplies the model and evidence. In a flow this uses its principal and trace.
+    pub async fn decide(self, request: DecisionRequest) -> AgenkitResult<DecisionResponse> {
+        request.validate()?;
+        self.inner.check_model_allowed(&request.model)?;
+        let provider = self.inner.providers.resolve(&request.model)?;
+        let cx = self.provider_context(provider.id()).await?;
+        let model = request.model.clone();
+        let span = super::spans::model_span(&model, provider.id(), None);
+        let traced = self.tracer.as_ref().map(|run| {
+            let step = run.next_step_id();
+            span.record("agk.ai.step_id", step.as_str());
+            let mut event = run
+                .event(
+                    events::AI_MODEL_REQUEST,
+                    StepKind::Generation,
+                    StepStatus::Started,
+                )
+                .with_step(step.clone())
+                .with_model(model.clone());
+            if let Some(parent) = &self.parent_step {
+                event = event.with_parent(parent.clone());
+            }
+            span.in_scope(|| run.emit(event));
+            (run, step)
+        });
+        let result = provider
+            .decide(&request, &cx)
+            .instrument(span.clone())
+            .await
+            .and_then(|response| {
+                response.validate(&request.questions)?;
+                Ok(response)
+            });
+        super::spans::close(&span, &result);
+        if let Ok(response) = &result
+            && let Some(usage) = response.usage
+        {
+            super::spans::record_usage(&span, &usage);
+        }
+        if let Some((run, step)) = traced {
+            let event = match &result {
+                Ok(response) => {
+                    let mut event = run.event(
+                        events::AI_MODEL_RESPONSE,
+                        StepKind::Generation,
+                        StepStatus::Completed,
+                    );
+                    if let Some(usage) = response.usage {
+                        event = event.with_usage(usage);
+                    }
+                    event
+                }
+                Err(error) => run
+                    .event(
+                        events::AI_MODEL_FAILED,
+                        StepKind::Generation,
+                        StepStatus::Failed,
+                    )
+                    .with_error(error.clone()),
+            };
+            span.in_scope(|| run.emit(event.with_step(step).with_model(model)));
+        }
         result
     }
 

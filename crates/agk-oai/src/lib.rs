@@ -28,6 +28,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+mod decisions;
 mod wire;
 
 use std::collections::BTreeMap;
@@ -44,6 +45,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use wire::{ChatRequest, ChatResponse, StreamEvent};
+
+pub use decisions::DecisionFormat;
 
 /// The default OpenAI API base URL.
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
@@ -99,6 +102,7 @@ pub struct OpenAiProvider {
     base_url: String,
     organization: Option<String>,
     gemini_tool_signatures: bool,
+    decisions_endpoint: Option<(String, DecisionFormat)>,
     /// Use native strict `json_schema` structured output (vs `json_object`).
     strict_schema: bool,
     /// Which output-token field to send; `None` auto-derives from `base_url`.
@@ -136,6 +140,7 @@ impl OpenAiProvider {
             base_url: DEFAULT_BASE_URL.to_string(),
             organization: None,
             gemini_tool_signatures: false,
+            decisions_endpoint: None,
             strict_schema: true,
             max_tokens_param: None,
             thinking_param: ThinkingParam::ReasoningEffort,
@@ -175,6 +180,16 @@ impl OpenAiProvider {
     /// Point at a compatible endpoint (e.g. `https://openrouter.ai/api/v1`).
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into();
+        self
+    }
+
+    /// Set the full Decisions URL and wire format independently of chat.
+    pub fn with_decisions_endpoint(
+        mut self,
+        url: impl Into<String>,
+        format: DecisionFormat,
+    ) -> Self {
+        self.decisions_endpoint = Some((url.into(), format));
         self
     }
 
@@ -227,8 +242,12 @@ impl OpenAiProvider {
         format!("{}/chat/completions", self.base_url.trim_end_matches('/'))
     }
 
+    fn gemini_compatibility(&self) -> bool {
+        self.gemini_tool_signatures || self.base_url.trim_end_matches('/') == GEMINI_BASE_URL
+    }
+
     fn tool_replay_scope(&self, model: &ModelRef) -> Option<String> {
-        if !self.gemini_tool_signatures && self.base_url.trim_end_matches('/') != GEMINI_BASE_URL {
+        if !self.gemini_compatibility() {
             return None;
         }
         let key = match &self.credential {
@@ -507,6 +526,15 @@ impl Provider for OpenAiProvider {
     ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>> {
         let provider = self.effective(cx);
         Box::pin(async move { provider.chat(request).await })
+    }
+
+    fn decide<'a>(
+        &'a self,
+        request: &'a agk_core::DecisionRequest,
+        cx: &'a ProviderContext,
+    ) -> BoxFuture<'a, AgenkitResult<agk_core::DecisionResponse>> {
+        let provider = self.effective(cx);
+        Box::pin(async move { provider.request_decision(request).await })
     }
 
     fn generate_stream<'a>(

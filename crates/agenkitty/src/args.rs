@@ -4,10 +4,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agenkitty_core::{PolicyEvaluator, ToolProfile};
-use agk::server::{Agenkit, AgenkitBuilder, AgentEvent, AgentEventRedactor, SecretString};
+use agk::server::{
+    Agenkit, AgenkitBuilder, AgentEvent, AgentEventRedactor, BoxFuture, Principal,
+    ProviderCredential, ProviderCredentials, SecretString,
+};
 use agk_anthropic::AnthropicProvider;
-use agk_core::{Content, ModelRef, Redactor, ThinkingLevel};
-use agk_oai::OpenAiProvider;
+use agk_core::{AgenkitResult, Content, DecisionRequest, ModelRef, Redactor, ThinkingLevel};
+use agk_oai::{DecisionFormat, OpenAiProvider};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -40,6 +43,8 @@ enum Command {
     Doctor(DoctorArgs),
     /// Run one prompt through the local framework runner.
     Run(RunArgs),
+    /// Evaluate typed decision questions from a JSON request.
+    Decide(DecisionArgs),
     /// Serve native AGK sessions over ACP v1 on stdin and stdout.
     Acp(SessionOptions),
     /// Inspect durable sessions in a workspace as JSON.
@@ -62,6 +67,19 @@ struct DoctorArgs {
     /// Project root.
     #[arg(long, default_value = ".")]
     path: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct DecisionArgs {
+    /// JSON request file, or `-` for stdin.
+    #[arg(default_value = "-")]
+    request: PathBuf,
+    /// Read the selected provider's API key from a dotenv-style file.
+    #[arg(long, value_name = "PATH")]
+    env_file: Option<PathBuf>,
+    /// Override the full Decisions endpoint URL.
+    #[arg(long)]
+    endpoint: Option<String>,
 }
 
 #[derive(Debug, Parser)]
@@ -300,6 +318,7 @@ pub async fn run() -> Result<()> {
     match cli.command {
         Command::Doctor(args) => doctor(args).await,
         Command::Run(args) => run_prompt(args).await,
+        Command::Decide(args) => decide(args).await,
         Command::Acp(options) => crate::acp::run(options.with_host_mcp()?).await,
         Command::Session(args) => inspect_session(args).await,
         Command::Models(options) => list_models(options),
@@ -317,6 +336,55 @@ pub async fn run() -> Result<()> {
             std::process::exit(code);
         }
     }
+}
+
+async fn decide(args: DecisionArgs) -> Result<()> {
+    let request: DecisionRequest = if args.request == Path::new("-") {
+        serde_json::from_reader(io::stdin().lock())?
+    } else {
+        let input = fs::File::open(&args.request).context("open decision request file")?;
+        serde_json::from_reader(io::BufReader::new(input))?
+    };
+    let (alias, _) = request
+        .model
+        .as_str()
+        .split_once('/')
+        .context("decision model must be a provider-qualified alias")?;
+    let (prefix, format, endpoint) = match alias {
+        "gemini" => ("GEMINI_", DecisionFormat::Gemini, None),
+        "openai" => ("OPENAI_", DecisionFormat::OpenAi, None),
+        "openrouter" => (
+            "OPENROUTER_",
+            DecisionFormat::OpenRouter,
+            Some("https://openrouter.ai/api/alpha/decisions"),
+        ),
+        "vercel" => (
+            "AI_GATEWAY_",
+            DecisionFormat::OpenAi,
+            Some("https://ai-gateway.vercel.sh/v1/decisions"),
+        ),
+        _ => bail!("decision model provider must be gemini, openai, openrouter, or vercel"),
+    };
+    let key_name = format!("{prefix}API_KEY");
+    let api_key = read_provider_env_file(args.env_file.as_deref(), prefix)?
+        .api_key
+        .or_else(|| std::env::var(&key_name).ok().map(SecretString::new))
+        .with_context(|| format!("{key_name} is not set"))?;
+    let mut provider = if format == DecisionFormat::Gemini {
+        OpenAiProvider::gemini(api_key.expose())
+    } else {
+        OpenAiProvider::new(alias, api_key.expose())
+    };
+    if let Some(endpoint) = args.endpoint.as_deref().or(endpoint) {
+        provider = provider.with_decisions_endpoint(endpoint, format);
+    }
+    let runtime = Agenkit::builder()
+        .provider(provider)
+        .credentials(Arc::new(UseConfiguredCredential))
+        .build()?;
+    let decision = runtime.ai().decide(request).await?;
+    println!("{}", serde_json::to_string_pretty(&decision)?);
+    Ok(())
 }
 
 fn list_models(options: ProviderOptions) -> Result<()> {
@@ -721,7 +789,21 @@ fn gemini_provider(model: String, env_file: ProviderEnvFile) -> Result<AgenkitBu
     }
     Ok(Agenkit::builder()
         .provider(provider)
+        .credentials(Arc::new(UseConfiguredCredential))
         .default_model(ModelRef::new(model)))
+}
+
+// CLI configuration already resolved dotenv and ambient credentials in order.
+struct UseConfiguredCredential;
+
+impl ProviderCredentials for UseConfiguredCredential {
+    fn resolve<'a>(
+        &'a self,
+        _provider: &'a str,
+        _principal: &'a Principal,
+    ) -> BoxFuture<'a, AgenkitResult<Option<ProviderCredential>>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 fn namespaced_model(provider: &str, model: String) -> String {

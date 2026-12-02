@@ -18,6 +18,7 @@ use super::fs::{
     FS_MOVE_TOOL_ID, FS_READ_TOOL_ID, FS_REMOVE_TOOL_ID, FS_SEARCH_TOOL_ID, FS_STAT_TOOL_ID,
     FS_WRITE_TOOL_ID,
 };
+use super::provider_web::{RESEARCH_START, RESEARCH_STATUS, WEB_SEARCH};
 use super::{
     ARTIFACT_DELETE_TOOL_ID, ARTIFACT_LINK_TOOL_ID, ARTIFACT_LIST_TOOL_ID, ARTIFACT_READ_TOOL_ID,
     ARTIFACT_WRITE_TOOL_ID, MEMORY_FORGET_TOOL_ID, MEMORY_READ_TOOL_ID, MEMORY_SEARCH_TOOL_ID,
@@ -179,6 +180,32 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
             ..CapabilitySet::default()
         }),
     ];
+    specs.extend(
+        [
+            (
+                WEB_SEARCH,
+                "Search the public web through the configured provider",
+            ),
+            (
+                RESEARCH_START,
+                "Start a background Gemini Deep Research job",
+            ),
+            (
+                RESEARCH_STATUS,
+                "Read a Gemini Deep Research job and its results",
+            ),
+        ]
+        .map(|(id, description)| {
+            ToolSpec::built_in(id, description)
+                .side_effecting()
+                .with_class(ToolClass::Network)
+                .with_mode(ToolMode::Ask)
+                .with_capabilities(CapabilitySet {
+                    network: true,
+                    ..CapabilitySet::default()
+                })
+        }),
+    );
     specs.extend(process_tool_specs());
     specs.extend(mcp_tool_specs());
     specs
@@ -411,8 +438,8 @@ mod tests {
 
     #[test]
     fn extra_spec_ids_are_the_documented_opt_ins() {
-        // Specs may cover more than `is_known_tool_id` (net.fetch + the mcp
-        // verbs are opt-in registrations) — but nothing else.
+        // Specs include tool families that are registered only with their
+        // configured provider or another host capability.
         for spec in builtin_tool_specs() {
             let id = &spec.descriptor.id;
             assert!(
@@ -420,6 +447,7 @@ mod tests {
                     || id == NET_FETCH_TOOL_ID
                     || id == NET_RESOLVE_TOOL_ID
                     || id == NET_DOWNLOAD_TOOL_ID
+                    || [WEB_SEARCH, RESEARCH_START, RESEARCH_STATUS].contains(&id.as_str())
                     || id.starts_with("mcp."),
                 "spec `{id}` is neither a known tool id nor a documented opt-in"
             );

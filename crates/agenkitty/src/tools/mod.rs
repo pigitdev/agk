@@ -9,6 +9,7 @@ pub mod network;
 pub mod patch;
 #[cfg(unix)]
 pub mod process;
+pub(crate) mod provider_web;
 mod registration;
 pub mod secrets;
 mod selection;

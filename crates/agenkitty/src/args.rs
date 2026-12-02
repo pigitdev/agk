@@ -33,6 +33,7 @@ mod mcp;
 mod model_catalogue;
 mod preferences;
 mod tui;
+mod web_tools;
 
 /// AGK command-line interface.
 #[derive(Debug, Parser)]
@@ -660,13 +661,22 @@ impl SessionOptions {
         let model = models[0].clone();
         let session_root = resolve_session_root(&project.root, self.session_root.as_deref());
         let selection = self.provider.provider();
-        let builder = match selection {
-            ProviderArg::Mock => mock_builder(),
-            ProviderArg::Qwen => qwen_provider(model.clone(), provider_env)?,
-            ProviderArg::Anthropic => anthropic_provider(model.clone(), provider_env)?,
-            ProviderArg::Gemini | ProviderArg::OpenAi | ProviderArg::OpenRouter => {
-                compatible_provider(selection, model.clone(), provider_env)?
-            }
+        let (builder, web) = {
+            let web = web_tools::provider_tools(
+                selection,
+                &provider_env,
+                &model,
+                &self.tool_options.tools,
+            )?;
+            let builder = match selection {
+                ProviderArg::Mock => mock_builder(),
+                ProviderArg::Qwen => qwen_provider(model.clone(), provider_env)?,
+                ProviderArg::Anthropic => anthropic_provider(model.clone(), provider_env)?,
+                ProviderArg::Gemini | ProviderArg::OpenAi | ProviderArg::OpenRouter => {
+                    compatible_provider(selection, model.clone(), provider_env)?
+                }
+            };
+            web.install(builder)
         };
         let build_local = |builder| {
             FrameworkRunner::from_builder_with_repo_tools_and_session_root(
@@ -676,7 +686,7 @@ impl SessionOptions {
             )
         };
         #[cfg(unix)]
-        let (runner, imported) = if mcp_servers.is_empty() {
+        let (runner, mut imported) = if mcp_servers.is_empty() {
             (build_local(builder)?, Vec::new())
         } else {
             use crate::tools::mcp::{MCP_SERVERS_TOOL_ID, MCP_TOOLS_TOOL_ID};
@@ -692,7 +702,8 @@ impl SessionOptions {
             (runner, imported)
         };
         #[cfg(not(unix))]
-        let (runner, imported) = (build_local(builder)?, Vec::new());
+        let (runner, mut imported) = (build_local(builder)?, Vec::new());
+        imported.extend(web);
         let mut tool_ids = resolve_tool_ids_with_extra(&self.tool_options.tools, &imported)
             .map_err(anyhow::Error::msg)?;
         if self.interactive_tools && self.tool_options.tools.is_empty() {

@@ -29,6 +29,8 @@ Open `/model` and type to filter the active provider’s models. On connect, the
 
 Use `/effort` to see the reasoning levels available for the current model. `/usage` shows cumulative and last-turn token counts, including cache use, context, and estimated cost when available. The status line shows the active model, effort, permission profile, and usage. Use `/resume THREAD_ID` to reopen a thread from its provider, or `/help` for keyboard shortcuts.
 
+Ask for a web search with sources to use `web.search` on Gemini, Anthropic, OpenAI, OpenRouter, or Qwen. Gemini sessions can also start Deep Research in the background and retrieve the report on a later turn in the same open session. The tools are included in the default TUI, ACP, and headless tool lists for the relevant provider. When using an explicit `--tools` list, include `web.search` or the Gemini pair `research.start,research.status`. Workspace network policy controls approval. Each approved tool call sends its query as a separate provider request. [Google Search grounding](https://aistudio.google.com/docs/google-search) · [Gemini Deep Research](https://aistudio.google.com/docs/deep-research)
+
 The TUI uses Codex's full-width transcript layout, bottom composer, and command overlay. The empty transcript shows a text adaptation of the original Agenkitty loaf pose. [Source provenance](../../../crates/agk-tui/THIRD_PARTY.md)
 
 ## MCP discovery mode

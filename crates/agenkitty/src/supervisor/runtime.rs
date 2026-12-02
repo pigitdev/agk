@@ -70,6 +70,16 @@ impl AgentRunReport {
     }
 }
 
+struct TurnLock(File);
+
+impl Drop for TurnLock {
+    fn drop(&mut self) {
+        // A forked child can still hold a copy of this descriptor until exec.
+        // Unlock now so the next turn can start as soon as this guard ends.
+        let _ = self.0.unlock();
+    }
+}
+
 #[derive(Clone)]
 pub struct FrameworkRunner {
     agenkit: Agenkit,
@@ -1174,7 +1184,7 @@ impl FrameworkRunner {
         }
     }
 
-    fn lock_turn(&self, thread_id: &str) -> Result<Option<File>> {
+    fn lock_turn(&self, thread_id: &str) -> Result<Option<TurnLock>> {
         let Some(root) = &self.turn_lock_root else {
             return Ok(None);
         };
@@ -1189,7 +1199,7 @@ impl FrameworkRunner {
             .open(root.join(key))
             .context("open session turn lock")?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
+            Ok(()) => Ok(Some(TurnLock(file))),
             Err(TryLockError::WouldBlock) => bail!("session already has an active turn"),
             Err(TryLockError::Error(err)) => Err(err).context("lock session turn"),
         }
@@ -2270,6 +2280,26 @@ mod tests {
                 .any(|event| event.tool.as_deref() == Some("session.info"))
         );
         assert!(!report.failed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ending_a_turn_releases_the_lock_with_an_inherited_descriptor_open() {
+        let project = tempfile::tempdir().unwrap();
+        let runner = FrameworkRunner::mock_for_project_with_session_root(
+            project.path(),
+            project.path().join("sessions"),
+        )
+        .unwrap();
+        let lock = runner.lock_turn("test-thread").unwrap().unwrap();
+        let inherited = lock.0.try_clone().unwrap();
+        assert!(runner.lock_turn("test-thread").is_err());
+
+        drop(lock);
+
+        let next_turn = runner.lock_turn("test-thread").unwrap();
+        assert!(next_turn.is_some());
+        drop(inherited);
     }
 
     #[tokio::test]

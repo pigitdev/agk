@@ -41,13 +41,24 @@ pub async fn run(
     options: Options,
     connect: impl Fn(usize, Option<SecretString>) -> Result<DuplexStream>,
 ) -> Result<()> {
+    run_with_config_observer(options, connect, |_| Ok(())).await
+}
+
+/// As in [`run`], with a callback for explicitly selected session settings.
+/// The callback receives the active ACP configuration after the host accepts
+/// a setting change or the user selects an account.
+pub async fn run_with_config_observer(
+    options: Options,
+    connect: impl Fn(usize, Option<SecretString>) -> Result<DuplexStream>,
+    on_config: impl Fn(&[Value]) -> Result<()>,
+) -> Result<()> {
     ensure!(
         options.accounts.get(options.initial_account).is_some(),
         "The initial TUI account is unavailable"
     );
     let mut screen = Screen::open()?;
     let mut input = EventStream::new();
-    let mut app = App::new(options, &connect);
+    let mut app = App::new(options, &connect, &on_config);
     screen.terminal.draw(|frame| view::draw(frame, &mut app))?;
 
     if app.options.accounts[app.active].access == AccountAccess::MissingKey {
@@ -205,6 +216,7 @@ impl Permission {
 struct App<'a> {
     options: Options,
     connect: &'a Connector<'a>,
+    on_config: &'a dyn Fn(&[Value]) -> Result<()>,
     active: usize,
     keys: Vec<Option<SecretString>>,
     client: Option<Client>,
@@ -221,12 +233,17 @@ struct App<'a> {
 }
 
 impl<'a> App<'a> {
-    fn new(options: Options, connect: &'a Connector<'a>) -> Self {
+    fn new(
+        options: Options,
+        connect: &'a Connector<'a>,
+        on_config: &'a dyn Fn(&[Value]) -> Result<()>,
+    ) -> Self {
         Self {
             active: options.initial_account,
             keys: vec![None; options.accounts.len()],
             options,
             connect,
+            on_config,
             client: None,
             composer: Composer::default(),
             transcript: Transcript::default(),
@@ -312,16 +329,26 @@ impl<'a> App<'a> {
                 None if frame["result"]["stopReason"] == "cancelled" => "Turn cancelled".to_owned(),
                 None => String::new(),
             };
-            if kind == RequestKind::ModelSelection
-                && frame["result"]["configOptions"].is_array()
-                && matches!(self.panel, Panel::Compose)
-                && self
-                    .client
-                    .as_ref()
-                    .is_some_and(|client| client.choices(Setting::Effort.key()).len() > 1)
-            {
-                self.open_setting(Setting::Effort);
+            if kind != RequestKind::Prompt && frame["result"]["configOptions"].is_array() {
+                self.remember_config();
+                if kind == RequestKind::ModelSelection
+                    && matches!(self.panel, Panel::Compose)
+                    && self
+                        .client
+                        .as_ref()
+                        .is_some_and(|client| client.choices(Setting::Effort.key()).len() > 1)
+                {
+                    self.open_setting(Setting::Effort);
+                }
             }
+        }
+    }
+
+    fn remember_config(&mut self) {
+        if let Some(client) = &self.client
+            && let Err(error) = (self.on_config)(client.config_options())
+        {
+            self.status = safe_text(&error.to_string());
         }
     }
 
@@ -673,6 +700,8 @@ impl<'a> App<'a> {
         {
             let id = client.configure("model", json!(selected)).await?;
             self.request = Some((id, RequestKind::Configuration));
+        } else {
+            self.remember_config();
         }
         Ok(())
     }

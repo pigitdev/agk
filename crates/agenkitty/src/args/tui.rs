@@ -2,13 +2,21 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use agenkitty_core::ToolProfile;
+use agk_core::ThinkingLevel;
+use agk_primitives::sha256_hex;
 use agk_tui::{Account, AccountAccess};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, ValueEnum};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::io::{BufReader, duplex, split};
 use tokio::task::JoinSet;
 
-use super::{ProviderArg, ProviderOptions, SessionOptions, canonical_workspace, model_catalogue};
+use super::{
+    ProviderArg, ProviderOptions, SessionOptions, canonical_workspace, model_catalogue, preferences,
+};
+use crate::settings::effort_levels;
 
 #[derive(Debug, Args)]
 pub(super) struct TuiArgs {
@@ -24,6 +32,16 @@ pub(super) struct TuiArgs {
 
 pub(super) async fn run(args: TuiArgs) -> Result<()> {
     let workspace = canonical_workspace(&args.path)?;
+    let preference_file = preferences::config_directory().map(|root| {
+        let key = sha256_hex(workspace.as_os_str().as_encoded_bytes());
+        root.join("workspaces").join(format!("{key}.json"))
+    });
+    let saved = || {
+        preference_file
+            .as_ref()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice::<SavedSettings>(&bytes).ok())
+    };
     let options = args.options.with_host_mcp()?;
     let mut template = options.provider.clone();
     let explicit_models = !template.allow_model.is_empty();
@@ -43,7 +61,8 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
                 template.allow_model.push(model);
             }
         } else {
-            template.provider = Some(available_provider(&template)?);
+            let preferred = saved().and_then(|settings| provider_for_model(&settings.model));
+            template.provider = Some(available_provider(&template, preferred)?);
         }
     }
     let providers = ProviderArg::value_variants();
@@ -60,7 +79,7 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
         .collect::<Vec<_>>();
     let accounts = providers.iter().map(account).collect::<Result<_>>()?;
     let tasks = RefCell::new(JoinSet::new());
-    let ui = agk_tui::run(
+    let ui = agk_tui::run_with_config_observer(
         agk_tui::Options {
             workspace,
             thread: args.thread_id,
@@ -71,6 +90,9 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
             let mut session = options.clone();
             session.provider = providers[index].clone();
             session.provider.api_key = key;
+            if let Some(settings) = saved() {
+                settings.restore(&mut session)?;
+            }
             let discover = !explicit_models || session.provider.provider() != template.provider();
             if session.provider.provider() == ProviderArg::Qwen {
                 ensure!(
@@ -92,6 +114,14 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
                 let _ = crate::acp::run_stream(BufReader::new(reader), writer, session).await;
             });
             Ok(terminal)
+        },
+        |configuration| {
+            if let Some(path) = &preference_file {
+                let settings = SavedSettings::from_configuration(configuration)?;
+                preferences::save(path, &serde_json::to_vec(&settings)?)
+                    .context("Could not remember terminal settings")?;
+            }
+            Ok(())
         },
     )
     .await;
@@ -122,17 +152,23 @@ fn provider_for_model(model: &str) -> Option<ProviderArg> {
         .find(|provider| provider.model_namespace() == namespace)
 }
 
-fn available_provider(template: &ProviderOptions) -> Result<ProviderArg> {
+fn available_provider(
+    template: &ProviderOptions,
+    preferred: Option<ProviderArg>,
+) -> Result<ProviderArg> {
     if let Some(provider) = template.model.as_deref().and_then(provider_for_model) {
         return Ok(provider);
     }
-    for provider in [
+    for provider in preferred.into_iter().chain([
         ProviderArg::OpenAi,
         ProviderArg::Anthropic,
         ProviderArg::Gemini,
         ProviderArg::OpenRouter,
         ProviderArg::Qwen,
-    ] {
+    ]) {
+        if provider == ProviderArg::Mock {
+            return Ok(provider);
+        }
         let env = provider_options(template, provider).read_env_file()?;
         if (env.file_key().is_some() || provider.environment_key().is_some())
             && (provider != ProviderArg::Qwen || provider.configured_base_url(&env).is_some())
@@ -141,6 +177,61 @@ fn available_provider(template: &ProviderOptions) -> Result<ProviderArg> {
         }
     }
     Ok(ProviderArg::Mock)
+}
+
+#[derive(Deserialize, Serialize)]
+struct SavedSettings {
+    model: String,
+    effort: ThinkingLevel,
+    tool_profile: ToolProfile,
+}
+
+impl SavedSettings {
+    fn from_configuration(configuration: &[Value]) -> Result<Self> {
+        let choice = |id| {
+            configuration
+                .iter()
+                .find(|entry| entry["id"] == id)
+                .and_then(|entry| entry["currentValue"].as_str())
+        };
+        Ok(Self {
+            model: choice("model").context("Missing session model")?.to_owned(),
+            effort: crate::settings::parse_choice(choice("effort").unwrap_or("off"))
+                .map_err(anyhow::Error::msg)?,
+            tool_profile: crate::settings::parse_choice(choice("tools").unwrap_or("configured"))
+                .map_err(anyhow::Error::msg)?,
+        })
+    }
+
+    fn restore(&self, session: &mut SessionOptions) -> Result<()> {
+        session
+            .tool_options
+            .tool_profile
+            .get_or_insert(self.tool_profile);
+        let provider = &mut session.provider;
+        if provider_for_model(&self.model) != Some(provider.provider()) {
+            return Ok(());
+        }
+        let env = provider.read_env_file()?;
+        let configured = provider.models(&env)?;
+        if provider.model.is_none()
+            && configured[0] != self.model
+            && (provider.allow_model.is_empty() || configured.contains(&self.model))
+        {
+            let mut candidate = provider.clone();
+            candidate.model = Some(self.model.clone());
+            candidate.allow_model.push(configured[0].clone());
+            if candidate.models(&env).is_ok() {
+                *provider = candidate;
+            }
+        }
+        if provider.models(&env)?.first() == Some(&self.model)
+            && effort_levels(&self.model).contains(&self.effort)
+        {
+            session.effort.get_or_insert(self.effort);
+        }
+        Ok(())
+    }
 }
 
 fn account(options: &ProviderOptions) -> Result<Account> {
@@ -168,4 +259,63 @@ fn account(options: &ProviderOptions) -> Result<Account> {
         key_variable,
         models,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::args::{Cli, Command};
+    use clap::Parser;
+
+    #[test]
+    fn terminal_preferences_keep_the_allowed_models_and_explicit_overrides() {
+        let env = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(env.path(), "OPENAI_MODEL=gpt-5-mini\n").unwrap();
+        let options = |extra: &[&str]| {
+            let mut args = vec![
+                "agk",
+                "tui",
+                "--provider",
+                "openai",
+                "--env-file",
+                env.path().to_str().unwrap(),
+            ];
+            args.extend_from_slice(extra);
+            let Some(Command::Tui(args)) = Cli::try_parse_from(args).unwrap().command else {
+                panic!("expected TUI command");
+            };
+            args.options
+        };
+        let mut restored = options(&["--allow-model", "gpt-5"]);
+        let preferences = SavedSettings {
+            model: "openai/gpt-5".to_owned(),
+            effort: ThinkingLevel::Low,
+            tool_profile: ToolProfile::ReadOnly,
+        };
+        preferences.restore(&mut restored).unwrap();
+        let models = |options: &SessionOptions| {
+            let env = options.provider.read_env_file().unwrap();
+            options.provider.models(&env).unwrap()
+        };
+        assert_eq!(models(&restored), ["openai/gpt-5", "openai/gpt-5-mini"]);
+        assert_eq!(restored.effort, Some(ThinkingLevel::Low));
+        assert_eq!(
+            restored.tool_options.tool_profile,
+            Some(ToolProfile::ReadOnly)
+        );
+
+        let mut restricted = options(&["--allow-model", "gpt-4.1", "--tool-profile", "none"]);
+        preferences.restore(&mut restricted).unwrap();
+        assert_eq!(models(&restricted), ["openai/gpt-5-mini", "openai/gpt-4.1"]);
+        assert_eq!(restricted.effort, None);
+        assert_eq!(
+            restricted.tool_options.tool_profile,
+            Some(ToolProfile::None)
+        );
+
+        let mut overridden = options(&["--model", "gpt-5", "--effort", "high"]);
+        preferences.restore(&mut overridden).unwrap();
+        assert_eq!(models(&overridden), ["openai/gpt-5"]);
+        assert_eq!(overridden.effort, Some(ThinkingLevel::High));
+    }
 }

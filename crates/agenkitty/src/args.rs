@@ -31,6 +31,7 @@ use crate::tools::{
 mod launcher;
 mod mcp;
 mod model_catalogue;
+mod preferences;
 mod tui;
 
 /// AGK command-line interface.

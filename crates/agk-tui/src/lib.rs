@@ -14,5 +14,5 @@ mod text;
 mod transcript;
 
 pub use accounts::{Account, AccountAccess};
-pub use app::{Options, run};
+pub use app::{Options, run, run_with_config_observer};
 pub use launcher::{Interface, choose_interface};

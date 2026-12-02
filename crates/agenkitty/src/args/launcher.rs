@@ -1,12 +1,11 @@
-use std::env;
 use std::fs;
-use std::io::{self, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, IsTerminal};
+use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 
-use super::{Cli, Command, print_help};
+use super::{Cli, Command, preferences, print_help};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -46,7 +45,7 @@ pub(super) fn choose(force: bool) -> Result<Option<Command>> {
         interactive(),
         "agk launcher requires an interactive terminal"
     );
-    let preference = preference_path();
+    let preference = preferences::config_directory().map(|root| root.join("launch-mode"));
 
     let previous = preference.as_deref().map(load).transpose()?.flatten();
     if !force && let Some(mode) = previous {
@@ -79,25 +78,11 @@ pub(super) fn choose(force: bool) -> Result<Option<Command>> {
     };
     let mode = MODES[selected];
     if remember && let Some(path) = preference {
-        save(&path, mode)?;
+        preferences::save(&path, format!("{}\n", mode.name()).as_bytes())
+            .context("Save AGK launcher preference")?;
     }
 
     mode.command()
-}
-
-fn preference_path() -> Option<PathBuf> {
-    if let Some(path) = env::var_os("AGK_CONFIG_DIR").filter(|path| !path.is_empty()) {
-        return Some(PathBuf::from(path).join("launch-mode"));
-    }
-    let root = if cfg!(windows) {
-        env::var_os("APPDATA").map(PathBuf::from)
-    } else {
-        env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-    };
-    root.map(|path| path.join("agk").join("launch-mode"))
 }
 
 fn load(path: &Path) -> Result<Option<Mode>> {
@@ -106,17 +91,4 @@ fn load(path: &Path) -> Result<Option<Mode>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).context("Read AGK launcher preference"),
     }
-}
-
-fn save(path: &Path, mode: Mode) -> Result<()> {
-    let parent = path
-        .parent()
-        .context("AGK preference directory is required")?;
-    fs::create_dir_all(parent).context("Create AGK preference directory")?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    writeln!(file, "{}", mode.name())?;
-    file.persist(path)
-        .map_err(|error| error.error)
-        .context("Save AGK launcher preference")?;
-    Ok(())
 }

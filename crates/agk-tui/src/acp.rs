@@ -189,6 +189,10 @@ impl Client {
         self.config.iter().find(|option| option["id"] == key)
     }
 
+    pub fn config_options(&self) -> &[Value] {
+        &self.config
+    }
+
     pub fn selected(&self, key: &str) -> Option<&Value> {
         self.config_option(key)?.get("currentValue")
     }

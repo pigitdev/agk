@@ -28,6 +28,7 @@ tokio = { version = "1", features = ["macros", "rt", "time", "sync", "fs", "io-u
 # Type-driven JSON Schemas for robust structured output (§D10).
 schemars = "0.8"
 futures = "0.3"
+rquickjs = { version = "0.15", features = ["futures"] }
 tokio-stream = "0.1"
 getrandom = "0.2"
 # Optional indexed SQLite session store (W7). Applications using another

@@ -148,6 +148,12 @@ pub(super) fn with_tool_input(mut update: Value, args: Value) -> Value {
 }
 
 pub(super) fn with_tool_result(mut update: Value, tool: &str, output: &Value) -> Value {
+    if tool == agk::server::CODE_MODE_TOOL_ID {
+        let text = output
+            .as_str()
+            .map_or_else(|| output.to_string(), str::to_owned);
+        return with_tool_text(update, &text);
+    }
     if tool == "mcp.call"
         || tool
             .strip_prefix("mcp.")
@@ -166,6 +172,13 @@ pub(super) fn with_tool_result(mut update: Value, tool: &str, output: &Value) ->
                 update = with_tool_text(update, &text.join("\n"));
             }
         }
+    }
+    update
+}
+
+pub(super) fn with_tool_parent(mut update: Value, parent: Option<&str>) -> Value {
+    if let Some(parent) = parent {
+        update["_meta"][agk_core::stream::TOOL_PARENT_META] = json!(parent);
     }
     update
 }

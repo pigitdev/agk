@@ -111,6 +111,8 @@ pub enum AgentEvent {
         tool: String,
         /// The call arguments.
         args: serde_json::Value,
+        /// The enclosing script invocation, for nested calls.
+        parent_call_id: Option<String>,
     },
     /// A tool call returned.
     ToolCompleted {
@@ -228,6 +230,7 @@ pub struct AgentConfig {
     pub(crate) model: Option<ModelRef>,
     pub(crate) system: Option<String>,
     pub(crate) tool_ids: Vec<String>,
+    pub(crate) code_mode_tools: Option<Vec<String>>,
     pub(crate) max_tokens: Option<u32>,
     pub(crate) max_steps_per_turn: u32,
     pub(crate) thinking: ThinkingLevel,
@@ -244,6 +247,7 @@ impl Default for AgentConfig {
             model: None,
             system: None,
             tool_ids: Vec::new(),
+            code_mode_tools: None,
             max_tokens: None,
             max_steps_per_turn: 8,
             thinking: ThinkingLevel::Off,
@@ -268,6 +272,13 @@ impl AgentConfig {
     /// Set the system prompt.
     pub fn system(mut self, system: impl Into<String>) -> Self {
         self.system = Some(system.into());
+        self
+    }
+
+    /// Allow the registered Code Mode tool to broker the listed read-only tools.
+    /// The session's ordinary allowlist and per-call policy also apply.
+    pub fn code_mode_tools(mut self, ids: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.code_mode_tools = Some(ids.into_iter().map(Into::into).collect());
         self
     }
 
@@ -431,10 +442,16 @@ fn redact_agent_event(event: &AgentEvent, redactor: &Redactor) -> AgentWireEvent
         AgentEvent::ThoughtSummary { text } => AgentWireEvent::ThoughtSummary {
             text: redactor.text_to_limit(text, 16 * 1024),
         },
-        AgentEvent::ToolStarted { id, tool, args } => AgentWireEvent::ToolStarted {
+        AgentEvent::ToolStarted {
+            id,
+            tool,
+            args,
+            parent_call_id,
+        } => AgentWireEvent::ToolStarted {
             id: id.clone(),
             tool: tool.clone(),
             args: redactor.json(args),
+            parent_call_id: parent_call_id.clone(),
         },
         AgentEvent::ToolCompleted { id, tool, output } => AgentWireEvent::ToolCompleted {
             id: id.clone(),
@@ -1036,6 +1053,8 @@ impl AgentLoop {
                             abort: Some(&controls.abort),
                             invocation_ids: controls.hooks.invocation_ids.as_deref(),
                             capture_file_changes: controls.hooks.capture_file_changes,
+                            code_mode_tools: self.config.code_mode_tools.as_deref(),
+                            parent: None,
                         },
                     )
                     .await?,
@@ -1112,22 +1131,33 @@ impl LoopObserver for RuntimeObserver<'_> {
         self.trace.model_response(step, model, usage);
     }
 
-    fn tool_started(&self, call: &ToolCall) -> Option<StepId> {
+    fn tool_started(
+        &self,
+        call: &ToolCall,
+        parent: Option<super::loop_core::ToolParent<'_>>,
+    ) -> Option<StepId> {
         let _ = self.events.send(AgentEvent::ToolStarted {
             id: call.id.clone(),
             tool: call.tool_id.clone(),
             args: call.args.clone(),
+            parent_call_id: parent.map(|parent| parent.call_id.to_owned()),
         });
-        self.trace.tool_started(call)
+        self.trace.tool_started(call, parent)
     }
 
-    fn tool_completed(&self, step: Option<StepId>, call: &ToolCall, output: &serde_json::Value) {
+    fn tool_completed(
+        &self,
+        step: Option<StepId>,
+        call: &ToolCall,
+        output: &serde_json::Value,
+        parent: Option<super::loop_core::ToolParent<'_>>,
+    ) {
         let _ = self.events.send(AgentEvent::ToolCompleted {
             id: call.id.clone(),
             tool: call.tool_id.clone(),
             output: output.clone(),
         });
-        self.trace.tool_completed(step, call, output);
+        self.trace.tool_completed(step, call, output, parent);
     }
 
     fn tool_file_changes(&self, call: &ToolCall, changes: Vec<ToolFileChange>) {
@@ -2622,6 +2652,7 @@ mod tests {
                 id: "c1".to_string(),
                 tool: "net.fetch".to_string(),
                 args: serde_json::json!({ "url": "https://x.test", "api_key": "abc" }),
+                parent_call_id: None,
             })
             .unwrap();
         let AgentWireEvent::ToolStarted { args, .. } = wire else {

@@ -630,6 +630,7 @@ impl FrameworkRunner {
             .model(model)
             .system(options.system.clone())
             .tools(options.tool_ids.clone())
+            .code_mode_tools(crate::settings::CODE_MODE_READ_TOOLS)
             .thinking(
                 configuration
                     .as_ref()
@@ -1401,11 +1402,17 @@ fn map_agent_event(event: AgentEvent) -> Option<FrameworkEvent> {
         AgentEvent::AssistantText { text } => {
             FrameworkEvent::assistant_text(redact_text_to_limit(&text, 4096))
         }
-        AgentEvent::ToolStarted { id, tool, args } => FrameworkEvent::tool_started(tool.clone())
+        AgentEvent::ToolStarted {
+            id,
+            tool,
+            args,
+            parent_call_id,
+        } => FrameworkEvent::tool_started(tool.clone())
             .with_call_id(id.clone())
             .with_payload(serde_json::json!({
                 "call_id": id,
                 "args": redact_json_value(&args, 2048),
+                "parent_call_id": parent_call_id,
             }))
             .with_source_ref(tool_call_ref(&id, &tool)),
         AgentEvent::ToolCompleted { id, tool, output } => {

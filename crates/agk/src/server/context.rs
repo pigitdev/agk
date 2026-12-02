@@ -58,6 +58,7 @@ pub struct AiContext {
     turn: Option<(Option<AgentThreadId>, AbortHandle)>,
     tool_call_id: Option<String>,
     file_changes: Option<Arc<Mutex<Vec<ToolFileChange>>>>,
+    code_mode_broker: Option<super::code_mode::CodeModeBroker>,
 }
 
 impl AiContext {
@@ -75,6 +76,7 @@ impl AiContext {
             turn: None,
             tool_call_id: None,
             file_changes: None,
+            code_mode_broker: None,
         }
     }
 
@@ -103,6 +105,18 @@ impl AiContext {
     pub(crate) fn with_tool_call_id(mut self, id: String) -> Self {
         self.tool_call_id = Some(id);
         self
+    }
+
+    pub(crate) fn with_code_mode_broker(
+        mut self,
+        broker: super::code_mode::CodeModeBroker,
+    ) -> Self {
+        self.code_mode_broker = Some(broker);
+        self
+    }
+
+    pub(crate) fn code_mode_broker(&self) -> Option<super::code_mode::CodeModeBroker> {
+        self.code_mode_broker.clone()
     }
 
     /// The invocation ID reported in this tool call's lifecycle events.

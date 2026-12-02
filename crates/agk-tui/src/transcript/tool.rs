@@ -109,6 +109,7 @@ impl Activity<'_> {
         };
         let path = || input("path").unwrap_or_default();
         let (label, subject, extra) = match self.tool {
+            "code.run" => ("Code Mode", "JavaScript".to_owned(), String::new()),
             "fs.read" => ("Read", path(), String::new()),
             "fs.list" => (
                 "List",

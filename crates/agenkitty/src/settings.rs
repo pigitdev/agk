@@ -10,6 +10,12 @@ use serde_json::{Value, json};
 
 use crate::supervisor::AgentRunOptions;
 
+pub(crate) const CODE_MODE_READ_TOOLS: [&str; 3] = [
+    crate::tools::FS_SEARCH_TOOL_ID,
+    crate::tools::FS_READ_TOOL_ID,
+    crate::tools::FS_LIST_TOOL_ID,
+];
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ConfigChange {
     pub model: Option<String>,

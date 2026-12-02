@@ -154,8 +154,14 @@ impl Turn {
                     "params": {"sessionId": self.session_id, "steerId": steer_id, "text": text}
                 }));
             }
-            AgentWireEvent::ToolStarted { id, tool, args } => {
-                rpc::with_tool_input(self.tool_update(id, tool, "in_progress"), args)
+            AgentWireEvent::ToolStarted {
+                id,
+                tool,
+                args,
+                parent_call_id,
+            } => {
+                let update = rpc::with_tool_input(self.tool_update(id, tool, "in_progress"), args);
+                rpc::with_tool_parent(update, parent_call_id.as_deref())
             }
             AgentWireEvent::ToolCompleted { id, tool, output } => {
                 let update = self.tool_update(id, tool.clone(), "completed");

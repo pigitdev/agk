@@ -75,6 +75,10 @@ fn other(id: &str, description: &str, mode: ToolMode) -> ToolSpec {
 /// capability admission.
 pub fn builtin_tool_specs() -> Vec<ToolSpec> {
     let mut specs = vec![
+        read(
+            agk::server::CODE_MODE_TOOL_ID,
+            "Run a bounded JavaScript cell",
+        ),
         // fs — bounded, path-validated workspace access.
         fs_read(FS_SEARCH_TOOL_ID, "Search workspace files"),
         fs_read(FS_LIST_TOOL_ID, "List workspace directories"),
@@ -437,19 +441,20 @@ mod tests {
     }
 
     #[test]
-    fn extra_spec_ids_are_the_documented_opt_ins() {
+    fn extra_spec_ids_require_host_registration() {
         // Specs include tool families that are registered only with their
         // configured provider or another host capability.
         for spec in builtin_tool_specs() {
             let id = &spec.descriptor.id;
             assert!(
                 is_known_tool_id(id)
+                    || id == agk::server::CODE_MODE_TOOL_ID
                     || id == NET_FETCH_TOOL_ID
                     || id == NET_RESOLVE_TOOL_ID
                     || id == NET_DOWNLOAD_TOOL_ID
                     || [WEB_SEARCH, RESEARCH_START, RESEARCH_STATUS].contains(&id.as_str())
                     || id.starts_with("mcp."),
-                "spec `{id}` is neither a known tool id nor a documented opt-in"
+                "spec `{id}` has no known registration path"
             );
         }
     }

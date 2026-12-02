@@ -54,6 +54,7 @@ enum Entry {
     },
     Tool {
         id: String,
+        parent: Option<String>,
         title: String,
         status: String,
         arguments: Option<Value>,
@@ -143,6 +144,7 @@ impl Transcript {
         };
         self.rendered = None;
         let status = update["status"].as_str().map(safe_text);
+        let parent = update["_meta"][agk_core::stream::TOOL_PARENT_META].as_str();
         let title = update["title"].as_str().map(safe_text);
         let arguments = update.get("rawInput").filter(|value| {
             !value.is_null() && !value.as_object().is_some_and(serde_json::Map::is_empty)
@@ -164,6 +166,7 @@ impl Transcript {
             .collect();
         if let Some(Entry::Tool {
             title: previous_title,
+            parent: previous_parent,
             status: previous_status,
             arguments: previous_arguments,
             text: previous_text,
@@ -177,6 +180,9 @@ impl Transcript {
         {
             if let Some(title) = title {
                 *previous_title = title;
+            }
+            if let Some(parent) = parent {
+                *previous_parent = Some(parent.to_owned());
             }
             if let Some(status) = status {
                 *previous_status = status;
@@ -203,6 +209,7 @@ impl Transcript {
             self.finish();
             self.push(Entry::Tool {
                 id: id.to_owned(),
+                parent: parent.map(str::to_owned),
                 title: title.unwrap_or_else(|| "Tool".to_owned()),
                 status: status.unwrap_or_default(),
                 arguments: arguments.cloned(),
@@ -269,6 +276,7 @@ impl Transcript {
                 }
                 Entry::Tool {
                     id,
+                    parent,
                     title,
                     status,
                     arguments,
@@ -288,7 +296,15 @@ impl Transcript {
                         text: text.as_deref(),
                         changed_files: files.len(),
                     };
-                    out.extend(activity.rows(width, focused, open));
+                    if parent.is_some() {
+                        out.extend(prefix_lines(
+                            activity.rows(width.saturating_sub(4), focused, open),
+                            Span::styled("  ↳ ", surface::quiet()),
+                            Span::raw("    "),
+                        ));
+                    } else {
+                        out.extend(activity.rows(width, focused, open));
+                    }
                     if open {
                         out.extend(file_rows(files, content_width));
                     }

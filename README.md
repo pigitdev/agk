@@ -25,6 +25,10 @@ New sessions start in Auto permission mode. Ordinary edits inside the workspace 
 
 Use `agk run --format stream-jsonl` for a headless turn, `agk acp` for an ACP client, or `agk mcp` to serve read-only session and model discovery over MCP. The [session guide](docs/guides/agenkit/session-interfaces.md) covers shared session IDs and client configuration.
 
+New TUI, ACP, and headless sessions enable JavaScript Code Mode by default. The model can use `code.run` to search the workspace, read the matching files, and return a compact JSON result in one tool request. The transcript shows the individual calls under Code Mode with their own arguments and status.
+
+Each script runs in a fresh, bounded interpreter. It can call the session's permitted `fs.search`, `fs.read`, and `fs.list` tools through the same permission checks as direct tool calls. The interpreter exposes no shell, network, or direct filesystem APIs. Use `--no-code-mode` when starting a session to disable it. When specifying `--tools`, include `code.run` explicitly if you want it available. Resumed sessions use their saved tool selection under the current workspace policy.
+
 ## Host integration
 
 The host authenticates the caller and supplies an AGK `Principal` through `.principal(...)` or `with_principal`. Public flows expose redacted events through `PublicFlowStream` and report client-safe failures through `PublicFlowError`. The host maps these types to its own transport. The [streaming guide](docs/guides/agenkit/streaming-and-secrets.md) covers visibility and reasoning controls.

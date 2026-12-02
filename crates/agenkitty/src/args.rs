@@ -24,8 +24,7 @@ use crate::supervisor::{
     AgentRunOptions, FrameworkRunner, QwenProviderConfig, mock_builder, qwen_builder,
 };
 use crate::tools::{
-    LocalJsonlSessionMetadataStore, builtin_tool_specs, resolve_tool_ids,
-    resolve_tool_ids_with_extra,
+    LocalJsonlSessionMetadataStore, builtin_tool_specs, resolve_tool_ids_with_extra,
 };
 
 mod launcher;
@@ -158,6 +157,9 @@ pub(crate) struct SessionOptions {
     /// Request live Gemini thought summaries for ACP clients. Enabled in the TUI.
     #[arg(long)]
     thought_summaries: bool,
+    /// Disable the default JavaScript Code Mode tool for native sessions.
+    #[arg(long)]
+    no_code_mode: bool,
     /// Agent id persisted on the thread.
     #[arg(long, default_value = "agenkitty")]
     agent_id: String,
@@ -213,10 +215,9 @@ struct ProviderOptions {
 
 #[derive(Clone, Debug, Args)]
 struct ToolOptions {
-    /// Comma-separated tool ids to expose to the agent. Use `none` to disable
-    /// tools for a run. The default matches `default_read_only_tool_ids`,
-    /// including the skill tools — the `## Skills` prompt part is gated on
-    /// `skill.use` being present here.
+    /// Comma-separated tool IDs to expose to the agent. Use `none` to disable
+    /// tools. Without this option, native sessions include workspace read tools,
+    /// skill tools, and Code Mode.
     #[arg(long, value_delimiter = ',')]
     tools: Vec<String>,
     /// Select auto, manual, read-only, or none from the host tool list.
@@ -371,12 +372,6 @@ impl ProviderOptions {
     }
 }
 
-impl ToolOptions {
-    fn tool_ids(&self) -> Result<Vec<String>> {
-        resolve_tool_ids(&self.tools).map_err(|err| anyhow::anyhow!(err))
-    }
-}
-
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum OutputFormat {
     Human,
@@ -495,12 +490,17 @@ fn model_entries(options: &ProviderOptions) -> Result<Vec<serde_json::Value>> {
 
 fn list_tools(args: ToolsArgs) -> Result<()> {
     let root = canonical_workspace(&args.path)?;
+    let session_tools = [agk::server::CODE_MODE_TOOL_ID.to_owned()];
     let specs: Vec<_> = builtin_tool_specs()
         .into_iter()
-        .filter(|spec| resolve_tool_ids(std::slice::from_ref(&spec.descriptor.id)).is_ok())
+        .filter(|spec| {
+            resolve_tool_ids_with_extra(std::slice::from_ref(&spec.descriptor.id), &session_tools)
+                .is_ok()
+        })
         .collect();
     let policy = PolicyEvaluator::new(load_project_config(&root)?.policy, specs.iter().cloned());
-    let allowlist = args.options.tool_ids()?;
+    let allowlist = resolve_tool_ids_with_extra(&args.options.tools, &session_tools)
+        .map_err(anyhow::Error::msg)?;
     let enabled = profile_tools(
         &allowlist,
         args.options.tool_profile.unwrap_or_default(),
@@ -681,6 +681,11 @@ impl SessionOptions {
             };
             web.install(builder)
         };
+        let builder = if self.no_code_mode {
+            builder
+        } else {
+            builder.tool(agk::server::CodeModeTool)
+        };
         let build_local = |builder| {
             FrameworkRunner::from_builder_with_repo_tools_and_session_root(
                 builder,
@@ -707,6 +712,9 @@ impl SessionOptions {
         #[cfg(not(unix))]
         let (runner, mut imported) = (build_local(builder)?, Vec::new());
         imported.extend(web);
+        if !self.no_code_mode {
+            imported.push(agk::server::CODE_MODE_TOOL_ID.to_owned());
+        }
         let mut tool_ids = resolve_tool_ids_with_extra(&self.tool_options.tools, &imported)
             .map_err(anyhow::Error::msg)?;
         if self.interactive_tools && self.tool_options.tools.is_empty() {

@@ -19,13 +19,16 @@ use tracing::Instrument as _;
 
 use agk_core::{
     AgenkitError, AgenkitResult, Content, ContentPart, Message, ModelRef, StepId, StepKind,
-    StepStatus, ToolCall, ToolFileChange, Usage, events,
+    StepStatus, ToolCall, ToolFileChange, ToolSideEffectPolicy, Usage, events,
 };
 use futures::StreamExt;
 use futures::future::BoxFuture;
+use futures::stream::FuturesUnordered;
+use serde_json::Value;
 
 use super::agenkit::AgenkitInner;
 use super::artifact::{ArtifactDispatch, Artifacts};
+use super::code_mode::{CODE_MODE_TOOL_ID, CodeModeBroker};
 use super::context::AiContext;
 use super::provider::{
     FinishReason, GenerateRequest, GenerateResponse, Provider, ProviderContext, StreamChunk,
@@ -70,12 +73,20 @@ pub(crate) type ToolCallHook =
     dyn for<'a> Fn(&'a ToolCall) -> BoxFuture<'a, ToolDecision> + Send + Sync;
 pub(crate) type ToolInvocationIds = dyn Fn() -> String + Send + Sync;
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct ToolDispatchControls<'a> {
     pub before_call: Option<&'a ToolCallHook>,
     pub abort: Option<&'a AbortHandle>,
     pub invocation_ids: Option<&'a ToolInvocationIds>,
     pub capture_file_changes: bool,
+    pub code_mode_tools: Option<&'a [String]>,
+    pub parent: Option<ToolParent<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ToolParent<'a> {
+    pub call_id: &'a str,
+    pub step: Option<&'a StepId>,
 }
 
 /// The observable points of one model↔tool step. Each loop implements only the
@@ -101,11 +112,17 @@ pub(crate) trait LoopObserver {
     /// The conversational turn cancelled the model request.
     fn model_cancelled(&self, _step: Option<StepId>, _model: &ModelRef) {}
     /// A tool is about to run; returns the trace step it opened.
-    fn tool_started(&self, _call: &ToolCall) -> Option<StepId> {
+    fn tool_started(&self, _call: &ToolCall, _parent: Option<ToolParent<'_>>) -> Option<StepId> {
         None
     }
     /// A tool returned successfully.
-    fn tool_completed(&self, _step: Option<StepId>, _call: &ToolCall, _output: &serde_json::Value) {
+    fn tool_completed(
+        &self,
+        _step: Option<StepId>,
+        _call: &ToolCall,
+        _output: &Value,
+        _parent: Option<ToolParent<'_>>,
+    ) {
     }
     fn tool_file_changes(&self, _call: &ToolCall, _changes: Vec<ToolFileChange>) {}
     /// A tool failed (its error is fed back to the model under [`ToolErrorMode::FeedBack`]).
@@ -358,7 +375,12 @@ pub(crate) async fn dispatch_tool_calls(
             continue;
         };
         let tool_span = super::spans::tool_span(&call.tool_id, None);
-        let step = tool_span.in_scope(|| observer.tool_started(call));
+        let step = tool_span.in_scope(|| observer.tool_started(call, controls.parent));
+        let mut nested_lifecycle = controls.parent.map(|_| NestedLifecycle {
+            observer,
+            call,
+            active: true,
+        });
         if let Some(step) = &step {
             tool_span.record("agk.ai.step_id", step.as_str());
         }
@@ -391,6 +413,10 @@ pub(crate) async fn dispatch_tool_calls(
                 tool_span.record("otel.status_code", "ERROR");
                 tool_span.record("error.type", "blocked");
                 tool_span.in_scope(|| observer.tool_blocked(call, &reason));
+                if let Some(lifecycle) = nested_lifecycle.as_mut() {
+                    lifecycle.active = false;
+                    return Err(AgenkitError::tool_policy(reason));
+                }
                 serde_json::json!({ "blocked": reason }).to_string()
             }
             decision => {
@@ -418,14 +444,55 @@ pub(crate) async fn dispatch_tool_calls(
                 if let Some(changes) = &captured {
                     call_ctx = call_ctx.with_file_changes(changes.clone());
                 }
-                let outcome = tool
-                    .call_json(args, call_ctx)
-                    .instrument(tool_span.clone())
-                    .await;
+                let outcome = async {
+                    if call.tool_id == CODE_MODE_TOOL_ID
+                        && let Some(allowed) = controls.code_mode_tools
+                    {
+                        let names = allowed
+                            .iter()
+                            .filter(|id| {
+                                id.as_str() != CODE_MODE_TOOL_ID
+                                    && allowlist.contains(id)
+                                    && inner.tools.get(id).is_some_and(|tool| {
+                                        tool.descriptor().side_effect
+                                            == ToolSideEffectPolicy::ReadOnly
+                                    })
+                            })
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        let (broker, requests) = CodeModeBroker::channel(names.clone());
+                        return run_code_mode(
+                            tool.call_json(args, call_ctx.with_code_mode_broker(broker)),
+                            requests,
+                            names,
+                            inner,
+                            ctx,
+                            observer,
+                            ToolDispatchControls {
+                                parent: Some(ToolParent {
+                                    call_id: &call.id,
+                                    step: step.as_ref(),
+                                }),
+                                code_mode_tools: None,
+                                capture_file_changes: false,
+                                ..controls
+                            },
+                        )
+                        .await;
+                    }
+                    tool.call_json(args, call_ctx).await
+                }
+                .instrument(tool_span.clone())
+                .await;
+                if let Some(lifecycle) = nested_lifecycle.as_mut() {
+                    lifecycle.active = false;
+                }
                 super::spans::close(&tool_span, &outcome);
                 match outcome {
                     Ok(output) => {
-                        tool_span.in_scope(|| observer.tool_completed(step, call, &output));
+                        tool_span.in_scope(|| {
+                            observer.tool_completed(step, call, &output, controls.parent)
+                        });
                         if let Some(changes) = captured
                             .and_then(|changes| {
                                 changes
@@ -445,7 +512,13 @@ pub(crate) async fn dispatch_tool_calls(
                         })?
                     }
                     Err(error) => match error_mode {
-                        ToolErrorMode::Propagate => return Err(error),
+                        ToolErrorMode::Propagate => {
+                            if controls.parent.is_some() {
+                                tool_span
+                                    .in_scope(|| observer.tool_failed(call, &error.to_string()));
+                            }
+                            return Err(error);
+                        }
                         ToolErrorMode::FeedBack => {
                             let kind = error.to_string();
                             tool_span.in_scope(|| observer.tool_failed(call, &kind));
@@ -458,6 +531,86 @@ pub(crate) async fn dispatch_tool_calls(
         out.push(Message::tool_result(provider_call.id.clone(), result_text));
     }
     Ok(out)
+}
+
+struct NestedLifecycle<'a> {
+    observer: &'a (dyn LoopObserver + Sync),
+    call: &'a ToolCall,
+    active: bool,
+}
+
+impl Drop for NestedLifecycle<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.observer
+                .tool_failed(self.call, "Code Mode ended before this call completed");
+        }
+    }
+}
+
+async fn run_code_mode(
+    cell: BoxFuture<'_, AgenkitResult<Value>>,
+    mut requests: tokio::sync::mpsc::Receiver<super::code_mode::NestedCall>,
+    names: Vec<String>,
+    inner: &Arc<AgenkitInner>,
+    ctx: &AiContext,
+    observer: &(dyn LoopObserver + Sync),
+    controls: ToolDispatchControls<'_>,
+) -> AgenkitResult<Value> {
+    let mut pending = FuturesUnordered::new();
+    let mut next = 0_u32;
+    let mut accepting = true;
+    tokio::pin!(cell);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut cell => return result,
+            request = requests.recv(), if accepting && pending.len() < 4 => {
+                if let Some(request) = request {
+                    let id = controls.parent.map_or_else(String::new, |parent| format!("{}-{}", parent.call_id, next));
+                    next += 1;
+                    pending.push(dispatch_nested(inner, &names, ctx, observer, controls, id, request));
+                } else {
+                    accepting = false;
+                }
+            }
+            _ = pending.next(), if !pending.is_empty() => {}
+        }
+    }
+}
+
+async fn dispatch_nested(
+    inner: &Arc<AgenkitInner>,
+    names: &[String],
+    ctx: &AiContext,
+    observer: &(dyn LoopObserver + Sync),
+    controls: ToolDispatchControls<'_>,
+    id: String,
+    request: super::code_mode::NestedCall,
+) {
+    let response = GenerateResponse {
+        tool_calls: vec![ToolCall::new(id, request.tool, request.args)],
+        ..GenerateResponse::text("")
+    };
+    let result = Box::pin(dispatch_tool_calls(
+        inner,
+        names,
+        ctx,
+        &response,
+        "Code Mode",
+        ToolErrorMode::Propagate,
+        observer,
+        None,
+        controls,
+    ))
+    .await
+    .and_then(|messages| {
+        let output = messages
+            .get(1)
+            .ok_or_else(|| AgenkitError::internal("Missing Code Mode tool result"))?;
+        serde_json::from_str(&output.text()).map_err(AgenkitError::from)
+    });
+    let _ = request.reply.send(result);
 }
 
 /// A [`LoopObserver`] that emits the `agk.trace` step events for one agent
@@ -526,19 +679,30 @@ impl LoopObserver for TraceObserver<'_> {
         self.run.emit(completed);
     }
 
-    fn tool_started(&self, call: &ToolCall) -> Option<StepId> {
+    fn tool_started(&self, call: &ToolCall, parent: Option<ToolParent<'_>>) -> Option<StepId> {
         let step = self.run.next_step_id();
         self.run.emit(
             self.run
                 .event(events::AI_TOOL_STARTED, StepKind::Tool, StepStatus::Started)
                 .with_step(step.clone())
-                .with_parent(self.agent_step.clone())
+                .with_parent(
+                    parent
+                        .and_then(|parent| parent.step)
+                        .unwrap_or(&self.agent_step)
+                        .clone(),
+                )
                 .with_field("tool_id", call.tool_id.clone()),
         );
         Some(step)
     }
 
-    fn tool_completed(&self, step: Option<StepId>, call: &ToolCall, _output: &serde_json::Value) {
+    fn tool_completed(
+        &self,
+        step: Option<StepId>,
+        call: &ToolCall,
+        _output: &Value,
+        parent: Option<ToolParent<'_>>,
+    ) {
         let mut completed = self
             .run
             .event(
@@ -546,7 +710,12 @@ impl LoopObserver for TraceObserver<'_> {
                 StepKind::Tool,
                 StepStatus::Completed,
             )
-            .with_parent(self.agent_step.clone())
+            .with_parent(
+                parent
+                    .and_then(|parent| parent.step)
+                    .unwrap_or(&self.agent_step)
+                    .clone(),
+            )
             .with_field("tool_id", call.tool_id.clone());
         if let Some(step) = step {
             completed = completed.with_step(step);

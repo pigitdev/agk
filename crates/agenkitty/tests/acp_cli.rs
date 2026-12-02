@@ -380,6 +380,123 @@ async fn gemini_unindexed_tool_calls_keep_arguments_and_private_signatures_acros
 }
 
 #[tokio::test]
+async fn code_mode_is_default_and_keeps_nested_calls_visible_across_replay() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().canonicalize().unwrap();
+    std::fs::write(cwd.join("a.txt"), "AGK-CODE-FIXTURE\nvalue 13").unwrap();
+    std::fs::write(cwd.join("b.txt"), "AGK-CODE-FIXTURE\nvalue 29").unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(|request: &Request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let has_code = body["tools"].as_array().is_some_and(|tools| {
+                tools.iter().any(|tool| tool["function"]["name"] == "code_run")
+            });
+            let tool_messages: Vec<_> = body["messages"].as_array().unwrap().iter()
+                .filter(|message| message["role"] == "tool").collect();
+            let delta = if has_code && tool_messages.is_empty() {
+                let source = r#"
+                    const names = Object.keys(tools).sort();
+                    const search = await tools['fs.search']({query: 'AGK-CODE-FIXTURE', glob: '*.txt'});
+                    const paths = [...new Set(search.hits.map(hit => hit.path))].sort();
+                    const files = await Promise.all(paths.map(path => tools['fs.read']({path})));
+                    return { names, values: files.map(file => Number(file.lines[1].text.split(' ')[1])) };
+                "#;
+                json!({"tool_calls":[{"index":0,"id":"fixture-code","type":"function",
+                    "function":{"name":"code_run","arguments":json!({"source":source}).to_string()}
+                }]})
+            } else {
+                if has_code {
+                    assert_eq!(tool_messages.len(), 1);
+                    assert_eq!(tool_messages[0]["tool_call_id"], "fixture-code");
+                    let output: Value = serde_json::from_str(tool_messages[0]["content"].as_str().unwrap()).unwrap();
+                    assert_eq!(output, json!({"names":["fs.list","fs.read","fs.search"],"values":[13,29]}));
+                }
+                json!({"content":"Fixture complete"})
+            };
+            let event = json!({"choices":[{"delta":delta}]});
+            ResponseTemplate::new(200)
+                .set_body_raw(format!("data: {event}\n\ndata: [DONE]\n\n"), "text/event-stream")
+        })
+        .mount(&server)
+        .await;
+    let env_file = cwd.join("gemini.env");
+    std::fs::write(&env_file, format!("GEMINI_API_KEY=fixture-key\nGEMINI_MODEL=gemini-4-hydrogen\nGEMINI_BASE_URL={}/v1beta/openai\n", server.uri())).unwrap();
+    let args = [
+        "--provider",
+        "gemini",
+        "--env-file",
+        env_file.to_str().unwrap(),
+    ];
+    let mut client = Client::launch_with_args(&cwd, None, &args, TIMEOUT).await;
+    let id = client.open(&cwd).await;
+    let prompt = |session_id: &str| json!({"sessionId":session_id,"prompt":[{"type":"text","text":"Read the fixture values"}]});
+    client.send(json!(2), "session/prompt", prompt(&id)).await;
+    let (live, response) = client.collect_until(2).await;
+    assert_eq!(response["result"]["stopReason"], "end_turn");
+    let assert_group = |updates: &[Value]| {
+        let calls: Vec<_> = updates
+            .iter()
+            .map(|frame| &frame["params"]["update"])
+            .filter(|update| update["sessionUpdate"] == "tool_call")
+            .collect();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0]["title"], "code.run");
+        assert_eq!(calls[1]["title"], "fs.search");
+        let mut paths = calls[2..]
+            .iter()
+            .map(|call| {
+                let path = call["rawInput"]["path"].as_str().unwrap();
+                path.strip_prefix("./").unwrap_or(path)
+            })
+            .collect::<Vec<_>>();
+        paths.sort_unstable();
+        assert_eq!(paths, ["a.txt", "b.txt"]);
+        for child in &calls[1..] {
+            assert_eq!(
+                child["_meta"][agk_core::stream::TOOL_PARENT_META],
+                calls[0]["toolCallId"]
+            );
+        }
+        for call in calls {
+            assert!(updates.iter().any(|frame| {
+                let update = &frame["params"]["update"];
+                update["status"] == "completed" && update["toolCallId"] == call["toolCallId"]
+            }));
+        }
+    };
+    assert_group(&live);
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    client.shutdown().await;
+
+    let mut client = Client::launch_with_args(&cwd, None, &args, TIMEOUT).await;
+    client
+        .send(json!(3), "session/load", json!({"sessionId":id,"cwd":cwd}))
+        .await;
+    let (replay, response) = client.collect_until(3).await;
+    assert!(response["result"].is_object());
+    assert_group(&replay);
+    client.shutdown().await;
+
+    let disabled = [args.as_slice(), &["--no-code-mode"]].concat();
+    let mut client = Client::launch_with_args(&cwd, None, &disabled, TIMEOUT).await;
+    let id = client.open(&cwd).await;
+    client.send(json!(2), "session/prompt", prompt(&id)).await;
+    let (updates, response) = client.collect_until(2).await;
+    assert_eq!(response["result"]["stopReason"], "end_turn");
+    assert!(
+        updates
+            .iter()
+            .all(|frame| frame["params"]["update"]["sessionUpdate"] != "tool_call")
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    client.shutdown().await;
+}
+
+#[tokio::test]
 async fn invalid_stream_batches_reach_acp_with_typed_errors_and_no_tool_calls() {
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};

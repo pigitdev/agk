@@ -216,6 +216,9 @@ pub enum FlowStreamEvent {
     Unknown,
 }
 
+/// ACP tool update metadata which links nested tool calls to their script.
+pub const TOOL_PARENT_META: &str = "io.github.pigitdev.agk/parentToolCallId";
+
 /// The public, client-safe projection of a conversational agent turn — the
 /// session analogue of [`FlowStreamEvent`]. Produced by
 /// `agk::server::AgentEventRedactor`, the stateful adapter that
@@ -259,6 +262,9 @@ pub enum AgentWireEvent {
         tool: String,
         /// The call arguments (redacted).
         args: serde_json::Value,
+        /// The enclosing script invocation, for nested calls.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_call_id: Option<String>,
     },
     /// A tool call returned.
     ToolCompleted {

@@ -161,6 +161,13 @@ fn replay_tool(event: &SessionEvent, calls: &mut HashSet<String>) -> Option<Valu
         _ => return None,
     };
     let mut update = tool_update(calls, id, title, status);
+    if event.kind == SessionEventKind::ToolStarted {
+        let parent = event
+            .payload
+            .as_ref()
+            .and_then(|payload| payload["parent_call_id"].as_str());
+        update = super::rpc::with_tool_parent(update, parent);
+    }
     if matches!(
         event.kind,
         SessionEventKind::ToolStarted | SessionEventKind::ToolBlocked

@@ -5,6 +5,7 @@ pub mod agent;
 pub mod artifact;
 pub mod bridge;
 pub mod catalog;
+mod code_mode;
 pub mod context;
 pub mod credentials;
 pub mod embed;
@@ -51,6 +52,7 @@ pub use catalog::{
     GenerationKind, GenerationModel, ImageGenerationConfig, Model, ModelPricing,
     VideoGenerationConfig, generation_models, lookup_generation, models,
 };
+pub use code_mode::{CODE_MODE_TOOL_ID, CodeModeInput, CodeModeTool};
 pub use context::{AiContext, AiToolContext, AppState, EmbedContext, RetrievalContext};
 pub use credentials::{EnvCredentials, ProviderCredential, ProviderCredentials, SecretString};
 pub use embed::{AiEmbedder, DynEmbedder, EmbedderRegistry};

@@ -17,6 +17,8 @@ In a terminal, `agk` opens the launcher on first use. Use ↑/↓ to choose TUI,
 
 The TUI requests live thought summaries from supported Gemini models. ACP clients can request the same summaries by starting `agk acp --provider gemini --thought-summaries`.
 
+`/mcp` groups available tools by server. Type to filter by server, tool, or description. The transcript displays shortened tool invocations, MCP result previews, and tool errors. Inline and display LaTeX math in assistant Markdown use Unicode terminal notation.
+
 The TUI remembers model, reasoning effort, and permission selections as defaults for new sessions in the same workspace. Explicit CLI settings take precedence. Use `/resume` to reopen an existing conversation with its saved session settings.
 
 New sessions start in Auto permission mode. Ordinary edits inside the workspace can proceed under the workspace policy. Commands, sensitive edits, and other restricted actions use the existing approval rules. Use Shift+Tab to cycle Auto, Manual, and Read only, or open `/permissions` for all modes. The reasoning picker displays the levels advertised for the current model in the provider capability catalogue.

@@ -28,6 +28,7 @@ pub(super) use self::stream::MarkdownStreamCollector;
 use self::text_merge::DecodedTextMerge;
 
 mod list_spacing;
+mod math;
 mod stream;
 mod table_key_value;
 mod task_lists;
@@ -35,8 +36,12 @@ mod text_merge;
 use list_spacing::{ListSpacing, UniformList};
 
 pub(crate) fn render(input: &str, width: usize, streaming: bool) -> Vec<Line<'static>> {
-    let options =
-        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    let options = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_MATH;
+    let normalized = math::normalize_delimiters(input, options);
+    let input = normalized.as_ref();
     let mut writer = Writer::new(input, Some(width));
     writer.list_spacing = if streaming {
         ListSpacing::Compact
@@ -338,8 +343,21 @@ impl<'a> Writer<'a> {
         match event {
             Event::Start(tag) => self.start_tag(tag, range, iter),
             Event::End(tag) => self.end_tag(tag),
-            Event::Text(text) | Event::InlineMath(text) | Event::DisplayMath(text) => {
-                self.text(text)
+            Event::Text(text) => self.text(text),
+            Event::InlineMath(text) => {
+                let rendered = math::render(&text, false, self.wrap_width);
+                self.text(CowStr::Boxed(rendered.into_boxed_str()));
+            }
+            Event::DisplayMath(text) => {
+                let rendered = math::render(&text, true, self.wrap_width);
+                if self.in_table_cell() {
+                    self.push_text_to_table_cell(&rendered);
+                } else {
+                    self.flush_current_line();
+                    self.needs_newline = false;
+                    self.text(CowStr::Boxed(rendered.into_boxed_str()));
+                    self.flush_current_line();
+                }
             }
             Event::Code(code) => self.code(code),
             Event::SoftBreak => self.soft_break(),
@@ -1805,5 +1823,45 @@ mod tests {
         if surface::color_enabled() {
             assert!(last.spans.iter().filter_map(|span| span.style.fg).count() > 2);
         }
+    }
+
+    #[test]
+    fn displays_latex_notation_and_preserves_literal_code() {
+        let source = concat!(
+            r"Inline $x^2 \equiv 3 \pmod{17}$ and \(\alpha \times \beta\).",
+            "\n\n",
+            r"\[\frac{a+b}{c} \ge \sqrt{2}\]",
+            "\n\n",
+            r"Literal `$x^2$` and `\(x^2\)`.",
+            "\n\n~~~text\n$y^2$\n~~~\n"
+        );
+        let rows = render(source, 72, false)
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rows.contains("x² ≡ 3 (mod 17)"), "{rows}");
+        assert!(rows.contains("α × β"), "{rows}");
+        assert!(rows.contains("(a+b)/c ≥ √2"), "{rows}");
+        assert!(rows.contains(r"Literal $x^2$ and \(x^2\)."), "{rows}");
+        assert!(rows.contains("$y^2$"), "{rows}");
+    }
+
+    #[test]
+    fn display_matrices_keep_their_rows_and_compound_equations_keep_their_label() {
+        let matrix = r"\begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}";
+        let display = render(&format!("$$\n{matrix}\n$$"), 40, false);
+        assert!(
+            display
+                .iter()
+                .any(|line| line.to_string().contains("⎛ 1   2 ⎞"))
+        );
+        assert!(
+            display
+                .iter()
+                .any(|line| line.to_string().contains("⎝ 3   4 ⎠"))
+        );
+        let sum = render(&format!("$$A = {matrix}$$"), 40, false);
+        assert!(sum.iter().any(|line| line.to_string().contains("A =")));
     }
 }

@@ -15,6 +15,7 @@ use crate::acp::Client;
 use crate::composer::Composer;
 use crate::terminal::Screen;
 use crate::transcript::{Transcript, safe_text};
+use crate::upstream::pager::PagerView;
 use crate::upstream::paste_burst::PasteBurst;
 
 use self::commands::{BuiltIn, edit_line, paste_line, slash_query};
@@ -62,6 +63,8 @@ pub async fn run(
         } else {
             std::time::Duration::ZERO
         };
+        let working =
+            app.is_turn() && app.permissions.is_empty() && matches!(app.panel, Panel::Compose);
         tokio::select! {
             event = input.next() => match event.transpose()? {
                 Some(event) => {
@@ -81,11 +84,13 @@ pub async fn run(
                 Err(error) => {
                     app.client = None;
                     app.request = None;
+                    app.turn_started_at = None;
                     app.permissions.clear();
                     app.transcript.finish();
                     app.status = error.to_string();
                 }
             },
+            () = tokio::time::sleep(crate::upstream::summary_shimmer::frame_interval()), if working => {},
             () = tokio::time::sleep(timer), if !timer.is_zero() => app.composer.tick(),
         }
     }
@@ -106,6 +111,7 @@ enum Panel {
     Commands { query: String, selected: usize },
     Resume(String),
     Help,
+    Pager { view: PagerView, diffs_only: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -182,6 +188,7 @@ struct App<'a> {
     panel: Panel,
     permissions: VecDeque<Permission>,
     request: Option<(u64, RequestKind)>,
+    turn_started_at: Option<std::time::Instant>,
     status: String,
     scroll: usize,
     slash_selected: usize,
@@ -201,6 +208,7 @@ impl<'a> App<'a> {
             panel: Panel::Compose,
             permissions: VecDeque::new(),
             request: None,
+            turn_started_at: None,
             status: "Opening session…".to_owned(),
             scroll: 0,
             slash_selected: 0,
@@ -267,6 +275,7 @@ impl<'a> App<'a> {
         {
             self.request = None;
             if kind == RequestKind::Prompt {
+                self.turn_started_at = None;
                 self.transcript.finish();
                 self.permissions.clear();
             }
@@ -331,6 +340,29 @@ impl<'a> App<'a> {
                 client.cancel().await?;
             }
             return Ok(false);
+        }
+
+        if let Panel::Pager { view, .. } = &mut self.panel {
+            if view.handle_key_event(key) {
+                self.panel = Panel::Compose;
+            }
+            return Ok(false);
+        }
+
+        if matches!(self.panel, Panel::Compose) {
+            if key.code == KeyCode::Char('t')
+                && key.modifiers == KeyModifiers::CONTROL
+                && key.kind == KeyEventKind::Press
+            {
+                self.panel = Panel::Pager {
+                    view: PagerView::new(true),
+                    diffs_only: false,
+                };
+                return Ok(false);
+            }
+            if self.transcript.activity_key(key) {
+                return Ok(false);
+            }
         }
 
         if control_c
@@ -473,6 +505,7 @@ impl<'a> App<'a> {
                 }
             }
             Panel::Compose => return self.compose_key(key).await,
+            Panel::Pager { .. } => {}
         }
         Ok(false)
     }
@@ -596,6 +629,7 @@ impl<'a> App<'a> {
         if let Some(client) = self.client.as_mut() {
             let id = client.prompt(&prompt).await?;
             self.request = Some((id, RequestKind::Prompt));
+            self.turn_started_at = Some(std::time::Instant::now());
             self.status = String::new();
             self.composer.remember(&prompt);
             self.transcript.user(&prompt);
@@ -620,6 +654,12 @@ impl<'a> App<'a> {
             BuiltIn::Effort => self.open_setting(Setting::Effort),
             BuiltIn::Usage => self.panel = Panel::Usage,
             BuiltIn::Help => self.panel = Panel::Help,
+            BuiltIn::Diff => {
+                self.panel = Panel::Pager {
+                    view: PagerView::new(false),
+                    diffs_only: true,
+                }
+            }
             BuiltIn::New => {
                 self.open(self.active, None, None).await;
             }

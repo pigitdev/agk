@@ -15,11 +15,13 @@ futures = "0.3"
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 serde_json = { workspace = true }
+similar = "3.2"
 syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
-textwrap = { version = "0.16.4", default-features = false, features = ["unicode-width"] }
+textwrap = { version = "0.16.4", default-features = false, features = ["unicode-width", "unicode-linebreak"] }
 tokio = { version = "1", features = ["io-util", "macros", "time"] }
 unicode-segmentation = "1"
 unicode-width = "0.2"
+url = "2"
 zeroize = "1"
 
 [lints]

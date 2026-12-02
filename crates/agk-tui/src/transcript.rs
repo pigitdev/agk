@@ -1,20 +1,23 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     style::{Color, Style},
     text::{Line, Span},
 };
 use serde_json::Value;
 
+use crate::diff::FileDiff;
+use crate::surface;
 use crate::upstream::line_utils::prefix_lines;
+use crate::upstream::markdown_render;
 use crate::upstream::markdown_stream::MarkdownStreamCollector;
 use crate::upstream::owned_layout::prompt_style;
 use crate::upstream::sanitize::sanitize_user_text;
-use crate::upstream::wrapping::word_wrap_line;
-use crate::{markdown, surface};
+use crate::upstream::wrapping::{RtOptions, adaptive_wrap_line, word_wrap_line};
 
-const MESSAGE_INDENT: usize = 4;
+const MESSAGE_INDENT: usize = 2;
 
 const MAX_ENTRIES: usize = 512;
 const MAX_ENTRY_BYTES: usize = 64 * 1024;
@@ -24,6 +27,15 @@ pub(crate) struct Transcript {
     entries: VecDeque<Entry>,
     live: MarkdownStreamCollector,
     live_bytes: usize,
+    focused: Option<String>,
+    rendered: Option<TranscriptRows>,
+}
+
+pub(crate) struct TranscriptRows {
+    width: u16,
+    detailed: bool,
+    pub lines: Vec<Line<'static>>,
+    pub focused_row: Option<usize>,
 }
 
 enum Entry {
@@ -36,7 +48,8 @@ enum Entry {
         id: String,
         title: String,
         status: String,
-        files: Vec<String>,
+        files: Vec<FileDiff>,
+        expanded: bool,
     },
 }
 
@@ -47,6 +60,7 @@ impl Transcript {
 
     pub fn user(&mut self, text: &str) {
         self.finish();
+        self.rendered = None;
         let text = safe_text(text);
         if let Some(Entry::User(previous)) = self.entries.back_mut() {
             append_bounded(previous, &text);
@@ -65,6 +79,7 @@ impl Transcript {
     pub fn finish(&mut self) {
         let source = self.live.finalize_and_take_source();
         if !source.is_empty() {
+            self.rendered = None;
             self.push(Entry::Assistant {
                 source,
                 rendered: None,
@@ -85,8 +100,11 @@ impl Transcript {
                     let text = safe_text(text);
                     let remaining = MAX_ENTRY_BYTES - self.live_bytes;
                     let text = &text[..text.floor_char_boundary(remaining.min(text.len()))];
-                    self.live_bytes += text.len();
-                    self.live.push_delta(text);
+                    if !text.is_empty() {
+                        self.rendered = None;
+                        self.live_bytes += text.len();
+                        self.live.push_delta(text);
+                    }
                 }
             }
             Some("tool_call" | "tool_call_update") => self.tool(update),
@@ -98,15 +116,15 @@ impl Transcript {
         let Some(id) = update["toolCallId"].as_str() else {
             return;
         };
+        self.rendered = None;
         let status = update["status"].as_str().map(safe_text);
         let title = update["title"].as_str().map(safe_text);
         let files: Vec<_> = update["content"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|part| part["type"] == "diff")
-            .filter_map(|part| part["path"].as_str().map(safe_text))
-            .take(16)
+            .filter_map(FileDiff::from_acp)
+            .take(agk_core::ToolFileChange::MAX_FILES)
             .collect();
         if let Some(Entry::Tool {
             title: previous_title,
@@ -126,7 +144,16 @@ impl Transcript {
                 *previous_status = status;
             }
             if !files.is_empty() {
-                *previous_files = files;
+                for file in files {
+                    if let Some(existing) = previous_files
+                        .iter_mut()
+                        .find(|existing| existing.path == file.path)
+                    {
+                        *existing = file;
+                    } else if previous_files.len() < agk_core::ToolFileChange::MAX_FILES {
+                        previous_files.push(file);
+                    }
+                }
             }
         } else {
             self.finish();
@@ -135,12 +162,30 @@ impl Transcript {
                 title: title.unwrap_or_else(|| "Tool".to_owned()),
                 status: status.unwrap_or_default(),
                 files,
+                expanded: false,
             });
         }
     }
 
-    pub fn lines(&mut self, width: u16) -> Vec<Line<'static>> {
+    pub fn viewport(&mut self, width: u16, detailed: bool) -> &TranscriptRows {
+        if self
+            .rendered
+            .as_ref()
+            .is_some_and(|rows| rows.width != width || rows.detailed != detailed)
+        {
+            self.rendered = None;
+        }
+        if let Some(ref rows) = self.rendered {
+            return rows;
+        }
+        let rows = self.render_lines(width, detailed);
+        self.rendered.insert(rows)
+    }
+
+    fn render_lines(&mut self, width: u16, detailed: bool) -> TranscriptRows {
         let mut out = Vec::new();
+        let mut focused_row = None;
+        let viewport_width = width;
         let width = usize::from(width);
         let content_width = width.saturating_sub(MESSAGE_INDENT + 1).max(1);
         for entry in &mut self.entries {
@@ -148,65 +193,184 @@ impl Transcript {
                 Entry::User(text) => out.extend(user_rows(text, width, content_width)),
                 Entry::Assistant { source, rendered } => {
                     let (cached_width, rows) = rendered.get_or_insert_with(|| {
-                        (content_width, assistant_rows(source, content_width))
+                        (content_width, assistant_rows(source, content_width, false))
                     });
                     if *cached_width != content_width {
-                        *rows = assistant_rows(source, content_width);
+                        *rows = assistant_rows(source, content_width, false);
                         *cached_width = content_width;
                     }
                     out.extend(rows.iter().cloned());
                 }
                 Entry::Tool {
+                    id,
                     title,
                     status,
                     files,
-                    ..
+                    expanded,
                 } => {
+                    let focused = !detailed && self.focused.as_ref() == Some(id);
+                    if focused {
+                        focused_row = Some(out.len());
+                    }
+                    let open = detailed || *expanded;
                     let (marker, status_style) = tool_indicator(status);
-                    let mut rows = vec![Line::from(vec![
-                        Span::styled(title.clone(), surface::quiet().bold()),
+                    let title_style = if focused {
+                        surface::selected()
+                    } else {
+                        surface::quiet().bold()
+                    };
+                    let mut header = vec![
+                        Span::styled(title.clone(), title_style),
                         Span::styled(format!("  {status}"), status_style),
-                    ])];
-                    rows.extend(files.iter().map(|path| {
-                        Line::from(vec![
-                            Span::styled("changed ", surface::quiet()),
-                            Span::styled(path.clone(), surface::link()),
-                        ])
-                    }));
+                    ];
+                    if !files.is_empty() {
+                        let disclosure = if open { "▾" } else { "▸" };
+                        header.push(Span::styled(
+                            format!("  {disclosure} {} changed", files.len()),
+                            surface::quiet(),
+                        ));
+                    }
                     out.extend(prefix_lines(
-                        wrap_rows(&rows, content_width),
-                        Span::styled(format!("  {marker} "), status_style),
-                        Span::raw("    "),
+                        wrap_rows(&[Line::from(header)], content_width),
+                        Span::styled(format!("{marker} "), status_style),
+                        Span::raw("  "),
                     ));
+                    if open {
+                        out.extend(file_rows(files, content_width));
+                    }
                 }
             }
             out.push(Line::default());
         }
         if self.live_bytes > 0 {
-            out.extend(assistant_rows(self.live.source(), content_width));
+            out.extend(assistant_rows(self.live.source(), content_width, true));
         }
-        out
+        TranscriptRows {
+            width: viewport_width,
+            detailed,
+            lines: out,
+            focused_row,
+        }
     }
+
+    pub fn diff_lines(&mut self, width: u16) -> Vec<Line<'static>> {
+        let mut lines: Vec<_> = self
+            .entries
+            .iter_mut()
+            .flat_map(|entry| match entry {
+                Entry::Tool { files, .. } => file_rows(files, usize::from(width).saturating_sub(2)),
+                _ => Vec::new(),
+            })
+            .collect();
+        if lines.is_empty() {
+            lines.push(Line::styled(
+                "No file changes in this session",
+                surface::quiet(),
+            ));
+        }
+        lines
+    }
+
+    pub fn activity_key(&mut self, key: KeyEvent) -> bool {
+        if key.modifiers != KeyModifiers::NONE
+            || (self.focused.is_none() && key.code != KeyCode::F(4))
+        {
+            return false;
+        }
+        let activities: Vec<_> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| match entry {
+                Entry::Tool { id, files, .. } if !files.is_empty() => Some((index, id.clone())),
+                _ => None,
+            })
+            .collect();
+        let focused = activities
+            .iter()
+            .position(|(_, id)| Some(id) == self.focused.as_ref());
+        if key.code == KeyCode::F(4) {
+            self.rendered = None;
+            self.focused = if focused.is_some() {
+                None
+            } else {
+                activities.last().map(|(_, id)| id.clone())
+            };
+            return true;
+        }
+        let Some(focused) = focused else {
+            self.focused = None;
+            return false;
+        };
+        self.rendered = None;
+        match key.code {
+            KeyCode::Esc => self.focused = None,
+            KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End => {
+                let index = match key.code {
+                    KeyCode::Up => focused.saturating_sub(1),
+                    KeyCode::Down => (focused + 1).min(activities.len() - 1),
+                    KeyCode::Home => 0,
+                    KeyCode::End => activities.len() - 1,
+                    _ => focused,
+                };
+                self.focused = Some(activities[index].1.clone());
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Enter => {
+                if let Entry::Tool { expanded, .. } = &mut self.entries[activities[focused].0] {
+                    *expanded = match key.code {
+                        KeyCode::Left => false,
+                        KeyCode::Right => true,
+                        _ => !*expanded,
+                    };
+                }
+            }
+            _ => {
+                self.focused = None;
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn file_rows(files: &mut [FileDiff], width: usize) -> Vec<Line<'static>> {
+    let mut rows = Vec::new();
+    for file in files {
+        rows.push(Line::default());
+        rows.extend(prefix_lines(
+            file.lines(width).to_vec(),
+            Span::raw("  "),
+            Span::raw("  "),
+        ));
+    }
+    rows
 }
 
 fn user_rows(text: &str, width: usize, content_width: usize) -> Vec<Line<'static>> {
     let style = prompt_style(true);
-    let draft: Vec<_> = text
-        .trim_end_matches('\n')
+    // Codex's history_cell/messages.rs wraps the prompt body before adding
+    // the gutter and background padding. AGK user turns are ACP text blocks.
+    let wrap_options =
+        RtOptions::new(content_width).wrap_algorithm(textwrap::WrapAlgorithm::FirstFit);
+    let draft = text
+        .trim_end_matches(['\r', '\n'])
         .split('\n')
-        .map(|line| Line::from(line.replace('\t', "    ")))
+        .flat_map(|line| {
+            let logical = Line::from(line.replace('\t', "    "));
+            adaptive_wrap_line(&logical, wrap_options.clone())
+                .iter()
+                .map(crate::upstream::line_utils::line_to_static)
+                .collect::<Vec<_>>()
+        })
         .collect();
     let mut rows = prefix_lines(
-        wrap_rows(&draft, content_width),
-        Span::styled("› ", surface::accent()),
+        draft,
+        Span::styled("› ", surface::quiet().bold()),
         Span::raw("  "),
     );
     rows.insert(0, Line::default());
     rows.push(Line::default());
     for row in &mut rows {
-        let mut spans = vec![Span::styled("▏", surface::accent()), Span::raw(" ")];
-        spans.append(&mut row.spans);
-        row.spans = spans;
         row.style = style;
         row.spans
             .push(Span::raw(" ".repeat(width.saturating_sub(row.width()))));
@@ -216,17 +380,18 @@ fn user_rows(text: &str, width: usize, content_width: usize) -> Vec<Line<'static
 
 fn wrap_rows(rows: &[Line<'static>], width: usize) -> Vec<Line<'static>> {
     rows.iter()
-        .flat_map(|line| word_wrap_line(line, width))
+        .flat_map(|line| {
+            word_wrap_line(line, width)
+                .iter()
+                .map(crate::upstream::line_utils::line_to_static)
+                .collect::<Vec<_>>()
+        })
         .collect()
 }
 
-fn assistant_rows(source: &str, width: usize) -> Vec<Line<'static>> {
-    let rows = markdown::render(source, width);
-    prefix_lines(
-        rows,
-        Span::styled("  • ", surface::quiet()),
-        Span::raw("    "),
-    )
+fn assistant_rows(source: &str, width: usize, streaming: bool) -> Vec<Line<'static>> {
+    let rows = markdown_render::render(source, width, streaming);
+    prefix_lines(rows, Span::styled("• ", surface::quiet()), Span::raw("  "))
 }
 
 fn tool_indicator(status: &str) -> (&'static str, Style) {
@@ -258,6 +423,35 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn late_diffs_expand_on_the_original_activity_and_appear_in_the_pager() {
+        let mut transcript = Transcript::default();
+        transcript.update(&json!({"sessionUpdate":"tool_call","toolCallId":"edit","title":"Edit"}));
+        transcript.update(&json!({
+            "sessionUpdate":"tool_call_update", "toolCallId":"edit", "status":"completed",
+            "content": [{"type":"diff","path":"src/main.rs","oldText":"fn before() {}","newText":"fn after() {}"}]
+        }));
+        let display = |lines: Vec<Line<'_>>| {
+            lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let compact = display(transcript.viewport(80, false).lines.clone());
+        assert!(compact.contains("▸ 1 changed"));
+        assert!(!compact.contains("fn after()"));
+        assert!(transcript.activity_key(KeyCode::F(4).into()));
+        assert!(transcript.activity_key(KeyCode::Enter.into()));
+        let expanded = display(transcript.viewport(80, false).lines.clone());
+        assert!(expanded.contains("1 -fn before()"));
+        assert!(expanded.contains("1 +fn after()"));
+        assert!(transcript.activity_key(KeyCode::Left.into()));
+        assert!(!display(transcript.viewport(80, false).lines.clone()).contains("fn after()"));
+        assert!(display(transcript.viewport(80, true).lines.clone()).contains("fn after()"));
+        assert!(display(transcript.diff_lines(80)).contains("src/main.rs"));
+    }
+
+    #[test]
     fn late_tool_update_does_not_split_streamed_markdown() {
         let mut transcript = Transcript::default();
         transcript.update(&json!({"sessionUpdate":"tool_call","toolCallId":"test","title":"Read"}));
@@ -268,9 +462,9 @@ mod tests {
         );
         transcript
             .update(&json!({"sessionUpdate":"agent_message_chunk","content":{"text":" done.**"}}));
-        let live = transcript.lines(80);
+        let live = transcript.viewport(80, false).lines.clone();
         transcript.finish();
-        let saved = transcript.lines(80);
+        let saved = transcript.viewport(80, false).lines.clone();
         assert_eq!(&saved[..live.len()], &live);
         assert!(live.iter().any(|row| row.to_string().contains("✓ Read")));
         assert!(live.iter().any(|row| row.spans.iter().any(|span| {

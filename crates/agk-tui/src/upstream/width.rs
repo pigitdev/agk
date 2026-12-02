@@ -12,3 +12,10 @@ pub(crate) fn display_width(text: &str) -> usize {
             .filter(|ch| matches!(ch, '\u{FF9E}' | '\u{FF9F}'))
             .count()
 }
+
+pub(crate) fn line_width(line: &ratatui::text::Line<'_>) -> usize {
+    line.spans
+        .iter()
+        .map(|span| display_width(&span.content))
+        .sum()
+}

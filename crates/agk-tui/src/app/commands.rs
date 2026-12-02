@@ -10,10 +10,11 @@ pub(super) enum BuiltIn {
     Resume,
     Help,
     Quit,
+    Diff,
 }
 
 impl BuiltIn {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Accounts,
         Self::Permissions,
         Self::Effort,
@@ -22,6 +23,7 @@ impl BuiltIn {
         Self::Resume,
         Self::Help,
         Self::Quit,
+        Self::Diff,
     ];
 
     pub fn name(self) -> &'static str {
@@ -34,6 +36,7 @@ impl BuiltIn {
             Self::Resume => "/resume",
             Self::Help => "/help",
             Self::Quit => "/quit",
+            Self::Diff => "/diff",
         }
     }
 
@@ -47,6 +50,7 @@ impl BuiltIn {
             Self::Resume => "Open a session by ID",
             Self::Help => "Show keyboard shortcuts",
             Self::Quit => "Exit the terminal UI",
+            Self::Diff => "Inspect file changes captured in this session",
         }
     }
 

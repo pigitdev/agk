@@ -44,16 +44,20 @@ pub(crate) fn light_background() -> bool {
     })
 }
 
+pub(crate) fn terminal_colors() -> (Rgb, Rgb) {
+    if light_background() {
+        ((30, 33, 38), (245, 246, 248))
+    } else {
+        ((220, 225, 235), (17, 20, 28))
+    }
+}
+
 pub(crate) fn ink(light: Color, dark: Color) -> Style {
     if !color_enabled() {
         Style::default()
     } else {
         Style::new().fg(if light_background() { light } else { dark })
     }
-}
-
-pub(crate) fn link() -> Style {
-    accent_ink().add_modifier(Modifier::UNDERLINED)
 }
 
 pub(crate) fn selected() -> Style {
@@ -78,4 +82,14 @@ pub(crate) fn fit(text: &str, cells: usize) -> String {
     }
     result.push('…');
     result
+}
+
+// Codex's color.rs blend, shared by surface shading and the shimmer.
+pub(crate) type Rgb = (u8, u8, u8);
+
+pub(crate) fn blend(fg: Rgb, bg: Rgb, alpha: f32) -> Rgb {
+    let r = (f32::from(fg.0) * alpha + f32::from(bg.0) * (1.0 - alpha)) as u8;
+    let g = (f32::from(fg.1) * alpha + f32::from(bg.1) * (1.0 - alpha)) as u8;
+    let b = (f32::from(fg.2) * alpha + f32::from(bg.2) * (1.0 - alpha)) as u8;
+    (r, g, b)
 }

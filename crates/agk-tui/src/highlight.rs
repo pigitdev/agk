@@ -10,8 +10,8 @@ use ratatui::{
 };
 use syntect::{
     easy::HighlightLines,
-    highlighting::{FontStyle, ThemeSet},
-    parsing::SyntaxSet,
+    highlighting::{FontStyle, Highlighter, Theme, ThemeSet},
+    parsing::{Scope, SyntaxSet},
     util::LinesWithEndings,
 };
 
@@ -37,15 +37,8 @@ fn highlighted(source: &str, language: &str) -> Option<Vec<Line<'static>>> {
     }
 
     static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
-    static THEMES: OnceLock<ThemeSet> = OnceLock::new();
     let syntaxes = SYNTAXES.get_or_init(SyntaxSet::load_defaults_newlines);
-    let themes = THEMES.get_or_init(ThemeSet::load_defaults);
-    let theme = if surface::light_background() {
-        "InspiredGitHub"
-    } else {
-        "base16-ocean.dark"
-    };
-    let theme = themes.themes.get(theme)?;
+    let theme = current_theme()?;
     let language = match language {
         "sh" | "bash" | "zsh" => "Shell-Unix-Generic",
         "diff" | "patch" => "Diff",
@@ -83,4 +76,31 @@ fn highlighted(source: &str, language: &str) -> Option<Vec<Line<'static>>> {
             ))
         })
         .collect()
+}
+
+pub(crate) fn current_theme() -> Option<&'static Theme> {
+    static THEMES: OnceLock<ThemeSet> = OnceLock::new();
+    let themes = THEMES.get_or_init(ThemeSet::load_defaults);
+    let theme = if surface::light_background() {
+        "InspiredGitHub"
+    } else {
+        "base16-ocean.dark"
+    };
+    themes.themes.get(theme)
+}
+
+pub(crate) fn foreground_style_for_scopes(theme: Option<&Theme>, scopes: &[&str]) -> Option<Style> {
+    if !surface::color_enabled() {
+        return None;
+    }
+    let theme = theme?;
+    let highlighter = Highlighter::new(theme);
+    scopes.iter().find_map(|scope| {
+        let scope = Scope::new(scope).ok()?;
+        let fg = highlighter.style_for_stack(&[scope]).foreground;
+        if Some(fg) == theme.settings.foreground || fg.a == 0 {
+            return None;
+        }
+        Some(Style::new().fg(Color::Rgb(fg.r, fg.g, fg.b)))
+    })
 }

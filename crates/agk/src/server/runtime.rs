@@ -1526,8 +1526,8 @@ impl AgentSession {
                 .model
                 .as_ref()
                 .or(self.inner.default_model.as_ref())
-                .and_then(super::catalog::lookup)
-                .is_some_and(|model| model.vision);
+                .and_then(super::catalog::model_vision)
+                .unwrap_or(false);
         if omit_historical_images {
             if content.parts.iter().any(|part| matches!(part, ContentPart::Media(media) if media.media_type.starts_with("image/"))) {
                 return Err(AgenkitError::config("the selected model does not accept image input"));

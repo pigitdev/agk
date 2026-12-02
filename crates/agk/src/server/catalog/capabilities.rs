@@ -12,6 +12,14 @@ pub struct ModelCapabilities {
     pub toggle: bool,
     pub budget: bool,
     pub deprecated: bool,
+    pub vision: Option<bool>,
+}
+
+/// Model vision capability, with explicit registrations and presets taking precedence.
+pub fn model_vision(model: &ModelRef) -> Option<bool> {
+    super::lookup(model)
+        .map(|model| model.vision)
+        .or_else(|| routed_model_capabilities(model).and_then(|capabilities| capabilities.vision))
 }
 
 pub fn model_capabilities(model: &ModelRef) -> Option<&'static ModelCapabilities> {

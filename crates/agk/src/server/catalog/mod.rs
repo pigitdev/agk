@@ -32,7 +32,9 @@ mod gemini;
 mod generated;
 mod generation;
 
-pub use capabilities::{ModelCapabilities, model_capabilities, routed_model_capabilities};
+pub use capabilities::{
+    ModelCapabilities, model_capabilities, model_vision, routed_model_capabilities,
+};
 pub use catalog::{Model, ModelPricing, all, lookup, register};
 pub use generation::{
     GenerationKind, GenerationModel, ImageGenerationConfig, VideoGenerationConfig,

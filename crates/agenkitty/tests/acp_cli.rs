@@ -399,7 +399,10 @@ async fn gemini_effort_follows_the_active_model_and_leaves_acp_on_the_wire() {
         .send(
             json!(3),
             "session/prompt",
-            json!({"sessionId":id,"prompt":[{"type":"text","text":"reply briefly"}]}),
+            json!({"sessionId":id,"prompt":[
+                {"type":"text","text":"describe the image briefly"},
+                {"type":"image","mimeType":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a2+kAAAAASUVORK5CYII="}
+            ]}),
         )
         .await;
     assert_eq!(
@@ -411,6 +414,17 @@ async fn gemini_effort_follows_the_active_model_and_leaves_acp_on_the_wire() {
     let request: Value = serde_json::from_slice(&requests[0].body).unwrap();
     assert_eq!(request["model"], "gemini-4-neon");
     assert_eq!(request["reasoning_effort"], "xhigh");
+    assert!(
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| {
+                message["content"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image_url"))
+            })
+    );
 
     client
         .send(

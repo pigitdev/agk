@@ -226,10 +226,7 @@ impl GenerateRequest {
                 has_images = true;
             }
         }
-        if has_images
-            && let Some(model) = super::catalog::lookup(&self.model)
-            && !model.vision
-        {
+        if has_images && super::catalog::model_vision(&self.model) == Some(false) {
             return Err(AgenkitError::config(format!(
                 "model `{}` does not accept image input (catalog: vision = false)",
                 self.model

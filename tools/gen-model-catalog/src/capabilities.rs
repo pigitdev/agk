@@ -52,8 +52,11 @@ pub(super) fn write(raw: &str, output_dir: &str) -> Result<(), Box<dyn Error>> {
                 levels.insert(0, "off");
             }
             let deprecated = matches!(record["status"].as_str(), Some("deprecated" | "retired"));
+            let vision = record["modalities"]["input"]
+                .as_array()
+                .map(|inputs| inputs.iter().any(|input| input == "image"));
             models.entry(format!("{namespace}/{id}")).or_insert_with(|| {
-                json!({"efforts": levels, "toggle": toggle, "budget": budget, "deprecated": deprecated})
+                json!({"efforts": levels, "toggle": toggle, "budget": budget, "deprecated": deprecated,"vision":vision})
             });
         }
     }

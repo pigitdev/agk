@@ -122,7 +122,8 @@ impl SessionSettings {
         let models: Vec<_> = self
             .models
             .iter()
-            .map(|model| json!({"value":model,"name":model}))
+            .map(|model| json!({"value":model,"name":model,
+                "_meta":{"io.github.pigitdev.agk/imageInput":crate::attachments::model_accepts_images(model)}}))
             .collect();
         let mut controls = vec![json!({
             "id":"model","name":"Model","type":"select","category":"model",

@@ -89,6 +89,18 @@ impl Client {
         .await
     }
 
+    pub async fn list_sessions(&mut self, workspace: &Path, cursor: Option<&str>) -> Result<u64> {
+        let cwd = workspace
+            .to_str()
+            .context("ACP requires a UTF-8 workspace path")?;
+        self.request(
+            "session/list",
+            json!({"cwd":cwd,"cursor":cursor,
+            "_meta":{(crate::app::sessions::RECENT):true}}),
+        )
+        .await
+    }
+
     pub async fn request(&mut self, method: &str, params: Value) -> Result<u64> {
         let id = self.next_id;
         self.next_id += 1;
@@ -97,12 +109,32 @@ impl Client {
         Ok(id)
     }
 
-    pub async fn prompt(&mut self, text: &str) -> Result<u64> {
+    pub async fn prompt(
+        &mut self,
+        text: &str,
+        images: &[crate::app::attachments::Image],
+    ) -> Result<u64> {
+        let mut blocks = Vec::with_capacity(images.len() + 1);
+        if !text.is_empty() {
+            blocks.push(json!({"type":"text","text":text}));
+        }
+        blocks.extend(images.iter().map(crate::app::attachments::Image::block));
         self.request(
             "session/prompt",
-            json!({"sessionId": self.session, "prompt": [{"type": "text", "text": text}]}),
+            json!({"sessionId": self.session, "prompt":blocks}),
         )
         .await
+    }
+
+    pub fn accepts_images(&self) -> bool {
+        self.config_option("model")
+            .and_then(|option| option["options"].as_array())
+            .is_some_and(|options| {
+                options.iter().any(|option| {
+                    option["value"] == self.model
+                        && option["_meta"][crate::app::attachments::VISION_META] == true
+                })
+            })
     }
 
     pub async fn cancel(&mut self) -> Result<()> {

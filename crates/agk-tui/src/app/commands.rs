@@ -14,10 +14,11 @@ pub(super) enum BuiltIn {
     Model,
     Skills,
     Mcp,
+    Attach,
 }
 
 impl BuiltIn {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Accounts,
         Self::Permissions,
         Self::Effort,
@@ -30,6 +31,7 @@ impl BuiltIn {
         Self::Model,
         Self::Skills,
         Self::Mcp,
+        Self::Attach,
     ];
 
     pub fn name(self) -> &'static str {
@@ -46,6 +48,7 @@ impl BuiltIn {
             Self::Model => "/model",
             Self::Skills => "/skills",
             Self::Mcp => "/mcp",
+            Self::Attach => "/attach",
         }
     }
 
@@ -63,6 +66,7 @@ impl BuiltIn {
             Self::Model => "Choose the model for this session",
             Self::Skills => "Browse available skills and add one to your prompt",
             Self::Mcp => "Browse MCP tools available to this session",
+            Self::Attach => "Add or remove a workspace image",
         }
     }
 
@@ -143,7 +147,8 @@ mod tests {
         assert!(slash_query("/a"));
         assert!(!slash_query("/tmp/file"));
         assert!(!slash_query("/resume t-id"));
-        assert!(BuiltIn::matching("/a", false) == vec![BuiltIn::Accounts]);
+        assert!(BuiltIn::matching("/a", false) == vec![BuiltIn::Accounts, BuiltIn::Attach]);
+        assert!(BuiltIn::matching("/ac", false) == vec![BuiltIn::Accounts]);
         assert!(BuiltIn::matching("api key", true) == vec![BuiltIn::Accounts]);
         assert!(BuiltIn::parse("/resume\t t-example") == Some((BuiltIn::Resume, "t-example")));
     }

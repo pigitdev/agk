@@ -3,7 +3,7 @@ use std::io::{self, IsTerminal, Stdout, stdout};
 use anyhow::{Result, ensure};
 use crossterm::{
     cursor::Show,
-    event::{DisableBracketedPaste, EnableBracketedPaste},
+    event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture},
     execute,
     terminal::{
         Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
@@ -16,8 +16,16 @@ pub(crate) struct Screen {
     pub terminal: Terminal<CrosstermBackend<Stdout>>,
 }
 
+pub(crate) fn copy_transcript_selection(text: &str) -> Result<()> {
+    execute!(
+        stdout(),
+        crossterm::clipboard::CopyToClipboard::to_clipboard_from(text)
+    )?;
+    Ok(())
+}
+
 impl Screen {
-    pub fn open() -> Result<Self> {
+    pub fn open(mouse: bool) -> Result<Self> {
         ensure!(
             io::stdin().is_terminal() && stdout().is_terminal(),
             "agk tui requires an interactive terminal"
@@ -30,6 +38,9 @@ impl Screen {
                 Clear(ClearType::All),
                 EnableBracketedPaste
             )?;
+            if mouse {
+                execute!(stdout(), EnableMouseCapture)?;
+            }
             Terminal::new(CrosstermBackend::new(stdout()))
         })();
         match terminal {
@@ -50,5 +61,11 @@ impl Drop for Screen {
 
 fn restore() {
     let _ = disable_raw_mode();
-    let _ = execute!(stdout(), DisableBracketedPaste, LeaveAlternateScreen, Show);
+    let _ = execute!(
+        stdout(),
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        LeaveAlternateScreen,
+        Show
+    );
 }

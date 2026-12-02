@@ -21,14 +21,14 @@ fn editor_padding(screen: Rect) -> u16 {
 }
 
 /// Reserve enough space for the transcript and the two status rows.
-pub(crate) fn max_editor_rows(screen: Rect, working: bool) -> usize {
+pub(crate) fn max_editor_rows(screen: Rect) -> usize {
     let max_composer_height = ((u32::from(screen.height) * 2 / 3) as u16)
         .max(8)
         .min(screen.height);
     let available = max_composer_height.min(
         screen
             .height
-            .saturating_sub(header_height(screen) + composer_gap(screen, working)),
+            .saturating_sub(header_height(screen) + composer_gap()),
     );
     usize::from(
         available
@@ -41,8 +41,15 @@ fn header_height(screen: Rect) -> u16 {
     if screen.height >= 11 { 4 } else { 0 }
 }
 
-fn composer_gap(screen: Rect, working: bool) -> u16 {
-    u16::from(working || screen.height >= 10)
+pub(crate) fn max_dock_rows(screen: Rect) -> u16 {
+    let available = screen
+        .height
+        .saturating_sub(header_height(screen) + composer_gap() + 2);
+    available.saturating_sub(1).max(2).min(available)
+}
+
+fn composer_gap() -> u16 {
+    1
 }
 
 pub(crate) struct ChatLayout {
@@ -55,12 +62,13 @@ pub(crate) struct ChatLayout {
 }
 
 impl ChatLayout {
-    pub(crate) fn new(screen: Rect, editor_rows: u16, working: bool) -> Self {
+    pub(crate) fn new(screen: Rect, editor_rows: u16, dock_rows: Option<u16>) -> Self {
+        let composer_height = dock_rows.unwrap_or(editor_rows + 2 * editor_padding(screen));
         let [header, transcript, working_row, composer, status, footer] = Layout::vertical([
             Constraint::Length(header_height(screen)),
             Constraint::Min(0),
-            Constraint::Length(composer_gap(screen, working)),
-            Constraint::Length(editor_rows + 2 * editor_padding(screen)),
+            Constraint::Length(composer_gap()),
+            Constraint::Length(composer_height),
             Constraint::Length(1),
             Constraint::Length(1),
         ])
@@ -92,7 +100,7 @@ pub(crate) fn render_composer(
     frame: &mut Frame<'_>,
     area: Rect,
     draft: Vec<Line<'_>>,
-    caret: (usize, usize),
+    caret: Option<(usize, usize)>,
     surface_style: Style,
 ) {
     let padding = editor_padding(frame.area());
@@ -107,10 +115,12 @@ pub(crate) fn render_composer(
         .buffer_mut()
         .set_span(area.x, editor.y, &"›".bold(), 1);
     frame.render_widget(Paragraph::new(draft).style(surface_style), editor);
-    frame.set_cursor_position(Position::new(
-        editor.x + caret.1.min(usize::from(editor.width.saturating_sub(1))) as u16,
-        editor.y + caret.0.min(usize::from(editor.height.saturating_sub(1))) as u16,
-    ));
+    if let Some(caret) = caret {
+        frame.set_cursor_position(Position::new(
+            editor.x + caret.1.min(usize::from(editor.width.saturating_sub(1))) as u16,
+            editor.y + caret.0.min(usize::from(editor.height.saturating_sub(1))) as u16,
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -123,8 +133,8 @@ mod tests {
         for width in [44, 108, 180, 240] {
             for height in [5, 10, 28, 44] {
                 let screen = Rect::new(0, 0, width, height);
-                let rows = max_editor_rows(screen, false) as u16;
-                let layout = ChatLayout::new(screen, rows, false);
+                let rows = max_editor_rows(screen) as u16;
+                let layout = ChatLayout::new(screen, rows, None);
                 assert_eq!(layout.composer.width, width);
                 assert_eq!(layout.composer.height, rows + 2 * editor_padding(screen));
                 assert_eq!(layout.transcript.width, width);
@@ -140,12 +150,12 @@ mod tests {
         let style = Style::new().bg(Color::DarkGray);
         terminal
             .draw(|frame| {
-                let layout = ChatLayout::new(frame.area(), 1, false);
+                let layout = ChatLayout::new(frame.area(), 1, None);
                 render_composer(
                     frame,
                     layout.composer,
                     vec![Line::raw("Draft")],
-                    (0, 5),
+                    Some((0, 5)),
                     style,
                 );
             })

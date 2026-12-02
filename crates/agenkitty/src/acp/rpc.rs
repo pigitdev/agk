@@ -154,6 +154,53 @@ pub(super) fn with_tool_result(mut update: Value, tool: &str, output: &Value) ->
             .map_or_else(|| output.to_string(), str::to_owned);
         return with_tool_text(update, &text);
     }
+    let count = match tool {
+        "fs.search" => output["hits"]
+            .as_array()
+            .map(|items| (items.len(), "match", "matches")),
+        "fs.read" => output["lines"]
+            .as_array()
+            .map(|items| (items.len(), "line", "lines")),
+        "fs.list" => output["entries"]
+            .as_array()
+            .map(|items| (items.len(), "entry", "entries")),
+        _ => None,
+    };
+    if let Some((count, singular, plural)) = count {
+        let unit = if count == 1 { singular } else { plural };
+        let tail = if output["truncated"] == true {
+            " (truncated)"
+        } else {
+            ""
+        };
+        return with_tool_text(update, &format!("{count} {unit}{tail}"));
+    }
+    if tool == "process.run" {
+        let status = if output["timed_out"] == true {
+            Some(("Command timed out".to_owned(), true))
+        } else if let Some(signal) = output["signal"].as_i64() {
+            Some((format!("Terminated by signal {signal}"), true))
+        } else {
+            output["exit_code"]
+                .as_i64()
+                .map(|code| (format!("Exit status {code}"), code != 0))
+        };
+        if let Some((mut text, failed)) = status {
+            if failed {
+                update["status"] = json!("failed");
+            }
+            for stream in ["stderr", "stdout"] {
+                if let Some(value) = output[stream]["text"]
+                    .as_str()
+                    .filter(|value| !value.trim().is_empty())
+                {
+                    text.push('\n');
+                    text.push_str(value);
+                }
+            }
+            return with_tool_text(update, &text);
+        }
+    }
     if tool == "mcp.call"
         || tool
             .strip_prefix("mcp.")

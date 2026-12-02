@@ -1,10 +1,8 @@
-use std::collections::VecDeque;
+use std::time::Instant;
+use std::{collections::VecDeque, ops::Range, sync::Arc};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::{
-    style::Modifier,
-    text::{Line, Span},
-};
+use ratatui::text::{Line, Span};
 use serde_json::Value;
 
 use crate::surface;
@@ -16,25 +14,29 @@ use crate::text::{
 
 use self::diff::FileDiff;
 use self::markdown::MarkdownStreamCollector;
+use self::viewport::{RowBlock, Viewport};
 
 mod diff;
 mod highlight;
 mod markdown;
 pub(crate) mod pager;
+mod pager_text;
 mod tool;
+pub(crate) mod viewport;
 
 const MESSAGE_INDENT: usize = 2;
 
 const MAX_ENTRIES: usize = 512;
 const MAX_ENTRY_BYTES: usize = 64 * 1024;
-const THOUGHT_PREVIEW_ROWS: usize = 5;
 
 #[derive(Default)]
 pub(crate) struct Transcript {
     entries: VecDeque<Entry>,
+    first_entry: usize,
     live: MarkdownStreamCollector,
     live_bytes: usize,
     focused: Option<String>,
+    reveal: Option<String>,
     rendered: Option<TranscriptRows>,
 }
 
@@ -43,11 +45,38 @@ pub(crate) struct TranscriptRows {
     detailed: bool,
     pub lines: Vec<Line<'static>>,
     pub focused_row: Option<usize>,
+    pub tools: Vec<ToolRow>,
+    blocks: Arc<[RowBlock]>,
+}
+
+impl TranscriptRows {
+    pub fn window(&self, viewport: &mut Viewport, height: usize) -> Range<usize> {
+        viewport.show(
+            self.blocks.clone(),
+            self.lines.len(),
+            height,
+            self.focused_row,
+        )
+    }
+
+    pub fn reveal(&self, viewport: &mut Viewport, id: &str) -> Option<Range<usize>> {
+        let tool = self
+            .tools
+            .iter()
+            .find(|tool| tool.expandable.as_deref() == Some(id))?;
+        Some(viewport.reveal(tool.row..tool.end, self.lines.len()))
+    }
+}
+
+pub(crate) struct ToolRow {
+    pub row: usize,
+    end: usize,
+    pub started: Option<Instant>,
+    pub expandable: Option<String>,
 }
 
 enum Entry {
     User(String),
-    ThoughtSummary(String),
     Assistant {
         source: String,
         rendered: Option<(usize, Vec<Line<'static>>)>,
@@ -57,6 +86,7 @@ enum Entry {
         parent: Option<String>,
         title: String,
         status: String,
+        started: Option<Instant>,
         arguments: Option<Value>,
         text: Option<String>,
         files: Vec<FileDiff>,
@@ -69,7 +99,20 @@ impl Transcript {
         self.entries.is_empty() && self.live_bytes == 0
     }
 
-    pub fn user(&mut self, text: &str) {
+    pub fn submit(&mut self, text: &str) {
+        self.finish();
+        self.rendered = None;
+        self.push(Entry::User(bounded(safe_text(text))));
+    }
+
+    pub fn remove_unsent(&mut self) {
+        if self.live_bytes == 0 && matches!(self.entries.back(), Some(Entry::User(_))) {
+            self.entries.pop_back();
+            self.rendered = None;
+        }
+    }
+
+    fn user(&mut self, text: &str) {
         self.finish();
         self.rendered = None;
         let text = safe_text(text);
@@ -83,6 +126,7 @@ impl Transcript {
     fn push(&mut self, entry: Entry) {
         if self.entries.len() >= MAX_ENTRIES {
             self.entries.pop_front();
+            self.first_entry += 1;
         }
         self.entries.push_back(entry);
     }
@@ -99,11 +143,44 @@ impl Transcript {
         self.live_bytes = 0;
     }
 
+    pub fn end_turn(&mut self, cancelled: bool) {
+        self.finish();
+        for entry in &mut self.entries {
+            if let Entry::Tool {
+                status, started, ..
+            } = entry
+                && matches!(status.as_str(), "in_progress" | "pending")
+            {
+                *status = if cancelled {
+                    "cancelled"
+                } else {
+                    "interrupted"
+                }
+                .to_owned();
+                *started = None;
+                self.rendered = None;
+            }
+        }
+    }
+
+    pub fn has_live_answer(&self) -> bool {
+        self.live_bytes != 0
+    }
+
+    pub fn activity_focused(&self) -> bool {
+        self.focused.is_some()
+    }
+
     pub fn update(&mut self, update: &Value) {
         match update["sessionUpdate"].as_str() {
             Some("user_message_chunk") => {
                 if let Some(text) = update["content"]["text"].as_str() {
                     self.user(text);
+                } else if update["content"]["type"] == "image" {
+                    let name = update["_meta"][crate::app::attachments::NAME_META]
+                        .as_str()
+                        .unwrap_or("attachment");
+                    self.user(&format!("\n[Image: {name}]"));
                 }
             }
             Some("agent_message_chunk") => {
@@ -115,21 +192,6 @@ impl Transcript {
                         self.rendered = None;
                         self.live_bytes += text.len();
                         self.live.push_delta(text);
-                    }
-                }
-            }
-            Some("agent_thought_chunk") => {
-                if let Some(text) = update["content"]["text"]
-                    .as_str()
-                    .filter(|text| !text.is_empty())
-                {
-                    self.finish();
-                    self.rendered = None;
-                    let text = safe_text(text);
-                    if let Some(Entry::ThoughtSummary(previous)) = self.entries.back_mut() {
-                        append_bounded(previous, &text);
-                    } else {
-                        self.push(Entry::ThoughtSummary(bounded(text)));
                     }
                 }
             }
@@ -168,6 +230,7 @@ impl Transcript {
             title: previous_title,
             parent: previous_parent,
             status: previous_status,
+            started,
             arguments: previous_arguments,
             text: previous_text,
             files: previous_files,
@@ -185,7 +248,16 @@ impl Transcript {
                 *previous_parent = Some(parent.to_owned());
             }
             if let Some(status) = status {
-                *previous_status = status;
+                let keep_decision = status == "failed"
+                    && matches!(previous_status.as_str(), "cancelled" | "denied");
+                if status == "in_progress" {
+                    started.get_or_insert_with(Instant::now);
+                } else {
+                    *started = None;
+                }
+                if !keep_decision {
+                    *previous_status = status;
+                }
             }
             if let Some(arguments) = arguments {
                 *previous_arguments = Some(arguments.clone());
@@ -211,6 +283,7 @@ impl Transcript {
                 id: id.to_owned(),
                 parent: parent.map(str::to_owned),
                 title: title.unwrap_or_else(|| "Tool".to_owned()),
+                started: (status.as_deref() == Some("in_progress")).then(Instant::now),
                 status: status.unwrap_or_default(),
                 arguments: arguments.cloned(),
                 text,
@@ -238,11 +311,14 @@ impl Transcript {
     fn render_lines(&mut self, width: u16, detailed: bool) -> TranscriptRows {
         let mut out = Vec::new();
         let mut focused_row = None;
+        let mut tools = Vec::new();
+        let mut blocks = Vec::with_capacity(self.entries.len() + 1);
         let viewport_width = width;
         let width = usize::from(width);
         let content_width = width.saturating_sub(MESSAGE_INDENT + 1).max(1);
         let mut previous_was_tool = false;
-        for entry in &mut self.entries {
+        for (index, entry) in self.entries.iter_mut().enumerate() {
+            let start = out.len();
             let is_tool = matches!(entry, Entry::Tool { .. });
             if !(out.is_empty() || previous_was_tool && is_tool) {
                 out.push(Line::default());
@@ -250,20 +326,6 @@ impl Transcript {
             previous_was_tool = is_tool;
             match entry {
                 Entry::User(text) => out.extend(user_rows(text, width, content_width)),
-                Entry::ThoughtSummary(text) => {
-                    out.push(Line::styled("  Thought summary", surface::quiet().bold()));
-                    let mut rows = markdown::render(text, content_width, false)
-                        .into_iter()
-                        .map(|line| {
-                            line.patch_style(surface::quiet().add_modifier(Modifier::ITALIC))
-                        })
-                        .collect::<Vec<_>>();
-                    if !detailed && rows.len() > THOUGHT_PREVIEW_ROWS {
-                        rows.truncate(THOUGHT_PREVIEW_ROWS);
-                        rows.push(Line::styled("… Ctrl+T for full summary", surface::quiet()));
-                    }
-                    out.extend(prefix_lines(rows, Span::raw("  "), Span::raw("  ")));
-                }
                 Entry::Assistant { source, rendered } => {
                     let (cached_width, rows) = rendered.get_or_insert_with(|| {
                         (content_width, assistant_rows(source, content_width, false))
@@ -279,6 +341,7 @@ impl Transcript {
                     parent,
                     title,
                     status,
+                    started,
                     arguments,
                     text,
                     files,
@@ -289,6 +352,8 @@ impl Transcript {
                         focused_row = Some(out.len());
                     }
                     let open = detailed || *expanded;
+                    let expandable = arguments.is_some() || text.is_some() || !files.is_empty();
+                    let row = out.len();
                     let activity = tool::Activity {
                         tool: title,
                         status,
@@ -308,21 +373,69 @@ impl Transcript {
                     if open {
                         out.extend(file_rows(files, content_width));
                     }
+                    tools.push(ToolRow {
+                        row,
+                        end: out.len(),
+                        started: *started,
+                        expandable: expandable.then(|| id.clone()),
+                    });
                 }
+            }
+            if start < out.len() {
+                blocks.push(RowBlock {
+                    entry: self.first_entry + index,
+                    start,
+                    end: out.len(),
+                });
             }
         }
         if self.live_bytes > 0 {
+            let start = out.len();
             if !out.is_empty() {
                 out.push(Line::default());
             }
             out.extend(assistant_rows(self.live.source(), content_width, true));
+            if start < out.len() {
+                blocks.push(RowBlock {
+                    entry: self.first_entry + self.entries.len(),
+                    start,
+                    end: out.len(),
+                });
+            }
         }
         TranscriptRows {
             width: viewport_width,
             detailed,
             lines: out,
             focused_row,
+            tools,
+            blocks: blocks.into(),
         }
+    }
+
+    pub fn clear_activity_focus(&mut self) {
+        if self.focused.take().is_some() {
+            self.rendered = None;
+        }
+    }
+
+    pub fn toggle_tool(&mut self, tool: &str) {
+        if let Some(Entry::Tool { expanded, .. }) = self
+            .entries
+            .iter_mut()
+            .find(|entry| matches!(entry, Entry::Tool { id, .. } if id == tool))
+        {
+            *expanded = !*expanded;
+            if *expanded {
+                self.reveal = Some(tool.to_owned());
+            }
+            self.clear_activity_focus();
+            self.rendered = None;
+        }
+    }
+
+    pub fn take_disclosure(&mut self) -> Option<String> {
+        self.reveal.take()
     }
 
     pub fn diff_lines(&mut self, width: u16) -> Vec<Line<'static>> {
@@ -396,12 +509,15 @@ impl Transcript {
                 self.focused = Some(activities[index].1.clone());
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Enter => {
-                if let Entry::Tool { expanded, .. } = &mut self.entries[activities[focused].0] {
+                if let Entry::Tool { id, expanded, .. } = &mut self.entries[activities[focused].0] {
                     *expanded = match key.code {
                         KeyCode::Left => false,
                         KeyCode::Right => true,
                         _ => !*expanded,
                     };
+                    if *expanded {
+                        self.reveal = Some(id.clone());
+                    }
                 }
             }
             _ => {

@@ -30,8 +30,14 @@ impl Activity<'_> {
             Span::styled(verb.to_owned(), label),
         ];
         let mut suffix = Vec::new();
+        const STATUS_LANE: usize = 21;
+        let wide = width >= 64;
         if !status.is_empty() {
             suffix.push(Span::styled(format!("  {status}"), tone));
+        }
+        if wide {
+            let pad = STATUS_LANE.saturating_sub(suffix.iter().map(Span::width).sum());
+            suffix.push(Span::raw(" ".repeat(pad)));
         }
         if self.changed_files > 0 {
             let caret = if open { '▾' } else { '▸' };
@@ -61,6 +67,10 @@ impl Activity<'_> {
                 surface::quiet(),
             ));
         }
+        if wide {
+            let used = header.iter().chain(&suffix).map(Span::width).sum::<usize>();
+            header.push(Span::raw(" ".repeat(width.saturating_sub(used))));
+        }
         header.extend(suffix);
         let mut rows = vec![Line::from(header)];
         if open {
@@ -68,25 +78,42 @@ impl Activity<'_> {
                 rows.push(Line::styled(format!("    {}", self.tool), surface::quiet()));
             }
             if let Some(arguments) = self.arguments {
-                let json = serde_json::to_string_pretty(arguments)
-                    .unwrap_or_else(|_| arguments.to_string());
-                rows.extend(detail(
-                    &format!("Arguments: {json}"),
-                    width,
-                    surface::quiet(),
-                ));
+                if self.tool == "code.run"
+                    && let Some(source) = arguments["source"].as_str()
+                {
+                    rows.extend(detail("Source", width, surface::quiet()));
+                    let script = super::highlight::code_lines(&safe_text(source), "javascript");
+                    rows.extend(prefix_lines(
+                        wrap_rows(&script, width.saturating_sub(4).max(1)),
+                        Span::raw("    "),
+                        Span::raw("    "),
+                    ));
+                } else {
+                    let json = serde_json::to_string_pretty(arguments)
+                        .unwrap_or_else(|_| arguments.to_string());
+                    rows.extend(detail(
+                        &format!("Arguments: {json}"),
+                        width,
+                        surface::quiet(),
+                    ));
+                }
             }
             if let Some(text) = self.text {
-                let name = if self.status == "failed" {
+                let name = if matches!(self.status, "failed" | "interrupted" | "denied") {
                     "Error"
                 } else {
                     "Result"
                 };
                 rows.extend(detail(&format!("{name}: {text}"), width, surface::quiet()));
             }
-        } else if let Some(text) = self
-            .text
-            .and_then(|text| text.lines().find(|line| !line.trim().is_empty()))
+        } else if !(self.status == "completed"
+            && matches!(
+                self.tool,
+                "fs.search" | "fs.read" | "fs.list" | "process.run"
+            ))
+            && let Some(text) = self
+                .text
+                .and_then(|text| text.lines().find(|line| !line.trim().is_empty()))
         {
             let style = if self.status == "failed" {
                 tone
@@ -217,7 +244,14 @@ fn status(status: &str) -> (&'static str, &'static str, Style) {
         "completed" => ("✓", "", surface::ink(Color::Green, Color::LightGreen)),
         "failed" => ("×", "Failed", surface::ink(Color::Red, Color::LightRed)),
         "in_progress" => ("◌", "Running", surface::accent()),
-        "pending" => ("·", "Pending", surface::quiet()),
+        "pending" => ("△", "Awaiting approval", surface::warning()),
+        "cancelled" => ("·", "Cancelled", surface::quiet()),
+        "denied" => ("–", "Denied", surface::warning()),
+        "interrupted" => (
+            "×",
+            "Interrupted",
+            surface::ink(Color::Red, Color::LightRed),
+        ),
         _ => ("·", "", surface::quiet()),
     }
 }

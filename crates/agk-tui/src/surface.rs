@@ -81,6 +81,40 @@ pub(crate) fn selected() -> Style {
     Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
 }
 
+pub(crate) fn activity_hover() -> Style {
+    if !color_enabled() {
+        return Style::new().add_modifier(Modifier::UNDERLINED);
+    }
+    Style::new().bg(if light_background() {
+        Color::Rgb(229, 236, 247)
+    } else {
+        Color::Rgb(39, 49, 66)
+    })
+}
+
+pub(crate) fn raised() -> Style {
+    if !color_enabled() {
+        return Style::default();
+    }
+    Style::new().bg(if light_background() {
+        Color::Rgb(231, 236, 243)
+    } else {
+        Color::Rgb(29, 34, 45)
+    })
+}
+
+pub(crate) fn warning() -> Style {
+    ink(Color::Rgb(130, 77, 9), Color::Rgb(241, 196, 122)).add_modifier(Modifier::BOLD)
+}
+
+pub(crate) fn diff_line(line: &str) -> Style {
+    match line.as_bytes().first() {
+        Some(b'+') => ink(Color::Green, Color::LightGreen),
+        Some(b'-') => ink(Color::Red, Color::LightRed),
+        _ => Style::default(),
+    }
+}
+
 pub(crate) fn fit(text: &str, cells: usize) -> String {
     if display_width(text) <= cells {
         return text.to_owned();

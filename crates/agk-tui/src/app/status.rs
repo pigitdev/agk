@@ -8,16 +8,48 @@
 //! New headers wait 600 ms, then sweep for one second every four seconds.
 //! Unknown palettes use static dim text instead of a stepped animation.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ratatui::style::Style;
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::surface;
+use crate::text::safe_text;
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(32);
+const SUMMARY_LIMIT: usize = 4096;
+
+#[derive(Default)]
+pub(super) struct LiveSummary {
+    text: String,
+    started: Option<Instant>,
+}
+
+impl LiveSummary {
+    pub fn append(&mut self, text: &str) {
+        let text = safe_text(text);
+        let end = text.floor_char_boundary((SUMMARY_LIMIT - self.text.len()).min(text.len()));
+        if end != 0 {
+            self.started.get_or_insert_with(Instant::now);
+            self.text.push_str(&text[..end]);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.started = None;
+    }
+
+    pub fn label(&self) -> Option<(&str, Instant)> {
+        let text = self.text.lines().find_map(|line| {
+            let text = line.trim().trim_matches(['#', '*', '_', '`']).trim();
+            (!text.is_empty()).then_some(text)
+        })?;
+        Some((text, self.started?))
+    }
+}
 
 pub(crate) fn frame_interval() -> Duration {
     if surface::color_enabled() {
@@ -55,6 +87,18 @@ pub(crate) fn summary_shimmer(text: &str, elapsed: Duration) -> Vec<Span<'static
             Span::styled(grapheme.to_owned(), style)
         })
         .collect()
+}
+
+/// Animate only the running status so the invocation stays in place and readable.
+pub(super) fn shimmer_tool(row: &mut Line<'static>, elapsed: Duration) {
+    if let Some(index) = row
+        .spans
+        .iter()
+        .position(|span| span.content == "  Running")
+    {
+        row.spans
+            .splice(index..=index, summary_shimmer("  Running", elapsed));
+    }
 }
 
 pub fn fmt_elapsed_compact(elapsed_secs: u64) -> String {

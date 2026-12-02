@@ -23,7 +23,7 @@ pub fn choose_interface(
     can_remember: bool,
 ) -> Result<Option<(usize, bool)>> {
     ensure!(!interfaces.is_empty(), "No launch interfaces are available");
-    let mut screen = Screen::open()?;
+    let mut screen = Screen::open(false)?;
     let mut selected = saved.filter(|&row| row < interfaces.len()).unwrap_or(0);
     let mut remember = false;
     loop {

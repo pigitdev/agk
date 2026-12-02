@@ -4,8 +4,11 @@ use std::path::PathBuf;
 
 use agk_primitives::SecretString;
 use anyhow::{Result, ensure};
-use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent,
+};
 use futures::StreamExt;
+use ratatui::layout::{Position, Rect};
 use serde_json::{Value, json};
 use tokio::io::DuplexStream;
 use zeroize::Zeroizing;
@@ -15,13 +18,20 @@ use crate::acp::Client;
 use crate::composer::{Composer, paste_burst::PasteBurst};
 use crate::terminal::Screen;
 use crate::text::safe_text;
-use crate::transcript::{Transcript, pager::PagerView};
+use crate::transcript::{Transcript, pager::PagerView, viewport::Viewport};
 
+use self::attachments::Image;
 use self::commands::{BuiltIn, edit_line, paste_line, slash_query};
+use self::permission::{Decision, Permission};
+use self::sessions::Sessions;
 
+pub(crate) mod attachments;
 mod commands;
 mod footer_hint;
 mod layout;
+mod permission;
+mod pointer;
+pub(crate) mod sessions;
 mod status;
 mod view;
 
@@ -56,7 +66,7 @@ pub async fn run_with_config_observer(
         options.accounts.get(options.initial_account).is_some(),
         "The initial TUI account is unavailable"
     );
-    let mut screen = Screen::open()?;
+    let mut screen = Screen::open(true)?;
     let mut input = EventStream::new();
     let mut app = App::new(options, &connect, &on_config);
     screen.terminal.draw(|frame| view::draw(frame, &mut app))?;
@@ -99,7 +109,8 @@ pub async fn run_with_config_observer(
                     app.request = None;
                     app.turn_started_at = None;
                     app.permissions.clear();
-                    app.transcript.finish();
+                    app.summary.clear();
+                    app.transcript.end_turn(false);
                     app.status = error.to_string();
                 }
             },
@@ -136,6 +147,11 @@ enum Panel {
         query: String,
     },
     Resume(String),
+    Sessions(Sessions),
+    Attach {
+        path: String,
+        selected: usize,
+    },
     Help,
     Pager {
         view: PagerView,
@@ -255,41 +271,13 @@ enum RequestKind {
     Configuration,
     ModelSelection,
     Catalog(CatalogKind),
+    SessionList,
 }
 
-struct Permission {
-    id: Value,
-    title: String,
-    detail: String,
-    allow: Option<String>,
-    deny: Option<String>,
-}
-
-impl Permission {
-    fn from_frame(frame: &Value) -> Self {
-        let params = &frame["params"];
-        let tool = &params["toolCall"];
-        let option_id = |kind| {
-            params["options"]
-                .as_array()?
-                .iter()
-                .find(|option| option["kind"] == kind)?["optionId"]
-                .as_str()
-                .map(str::to_owned)
-        };
-        let detail = &tool["rawInput"];
-        Self {
-            id: frame["id"].clone(),
-            title: safe_text(tool["title"].as_str().unwrap_or("Allow this tool call?")),
-            detail: if detail.is_null() {
-                String::new()
-            } else {
-                safe_text(&detail.to_string())
-            },
-            allow: option_id("allow_once"),
-            deny: option_id("reject_once"),
-        }
-    }
+#[derive(Clone, PartialEq, Eq)]
+enum TranscriptClick {
+    Tool(String),
+    Latest,
 }
 
 struct App<'a> {
@@ -300,15 +288,27 @@ struct App<'a> {
     keys: Vec<Option<SecretString>>,
     client: Option<Client>,
     composer: Composer,
+    images: Vec<Image>,
+    sent_prompt: Option<SentPrompt>,
+    retry_prompt: Option<SentPrompt>,
     transcript: Transcript,
     panel: Panel,
     permissions: VecDeque<Permission>,
     request: Option<(u64, RequestKind)>,
     turn_started_at: Option<std::time::Instant>,
+    summary: status::LiveSummary,
     status: String,
-    scroll: usize,
+    scroll: Viewport,
+    transcript_area: Rect,
+    transcript_hits: Vec<(Rect, TranscriptClick)>,
+    transcript_pointer: pointer::Pointer<TranscriptClick>,
     slash_selected: usize,
     slash_hidden: bool,
+}
+
+struct SentPrompt {
+    text: String,
+    images: Vec<Image>,
 }
 
 impl<'a> App<'a> {
@@ -325,13 +325,20 @@ impl<'a> App<'a> {
             on_config,
             client: None,
             composer: Composer::default(),
+            images: Vec::new(),
+            sent_prompt: None,
+            retry_prompt: None,
             transcript: Transcript::default(),
             panel: Panel::Compose,
             permissions: VecDeque::new(),
             request: None,
             turn_started_at: None,
+            summary: status::LiveSummary::default(),
             status: "Opening session…".to_owned(),
-            scroll: 0,
+            scroll: Viewport::default(),
+            transcript_area: Rect::ZERO,
+            transcript_hits: Vec::new(),
+            transcript_pointer: pointer::Pointer::default(),
             slash_selected: 0,
             slash_hidden: false,
         }
@@ -356,13 +363,16 @@ impl<'a> App<'a> {
         };
         match result {
             Ok(client) => {
-                transcript.finish();
+                transcript.end_turn(false);
                 self.transcript = transcript;
                 self.client = Some(client);
                 self.active = account;
                 self.keys[account] = key;
                 self.panel = Panel::Compose;
-                self.scroll = 0;
+                self.scroll = Viewport::default();
+                self.transcript_pointer.reset();
+                self.summary.clear();
+                self.retry_prompt = None;
                 self.status = String::new();
                 self.options.thread = None;
                 true
@@ -384,21 +394,53 @@ impl<'a> App<'a> {
             client.update_usage(frame);
         }
         if frame["method"] == "session/request_permission" {
-            self.permissions.push_back(Permission::from_frame(frame));
+            if let Some(permission) = Permission::from_frame(frame)
+                && !self
+                    .permissions
+                    .iter()
+                    .any(|pending| pending.id == permission.id)
+            {
+                self.transcript
+                    .update(&json!({"sessionUpdate":"tool_call_update",
+                    "toolCallId":permission.call,"title":permission.tool,"status":"pending"}));
+                self.transcript_pointer.reset();
+                self.permissions.push_back(permission);
+            }
         } else if frame["method"] == "session/update" {
             let update = &frame["params"]["update"];
             if let Some(client) = self.client.as_mut() {
                 client.update_config(update);
             }
+            match update["sessionUpdate"].as_str() {
+                Some("agent_thought_chunk") if self.is_turn() => {
+                    if let Some(text) = update["content"]["text"].as_str() {
+                        self.summary.append(text);
+                    }
+                }
+                Some("agent_message_chunk" | "tool_call" | "user_message_chunk") => {
+                    self.summary.clear();
+                }
+                _ => {}
+            }
             self.transcript.update(update);
+            if matches!(
+                update["status"].as_str(),
+                Some("completed" | "failed" | "cancelled")
+            ) && let Some(id) = update["toolCallId"].as_str()
+            {
+                self.permissions.retain(|pending| pending.call != id);
+            }
         } else if let Some((id, kind)) = self.request
             && frame["id"].as_u64() == Some(id)
         {
             self.request = None;
             if kind == RequestKind::Prompt {
                 self.turn_started_at = None;
-                self.transcript.finish();
+                self.summary.clear();
+                self.transcript
+                    .end_turn(frame["result"]["stopReason"] == "cancelled");
                 self.permissions.clear();
+                self.finish_prompt(frame);
             }
             if let Some(client) = self.client.as_mut() {
                 client.update_config(&frame["result"]);
@@ -408,6 +450,11 @@ impl<'a> App<'a> {
                 None if frame["result"]["stopReason"] == "cancelled" => "Turn cancelled".to_owned(),
                 None => String::new(),
             };
+            if kind == RequestKind::SessionList
+                && let Panel::Sessions(picker) = &mut self.panel
+            {
+                picker.update(&frame["result"]);
+            }
             if let RequestKind::Catalog(kind) = kind
                 && matches!(self.panel, Panel::Compose)
                 && let Some(entries) = frame["result"]["entries"].as_array()
@@ -456,6 +503,13 @@ impl<'a> App<'a> {
     async fn event(&mut self, event: Event) -> Result<bool> {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => return self.key(key).await,
+            Event::Mouse(event) => self.mouse(event).await?,
+            Event::Resize(..) | Event::FocusLost => {
+                self.transcript_pointer.reset();
+                if let Some(permission) = self.permissions.front_mut() {
+                    permission.reset_pointer();
+                }
+            }
             Event::Paste(mut text) => {
                 if self.permissions.is_empty() {
                     match &mut self.panel {
@@ -487,6 +541,12 @@ impl<'a> App<'a> {
                             *index = 0;
                         }
                         Panel::Resume(thread) => paste_line(thread, &text),
+                        Panel::Sessions(picker) => {
+                            paste_line(&mut picker.query, &text);
+                            picker.selected = 0;
+                        }
+                        Panel::Attach { path, .. } => paste_line(path, &text),
+                        Panel::Pager { view, .. } => view.paste(&text),
                         _ => {}
                     }
                 }
@@ -500,36 +560,103 @@ impl<'a> App<'a> {
         Ok(false)
     }
 
+    async fn mouse(&mut self, event: MouseEvent) -> Result<()> {
+        if let Some(permission) = self.permissions.front_mut()
+            && let Some(decision) = permission.mouse(event)
+        {
+            self.respond_to_permission(decision).await?;
+            return Ok(());
+        }
+        if self.permissions.is_empty()
+            && let Panel::Pager { view, .. } = &mut self.panel
+        {
+            view.mouse(event);
+            return Ok(());
+        }
+        if self.permissions.is_empty()
+            && (!matches!(self.panel, Panel::Compose) || self.slash_open())
+        {
+            self.transcript_pointer.reset();
+            return Ok(());
+        }
+        let click = self.transcript_pointer.click(event, &self.transcript_hits);
+        if self
+            .transcript_area
+            .contains(Position::new(event.column, event.row))
+            && self.scroll.wheel(event.kind)
+        {
+            self.transcript.clear_activity_focus();
+        }
+        match click {
+            Some(TranscriptClick::Tool(id)) => {
+                self.scroll.pin();
+                self.transcript.toggle_tool(&id);
+            }
+            Some(TranscriptClick::Latest) => {
+                self.transcript.clear_activity_focus();
+                self.scroll.latest();
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    async fn respond_to_permission(&mut self, decision: Decision) -> Result<()> {
+        if let Some(permission) = self.permissions.pop_front()
+            && let Some(client) = self.client.as_mut()
+        {
+            let option = permission.option(decision);
+            client.respond(permission.id, option).await?;
+            let status = match decision {
+                Decision::Allow => "in_progress",
+                Decision::Deny => "denied",
+                Decision::Cancel => "cancelled",
+            };
+            self.transcript
+                .update(&json!({"sessionUpdate":"tool_call_update",
+                "toolCallId":permission.call,"status":status}));
+        }
+        Ok(())
+    }
+
     async fn key(&mut self, key: KeyEvent) -> Result<bool> {
         let control_c =
             key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
-        if !self.permissions.is_empty() {
-            if key.kind == KeyEventKind::Press
-                && matches!(key.code, KeyCode::Char('y' | 'n') | KeyCode::Esc)
-                && key.modifiers.is_empty()
-                && let Some(permission) = self.permissions.pop_front()
-                && let Some(client) = self.client.as_mut()
-            {
-                let option = match key.code {
-                    KeyCode::Char('y') => permission.allow,
-                    KeyCode::Char('n') => permission.deny,
-                    _ => None,
-                };
-                client.respond(permission.id, option).await?;
+        if let Some(permission) = self.permissions.front_mut() {
+            if let Some(decision) = permission.key(key) {
+                self.respond_to_permission(decision).await?;
             } else if control_c && let Some(client) = self.client.as_mut() {
                 client.cancel().await?;
+                self.status = "Cancelling…".to_owned();
             }
             return Ok(false);
         }
 
         if let Panel::Pager { view, .. } = &mut self.panel {
-            if view.handle_key_event(key) {
+            if let Some(text) = view.copy(key) {
+                crate::terminal::copy_transcript_selection(&text)?;
+            } else if view.handle_key_event(key) {
                 self.panel = Panel::Compose;
             }
             return Ok(false);
         }
 
         if matches!(self.panel, Panel::Compose) {
+            if key.code == KeyCode::Char('r')
+                && key.modifiers == KeyModifiers::CONTROL
+                && self.request.is_none()
+                && self.composer.text().is_empty()
+                && self.images.is_empty()
+                && let Some(retry) = self.retry_prompt.take()
+            {
+                self.images = retry.images;
+                return self.submit(retry.text).await;
+            }
+            if self.scroll.key(key) {
+                self.transcript.clear_activity_focus();
+                self.transcript_pointer.reset();
+                return Ok(false);
+            }
             if key.code == KeyCode::Char('t')
                 && key.modifiers == KeyModifiers::CONTROL
                 && key.kind == KeyEventKind::Press
@@ -642,6 +769,66 @@ impl<'a> App<'a> {
                 }
                 _ => {
                     edit_line(thread, key);
+                }
+            },
+            Panel::Sessions(picker) => {
+                let items = picker.matching();
+                match key.code {
+                    KeyCode::Esc => self.panel = Panel::Compose,
+                    KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
+                    KeyCode::Down => picker.selected = (picker.selected + 1).min(items.len()),
+                    KeyCode::PageDown if self.request.is_none() && picker.next.is_some() => {
+                        if let Some(client) = self.client.as_mut() {
+                            let id = client
+                                .list_sessions(&self.options.workspace, picker.next.as_deref())
+                                .await?;
+                            self.request = Some((id, RequestKind::SessionList));
+                        }
+                    }
+                    KeyCode::Enter if key.kind == KeyEventKind::Press && self.request.is_none() => {
+                        if let Some(thread) = items.get(picker.selected) {
+                            let id = thread.id.clone();
+                            let model = thread.model.clone();
+                            let account = self.account_for_model(&model).unwrap_or(self.active);
+                            if self.options.accounts[account].access == AccountAccess::MissingKey
+                                && self.keys[account].is_none()
+                            {
+                                self.status = format!(
+                                    "Configure {} in /accounts to open this session",
+                                    self.options.accounts[account].name
+                                );
+                            } else {
+                                self.open(account, Some(&id), None).await;
+                            }
+                        } else {
+                            self.panel = Panel::Resume(String::new());
+                        }
+                    }
+                    _ => {
+                        if edit_line(&mut picker.query, key) {
+                            picker.selected = 0;
+                        }
+                    }
+                }
+            }
+            Panel::Attach { path, selected } => match key.code {
+                KeyCode::Esc => self.panel = Panel::Compose,
+                KeyCode::Up => *selected = selected.saturating_sub(1),
+                KeyCode::Down => {
+                    *selected = (*selected + 1).min(self.images.len().saturating_sub(1))
+                }
+                KeyCode::Delete if !self.images.is_empty() => {
+                    self.images.remove((*selected).min(self.images.len() - 1));
+                    *selected = (*selected).min(self.images.len().saturating_sub(1));
+                }
+                KeyCode::Enter if key.kind == KeyEventKind::Press && !path.trim().is_empty() => {
+                    let path = path.clone();
+                    if self.add_image(&path) {
+                        self.panel = Panel::Compose;
+                    }
+                }
+                _ => {
+                    edit_line(path, key);
                 }
             },
             Panel::Accounts(index) => {
@@ -796,23 +983,37 @@ impl<'a> App<'a> {
                 _ => {}
             }
         }
-        match key.code {
-            KeyCode::PageUp => self.scroll = self.scroll.saturating_add(8),
-            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(8),
-            _ => {
-                self.slash_selected = 0;
-                // Leaving the menu with Esc keeps the typed draft. Editing
-                // it opens the filtered menu again.
-                if matches!(
-                    key.code,
-                    KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
-                ) {
-                    self.slash_hidden = false;
-                }
-                if let Some(prompt) = self.composer.key(key, self.request.is_none()) {
-                    return self.submit(prompt).await;
-                }
-            }
+        if key.code == KeyCode::Tab
+            && key.modifiers.is_empty()
+            && key.kind == KeyEventKind::Press
+            && !self.images.is_empty()
+            && self.request.is_none()
+        {
+            self.panel = Panel::Attach {
+                path: String::new(),
+                selected: 0,
+            };
+            return Ok(false);
+        }
+        self.slash_selected = 0;
+        // Leaving the menu with Esc keeps the typed draft. Editing it reopens the matches.
+        if matches!(
+            key.code,
+            KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
+        ) {
+            self.slash_hidden = false;
+        }
+        if let Some(prompt) = self.composer.key(key, self.request.is_none()) {
+            return self.submit(prompt).await;
+        }
+        if key.code == KeyCode::Enter
+            && key.modifiers.is_empty()
+            && key.kind == KeyEventKind::Press
+            && self.request.is_none()
+            && self.composer.text().is_empty()
+            && !self.images.is_empty()
+        {
+            return self.submit(String::new()).await;
         }
         Ok(false)
     }
@@ -853,13 +1054,32 @@ impl<'a> App<'a> {
             return self.run_command(command, args).await;
         }
         if let Some(client) = self.client.as_mut() {
-            let id = client.prompt(&prompt).await?;
+            if !self.images.is_empty() && !client.accepts_images() {
+                self.composer.replace(&prompt);
+                self.status =
+                    "This model cannot receive images · /model Choose or /attach Remove".to_owned();
+                return Ok(false);
+            }
+            let id = client.prompt(&prompt, &self.images).await?;
             self.request = Some((id, RequestKind::Prompt));
             self.turn_started_at = Some(std::time::Instant::now());
             self.status = String::new();
             self.composer.remember(&prompt);
-            self.transcript.user(&prompt);
-            self.scroll = 0;
+            let mut label = prompt.clone();
+            for image in &self.images {
+                if !label.is_empty() {
+                    label.push('\n');
+                }
+                label.push_str(&format!("[Image: {}]", safe_text(&image.name)));
+            }
+            self.transcript.submit(&label);
+            self.sent_prompt = Some(SentPrompt {
+                text: prompt,
+                images: std::mem::take(&mut self.images),
+            });
+            self.retry_prompt = None;
+            self.scroll.latest();
+            self.summary.clear();
         } else {
             self.composer.replace(&prompt);
             self.status = "Select an account to start a session".to_owned();
@@ -868,8 +1088,46 @@ impl<'a> App<'a> {
         Ok(false)
     }
 
+    fn finish_prompt(&mut self, frame: &Value) {
+        let Some(prompt) = self.sent_prompt.take() else {
+            return;
+        };
+        if frame["error"]["data"]["retryable"] == true {
+            self.retry_prompt = Some(prompt);
+        } else if !prompt.images.is_empty() && frame["error"]["code"] == -32602 {
+            self.transcript.remove_unsent();
+            if self.composer.text().is_empty() {
+                self.composer.replace(&prompt.text);
+            }
+            self.images = prompt.images;
+        }
+    }
+
+    fn add_image(&mut self, path: &str) -> bool {
+        let pending = (|| -> Result<()> {
+            ensure!(
+                self.client.as_ref().is_some_and(Client::accepts_images),
+                "Choose a model that accepts images with /model"
+            );
+            ensure!(
+                self.images.len() < attachments::MAX_IMAGES,
+                "A draft can contain up to four images"
+            );
+            let image = Image::new(&self.options.workspace, path)?;
+            if !self.images.iter().any(|existing| existing.matches(&image)) {
+                self.images.push(image);
+            }
+            Ok(())
+        })();
+        self.status = pending
+            .as_ref()
+            .err()
+            .map_or_else(String::new, |error| safe_text(&error.to_string()));
+        pending.is_ok()
+    }
+
     async fn run_command(&mut self, command: BuiltIn, args: &str) -> Result<bool> {
-        if !args.is_empty() && command != BuiltIn::Resume {
+        if !args.is_empty() && !matches!(command, BuiltIn::Resume | BuiltIn::Attach) {
             self.status = format!("{} takes no arguments", command.name());
             return Ok(false);
         }
@@ -882,6 +1140,15 @@ impl<'a> App<'a> {
             BuiltIn::Usage => self.panel = Panel::Usage,
             BuiltIn::Skills => self.open_catalog(CatalogKind::Skills).await?,
             BuiltIn::Mcp => self.open_catalog(CatalogKind::Mcp).await?,
+            BuiltIn::Attach if args.is_empty() => {
+                self.panel = Panel::Attach {
+                    path: String::new(),
+                    selected: 0,
+                }
+            }
+            BuiltIn::Attach => {
+                self.add_image(args);
+            }
             BuiltIn::Help => self.panel = Panel::Help,
             BuiltIn::Diff => {
                 self.panel = Panel::Pager {
@@ -892,7 +1159,16 @@ impl<'a> App<'a> {
             BuiltIn::New => {
                 self.open(self.active, None, None).await;
             }
-            BuiltIn::Resume if args.is_empty() => self.panel = Panel::Resume(String::new()),
+            BuiltIn::Resume if args.is_empty() => {
+                if let Some(client) = self.client.as_mut() {
+                    let id = client.list_sessions(&self.options.workspace, None).await?;
+                    self.request = Some((id, RequestKind::SessionList));
+                    self.status.clear();
+                    self.panel = Panel::Sessions(Sessions::default());
+                } else {
+                    self.panel = Panel::Resume(String::new());
+                }
+            }
             BuiltIn::Resume => {
                 self.open(self.active, Some(args), None).await;
             }
@@ -934,6 +1210,17 @@ impl<'a> App<'a> {
                     })
             })
             .unwrap_or(0)
+    }
+
+    fn account_for_model(&self, model: &str) -> Option<usize> {
+        let (provider, _) = model.split_once('/')?;
+        self.options.accounts.iter().position(|account| {
+            account.models.iter().any(|model| {
+                model
+                    .split_once('/')
+                    .is_some_and(|(prefix, _)| prefix == provider)
+            })
+        })
     }
 }
 

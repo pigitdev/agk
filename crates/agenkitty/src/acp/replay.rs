@@ -125,7 +125,12 @@ async fn write_text(
                     else {
                         continue;
                     };
-                    json!({"sessionUpdate":kind,"content":{"type":"image","mimeType":media.media_type,"data":data}})
+                    let mut chunk = json!({"sessionUpdate":kind,"content":{"type":"image","mimeType":media.media_type,"data":data}});
+                    if let Some(name) = &media.name {
+                        chunk["_meta"]["io.github.pigitdev.agk/attachmentName"] =
+                            json!(redact_text_to_limit(name, 256));
+                    }
+                    chunk
                 }
                 _ => continue,
             };

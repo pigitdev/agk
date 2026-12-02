@@ -112,6 +112,8 @@ impl OpenSession {
 struct ListSessions {
     cwd: Option<PathBuf>,
     cursor: Option<String>,
+    #[serde(default, rename = "_meta")]
+    meta: Value,
 }
 
 #[derive(Deserialize)]
@@ -678,6 +680,7 @@ impl Agent {
     }
 
     async fn list_sessions(&self, id: Value, params: Value) -> Value {
+        const RECENT: &str = "io.github.pigitdev.agk/recentSessions";
         let params = if params.is_null() {
             ListSessions::default()
         } else {
@@ -693,7 +696,7 @@ impl Agent {
         let Ok(cwd) = canonical_workspace(&cwd) else {
             return error(id, -32602, "Session cwd must be an absolute directory");
         };
-        let sessions = match self.options.session_host(&cwd) {
+        let mut sessions = match self.options.session_host(&cwd) {
             Ok(Some(host)) => {
                 let filter = SessionListFilter::local(Some(cwd.to_string_lossy().into_owned()));
                 match host.list_identities(filter).await {
@@ -704,10 +707,19 @@ impl Agent {
             Ok(None) => Vec::new(),
             Err(_) => return error(id, -32603, "AGK could not open session metadata"),
         };
+        let recent = params.meta[RECENT] == true;
+        if recent {
+            sessions.sort_by(|left, right| {
+                right
+                    .last_active_at_ms
+                    .cmp(&left.last_active_at_ms)
+                    .then_with(|| left.thread_id.cmp(&right.thread_id))
+            });
+        }
         let start = match params.cursor {
-            Some(cursor) => match sessions.binary_search_by(|entry| entry.thread_id.cmp(&cursor)) {
-                Ok(index) => index + 1,
-                Err(_) => return error(id, -32602, "Invalid session list cursor"),
+            Some(cursor) => match sessions.iter().position(|entry| entry.thread_id == cursor) {
+                Some(index) => index + 1,
+                None => return error(id, -32602, "Invalid session list cursor"),
             },
             None => 0,
         };
@@ -715,7 +727,14 @@ impl Agent {
         let page = &sessions[start..end];
         let entries: Vec<_> = page
             .iter()
-            .map(|entry| json!({"sessionId": entry.thread_id, "cwd": cwd}))
+            .map(|entry| {
+                let mut info = json!({"sessionId":entry.thread_id,"cwd":cwd});
+                if recent {
+                    info["_meta"][RECENT] =
+                        json!({"model":entry.model,"lastActiveAtMs":entry.last_active_at_ms});
+                }
+                info
+            })
             .collect();
         let mut result = json!({"sessions": entries});
         if end < sessions.len() {

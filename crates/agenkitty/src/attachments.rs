@@ -75,7 +75,13 @@ impl PromptContent {
         let relative = relative_path(root, path)?;
         let bytes = read_attachment(root, relative, MAX_IMAGE_BYTES)?;
         let mime = image_mime(&bytes).context("unsupported image format")?;
-        self.add_image(mime, bytes)
+        self.add_image(mime, bytes)?;
+        if let Some(ContentPart::Media(media)) = self.parts.last_mut() {
+            media.name = Path::new(relative)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned());
+        }
+        Ok(())
     }
 
     fn add_image(&mut self, mime: &str, bytes: Vec<u8>) -> Result<()> {
@@ -96,9 +102,13 @@ impl PromptContent {
     }
 
     pub fn file_uri(&mut self, root: &Path, uri: &str, mime: Option<&str>) -> Result<()> {
-        check_text_mime(mime)?;
         let path = workspace_file_uri(&Url::parse(uri).context("invalid attachment URI")?)?;
-        self.file(root, &path)
+        if mime.is_some_and(|mime| mime.starts_with("image/")) {
+            self.image_file(root, &path)
+        } else {
+            check_text_mime(mime)?;
+            self.file(root, &path)
+        }
     }
 
     pub fn embedded(

@@ -98,8 +98,9 @@ pub enum StreamChunk {
         /// The provider's opaque signature, replayed verbatim next turn.
         signature: Option<String>,
     },
-    /// An assembled, provider-generated summary intended for display. Providers
-    /// emit this only after an explicit request for summaries.
+    /// Provider-generated summary text intended for display. A provider may
+    /// emit complete logical units before the rest of the summary arrives.
+    /// Only emitted after an explicit request for summaries.
     ThoughtSummary(String),
     /// A completed media output (RFC-122 §4.1 backstop). Internal
     /// provider→runtime channel, like `Thinking`: the runtime folds it into

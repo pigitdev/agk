@@ -29,6 +29,7 @@
 #![forbid(unsafe_code)]
 
 mod decisions;
+mod thought_summary;
 mod wire;
 
 use std::time::Duration;
@@ -410,7 +411,7 @@ impl OpenAiProvider {
         let mut bytes = response.bytes_stream();
         let mut framing = SseFraming::new();
         let mut state = StreamState {
-            summaries: thought_summaries.then(String::new),
+            summaries: thought_summaries.then(thought_summary::Summary::default),
             ..StreamState::default()
         };
 
@@ -436,7 +437,8 @@ impl OpenAiProvider {
 struct StreamState {
     tools: Vec<ToolAccumulator>,
     thinking: String,
-    summaries: Option<String>,
+    summaries: Option<thought_summary::Summary>,
+    in_thought: bool,
     finished: bool,
 }
 
@@ -452,7 +454,7 @@ impl StreamState {
                 ProviderFailure::StreamInterrupted,
             ));
         }
-        emit_thought_summary(&mut self.summaries, tx);
+        finish_thought_summary(&mut self.summaries, tx);
         emit_thinking(self.thinking, tx);
         emit_tool_calls(self.tools, tx, names, scope)
     }
@@ -516,11 +518,17 @@ fn apply_event(
                 .and_then(serde_json::Value::as_bool)
                 == Some(true)
             {
-                if let Some(summary) = state.summaries.as_mut() {
-                    summary.push_str(&content);
+                state.in_thought = true;
+                if let Some(summary) = state
+                    .summaries
+                    .as_mut()
+                    .and_then(|summary| summary.push(&content))
+                {
+                    let _ = tx.send(Ok(StreamChunk::ThoughtSummary(summary)));
                 }
             } else {
-                let after_summary = emit_thought_summary(&mut state.summaries, tx);
+                let after_summary = std::mem::take(&mut state.in_thought);
+                finish_thought_summary(&mut state.summaries, tx);
                 let content = if after_summary {
                     content
                         .trim_start()
@@ -693,23 +701,15 @@ fn emit_thinking(thinking: String, tx: &UnboundedSender<AgenkitResult<StreamChun
     }
 }
 
-fn emit_thought_summary(
-    summaries: &mut Option<String>,
+fn finish_thought_summary(
+    summaries: &mut Option<thought_summary::Summary>,
     tx: &UnboundedSender<AgenkitResult<StreamChunk>>,
-) -> bool {
+) {
     if let Some(summary) = summaries
-        && !summary.is_empty()
+        .as_mut()
+        .and_then(thought_summary::Summary::finish)
     {
-        let summary = std::mem::take(summary);
-        let summary = summary.trim();
-        let summary = summary.strip_prefix("<thought>").unwrap_or(summary);
-        let summary = summary.strip_suffix("</thought>").unwrap_or(summary).trim();
-        if !summary.is_empty() {
-            let _ = tx.send(Ok(StreamChunk::ThoughtSummary(summary.to_owned())));
-        }
-        true
-    } else {
-        false
+        let _ = tx.send(Ok(StreamChunk::ThoughtSummary(summary)));
     }
 }
 

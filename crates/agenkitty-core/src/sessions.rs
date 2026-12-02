@@ -14,6 +14,9 @@ pub struct SessionConfiguration {
 #[serde(rename_all = "kebab-case")]
 pub enum ToolProfile {
     #[default]
+    Auto,
+    /// Use the host's configured allow, ask, and deny rules.
+    #[serde(alias = "manual")]
     Configured,
     ReadOnly,
     None,

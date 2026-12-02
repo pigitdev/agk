@@ -127,6 +127,56 @@ pub(crate) fn checked_target_path(
     Ok(target)
 }
 
+/// Auto only skips a prompt for a workspace edit that passes the same
+/// confinement checks as dispatch and avoids policy or repository metadata.
+pub(crate) fn is_auto_edit(root: &Path, call: &agk_core::ToolCall) -> bool {
+    use super::{FS_APPEND_TOOL_ID, FS_MKDIR_TOOL_ID, FS_WRITE_TOOL_ID};
+
+    let Some(path) = call.args["path"].as_str() else {
+        return false;
+    };
+    let id = call.tool_id.as_str();
+    let checked = match id {
+        FS_WRITE_TOOL_ID | FS_APPEND_TOOL_ID => checked_target_path(root, path, id),
+        FS_MKDIR_TOOL_ID => checked_descendant_target_path(root, path, id),
+        _ => return false,
+    };
+    let Ok(target) = checked else {
+        return false;
+    };
+    let protected = |path: &Path| {
+        path.components().any(|component| {
+            component.as_os_str().to_str().is_some_and(|name| {
+                [
+                    ".git",
+                    ".agenkitty",
+                    ".agents",
+                    ".codex",
+                    ".github",
+                    "AGENTS.md",
+                ]
+                .iter()
+                .any(|protected| name.eq_ignore_ascii_case(protected))
+            })
+        })
+    };
+    if protected(Path::new(path)) {
+        return false;
+    }
+    #[cfg(unix)]
+    if std::fs::metadata(&target).is_ok_and(|metadata| {
+        use std::os::unix::fs::MetadataExt;
+        metadata.is_file() && metadata.nlink() > 1
+    }) {
+        return false;
+    }
+    target
+        .ancestors()
+        .find_map(|path| path.canonicalize().ok())
+        .and_then(|path| path.strip_prefix(root).ok().map(|path| !protected(path)))
+        .unwrap_or(false)
+}
+
 pub(crate) fn checked_descendant_target_path(
     root: &Path,
     path: &str,

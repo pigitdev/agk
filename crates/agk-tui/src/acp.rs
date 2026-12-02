@@ -197,6 +197,14 @@ impl Client {
         self.config_option(key)?.get("currentValue")
     }
 
+    pub fn choice_description(&self, key: &str, value: &Value) -> Option<&str> {
+        self.config_option(key)?["options"]
+            .as_array()?
+            .iter()
+            .find(|choice| choice.get("value") == Some(value))?["description"]
+            .as_str()
+    }
+
     pub fn choices(&self, key: &str) -> Vec<(Value, String)> {
         self.config_option(key)
             .and_then(|option| option["options"].as_array())

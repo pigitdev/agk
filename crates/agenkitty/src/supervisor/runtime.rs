@@ -21,7 +21,7 @@ use crate::events::{FrameworkEvent, RunStatus};
 use crate::policy::{ToolApprover, no_approver_reason};
 use crate::project::load_project_config;
 use crate::sessions::{LOCAL_PRINCIPAL, SessionHost, project_id_from_root};
-use crate::settings::{ConfigChange, SessionSettings};
+use crate::settings::{ConfigChange, SessionSettings, session_tool_decision};
 #[cfg(unix)]
 use crate::tools::ProcessTable;
 #[cfg(unix)]
@@ -652,6 +652,11 @@ impl FrameworkRunner {
                 .is_some_and(|spec| policy.effective_mode(spec) == ToolMode::Allow);
         let policy_for_hook = policy;
         let approver_for_hook = self.approver.clone();
+        let tool_profile = configuration.as_ref().map(|config| config.tool_profile);
+        let workspace = self
+            .settings
+            .as_ref()
+            .map(|settings| settings.workspace.clone());
         let builder = AgentSession::builder(&self.agenkit)
             .agent_id(options.agent_id.clone())
             .principal(local_principal())
@@ -660,6 +665,7 @@ impl FrameworkRunner {
             .before_tool_call(move |call: &ToolCall| {
                 let policy = policy_for_hook.clone();
                 let approver = approver_for_hook.clone();
+                let workspace = workspace.clone();
                 let session_runtime = session_runtime_for_hook.clone();
                 let memory_runtime = memory_runtime_for_hook.clone();
                 let artifact_runtime = artifact_runtime_for_hook.clone();
@@ -678,7 +684,7 @@ impl FrameworkRunner {
                     // Allow / Ask / Deny (argument rewriting is the
                     // context-injection layer's job below, not the policy
                     // decision's), so `Rewrite` is not produced here.
-                    match policy.evaluate_call(call) {
+                    match session_tool_decision(&policy, tool_profile, workspace.as_deref(), call) {
                         PolicyDecision::Deny { reason } => return ToolDecision::Block { reason },
                         PolicyDecision::Ask { reason } => {
                             let Some(approver) = approver else {

@@ -46,7 +46,7 @@ impl BuiltIn {
     pub fn description(self) -> &'static str {
         match self {
             Self::Accounts => "Switch model or enter an API key",
-            Self::Permissions => "Choose a permission profile",
+            Self::Permissions => "Choose a permission mode",
             Self::Effort => "Set model reasoning effort",
             Self::Usage => "View token use and estimated cost",
             Self::New => "Start a fresh session",

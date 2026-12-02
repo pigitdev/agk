@@ -168,6 +168,8 @@ pub(crate) struct SessionOptions {
     #[cfg(unix)]
     #[arg(skip)]
     mcp_servers: Arc<[crate::tools::mcp::McpServerConfig]>,
+    #[arg(skip)]
+    interactive_tools: bool,
 }
 
 #[derive(Debug)]
@@ -213,8 +215,8 @@ struct ToolOptions {
     /// `skill.use` being present here.
     #[arg(long, value_delimiter = ',')]
     tools: Vec<String>,
-    /// Select configured, read-only, or none from the host tool list.
-    #[arg(long, value_parser = parse_choice::<ToolProfile>)]
+    /// Select auto, manual, read-only, or none from the host tool list.
+    #[arg(long, visible_alias = "permission-mode", value_parser = parse_choice::<ToolProfile>)]
     tool_profile: Option<ToolProfile>,
 }
 
@@ -691,8 +693,22 @@ impl SessionOptions {
         };
         #[cfg(not(unix))]
         let (runner, imported) = (build_local(builder)?, Vec::new());
-        let tool_ids = resolve_tool_ids_with_extra(&self.tool_options.tools, &imported)
+        let mut tool_ids = resolve_tool_ids_with_extra(&self.tool_options.tools, &imported)
             .map_err(anyhow::Error::msg)?;
+        if self.interactive_tools && self.tool_options.tools.is_empty() {
+            tool_ids.extend(
+                [
+                    crate::tools::FS_WRITE_TOOL_ID,
+                    crate::tools::FS_APPEND_TOOL_ID,
+                    crate::tools::FS_MKDIR_TOOL_ID,
+                    crate::tools::PATCH_PREVIEW_TOOL_ID,
+                    crate::tools::PATCH_APPLY_TOOL_ID,
+                ]
+                .map(str::to_owned),
+            );
+            #[cfg(unix)]
+            tool_ids.push(crate::tools::PROCESS_RUN_TOOL_ID.to_owned());
+        }
         let runner = runner.with_session_settings(SessionSettings {
             workspace: project.root,
             models,

@@ -9,6 +9,8 @@ mod read;
 mod registry;
 mod search;
 mod stat;
+
+pub(crate) use common::is_auto_edit;
 #[cfg(test)]
 mod tests;
 

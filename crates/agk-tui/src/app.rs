@@ -164,7 +164,7 @@ impl Setting {
 
     fn title(self) -> &'static str {
         match self {
-            Self::Permissions => "Permission profile",
+            Self::Permissions => "Permission mode",
             Self::Effort => "Reasoning effort",
             Self::Model => "Select model",
         }
@@ -594,10 +594,11 @@ impl<'a> App<'a> {
 
     async fn cycle_permissions(&mut self) -> Result<()> {
         let Some(client) = self.client.as_mut() else {
-            self.status = "Open a session to select a permission profile".to_owned();
+            self.status = "Open a session to select a permission mode".to_owned();
             return Ok(());
         };
-        let values = client.choices("tools");
+        let mut values = client.choices("tools");
+        values.retain(|(value, _)| value != "none");
         if !values.is_empty() {
             let next = values
                 .iter()

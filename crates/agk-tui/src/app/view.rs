@@ -175,7 +175,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App<'_>) {
         Panel::Help => message(
             frame,
             "Keyboard shortcuts",
-            "/          Show commands that match the draft\n/model     Choose the session model\n/effort    Choose the model's reasoning effort\nCtrl+P     Search all commands\nCtrl+T     Open detailed transcript\nF4         Focus file changes, Enter to expand\nShift+Tab  Cycle permission profiles\nEnter      Send prompt\nAlt+Enter  Insert a newline\n↑↓         Move through the draft, then recall prompts\nPgUp/PgDn  Scroll transcript\nEsc        Cancel a running turn\nCtrl+C     Cancel or exit",
+            "/          Show commands that match the draft\n/model     Choose the session model\n/effort    Choose the model's reasoning effort\nCtrl+P     Search all commands\nCtrl+T     Open detailed transcript\nF4         Focus file changes, Enter to expand\nShift+Tab  Cycle permission modes\nEnter      Send prompt\nAlt+Enter  Insert a newline\n↑↓         Move through the draft, then recall prompts\nPgUp/PgDn  Scroll transcript\nEsc        Cancel a running turn\nCtrl+C     Cancel or exit",
             "Esc Close",
             17,
         ),
@@ -232,11 +232,12 @@ fn header(frame: &mut Frame<'_>, app: &App<'_>, area: Rect) {
 }
 
 fn effort(client: &crate::acp::Client) -> &str {
-    client
-        .selected("effort")
-        .and_then(|value| value.as_str())
-        .filter(|value| *value != "off")
-        .unwrap_or("default")
+    match client.selected("effort").and_then(|value| value.as_str()) {
+        Some("xhigh") => "extra high",
+        Some("max") => "maximum",
+        Some("off") | None => "default",
+        Some(value) => value,
+    }
 }
 
 fn status(frame: &mut Frame<'_>, app: &App<'_>, status: Rect, note: Rect) {
@@ -249,20 +250,16 @@ fn status(frame: &mut Frame<'_>, app: &App<'_>, status: Rect, note: Rect) {
             .split_once('/')
             .map_or(client.model.as_str(), |(_, id)| id);
         let effort = effort(client);
-        let permission = client
-            .selected("tools")
-            .and_then(|value| value.as_str())
-            .unwrap_or("configured");
+        let permission = match client.selected("tools").and_then(|value| value.as_str()) {
+            Some("auto") => "Auto",
+            Some("configured" | "manual") => "Manual",
+            Some("read-only") => "Read only",
+            Some("none") => "No tools",
+            _ => "",
+        };
         let settings = match status.width {
             60.. => format!("  ·  Effort {effort}  ·  {permission}"),
-            44.. => format!(
-                " · {effort} · {}",
-                if permission == "configured" {
-                    "config"
-                } else {
-                    permission
-                }
-            ),
+            44.. => format!(" · {effort} · {permission}"),
             _ => String::new(),
         };
         let usage = client.usage.as_ref().map(|usage| {
@@ -385,7 +382,18 @@ fn settings(frame: &mut Frame<'_>, app: &App<'_>, setting: Setting, index: usize
         .into_iter()
         .map(|(value, name)| {
             let marker = if Some(&value) == current { "  ✓" } else { "" };
-            ListItem::new(format!("{}{marker}", safe_text(&name)))
+            let mut line = Line::from(format!("{}{marker}", safe_text(&name)));
+            if let Some(description) = app
+                .client
+                .as_ref()
+                .and_then(|client| client.choice_description(setting.key(), &value))
+            {
+                line.push_span(Span::styled(
+                    format!("  {}", safe_text(description)),
+                    surface::quiet(),
+                ));
+            }
+            ListItem::new(line)
         })
         .collect();
     let hint = "↑↓ Move · Enter Apply · Esc Close";

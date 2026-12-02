@@ -330,6 +330,113 @@ async fn gemini_tool_signature_stays_private_across_acp_and_headless_replay() {
 }
 
 #[tokio::test]
+async fn gemini_effort_follows_the_active_model_and_leaves_acp_on_the_wire() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path().canonicalize().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1beta/openai/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"fixture reply\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            "text/event-stream",
+        ))
+        .mount(&server)
+        .await;
+    let env = cwd.join("gemini.env");
+    std::fs::write(
+        &env,
+        format!(
+            "GEMINI_API_KEY=fixture-gemini-key\nGEMINI_BASE_URL={}/v1beta/openai\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let arguments = [
+        "--provider",
+        "gemini",
+        "--env-file",
+        env.to_str().unwrap(),
+        "--model",
+        "gemini-4-neon",
+        "--allow-model",
+        "gemini-3.6-flash",
+        "--tools",
+        "none",
+    ];
+    let mut client = Client::launch_with_args(&cwd, None, &arguments, TIMEOUT).await;
+    client
+        .send(json!(1), "session/new", json!({"cwd":cwd}))
+        .await;
+    let created = client.read().await;
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    assert_eq!(selected(&created, "tools"), "auto");
+    let efforts = |response: &Value| {
+        response["result"]["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|option| option["id"] == "effort")
+            .unwrap()["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| option["value"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(efforts(&created), ["off", "low", "medium", "high", "xhigh"]);
+    client
+        .send(
+            json!(2),
+            "session/set_config_option",
+            json!({"sessionId":id,"configId":"effort","value":"xhigh"}),
+        )
+        .await;
+    assert_eq!(selected(&client.read().await, "effort"), "xhigh");
+    client
+        .send(
+            json!(3),
+            "session/prompt",
+            json!({"sessionId":id,"prompt":[{"type":"text","text":"reply briefly"}]}),
+        )
+        .await;
+    assert_eq!(
+        client.collect_until(3).await.1["result"]["stopReason"],
+        "end_turn"
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let request: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(request["model"], "gemini-4-neon");
+    assert_eq!(request["reasoning_effort"], "xhigh");
+
+    client
+        .send(
+            json!(4),
+            "session/set_config_option",
+            json!({"sessionId":id,"configId":"model","value":"gemini/gemini-3.6-flash"}),
+        )
+        .await;
+    let switched = client.read().await;
+    assert_eq!(
+        efforts(&switched),
+        ["off", "minimal", "low", "medium", "high"]
+    );
+    assert_eq!(selected(&switched, "effort"), "off");
+    client
+        .send(
+            json!(5),
+            "session/set_config_option",
+            json!({"sessionId":id,"configId":"effort","value":"xhigh"}),
+        )
+        .await;
+    assert_eq!(client.read().await["error"]["code"], -32602);
+    client.shutdown().await;
+}
+
+#[tokio::test]
 async fn native_acp_and_headless_cli_share_a_durable_thread() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().canonicalize().unwrap();

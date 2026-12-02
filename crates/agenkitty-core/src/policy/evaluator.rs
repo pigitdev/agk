@@ -79,14 +79,18 @@ impl PolicyEvaluator {
     /// The mode a spec resolves to under the config: an explicit class override
     /// wins; otherwise the spec's own default mode.
     pub fn effective_mode(&self, spec: &ToolSpec) -> ToolMode {
-        let class_override = match spec.class {
+        self.explicit_mode(spec).unwrap_or(spec.mode)
+    }
+
+    /// A mode explicitly configured for this tool class by the workspace.
+    pub fn explicit_mode(&self, spec: &ToolSpec) -> Option<ToolMode> {
+        match spec.class {
             ToolClass::Read => self.config.read_mode,
             ToolClass::Write => self.config.write_mode,
             ToolClass::Command => self.config.command_mode,
             ToolClass::Network => self.config.network_mode,
             ToolClass::Other => None,
-        };
-        class_override.unwrap_or(spec.mode)
+        }
     }
 }
 

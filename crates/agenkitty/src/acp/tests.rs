@@ -34,7 +34,7 @@ async fn tool_agent(dir: &Path) -> (Agent, String) {
                 workspace: dir.to_path_buf(),
                 models: vec!["local/default".into()],
                 default_effort: None,
-                default_profile: Default::default(),
+                default_profile: agenkitty_core::ToolProfile::Configured,
                 overrides: Default::default(),
             });
     let mut options = AgentRunOptions {

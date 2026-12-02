@@ -9,6 +9,8 @@ use url::Url;
 
 use super::{ProviderArg, ProviderEnvFile, ProviderOptions};
 
+mod lifecycle;
+
 pub(super) const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 const CATALOGUE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
@@ -32,7 +34,6 @@ pub(super) async fn discover(options: &mut ProviderOptions) {
         .await
         .ok()
         .flatten()
-        .filter(|models| !models.is_empty())
         .unwrap_or_else(|| bundled(provider));
     let mut seen: HashSet<_> = configured.into_iter().collect();
     for model in models {
@@ -45,13 +46,7 @@ pub(super) async fn discover(options: &mut ProviderOptions) {
 async fn fetch(provider: ProviderArg, env: &ProviderEnvFile) -> Option<Vec<String>> {
     let key = env.key(provider).ok()?;
     let endpoint = model_endpoint(provider, provider.configured_base_url(env).as_deref())?;
-    let host = endpoint.host_str().unwrap_or_default();
-    let official = match provider {
-        ProviderArg::OpenAi => host == "api.openai.com",
-        ProviderArg::Gemini => host == "generativelanguage.googleapis.com",
-        ProviderArg::Qwen => host.ends_with(".aliyuncs.com"),
-        _ => false,
-    };
+    let official = official_endpoint(provider, &endpoint);
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -80,6 +75,45 @@ async fn fetch(provider: ProviderArg, env: &ProviderEnvFile) -> Option<Vec<Strin
     }
     let document = serde_json::from_slice(&body).ok()?;
     listed_models(provider, &document, official)
+}
+
+fn official_endpoint(provider: ProviderArg, endpoint: &Url) -> bool {
+    let host = endpoint.host_str().unwrap_or_default();
+    match provider {
+        ProviderArg::OpenAi => host == "api.openai.com",
+        ProviderArg::Anthropic => host == "api.anthropic.com",
+        ProviderArg::Gemini => host == "generativelanguage.googleapis.com",
+        ProviderArg::OpenRouter => matches!(host, "openrouter.ai" | "eu.openrouter.ai"),
+        ProviderArg::Qwen => host.ends_with(".aliyuncs.com"),
+        ProviderArg::Mock => false,
+    }
+}
+
+/// Keep legacy CLI defaults for script callers, while new interactive
+/// accounts on the official services start with a supported Chat model.
+pub(super) fn interactive_default(
+    options: &ProviderOptions,
+    env: &ProviderEnvFile,
+) -> Option<&'static str> {
+    let provider = options.provider();
+    if options.model.is_some()
+        || !options.allow_model.is_empty()
+        || env.model.is_some()
+        || provider
+            .env_prefix()
+            .is_some_and(|prefix| std::env::var_os(format!("{prefix}MODEL")).is_some())
+    {
+        return None;
+    }
+    let endpoint = model_endpoint(provider, provider.configured_base_url(env).as_deref())?;
+    if !official_endpoint(provider, &endpoint) {
+        return None;
+    }
+    match provider {
+        ProviderArg::OpenAi => Some("gpt-5.4-mini"),
+        ProviderArg::OpenRouter => Some("openai/gpt-5.4-mini"),
+        _ => None,
+    }
 }
 
 fn model_endpoint(provider: ProviderArg, configured_base_url: Option<&str>) -> Option<Url> {
@@ -126,13 +160,18 @@ fn listed_models(provider: ProviderArg, document: &Value, official: bool) -> Opt
     let mut seen = HashSet::new();
     let models = entries
         .iter()
+        .filter(|entry| !lifecycle::marked_for_retirement(provider, entry))
         .filter(|entry| {
             entry["architecture"]["output_modalities"]
                 .as_array()
                 .is_none_or(|modalities| modalities.iter().any(|modality| modality == "text"))
         })
         .filter_map(|entry| model_alias(provider, entry["id"].as_str()?, official))
-        .filter(|id| known_chat.as_ref().is_none_or(|known| known.contains(id)))
+        .filter(|id| {
+            known_chat
+                .as_ref()
+                .is_none_or(|known| known.contains(id) || newer_openai_chat(id))
+        })
         .filter(|id| seen.insert(id.clone()))
         .take(MAX_MODELS)
         .collect();
@@ -165,13 +204,29 @@ fn model_alias(provider: ProviderArg, id: &str, official: bool) -> Option<String
     {
         return None;
     }
-    if official && uses_specialized_api(provider, id) {
+    if official && (uses_specialized_api(provider, id) || lifecycle::outdated_id(provider, id)) {
         return None;
     }
     let alias = format!("{namespace}/{id}");
+    if official
+        && catalog::model_capabilities(&ModelRef::new(&alias)).is_some_and(|caps| caps.deprecated)
+    {
+        return None;
+    }
     catalog::lookup_generation(&ModelRef::new(alias.as_str()))
         .is_none()
         .then_some(alias)
+}
+
+fn newer_openai_chat(id: &str) -> bool {
+    // These current families expose Chat Completions. Some models in the
+    // registry (including Pro variants) only expose the Responses API.
+    let model = ModelRef::new(id);
+    let is_chat = matches!(
+        model.model(),
+        "gpt-5.4-mini" | "gpt-5.4" | "gpt-5.5" | "gpt-6.2-sol"
+    );
+    is_chat && catalog::model_capabilities(&model).is_some()
 }
 
 /// Gemini and Model Studio include models for other APIs in their listings.
@@ -182,23 +237,40 @@ fn uses_specialized_api(provider: ProviderArg, id: &str) -> bool {
             [
                 "nano-banana",
                 "gemini-nano-banana",
+                "gemini-omni-",
                 "imagen-",
                 "veo-",
                 "lyria-",
+                "deep-research-",
+                "antigravity-",
+                "genie-",
             ]
             .iter()
             .any(|family| id.starts_with(family))
+                || matches!(id, "aqa" | "gemini-decision-1")
                 || id.starts_with("gemini-")
-                    && id
-                        .split('-')
-                        .any(|part| matches!(part, "image" | "tts" | "embedding" | "live"))
+                    && id.split('-').any(|part| {
+                        matches!(
+                            part,
+                            "image"
+                                | "tts"
+                                | "embedding"
+                                | "live"
+                                | "transcribe"
+                                | "audio"
+                                | "streaming"
+                        )
+                    })
         }
-        ProviderArg::Qwen => id.split('-').any(|part| {
-            matches!(
-                part,
-                "image" | "tts" | "asr" | "embedding" | "realtime" | "livetranslate"
-            )
-        }),
+        ProviderArg::Qwen => {
+            id == "decision-model"
+                || id.split('-').any(|part| {
+                    matches!(
+                        part,
+                        "image" | "tts" | "asr" | "embedding" | "realtime" | "livetranslate"
+                    )
+                })
+        }
         _ => false,
     }
 }
@@ -208,6 +280,8 @@ fn bundled(provider: ProviderArg) -> Vec<String> {
         .iter()
         .filter(|model| model.id.provider() == Some(provider.model_namespace()))
         .filter(|model| !model.image_output && !model.audio_output)
+        .filter(|model| !lifecycle::outdated_id(provider, model.id.model()))
+        .filter(|model| catalog::model_capabilities(&model.id).is_none_or(|caps| !caps.deprecated))
         .map(|model| model.id.as_str().to_owned())
         .collect()
 }
@@ -273,26 +347,31 @@ mod tests {
         let document = json!({
             "data": [
                 {"id":"gpt-5-mini"},
+                {"id":"gpt-5.4-mini"},
                 {"id":"text-embedding-3-small"},
                 {"id":"vendor/coder"}
             ]
         });
         assert_eq!(
             listed_models(ProviderArg::OpenAi, &document, true).unwrap(),
-            ["openai/gpt-5-mini"]
+            ["openai/gpt-5.4-mini"]
         );
         assert!(
             listed_models(ProviderArg::OpenAi, &document, false)
                 .unwrap()
                 .contains(&"openai/vendor/coder".to_owned())
         );
-        assert!(bundled(ProviderArg::OpenAi).contains(&"openai/gpt-4.1".to_owned()));
+        assert!(!bundled(ProviderArg::OpenAi).contains(&"openai/gpt-4.1".to_owned()));
     }
 
     #[test]
     fn direct_catalogues_keep_chat_models_and_exclude_specialized_variants() {
         let gemini = json!({"data": [
             {"id":"models/gemini-3.8-flash"},
+            {"id":"models/gemini-3.5-flash-lite"},
+            {"id":"models/gemini-3.7-flash"},
+            {"id":"models/gemini-3.1-flash-lite-preview"},
+            {"id":"models/gemini-2.5-pro"},
             {"id":"models/gemini-3.8-flash-tts"},
             {"id":"models/gemini-3-pro-image-preview"},
             {"id":"models/gemini-nano-banana-2.1"},
@@ -300,10 +379,11 @@ mod tests {
         ]});
         assert_eq!(
             listed_models(ProviderArg::Gemini, &gemini, true).unwrap(),
-            ["gemini/gemini-3.8-flash"]
+            ["gemini/gemini-3.8-flash", "gemini/gemini-3.5-flash-lite"]
         );
         let qwen = json!({"data": [
             {"id":"qwen3.8-omni-flash"},
+            {"id":"qwen3.5-plus"},
             {"id":"qwen3.8-omni-flash-realtime"},
             {"id":"qwen-image-3.0"},
             {"id":"qwen-audio-3.0-asr-flash"},
@@ -317,6 +397,27 @@ mod tests {
             listed_models(ProviderArg::Qwen, &qwen, false)
                 .unwrap()
                 .contains(&"qwen/qwen3.8-omni-flash-realtime".to_owned())
+        );
+    }
+
+    #[test]
+    fn provider_lifecycle_overrides_a_listed_model() {
+        let anthropic = json!({"data": [
+            {"id":"claude-still-active","lifecycle":"active"},
+            {"id":"claude-older","lifecycle":"deprecated"},
+            {"id":"claude-very-old","lifecycle":"retired"}
+        ]});
+        assert_eq!(
+            listed_models(ProviderArg::Anthropic, &anthropic, true).unwrap(),
+            ["anthropic/claude-still-active"]
+        );
+        let router = json!({"data": [
+            {"id":"vendor/active","expiration_date":null},
+            {"id":"vendor/older","expiration_date":"2027-01-01"}
+        ]});
+        assert_eq!(
+            listed_models(ProviderArg::OpenRouter, &router, true).unwrap(),
+            ["openrouter/vendor/active"]
         );
     }
 }

@@ -42,7 +42,8 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
             .and_then(|path| std::fs::read(path).ok())
             .and_then(|bytes| serde_json::from_slice::<SavedSettings>(&bytes).ok())
     };
-    let options = args.options.with_host_mcp()?;
+    let mut options = args.options.with_host_mcp()?;
+    options.interactive_tools = true;
     let mut template = options.provider.clone();
     let explicit_models = !template.allow_model.is_empty();
     if template.provider.is_none() {
@@ -90,15 +91,16 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
             let mut session = options.clone();
             session.provider = providers[index].clone();
             session.provider.api_key = key;
-            if let Some(settings) = saved() {
-                settings.restore(&mut session)?;
+            let explicit_model = session.provider.model.is_some();
+            let env = session.provider.read_env_file()?;
+            if let Some(model) = model_catalogue::interactive_default(&session.provider, &env) {
+                session.provider.model = Some(model.to_owned());
             }
+            let settings = saved();
             let discover = !explicit_models || session.provider.provider() != template.provider();
             if session.provider.provider() == ProviderArg::Qwen {
                 ensure!(
-                    ProviderArg::Qwen
-                        .configured_base_url(&session.provider.read_env_file()?)
-                        .is_some(),
+                    ProviderArg::Qwen.configured_base_url(&env).is_some(),
                     "Set QWEN_BASE_URL to use Qwen"
                 );
             }
@@ -109,6 +111,9 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
             tasks.spawn(async move {
                 if discover {
                     model_catalogue::discover(&mut session.provider).await;
+                }
+                if let Some(settings) = settings {
+                    let _ = settings.restore(&mut session, explicit_model);
                 }
                 // The ACP client reports connection errors to the terminal.
                 let _ = crate::acp::run_stream(BufReader::new(reader), writer, session).await;
@@ -198,12 +203,12 @@ impl SavedSettings {
             model: choice("model").context("Missing session model")?.to_owned(),
             effort: crate::settings::parse_choice(choice("effort").unwrap_or("off"))
                 .map_err(anyhow::Error::msg)?,
-            tool_profile: crate::settings::parse_choice(choice("tools").unwrap_or("configured"))
+            tool_profile: crate::settings::parse_choice(choice("tools").unwrap_or("auto"))
                 .map_err(anyhow::Error::msg)?,
         })
     }
 
-    fn restore(&self, session: &mut SessionOptions) -> Result<()> {
+    fn restore(&self, session: &mut SessionOptions, explicit_model: bool) -> Result<()> {
         session
             .tool_options
             .tool_profile
@@ -214,16 +219,9 @@ impl SavedSettings {
         }
         let env = provider.read_env_file()?;
         let configured = provider.models(&env)?;
-        if provider.model.is_none()
-            && configured[0] != self.model
-            && (provider.allow_model.is_empty() || configured.contains(&self.model))
-        {
-            let mut candidate = provider.clone();
-            candidate.model = Some(self.model.clone());
-            candidate.allow_model.push(configured[0].clone());
-            if candidate.models(&env).is_ok() {
-                *provider = candidate;
-            }
+        if !explicit_model && configured[0] != self.model && configured.contains(&self.model) {
+            provider.model = Some(self.model.clone());
+            provider.allow_model.push(configured[0].clone());
         }
         if provider.models(&env)?.first() == Some(&self.model)
             && effort_levels(&self.model).contains(&self.effort)
@@ -236,7 +234,13 @@ impl SavedSettings {
 
 fn account(options: &ProviderOptions) -> Result<Account> {
     let env = options.read_env_file()?;
-    let models = options.models(&env)?;
+    let models = if let Some(model) = model_catalogue::interactive_default(options, &env) {
+        let mut options = options.clone();
+        options.model = Some(model.to_owned());
+        options.models(&env)?
+    } else {
+        options.models(&env)?
+    };
     let provider = options.provider();
     let key_variable = provider.key_variable();
     let access = match &key_variable {
@@ -292,7 +296,7 @@ mod tests {
             effort: ThinkingLevel::Low,
             tool_profile: ToolProfile::ReadOnly,
         };
-        preferences.restore(&mut restored).unwrap();
+        preferences.restore(&mut restored, false).unwrap();
         let models = |options: &SessionOptions| {
             let env = options.provider.read_env_file().unwrap();
             options.provider.models(&env).unwrap()
@@ -305,7 +309,7 @@ mod tests {
         );
 
         let mut restricted = options(&["--allow-model", "gpt-4.1", "--tool-profile", "none"]);
-        preferences.restore(&mut restricted).unwrap();
+        preferences.restore(&mut restricted, false).unwrap();
         assert_eq!(models(&restricted), ["openai/gpt-5-mini", "openai/gpt-4.1"]);
         assert_eq!(restricted.effort, None);
         assert_eq!(
@@ -314,7 +318,7 @@ mod tests {
         );
 
         let mut overridden = options(&["--model", "gpt-5", "--effort", "high"]);
-        preferences.restore(&mut overridden).unwrap();
+        preferences.restore(&mut overridden, true).unwrap();
         assert_eq!(models(&overridden), ["openai/gpt-5"]);
         assert_eq!(overridden.effort, Some(ThinkingLevel::High));
     }

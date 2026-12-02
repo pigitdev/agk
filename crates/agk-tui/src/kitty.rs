@@ -1,75 +1,55 @@
 use ratatui::{
-    Frame,
-    layout::Rect,
     style::{Color, Style},
-    text::{Line, Span},
-    widgets::Paragraph,
+    text::Span,
 };
 
 use crate::surface;
 
-// AgenKitty's canonical loaf pose, converted directly from its 16 × 14 SVG pixel grid.
+// Sample the silhouette, eyes, nose, and collar from AgenKitty's 16 × 14 loaf.
 const LOAF: &str = include_str!("../assets/kitty.txt");
+const COLUMNS: [usize; 10] = [2, 3, 4, 5, 7, 8, 10, 11, 12, 14];
+const ROWS: [(usize, usize); 3] = [(0, 3), (4, 6), (9, 12)];
+pub(crate) const WIDTH: u16 = COLUMNS.len() as u16;
 
-pub(crate) fn render(frame: &mut Frame<'_>, area: Rect) {
-    let full = area.height >= 16 && area.width >= 32;
-    let rows: Vec<_> = LOAF.lines().collect();
-    let (width, height) = if full { (32, 14) } else { (16, 7) };
-    if area.width < width || area.height < height + 1 {
-        return;
-    }
-    let light = surface::light_background();
+pub(crate) fn mark() -> [Vec<Span<'static>>; 3] {
+    let pixels: Vec<_> = LOAF.lines().map(str::as_bytes).collect();
     let color = surface::color_enabled();
-    let lines: Vec<_> = (0..height)
-        .map(|y| {
-            let spans: Vec<_> = (0..usize::from(width))
-                .map(|x| {
-                    let pixel = if full {
-                        pixel(&rows, x / 2, usize::from(y))
-                    } else {
-                        let first = pixel(&rows, x, usize::from(y) * 2);
-                        let second = pixel(&rows, x, usize::from(y) * 2 + 1);
-                        match (first, second) {
-                            (mark @ (b'o' | b'@'), _) | (_, mark @ (b'o' | b'@')) => mark,
-                            (b' ', other) => other,
-                            (other, _) => other,
-                        }
+    ROWS.map(|(top, bottom)| {
+        COLUMNS
+            .iter()
+            .map(|&column| {
+                let upper = pixels[top].get(column).copied().unwrap_or(b' ');
+                let lower = pixels[bottom].get(column).copied().unwrap_or(b' ');
+                let (glyph, style) = if color {
+                    match (pixel_color(upper), pixel_color(lower)) {
+                        (Some(upper), Some(lower)) => ("▀", Style::new().fg(upper).bg(lower)),
+                        (Some(upper), None) => ("▀", Style::new().fg(upper)),
+                        (None, Some(lower)) => ("▄", Style::new().fg(lower)),
+                        (None, None) => (" ", Style::default()),
+                    }
+                } else {
+                    let glyph = match (upper, lower) {
+                        (b' ', b' ') => " ",
+                        (b' ', _) => "▄",
+                        (_, b' ') => "▀",
+                        (b'o', _) => "▄",
+                        (_, b'@') => "▀",
+                        _ => "█",
                     };
-                    let style = if color {
-                        style(pixel, light)
-                    } else {
-                        Style::default()
-                    };
-                    Span::styled(char::from(pixel).to_string(), style)
-                })
-                .collect();
-            Line::from(spans)
-        })
-        .collect();
-    frame.render_widget(
-        Paragraph::new(lines),
-        surface::centered(area, width, height),
-    );
+                    (glyph, Style::default())
+                };
+                Span::styled(glyph, style)
+            })
+            .collect()
+    })
 }
 
-fn pixel(rows: &[&str], x: usize, y: usize) -> u8 {
-    rows.get(y)
-        .and_then(|row| row.as_bytes().get(x))
-        .copied()
-        .unwrap_or(b' ')
-}
-
-fn style(pixel: u8, light: bool) -> Style {
+fn pixel_color(pixel: u8) -> Option<Color> {
     match pixel {
-        b'#' => Style::new().fg(Color::Rgb(201, 138, 20)),
-        b'+' => Style::new().fg(if light {
-            Color::Rgb(143, 95, 16)
-        } else {
-            Color::Rgb(233, 192, 105)
-        }),
-        b'o' => Style::new().fg(Color::Rgb(20, 163, 90)),
-        b'@' => Style::new().fg(Color::Rgb(38, 38, 46)),
-        b':' => Style::new().fg(Color::Rgb(143, 95, 16)),
-        _ => Style::default(),
+        b'#' => Some(Color::Rgb(201, 138, 20)),
+        b'+' | b':' => Some(Color::Rgb(233, 192, 105)),
+        b'o' => Some(Color::Rgb(20, 163, 90)),
+        b'@' => Some(Color::Rgb(38, 38, 46)),
+        _ => None,
     }
 }

@@ -2,10 +2,11 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
+
+use crate::composer_rows::VisualRows;
 
 use crate::upstream::paste_burst::{CharDecision, FlushResult, PasteBurst};
-use crate::upstream::width::display_width;
 
 const DRAFT_LIMIT: usize = 64 * 1024;
 
@@ -13,6 +14,9 @@ const DRAFT_LIMIT: usize = 64 * 1024;
 pub(crate) struct Composer {
     draft: String,
     cursor: usize,
+    editor_width: usize,
+    scroll: usize,
+    preferred_column: Option<usize>,
     history: VecDeque<String>,
     recall: Option<usize>,
     before_recall: String,
@@ -72,6 +76,7 @@ impl Composer {
         }
         self.draft.insert_str(self.cursor, &retained);
         self.cursor += retained.len();
+        self.after_edit();
     }
 
     fn insert_char(&mut self, ch: char, now: Instant) {
@@ -97,6 +102,7 @@ impl Composer {
                     self.draft
                         .drain(grab.start_byte..grab.start_byte + grab.grabbed.len());
                     self.cursor = grab.start_byte;
+                    self.after_edit();
                     self.paste.append_char_to_buffer(ch, now);
                 } else {
                     self.insert(ch.encode_utf8(&mut [0; 4]));
@@ -126,6 +132,10 @@ impl Composer {
         self.flush();
         self.paste.clear_window_after_non_char();
 
+        if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            self.preferred_column = None;
+        }
+
         match key.code {
             KeyCode::Enter
                 if burst
@@ -139,30 +149,38 @@ impl Composer {
                 self.cursor = 0;
                 self.recall = None;
                 self.before_recall.clear();
+                self.scroll = 0;
                 return Some(std::mem::take(&mut self.draft));
+            }
+            KeyCode::Left
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+            {
+                self.cursor = self.previous_word();
+                self.align_caret();
+            }
+            KeyCode::Right
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+            {
+                self.cursor = self.next_word();
+                self.align_caret();
             }
             KeyCode::Left => self.cursor = self.previous_boundary(),
             KeyCode::Right => self.cursor = self.next_boundary(),
-            KeyCode::Home => {
-                self.cursor = self.draft[..self.cursor]
-                    .rfind('\n')
-                    .map_or(0, |index| index + 1)
+            KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => self.line_edge(true),
+            KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => self.line_edge(false),
+            KeyCode::Home => self.line_edge(true),
+            KeyCode::End => self.line_edge(false),
+            KeyCode::Backspace => self.delete(self.previous_boundary(), self.cursor),
+            KeyCode::Delete => self.delete(self.cursor, self.next_boundary()),
+            KeyCode::Char('w') if key.modifiers == KeyModifiers::CONTROL => {
+                self.delete(self.previous_word(), self.cursor);
             }
-            KeyCode::End => {
-                self.cursor = self.draft[self.cursor..]
-                    .find('\n')
-                    .map_or(self.draft.len(), |index| self.cursor + index)
-            }
-            KeyCode::Backspace => {
-                let start = self.previous_boundary();
-                self.draft.drain(start..self.cursor);
-                self.cursor = start;
-            }
-            KeyCode::Delete => {
-                self.draft.drain(self.cursor..self.next_boundary());
-            }
-            KeyCode::Up => self.move_history(true),
-            KeyCode::Down => self.move_history(false),
+            KeyCode::Up => self.move_vertical(true),
+            KeyCode::Down => self.move_vertical(false),
             _ => {}
         }
         None
@@ -210,38 +228,135 @@ impl Composer {
             Some(index) => self.history[index].clone(),
             None => std::mem::take(&mut self.before_recall),
         };
-        self.cursor = self.draft.len();
+        self.cursor = if older { 0 } else { self.draft.len() };
+        self.preferred_column = None;
     }
 
-    pub fn rows(&self, width: usize) -> (Vec<String>, (usize, usize)) {
-        let mut rows = Vec::new();
-        let mut line = String::new();
-        let mut column = 0;
-        let mut caret = None;
-        for (index, glyph) in self.draft.grapheme_indices(true) {
-            let display = if glyph == "\t" { "    " } else { glyph };
-            let char_width = display_width(display);
-            if column > 0 && column + char_width > width {
-                rows.push(std::mem::take(&mut line));
-                column = 0;
-            }
-            if index >= self.cursor && caret.is_none() {
-                caret = Some((rows.len(), column));
-            }
-            if glyph == "\n" {
-                rows.push(std::mem::take(&mut line));
-                column = 0;
-            } else {
-                line.push_str(display);
-                column += char_width;
-            }
+    pub fn viewport(&mut self, width: usize, max_height: usize) -> (Vec<String>, (usize, usize)) {
+        self.editor_width = width.max(1);
+        let rows = self.visual_rows();
+        let (row, column) = rows.cursor(&self.draft, self.cursor);
+        let visible = rows.len().min(max_height.max(1));
+        self.scroll = self.scroll.clamp(
+            row.saturating_sub(visible - 1),
+            row.min(rows.len() - visible),
+        );
+        (
+            rows.display(&self.draft, self.scroll, visible),
+            (row - self.scroll, column),
+        )
+    }
+
+    fn visual_rows(&self) -> VisualRows {
+        VisualRows::new(&self.draft, self.editor_width.max(1))
+    }
+
+    fn move_vertical(&mut self, up: bool) {
+        let edge = if up { 0 } else { self.draft.len() };
+        if self.cursor == edge {
+            self.move_history(up);
+            return;
         }
-        rows.push(line);
-        if column >= width && caret.is_none() {
-            rows.push(String::new());
-            column = 0;
+        let rows = self.visual_rows();
+        let (row, column) = rows.cursor(&self.draft, self.cursor);
+        let target = if up {
+            row.checked_sub(1)
+        } else {
+            (row + 1 < rows.len()).then_some(row + 1)
+        };
+        if let Some(target) = target {
+            let column = *self.preferred_column.get_or_insert(column);
+            self.cursor = rows.offset(&self.draft, target, column);
+        } else {
+            self.cursor = edge;
+            self.preferred_column = None;
         }
-        let caret = caret.unwrap_or((rows.len() - 1, column));
-        (rows, caret)
+    }
+
+    fn line_edge(&mut self, start: bool) {
+        let rows = self.visual_rows();
+        let (row, _) = rows.cursor(&self.draft, self.cursor);
+        let column = if start { 0 } else { usize::MAX };
+        self.cursor = rows.offset(&self.draft, row, column);
+    }
+
+    fn previous_word(&self) -> usize {
+        self.draft[..self.cursor]
+            .unicode_word_indices()
+            .next_back()
+            .map_or(0, |(start, _)| start)
+    }
+
+    fn next_word(&self) -> usize {
+        self.draft[self.cursor..]
+            .unicode_word_indices()
+            .next()
+            .map_or(self.draft.len(), |(start, word)| {
+                self.cursor + start + word.len()
+            })
+    }
+
+    fn delete(&mut self, start: usize, end: usize) {
+        self.draft.drain(start..end);
+        self.cursor = start;
+        self.after_edit();
+    }
+
+    fn after_edit(&mut self) {
+        self.preferred_column = None;
+        self.align_caret();
+    }
+
+    fn align_caret(&mut self) {
+        // Editing can join text on either side of the caret into a new grapheme.
+        let mut caret = GraphemeCursor::new(self.cursor, self.draft.len(), true);
+        if caret.is_boundary(&self.draft, 0) == Ok(false) {
+            self.cursor = caret
+                .next_boundary(&self.draft, 0)
+                .ok()
+                .flatten()
+                .unwrap_or(self.draft.len());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vertical_keys_move_through_wrapped_draft_before_history() {
+        let mut editor = Composer::default();
+        editor.remember("earlier");
+        editor.replace("alpha beta\nx\nlast line");
+        assert_eq!(editor.viewport(7, 2).1, (1, 4));
+
+        editor.key(KeyCode::Up.into(), false);
+        assert_eq!(editor.viewport(7, 2).1, (0, 4));
+        editor.key(KeyCode::Up.into(), false);
+        assert_eq!(&editor.draft[..editor.cursor], "alpha beta\nx");
+        editor.key(KeyCode::Up.into(), false);
+        assert_eq!(&editor.draft[..editor.cursor], "alpha beta");
+        editor.key(KeyCode::Up.into(), false);
+        assert_eq!(&editor.draft[..editor.cursor], "alph");
+        editor.key(KeyCode::Up.into(), false);
+        assert_eq!(editor.cursor, 0);
+        editor.key(KeyCode::Up.into(), false);
+        assert_eq!(editor.text(), "earlier");
+        editor.key(KeyCode::Down.into(), false);
+        editor.key(KeyCode::Down.into(), false);
+        assert_eq!(editor.text(), "alpha beta\nx\nlast line");
+    }
+
+    #[test]
+    fn insertion_keeps_cursor_on_grapheme_boundary() {
+        let mut editor = Composer::default();
+        editor.replace("👩👩");
+        editor.key(KeyCode::Left.into(), false);
+        editor.explicit_paste("\u{200d}");
+        assert_eq!(editor.text(), "👩‍👩");
+        assert_eq!(editor.cursor, editor.draft.len());
+        editor.key(KeyCode::Backspace.into(), false);
+        assert!(editor.text().is_empty());
     }
 }

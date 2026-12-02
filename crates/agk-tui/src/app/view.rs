@@ -2,9 +2,9 @@ use agk_core::{SessionUsage, Usage};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    style::{Modifier, Style},
+    style::{Modifier, Style, Stylize},
     text::{Line, Span},
-    widgets::{Clear, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 
 use super::{App, Panel, Setting, account_rows, commands::BuiltIn};
@@ -14,54 +14,38 @@ use crate::surface;
 use crate::transcript::safe_text;
 use crate::upstream::footer_hint::first_fitting_line;
 use crate::upstream::owned_layout::{
-    ChatLayout, LIVE_PREFIX_COLS, max_editor_rows, prompt_style, render_composer, session_header,
+    ChatLayout, draw_rail, editor_width, max_editor_rows, prompt_style, render_composer,
 };
 
-pub(super) fn draw(frame: &mut Frame<'_>, app: &App<'_>) {
+pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App<'_>) {
     let area = frame.area();
     if area.width < 8 || area.height < 5 {
         return;
     }
-    let editor_width = area.width.saturating_sub(LIVE_PREFIX_COLS + 1);
-    let (rows, (caret_row, caret_column)) = app.composer.rows(usize::from(editor_width));
-    let visible = rows.len().min(max_editor_rows(area));
-    let layout = ChatLayout::new(area, visible as u16);
+    let (rows, caret) = app
+        .composer
+        .viewport(editor_width(area.width), max_editor_rows(area));
+    let layout = ChatLayout::new(area, rows.len() as u16);
     let modal = !matches!(app.panel, Panel::Compose) || !app.permissions.is_empty();
 
     header(frame, app, layout.header);
-    if app.transcript.is_empty() && !modal && !app.is_turn() && app.composer.text().is_empty() {
-        kitty::render(frame, layout.transcript);
-    } else {
-        let lines = app.transcript.lines(layout.transcript.width);
-        let height = usize::from(layout.transcript.height);
-        let start = lines
-            .len()
-            .saturating_sub(height)
-            .saturating_sub(app.scroll);
-        let visible: Vec<_> = lines.into_iter().skip(start).take(height).collect();
-        frame.render_widget(Paragraph::new(visible), layout.transcript);
-    }
+    let lines = app.transcript.lines(layout.transcript.width);
+    let height = usize::from(layout.transcript.height);
+    let last_page = lines.len().saturating_sub(height);
+    app.scroll = app.scroll.min(last_page);
+    let start = last_page - app.scroll;
+    let visible: Vec<_> = lines.into_iter().skip(start).take(height).collect();
+    frame.render_widget(Paragraph::new(visible), layout.transcript);
 
     if !modal {
-        let first = caret_row.saturating_sub(visible - 1);
         let draft = if app.composer.text().is_empty() {
-            vec![Line::styled("Ask AGK to do anything", surface::quiet())]
+            vec![Line::styled("Describe a task", surface::quiet())]
         } else {
-            rows.into_iter()
-                .skip(first)
-                .take(visible)
-                .map(Line::from)
-                .collect()
+            rows.into_iter().map(Line::from).collect()
         };
-        render_composer(
-            frame,
-            layout.composer,
-            draft,
-            (caret_row - first, caret_column),
-            prompt_style(false),
-        );
+        render_composer(frame, layout.composer, draft, caret, prompt_style(false));
     }
-    status(frame, app, layout.status, layout.footer);
+    status(frame, app, layout.status, layout.footer, !modal);
     if let Some(permission) = app.permissions.front() {
         let details = if permission.detail.is_empty() {
             permission.title.clone()
@@ -140,7 +124,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &App<'_>) {
         Panel::Help => message(
             frame,
             "Keyboard shortcuts",
-            "/          Show commands that match the draft\nCtrl+P     Search all commands\nShift+Tab  Cycle permission profiles\nEnter      Send prompt\nAlt+Enter  Insert a newline\n↑↓         Recall prompts\nPgUp/PgDn  Scroll transcript\nEsc        Cancel a running turn\nCtrl+C     Cancel or exit",
+            "/          Show commands that match the draft\nCtrl+P     Search all commands\nShift+Tab  Cycle permission profiles\nEnter      Send prompt\nAlt+Enter  Insert a newline\n↑↓         Move through the draft, then recall prompts\nPgUp/PgDn  Scroll transcript\nEsc        Cancel a running turn\nCtrl+C     Cancel or exit",
             "Esc Close",
             13,
         ),
@@ -153,14 +137,40 @@ fn header(frame: &mut Frame<'_>, app: &App<'_>, area: Rect) {
     }
     let directory =
         safe_text(&app.options.workspace.display().to_string()).replace(['\n', '\t'], " ");
-    frame.render_widget(Paragraph::new(session_header(&directory, area.width)), area);
-    if area.width >= 64
+    let session = app.client.as_ref().map_or_else(
+        || app.options.accounts[app.active].name.clone(),
+        |client| {
+            let provider = &app.options.accounts[app.active].name;
+            format!("{} · {} · {}", client.model, effort(client), provider)
+        },
+    );
+    let show_kitty = app.transcript.is_empty() && area.width >= kitty::WIDTH + 16;
+    let indent = if show_kitty { kitty::WIDTH + 3 } else { 1 };
+    let cells = usize::from(area.width.saturating_sub(indent + 1));
+    let version = env!("CARGO_PKG_VERSION");
+    let details = [
+        Line::from(vec!["AGK".bold(), format!(" v{version}").dim()]),
+        Line::styled(surface::fit(&safe_text(&session), cells), surface::quiet()),
+        Line::styled(surface::fit(&directory, cells), surface::quiet()),
+    ];
+    let mut lines = vec![Line::default()];
+    for (row, detail) in kitty::mark().into_iter().zip(details) {
+        let mut spans = vec![Span::raw(" ")];
+        if show_kitty {
+            spans.extend(row);
+            spans.push(Span::raw("  "));
+        }
+        spans.extend(detail.spans);
+        lines.push(Line::from(spans));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+    if !show_kitty
+        && area.width >= 64
         && let Some(client) = &app.client
     {
-        let label = format!("{}  ", client.session);
-        let x = area
-            .right()
-            .saturating_sub(crate::upstream::width::display_width(&label) as u16);
+        let label = safe_text(&client.session);
+        let label = surface::fit(&label, usize::from(area.width / 2));
+        let x = area.right() - crate::upstream::width::display_width(&label) as u16 - 2;
         frame.buffer_mut().set_span(
             x,
             area.y + 1,
@@ -170,7 +180,15 @@ fn header(frame: &mut Frame<'_>, app: &App<'_>, area: Rect) {
     }
 }
 
-fn status(frame: &mut Frame<'_>, app: &App<'_>, status: Rect, note: Rect) {
+fn effort(client: &crate::acp::Client) -> &str {
+    client
+        .selected("effort")
+        .and_then(|value| value.as_str())
+        .filter(|value| *value != "off")
+        .unwrap_or("default")
+}
+
+fn status(frame: &mut Frame<'_>, app: &App<'_>, status: Rect, note: Rect, docked: bool) {
     let mut labels = Vec::new();
     let mut usage_hint = None;
     if let Some(client) = &app.client {
@@ -179,11 +197,7 @@ fn status(frame: &mut Frame<'_>, app: &App<'_>, status: Rect, note: Rect) {
             .model
             .split_once('/')
             .map_or(client.model.as_str(), |(_, id)| id);
-        let effort = client
-            .selected("effort")
-            .and_then(|value| value.as_str())
-            .filter(|value| *value != "off")
-            .unwrap_or("default");
+        let effort = effort(client);
         let permission = client
             .selected("tools")
             .and_then(|value| value.as_str())
@@ -218,7 +232,7 @@ fn status(frame: &mut Frame<'_>, app: &App<'_>, status: Rect, note: Rect) {
             String::new()
         };
         let provider = format!("  {provider}  ");
-        let remaining = usize::from(status.width).saturating_sub(
+        let remaining = usize::from(status.width.saturating_sub(2)).saturating_sub(
             crate::upstream::width::display_width(&provider)
                 + crate::upstream::width::display_width(&settings)
                 + crate::upstream::width::display_width(&indicator),
@@ -235,7 +249,22 @@ fn status(frame: &mut Frame<'_>, app: &App<'_>, status: Rect, note: Rect) {
             surface::quiet(),
         ));
     }
-    frame.render_widget(Paragraph::new(Line::from(labels)), status);
+    let style = if docked {
+        prompt_style(false)
+    } else {
+        Style::default()
+    };
+    frame.render_widget(Block::default().style(style), status);
+    let content = Rect::new(
+        status.x + 2,
+        status.y,
+        status.width.saturating_sub(2),
+        status.height,
+    );
+    frame.render_widget(Paragraph::new(Line::from(labels)).style(style), content);
+    if docked {
+        draw_rail(frame, status, style, surface::accent());
+    }
     let caption = if !app.status.is_empty() {
         format!("  {}", app.status)
     } else if app.is_turn() {

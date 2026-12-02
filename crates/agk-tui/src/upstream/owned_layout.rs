@@ -32,11 +32,15 @@ pub(crate) fn prompt_style(history: bool) -> Style {
     Style::default().fg(foreground).bg(shade)
 }
 
-/// The two columns Codex reserves for the prompt or message marker.
-pub(crate) const LIVE_PREFIX_COLS: u16 = 2;
+pub(crate) fn editor_width(width: u16) -> usize {
+    usize::from(width.saturating_sub(5).max(1))
+}
 
-/// Cap the total composer at two-thirds of the screen while leaving room on
-/// small terminals. AGK reserves two rows for its session status and shortcuts.
+fn editor_padding(screen: Rect) -> u16 {
+    u16::from(screen.height >= 10)
+}
+
+/// Reserve enough space for the transcript and the two status rows.
 pub(crate) fn max_editor_rows(screen: Rect) -> usize {
     let max_composer_height = ((u32::from(screen.height) * 2 / 3) as u16)
         .max(8)
@@ -46,11 +50,15 @@ pub(crate) fn max_editor_rows(screen: Rect) -> usize {
             .height
             .saturating_sub(header_height(screen) + composer_gap(screen)),
     );
-    usize::from(available.saturating_sub(2).max(1))
+    usize::from(
+        available
+            .saturating_sub(2 + 2 * editor_padding(screen))
+            .max(1),
+    )
 }
 
 fn header_height(screen: Rect) -> u16 {
-    if screen.height >= 8 { 3 } else { 0 }
+    if screen.height >= 11 { 4 } else { 0 }
 }
 
 fn composer_gap(screen: Rect) -> u16 {
@@ -71,7 +79,7 @@ impl ChatLayout {
             Constraint::Length(header_height(screen)),
             Constraint::Min(0),
             Constraint::Length(composer_gap(screen)),
-            Constraint::Length(editor_rows),
+            Constraint::Length(editor_rows + 2 * editor_padding(screen)),
             Constraint::Length(1),
             Constraint::Length(1),
         ])
@@ -98,23 +106,6 @@ impl ChatLayout {
     }
 }
 
-pub(crate) fn session_header(directory: &str, width: u16) -> Vec<Line<'static>> {
-    let version = env!("CARGO_PKG_VERSION");
-    vec![
-        Line::default(),
-        Line::from(vec![
-            Span::raw("  "),
-            Span::styled(">_ ", surface::accent()),
-            "AGK".bold(),
-            format!(" (v{version})").dim(),
-        ]),
-        Line::from(vec![
-            Span::raw("     "),
-            surface::fit(directory, usize::from(width.saturating_sub(5))).dim(),
-        ]),
-    ]
-}
-
 pub(crate) fn render_composer(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -122,21 +113,30 @@ pub(crate) fn render_composer(
     caret: (usize, usize),
     surface_style: Style,
 ) {
+    let padding = editor_padding(frame.area());
     frame.render_widget(Block::default().style(surface_style), area);
+    draw_rail(frame, area, surface_style, surface::accent());
     let editor = Rect::new(
-        area.x + LIVE_PREFIX_COLS,
-        area.y,
-        area.width.saturating_sub(LIVE_PREFIX_COLS),
-        area.height,
+        area.x + 4,
+        area.y + padding,
+        editor_width(area.width) as u16,
+        area.height.saturating_sub(2 * padding),
     );
     frame
         .buffer_mut()
-        .set_span(area.x, area.y, &"›".bold(), area.width);
+        .set_span(area.x + 2, editor.y, &"›".bold(), 1);
     frame.render_widget(Paragraph::new(draft).style(surface_style), editor);
     frame.set_cursor_position(Position::new(
         editor.x + caret.1.min(usize::from(editor.width.saturating_sub(1))) as u16,
         editor.y + caret.0.min(usize::from(editor.height.saturating_sub(1))) as u16,
     ));
+}
+
+pub(crate) fn draw_rail(frame: &mut Frame<'_>, area: Rect, base: Style, accent: Style) {
+    let rail = Span::styled("▏", base.patch(accent));
+    for y in area.y..area.bottom() {
+        frame.buffer_mut().set_span(area.x, y, &rail, 1);
+    }
 }
 
 #[cfg(test)]
@@ -152,7 +152,7 @@ mod tests {
                 let rows = max_editor_rows(screen) as u16;
                 let layout = ChatLayout::new(screen, rows);
                 assert_eq!(layout.composer.width, width);
-                assert_eq!(layout.composer.height, rows);
+                assert_eq!(layout.composer.height, rows + 2 * editor_padding(screen));
                 assert_eq!(layout.transcript.width, width);
                 assert_eq!(layout.command_popup(6).width, width);
                 assert_eq!(layout.footer.bottom(), height);
@@ -178,6 +178,7 @@ mod tests {
             .unwrap();
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(179, 21)].bg, Color::DarkGray);
-        assert_eq!(buffer[(0, 21)].symbol(), "›");
+        assert_eq!(buffer[(0, 21)].symbol(), "▏");
+        assert_eq!(buffer[(2, 20)].symbol(), "›");
     }
 }

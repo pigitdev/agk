@@ -24,12 +24,11 @@ pub(crate) fn quiet() -> Style {
 }
 
 pub(crate) fn accent() -> Style {
-    let color = match (color_enabled(), light_background()) {
-        (false, _) => Color::Reset,
-        (true, true) => Color::Blue,
-        (true, false) => Color::LightBlue,
-    };
-    Style::new().fg(color).add_modifier(Modifier::BOLD)
+    accent_ink().add_modifier(Modifier::BOLD)
+}
+
+fn accent_ink() -> Style {
+    ink(Color::Rgb(36, 91, 157), Color::Rgb(132, 177, 247))
 }
 
 pub(crate) fn color_enabled() -> bool {
@@ -43,6 +42,18 @@ pub(crate) fn light_background() -> bool {
         std::env::var("COLORFGBG")
             .is_ok_and(|value| matches!(value.rsplit(';').next(), Some("7" | "15")))
     })
+}
+
+pub(crate) fn ink(light: Color, dark: Color) -> Style {
+    if !color_enabled() {
+        Style::default()
+    } else {
+        Style::new().fg(if light_background() { light } else { dark })
+    }
+}
+
+pub(crate) fn link() -> Style {
+    accent_ink().add_modifier(Modifier::UNDERLINED)
 }
 
 pub(crate) fn selected() -> Style {

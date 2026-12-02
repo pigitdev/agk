@@ -45,7 +45,7 @@ pub async fn run(
     let mut screen = Screen::open()?;
     let mut input = EventStream::new();
     let mut app = App::new(options, &connect);
-    screen.terminal.draw(|frame| view::draw(frame, &app))?;
+    screen.terminal.draw(|frame| view::draw(frame, &mut app))?;
 
     if app.options.accounts[app.active].access == AccountAccess::MissingKey {
         app.panel = Panel::Accounts(app.account_cursor());
@@ -56,7 +56,7 @@ pub async fn run(
     }
 
     loop {
-        screen.terminal.draw(|frame| view::draw(frame, &app))?;
+        screen.terminal.draw(|frame| view::draw(frame, &mut app))?;
         let timer = if app.composer.active() {
             PasteBurst::recommended_flush_delay()
         } else {

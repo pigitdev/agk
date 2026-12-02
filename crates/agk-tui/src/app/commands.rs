@@ -11,10 +11,11 @@ pub(super) enum BuiltIn {
     Help,
     Quit,
     Diff,
+    Model,
 }
 
 impl BuiltIn {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Accounts,
         Self::Permissions,
         Self::Effort,
@@ -24,6 +25,7 @@ impl BuiltIn {
         Self::Help,
         Self::Quit,
         Self::Diff,
+        Self::Model,
     ];
 
     pub fn name(self) -> &'static str {
@@ -37,6 +39,7 @@ impl BuiltIn {
             Self::Help => "/help",
             Self::Quit => "/quit",
             Self::Diff => "/diff",
+            Self::Model => "/model",
         }
     }
 
@@ -51,12 +54,13 @@ impl BuiltIn {
             Self::Help => "Show keyboard shortcuts",
             Self::Quit => "Exit the terminal UI",
             Self::Diff => "Inspect file changes captured in this session",
+            Self::Model => "Choose the model for this session",
         }
     }
 
     fn alias(self) -> &'static str {
         match self {
-            Self::Accounts => "/models",
+            Self::Model => "/models",
             Self::Permissions => "/mode",
             Self::Quit => "/exit",
             command => command.name(),
@@ -134,5 +138,13 @@ mod tests {
         assert!(BuiltIn::matching("/a", false) == vec![BuiltIn::Accounts]);
         assert!(BuiltIn::matching("api key", true) == vec![BuiltIn::Accounts]);
         assert!(BuiltIn::parse("/resume\t t-example") == Some((BuiltIn::Resume, "t-example")));
+    }
+
+    #[test]
+    fn model_menu_is_discoverable_and_separate_from_accounts() {
+        assert!(BuiltIn::matching("/model", false) == vec![BuiltIn::Model]);
+        assert!(BuiltIn::matching("choose the model", true) == vec![BuiltIn::Model]);
+        assert!(BuiltIn::parse("/models") == Some((BuiltIn::Model, "")));
+        assert!(BuiltIn::parse("/accounts") == Some((BuiltIn::Accounts, "")));
     }
 }

@@ -350,6 +350,8 @@ fn settings(frame: &mut Frame<'_>, app: &App<'_>, setting: Setting, index: usize
     if choices.is_empty() {
         let text = match (app.client.is_some(), setting) {
             (true, Setting::Effort) => "The selected model uses its default reasoning effort.",
+            (true, Setting::Model) => "This session offers no model choices.",
+            (false, Setting::Model) => "Open a session from /accounts to select a model.",
             _ => "Open a session to change this setting.",
         };
         message(frame, setting.title(), text, "Esc Close", 6);
@@ -363,7 +365,7 @@ fn settings(frame: &mut Frame<'_>, app: &App<'_>, setting: Setting, index: usize
         .into_iter()
         .map(|(value, name)| {
             let marker = if Some(&value) == current { "  ✓" } else { "" };
-            ListItem::new(format!("{name}{marker}"))
+            ListItem::new(format!("{}{marker}", safe_text(&name)))
         })
         .collect();
     menu(

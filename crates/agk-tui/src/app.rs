@@ -118,6 +118,7 @@ enum Panel {
 enum Setting {
     Permissions,
     Effort,
+    Model,
 }
 
 impl Setting {
@@ -125,6 +126,7 @@ impl Setting {
         match self {
             Self::Permissions => "tools",
             Self::Effort => "effort",
+            Self::Model => "model",
         }
     }
 
@@ -132,6 +134,7 @@ impl Setting {
         match self {
             Self::Permissions => "Permission profile",
             Self::Effort => "Reasoning effort",
+            Self::Model => "Select model",
         }
     }
 }
@@ -650,6 +653,7 @@ impl<'a> App<'a> {
         match command {
             BuiltIn::Quit => return Ok(true),
             BuiltIn::Accounts => self.panel = Panel::Accounts(self.account_cursor()),
+            BuiltIn::Model => self.open_setting(Setting::Model),
             BuiltIn::Permissions => self.open_setting(Setting::Permissions),
             BuiltIn::Effort => self.open_setting(Setting::Effort),
             BuiltIn::Usage => self.panel = Panel::Usage,

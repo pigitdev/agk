@@ -13,7 +13,7 @@ cargo run --locked -p agenkitty --bin agk
 
 The summary example uses a mock model and needs no API key. See the [Agenkit guide](docs/guides/agenkit/README.md) for runtime setup and the [Qwen example](examples/agenkitty-qwen/README.md) for running the `agk` CLI with a provider.
 
-In a terminal, `agk` opens the launcher on first use. Use ↑/↓ to choose TUI, MCP, ACP, or command help, Space to remember the choice, and Enter to open it. Use `agk launcher` to choose again. The TUI opens directly with `agk tui`. Type `/` for commands or press Ctrl+P to search them. `/accounts` shows detected provider keys and models. Press Ctrl+T for the detailed transcript. F4 focuses captured file changes, with ↑/↓ to move and Enter to expand or collapse. Use `/diff` to review the session’s captured changes.
+In a terminal, `agk` opens the launcher on first use. Use ↑/↓ to choose TUI, MCP, ACP, or command help, Space to remember the choice, and Enter to open it. Use `agk launcher` to choose again. The TUI opens directly with `agk tui`. Type `/` for commands or press Ctrl+P to search them. Use `/model` to choose a model for the active session. `/accounts` shows configured providers and their key status. Press Ctrl+T for the detailed transcript. F4 focuses captured file changes, with ↑/↓ to move and Enter to expand or collapse. Use `/diff` to review the session’s captured changes.
 
 Use `agk run --format stream-jsonl` for a headless turn, `agk acp` for an ACP client, or `agk mcp` to serve read-only session and model discovery over MCP. The [session guide](docs/guides/agenkit/session-interfaces.md) covers shared session IDs and client configuration.
 

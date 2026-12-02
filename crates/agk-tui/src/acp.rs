@@ -13,6 +13,7 @@ const FRAME_LIMIT: usize = 1024 * 1024;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const USAGE_CAPABILITY: &str = "io.github.pigitdev.agk/usage";
 const USAGE_NOTIFICATION: &str = "_io.github.pigitdev.agk/session/usage";
+const CATALOG_REQUEST: &str = "_io.github.pigitdev.agk/session/catalog";
 
 pub(crate) struct Client {
     reader: BufReader<ReadHalf<DuplexStream>>,
@@ -78,6 +79,14 @@ impl Client {
         })
         .await
         .context("AGK session setup timed out")?
+    }
+
+    pub async fn catalog(&mut self, kind: &str) -> Result<u64> {
+        self.request(
+            CATALOG_REQUEST,
+            json!({"sessionId":self.session,"kind":kind}),
+        )
+        .await
     }
 
     pub async fn request(&mut self, method: &str, params: Value) -> Result<u64> {

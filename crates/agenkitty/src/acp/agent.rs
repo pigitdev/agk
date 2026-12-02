@@ -26,6 +26,7 @@ use super::turn::{Turn, Update};
 const SESSION_PAGE_SIZE: usize = 50;
 const STEER_CAPABILITY: &str = "io.github.pigitdev.agk/steering";
 const STEER_REQUEST: &str = "_io.github.pigitdev.agk/session/steer";
+const CATALOG_REQUEST: &str = "_io.github.pigitdev.agk/session/catalog";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -407,6 +408,7 @@ impl Agent {
             }
             "session/list" => self.list_sessions(id, params).await,
             "session/set_config_option" => self.set_config_option(id, params).await,
+            CATALOG_REQUEST => self.session_catalog(id, &params).await,
             STEER_REQUEST if self.steering => self.steer_session(id, &params),
             "session/close" => {
                 let Some(response) = self.close_session(id, &params).await else {
@@ -442,7 +444,7 @@ impl Agent {
                     "promptCapabilities": {"embeddedContext":true, "image":self.options.accepts_image_prompts()},
                     "mcpCapabilities": {"http": self.options.supports_mcp_http()},
                     "sessionCapabilities": {"list": {}, "resume": {}, "close": {}},
-                    "_meta": {(STEER_CAPABILITY): true, (rpc::USAGE_CAPABILITY):true}
+                    "_meta": {(STEER_CAPABILITY): true, (rpc::USAGE_CAPABILITY):true, "io.github.pigitdev.agk/catalog":true}
                 },
                 "authMethods": []
             }),
@@ -575,6 +577,26 @@ impl Agent {
             previous.runner.close_tools().await;
         }
         Ok(success(id, result))
+    }
+
+    async fn session_catalog(&self, id: Value, params: &Value) -> Value {
+        let Some(kind @ ("skills" | "mcp")) = params["kind"].as_str() else {
+            return error(id, -32602, "Catalog kind must be skills or mcp");
+        };
+        let Some(session) = params["sessionId"]
+            .as_str()
+            .and_then(|session_id| self.sessions.get(session_id))
+        else {
+            return error(
+                id,
+                -32602,
+                "Create or load the session before listing its catalog",
+            );
+        };
+        match session.runner.session_catalog(&session.options, kind).await {
+            Ok(entries) => success(id, json!({"entries": entries})),
+            Err(_) => error(id, -32010, "The session catalog is currently unavailable"),
+        }
     }
 
     async fn set_config_option(&mut self, id: Value, params: Value) -> Value {

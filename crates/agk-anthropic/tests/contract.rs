@@ -48,7 +48,9 @@ async fn drain(provider: &AnthropicProvider) -> (String, Vec<agk_core::ToolCall>
             StreamChunk::Text(t) => text.push_str(&t),
             StreamChunk::ToolCall(c) => tools.push(c),
             StreamChunk::Usage(u) => usage = Some(u.total()),
-            StreamChunk::Thinking { .. } | StreamChunk::Media(_) => {}
+            StreamChunk::Thinking { .. }
+            | StreamChunk::ThoughtSummary(_)
+            | StreamChunk::Media(_) => {}
         }
     }
     (text, tools, usage)

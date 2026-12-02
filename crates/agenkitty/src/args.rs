@@ -155,6 +155,9 @@ pub(crate) struct SessionOptions {
     /// Reasoning effort for a new session, or an explicit override for a headless turn.
     #[arg(long, value_parser = parse_choice::<ThinkingLevel>)]
     effort: Option<ThinkingLevel>,
+    /// Request live Gemini thought summaries for ACP clients. Enabled in the TUI.
+    #[arg(long)]
+    thought_summaries: bool,
     /// Agent id persisted on the thread.
     #[arg(long, default_value = "agenkitty")]
     agent_id: String,
@@ -724,6 +727,7 @@ impl SessionOptions {
             workspace: project.root,
             models,
             default_effort: self.effort,
+            thought_summaries: self.thought_summaries && selection == ProviderArg::Gemini,
             default_profile: self.tool_options.tool_profile.unwrap_or_default(),
             overrides: ConfigChange::default(),
         });

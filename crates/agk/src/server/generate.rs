@@ -430,6 +430,7 @@ impl Ai {
                         }
                         thinking_parts.push(ContentPart::thinking(text, signature));
                     }
+                    Ok(StreamChunk::ThoughtSummary(_)) => {}
                     Ok(StreamChunk::Text(delta)) => {
                         text.push_str(&delta);
                         if let Some(run) = &self.tracer {

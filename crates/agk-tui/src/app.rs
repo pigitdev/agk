@@ -129,12 +129,61 @@ enum Panel {
         query: String,
         selected: usize,
     },
+    Catalog {
+        kind: CatalogKind,
+        items: Vec<CatalogItem>,
+        selected: usize,
+    },
     Resume(String),
     Help,
     Pager {
         view: PagerView,
         diffs_only: bool,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatalogKind {
+    Skills,
+    Mcp,
+}
+
+impl CatalogKind {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Skills => "skills",
+            Self::Mcp => "mcp",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Skills => "Skills",
+            Self::Mcp => "MCP tools",
+        }
+    }
+
+    fn instruction(self, id: &str) -> String {
+        match self {
+            Self::Skills => format!("Use the {id} skill."),
+            Self::Mcp => format!("Use the {id} MCP tool."),
+        }
+    }
+}
+
+struct CatalogItem {
+    id: String,
+    description: String,
+}
+
+impl CatalogItem {
+    fn from_entry(entry: &Value) -> Option<Self> {
+        Some(Self {
+            id: safe_text(entry["id"].as_str()?).replace(['\n', '\t'], " "),
+            description: safe_text(entry["description"].as_str().unwrap_or_default())
+                .replace(['\n', '\t'], " "),
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -176,6 +225,7 @@ enum RequestKind {
     Prompt,
     Configuration,
     ModelSelection,
+    Catalog(CatalogKind),
 }
 
 struct Permission {
@@ -329,6 +379,16 @@ impl<'a> App<'a> {
                 None if frame["result"]["stopReason"] == "cancelled" => "Turn cancelled".to_owned(),
                 None => String::new(),
             };
+            if let RequestKind::Catalog(kind) = kind
+                && matches!(self.panel, Panel::Compose)
+                && let Some(entries) = frame["result"]["entries"].as_array()
+            {
+                self.panel = Panel::Catalog {
+                    kind,
+                    items: entries.iter().filter_map(CatalogItem::from_entry).collect(),
+                    selected: 0,
+                };
+            }
             if kind != RequestKind::Prompt && frame["result"]["configOptions"].is_array() {
                 self.remember_config();
                 if kind == RequestKind::ModelSelection
@@ -471,6 +531,27 @@ impl<'a> App<'a> {
         }
 
         match &mut self.panel {
+            Panel::Catalog {
+                kind,
+                items,
+                selected,
+            } => match key.code {
+                KeyCode::Esc => self.panel = Panel::Compose,
+                KeyCode::Up => *selected = selected.saturating_sub(1),
+                KeyCode::Down => *selected = (*selected + 1).min(items.len().saturating_sub(1)),
+                KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                    if let Some(item) = items.get(*selected) {
+                        let mut draft = self.composer.text().to_owned();
+                        if !draft.is_empty() {
+                            draft.push('\n');
+                        }
+                        draft.push_str(&kind.instruction(&item.id));
+                        self.composer.replace(&draft);
+                        self.panel = Panel::Compose;
+                    }
+                }
+                _ => {}
+            },
             Panel::Commands { query, selected } => {
                 let commands = BuiltIn::matching(query, true);
                 match key.code {
@@ -739,6 +820,8 @@ impl<'a> App<'a> {
             BuiltIn::Permissions => self.open_setting(Setting::Permissions),
             BuiltIn::Effort => self.open_setting(Setting::Effort),
             BuiltIn::Usage => self.panel = Panel::Usage,
+            BuiltIn::Skills => self.open_catalog(CatalogKind::Skills).await?,
+            BuiltIn::Mcp => self.open_catalog(CatalogKind::Mcp).await?,
             BuiltIn::Help => self.panel = Panel::Help,
             BuiltIn::Diff => {
                 self.panel = Panel::Pager {
@@ -755,6 +838,16 @@ impl<'a> App<'a> {
             }
         }
         Ok(false)
+    }
+
+    async fn open_catalog(&mut self, kind: CatalogKind) -> Result<()> {
+        if let Some(client) = self.client.as_mut() {
+            let id = client.catalog(kind.key()).await?;
+            self.request = Some((id, RequestKind::Catalog(kind)));
+        } else {
+            self.status = "Open a session from /accounts to browse its catalog".to_owned();
+        }
+        Ok(())
     }
 
     fn open_setting(&mut self, setting: Setting) {

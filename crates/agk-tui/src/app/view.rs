@@ -10,7 +10,7 @@ use ratatui::{
 use super::footer_hint::first_fitting_line;
 use super::layout::{ChatLayout, editor_width, max_editor_rows, render_composer};
 use super::status::{fmt_elapsed_compact, summary_shimmer};
-use super::{App, Panel, Setting, account_rows, commands::BuiltIn};
+use super::{App, CatalogItem, CatalogKind, Panel, Setting, account_rows, commands::BuiltIn};
 use crate::accounts::AccountAccess;
 use crate::kitty;
 use crate::surface;
@@ -150,6 +150,11 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App<'_>) {
             query,
         } => settings(frame, app, *setting, *index, query),
         Panel::Usage => usage(frame, app),
+        Panel::Catalog {
+            kind,
+            items,
+            selected,
+        } => catalog(frame, *kind, items, *selected),
         Panel::Commands { query, selected } => {
             let area = panel_at_bottom(frame.area(), 14);
             let inner = dialog(
@@ -175,9 +180,9 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App<'_>) {
         Panel::Help => message(
             frame,
             "Keyboard shortcuts",
-            "/          Show commands that match the draft\n/model     Choose the session model\n/effort    Choose the model's reasoning effort\nCtrl+P     Search all commands\nCtrl+T     Open detailed transcript\nF4         Focus file changes, Enter to expand\nShift+Tab  Cycle permission modes\nEnter      Send prompt\nAlt+Enter  Insert a newline\n↑↓         Move through the draft, then recall prompts\nPgUp/PgDn  Scroll transcript\nEsc        Cancel a running turn\nCtrl+C     Cancel or exit",
+            "/          Show commands that match the draft\n/model     Choose the session model\n/effort    Choose the model's reasoning effort\n/skills    Browse skills\n/mcp       Browse MCP tools\nCtrl+P     Search all commands\nCtrl+T     Open detailed transcript\nF4         Focus tool activity, Enter to expand\nShift+Tab  Cycle permission modes\nEnter      Send prompt\nAlt+Enter  Insert a newline\n↑↓         Move through the draft, then recall prompts\nPgUp/PgDn  Scroll transcript\nEsc        Cancel a running turn\nCtrl+C     Cancel or exit",
             "Esc Close",
-            17,
+            19,
         ),
     }
 }
@@ -351,6 +356,38 @@ fn command_rows(frame: &mut Frame<'_>, inner: Rect, commands: Vec<BuiltIn>, sele
         })
         .collect();
     list(frame, inner, items, selected);
+}
+
+fn catalog(frame: &mut Frame<'_>, kind: CatalogKind, items: &[CatalogItem], selected: usize) {
+    let title = kind.title();
+    if items.is_empty() {
+        let body = match kind {
+            CatalogKind::Skills => "No skills are available to add in this session.",
+            CatalogKind::Mcp => "No MCP tools are available in this session.",
+        };
+        message(frame, title, body, "Esc Close", 6);
+        return;
+    }
+    let items = items
+        .iter()
+        .map(|item| {
+            let mut line = Line::from(item.id.as_str());
+            if !item.description.is_empty() {
+                line.push_span(Span::styled(
+                    format!("  {}", item.description),
+                    surface::quiet(),
+                ));
+            }
+            ListItem::new(line)
+        })
+        .collect();
+    menu(
+        frame,
+        title,
+        items,
+        selected,
+        "↑↓ Move · Enter Add to prompt · Esc Close",
+    );
 }
 
 fn settings(frame: &mut Frame<'_>, app: &App<'_>, setting: Setting, index: usize, query: &str) {

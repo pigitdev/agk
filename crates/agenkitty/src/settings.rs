@@ -22,6 +22,7 @@ pub(crate) struct SessionSettings {
     pub workspace: PathBuf,
     pub models: Vec<String>,
     pub default_effort: Option<ThinkingLevel>,
+    pub thought_summaries: bool,
     pub default_profile: ToolProfile,
     pub overrides: ConfigChange,
 }

@@ -34,6 +34,7 @@ async fn tool_agent(dir: &Path) -> (Agent, String) {
                 workspace: dir.to_path_buf(),
                 models: vec!["local/default".into()],
                 default_effort: None,
+                thought_summaries: false,
                 default_profile: agenkitty_core::ToolProfile::Configured,
                 overrides: Default::default(),
             });
@@ -261,6 +262,7 @@ async fn usage_updates_include_turn_and_session_totals_and_replay_the_latest_sna
         workspace: root.clone(),
         models: vec![model.to_owned()],
         default_effort: None,
+        thought_summaries: false,
         default_profile: Default::default(),
         overrides: Default::default(),
     });
@@ -406,6 +408,7 @@ async fn image_prompts_reach_vision_models_and_survive_a_switch_to_text() {
         workspace: root.clone(),
         models: vec![vision.into(), text_model.into()],
         default_effort: None,
+        thought_summaries: false,
         default_profile: Default::default(),
         overrides: Default::default(),
     });

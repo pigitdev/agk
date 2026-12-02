@@ -44,6 +44,7 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
     };
     let mut options = args.options.with_host_mcp()?;
     options.interactive_tools = true;
+    options.thought_summaries = true;
     let mut template = options.provider.clone();
     let explicit_models = !template.allow_model.is_empty();
     if template.provider.is_none() {

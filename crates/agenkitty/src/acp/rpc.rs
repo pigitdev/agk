@@ -136,3 +136,13 @@ pub(super) fn tool_update(
         json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": status})
     }
 }
+
+pub(super) fn with_tool_input(mut update: Value, args: Value) -> Value {
+    const MAX_INPUT_BYTES: usize = 64 * 1024;
+    update["rawInput"] = if args.to_string().len() <= MAX_INPUT_BYTES {
+        args
+    } else {
+        json!("Arguments exceed the transcript display limit")
+    };
+    update
+}

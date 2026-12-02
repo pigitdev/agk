@@ -142,6 +142,9 @@ impl Turn {
                 }
                 rpc::message_chunk("agent_message_chunk", &text)
             }
+            AgentWireEvent::ThoughtSummary { text } => {
+                rpc::message_chunk("agent_thought_chunk", &text)
+            }
             AgentWireEvent::Steered { text } => {
                 let steer_id = self.pending_steers.pop_front()?;
                 return Some(json!({
@@ -149,8 +152,8 @@ impl Turn {
                     "params": {"sessionId": self.session_id, "steerId": steer_id, "text": text}
                 }));
             }
-            AgentWireEvent::ToolStarted { id, tool, .. } => {
-                self.tool_update(id, tool, "in_progress")
+            AgentWireEvent::ToolStarted { id, tool, args } => {
+                rpc::with_tool_input(self.tool_update(id, tool, "in_progress"), args)
             }
             AgentWireEvent::ToolCompleted { id, tool, .. } => {
                 self.tool_update(id, tool, "completed")
@@ -161,8 +164,10 @@ impl Turn {
             AgentWireEvent::SessionUsage { usage } => {
                 return rpc::usage_frame(&self.session_id, &usage, self.usage_extension);
             }
-            AgentWireEvent::ToolBlocked { id, tool, .. }
-            | AgentWireEvent::ToolFailed { id, tool, .. } => self.tool_update(id, tool, "failed"),
+            AgentWireEvent::ToolBlocked { id, tool, args, .. } => {
+                rpc::with_tool_input(self.tool_update(id, tool, "failed"), args)
+            }
+            AgentWireEvent::ToolFailed { id, tool, .. } => self.tool_update(id, tool, "failed"),
             AgentWireEvent::Stopped { reason } => {
                 self.terminal = Some(reason);
                 return None;

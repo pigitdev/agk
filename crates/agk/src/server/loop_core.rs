@@ -94,6 +94,8 @@ pub(crate) trait LoopObserver {
     /// assembled text still arrives whole via the response — deltas are a live
     /// view, not a substitute.
     fn assistant_delta(&self, _delta: &str) {}
+    /// A provider-generated summary of the model's progress.
+    fn thought_summary(&self, _summary: &str) {}
     /// The model responded (`usage` = token accounting, if the provider gave it).
     fn model_response(&self, _step: Option<StepId>, _model: &ModelRef, _usage: Option<Usage>) {}
     /// The conversational turn cancelled the model request.
@@ -206,6 +208,7 @@ pub(crate) async fn run_model_step_streamed(
                 Ok(StreamChunk::Thinking { text, signature }) => {
                     thinking_parts.push(ContentPart::thinking(text, signature));
                 }
+                Ok(StreamChunk::ThoughtSummary(summary)) => observer.thought_summary(&summary),
                 // Media rides the assembled content (RFC-122 §4.1): the caller's
                 // capture rule sinks inline bytes before persist/stream. Never a
                 // delta — model-side preview streaming is deferred (§4.2).

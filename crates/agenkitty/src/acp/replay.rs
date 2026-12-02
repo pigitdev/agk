@@ -7,9 +7,11 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWrite;
 
 use crate::attachments::{decode_image, has_images};
-use crate::tools::session::redact_text_to_limit;
+use crate::tools::session::{redact_json_value, redact_text_to_limit};
 
-use super::rpc::{file_changes, message_chunk, tool_update, update, usage_frame, write_frame};
+use super::rpc::{
+    file_changes, message_chunk, tool_update, update, usage_frame, with_tool_input, write_frame,
+};
 
 /// Replay transcript text and tool events in each recorded turn's order.
 pub(super) async fn write_replay(
@@ -157,7 +159,18 @@ fn replay_tool(event: &SessionEvent, calls: &mut HashSet<String>) -> Option<Valu
         }
         _ => return None,
     };
-    Some(tool_update(calls, id, title, status))
+    let mut update = tool_update(calls, id, title, status);
+    if matches!(
+        event.kind,
+        SessionEventKind::ToolStarted | SessionEventKind::ToolBlocked
+    ) && let Some(args) = event
+        .payload
+        .as_ref()
+        .and_then(|payload| payload.get("args"))
+    {
+        update = with_tool_input(update, redact_json_value(args, 2048));
+    }
+    Some(update)
 }
 
 async fn write_legacy(
@@ -171,9 +184,11 @@ async fn write_legacy(
         for (index, call) in message.tool_calls.iter().enumerate() {
             let id = format!("legacy-{session_id}-{position}-{index}");
             pending.insert(call.id.as_str(), id.clone());
-            write_frame(output, &update(session_id,json!({
+            let started = json!({
                 "sessionUpdate":"tool_call", "toolCallId":id, "title":call.tool_id, "status":"in_progress"
-            }))).await?;
+            });
+            let started = with_tool_input(started, redact_json_value(&call.args, 2048));
+            write_frame(output, &update(session_id, started)).await?;
         }
         if let Some(id) = message
             .tool_call_id

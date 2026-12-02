@@ -390,6 +390,12 @@ impl OpenAiProvider {
         )?;
         // No total timeout on a stream; retry only the connect/status handshake.
         let response = self.send_with_retry(&wire, None).await?;
+        let thought_summaries = self.gemini_compatibility()
+            && wire
+                .extra
+                .get("extra_body")
+                .and_then(|extra| extra.pointer("/google/thinking_config/include_thoughts"))
+                == Some(&serde_json::Value::Bool(true));
 
         // `SseFraming` buffers raw bytes and yields whole events; tool-call
         // fragments (and any reasoning text) accumulate across events until
@@ -398,13 +404,14 @@ impl OpenAiProvider {
         let mut framing = SseFraming::new();
         let mut tools: BTreeMap<u32, ToolAccumulator> = BTreeMap::new();
         let mut thinking = String::new();
+        let mut summaries = thought_summaries.then(String::new);
 
         while let Some(chunk) = bytes.next().await {
             let chunk = chunk
                 .map_err(|err| AgenkitError::provider(format!("stream read failed: {err}")))?;
             for data in framing.push(&chunk) {
-                if handle_event(&data, &mut tools, &mut thinking, &tx) {
-                    // Terminal `[DONE]`: emit the accumulated reasoning + tool calls.
+                if handle_event(&data, &mut tools, &mut thinking, &mut summaries, &tx) {
+                    emit_thought_summary(&mut summaries, &tx);
                     emit_thinking(thinking, &tx);
                     emit_tool_calls(tools, &tx, &names, scope.as_deref());
                     return Ok(());
@@ -414,8 +421,9 @@ impl OpenAiProvider {
         // A gateway that closes the body right after the last `data:` (no
         // terminating blank line and no `[DONE]`): flush the buffered event.
         if let Some(data) = framing.flush() {
-            handle_event(&data, &mut tools, &mut thinking, &tx);
+            handle_event(&data, &mut tools, &mut thinking, &mut summaries, &tx);
         }
+        emit_thought_summary(&mut summaries, &tx);
         emit_thinking(thinking, &tx);
         emit_tool_calls(tools, &tx, &names, scope.as_deref());
         Ok(())
@@ -430,6 +438,7 @@ fn handle_event(
     data: &str,
     tools: &mut BTreeMap<u32, ToolAccumulator>,
     thinking: &mut String,
+    summaries: &mut Option<String>,
     tx: &UnboundedSender<AgenkitResult<StreamChunk>>,
 ) -> bool {
     let data = data.trim();
@@ -438,7 +447,7 @@ fn handle_event(
     }
     // Ignore unparseable keep-alive / comment payloads.
     if let Ok(event) = serde_json::from_str::<StreamEvent>(data) {
-        apply_event(event, tools, thinking, tx);
+        apply_event(event, tools, thinking, summaries, tx);
     }
     false
 }
@@ -449,6 +458,7 @@ fn apply_event(
     event: StreamEvent,
     tools: &mut BTreeMap<u32, ToolAccumulator>,
     thinking: &mut String,
+    summaries: &mut Option<String>,
     tx: &UnboundedSender<AgenkitResult<StreamChunk>>,
 ) {
     // Single completion only: the runtime never requests `n > 1`, and the neutral
@@ -457,15 +467,37 @@ fn apply_event(
     // every choice's tool calls into the same per-choice `index` accumulator,
     // corrupting both.
     if let Some(choice) = event.choices.into_iter().next() {
+        if let Some(reasoning) = choice.delta.reasoning_content {
+            thinking.push_str(&reasoning);
+        }
         if let Some(content) = choice.delta.content
             && !content.is_empty()
         {
-            let _ = tx.send(Ok(StreamChunk::Text(content)));
-        }
-        // Reasoning deltas (W4) accumulate; the whole block is emitted once at
-        // the terminal (server-side only, never forwarded to the client stream).
-        if let Some(reasoning) = choice.delta.reasoning_content {
-            thinking.push_str(&reasoning);
+            if choice
+                .delta
+                .extra_content
+                .pointer("/google/thought")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                if let Some(summary) = summaries.as_mut() {
+                    summary.push_str(&content);
+                }
+            } else {
+                let after_summary = emit_thought_summary(summaries, tx);
+                let content = if after_summary {
+                    content
+                        .trim_start()
+                        .strip_prefix("</thought>")
+                        .map(str::to_owned)
+                        .unwrap_or(content)
+                } else {
+                    content
+                };
+                if !content.is_empty() {
+                    let _ = tx.send(Ok(StreamChunk::Text(content)));
+                }
+            }
         }
         for delta in choice.delta.tool_calls {
             let acc = tools.entry(delta.index).or_default();
@@ -565,15 +597,32 @@ struct ToolAccumulator {
     signature: Option<String>,
 }
 
-/// Emit the accumulated reasoning (W4) as an internal `Thinking` chunk; the
-/// runtime folds it into the assembled response server-side but never streams it
-/// to the client (§D10). OpenAI exposes no replay signature → `None`.
 fn emit_thinking(thinking: String, tx: &UnboundedSender<AgenkitResult<StreamChunk>>) {
     if !thinking.is_empty() {
         let _ = tx.send(Ok(StreamChunk::Thinking {
             text: thinking,
             signature: None,
         }));
+    }
+}
+
+fn emit_thought_summary(
+    summaries: &mut Option<String>,
+    tx: &UnboundedSender<AgenkitResult<StreamChunk>>,
+) -> bool {
+    if let Some(summary) = summaries
+        && !summary.is_empty()
+    {
+        let summary = std::mem::take(summary);
+        let summary = summary.trim();
+        let summary = summary.strip_prefix("<thought>").unwrap_or(summary);
+        let summary = summary.strip_suffix("</thought>").unwrap_or(summary).trim();
+        if !summary.is_empty() {
+            let _ = tx.send(Ok(StreamChunk::ThoughtSummary(summary.to_owned())));
+        }
+        true
+    } else {
+        false
     }
 }
 
@@ -667,7 +716,7 @@ mod tests {
         let mut done = false;
         for chunk in sse.chunks(3) {
             for data in framing.push(chunk) {
-                if handle_event(&data, &mut tools, &mut thinking, &tx) {
+                if handle_event(&data, &mut tools, &mut thinking, &mut None, &tx) {
                     done = true;
                 }
             }
@@ -687,7 +736,7 @@ mod tests {
         for data in
             framing.push(b"data: {\"choices\":[{\"delta\":\ndata: {\"content\":\"joined\"}}]}\n\n")
         {
-            handle_event(&data, &mut tools, &mut thinking, &tx);
+            handle_event(&data, &mut tools, &mut thinking, &mut None, &tx);
         }
         assert_eq!(drain_text(&mut rx), "joined");
     }
@@ -700,10 +749,10 @@ mod tests {
         let mut thinking = String::new();
         let mut framing = SseFraming::new();
         for data in framing.push(br#"data: {"choices":[{"delta":{"content":"last"}}]}"#) {
-            handle_event(&data, &mut tools, &mut thinking, &tx);
+            handle_event(&data, &mut tools, &mut thinking, &mut None, &tx);
         }
         if let Some(data) = framing.flush() {
-            handle_event(&data, &mut tools, &mut thinking, &tx);
+            handle_event(&data, &mut tools, &mut thinking, &mut None, &tx);
         }
         assert_eq!(drain_text(&mut rx), "last");
     }

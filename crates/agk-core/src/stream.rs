@@ -246,6 +246,11 @@ pub enum AgentWireEvent {
         /// The assistant's text.
         text: String,
     },
+    /// A redacted, provider-generated thought summary for the live transcript.
+    ThoughtSummary {
+        /// The assembled summary.
+        text: String,
+    },
     /// A tool call is about to run.
     ToolStarted {
         /// The provider's call id.
@@ -285,6 +290,9 @@ pub enum AgentWireEvent {
         id: String,
         /// The tool's registry id.
         tool: String,
+        /// The call arguments (redacted).
+        #[serde(default)]
+        args: serde_json::Value,
         /// Why it was blocked (redacted).
         reason: String,
     },

@@ -218,8 +218,9 @@ async fn gemini_tool_signature_stays_private_across_acp_and_headless_replay() {
     let cwd = dir.path().canonicalize().unwrap();
     let server = MockServer::start().await;
     let signature = "fixture-gemini-replay-state";
+    let secret = "fixture-sensitive-tool-input";
     let tool_call = json!({"index":0,"id":"fixture-call","type":"function",
-        "function":{"name":"fs_read","arguments":"{\"path\":\"fixture.txt\"}"},
+        "function":{"name":"fs_read","arguments":json!({"path":"fixture.txt","api_key":secret}).to_string()},
         "extra_content":{"google":{"thought_signature":signature}}
     });
     Mock::given(method("POST"))
@@ -275,9 +276,31 @@ async fn gemini_tool_signature_stays_private_across_acp_and_headless_replay() {
         .await;
     let (acp, result) = client.collect_until(2).await;
     assert_eq!(result["result"]["stopReason"], "end_turn");
+    let assert_input = |updates: &[Value]| {
+        let call = updates
+            .iter()
+            .map(|frame| &frame["params"]["update"])
+            .find(|update| update["sessionUpdate"] == "tool_call" && update["title"] == "fs.read")
+            .unwrap();
+        assert_eq!(
+            call["rawInput"],
+            json!({"path":"fixture.txt","api_key":"[redacted]"})
+        );
+        assert!(!serde_json::to_string(updates).unwrap().contains(secret));
+    };
+    assert_input(&acp);
     let acp = serde_json::to_string(&acp).unwrap();
     assert!(acp.contains("signed fixture was read"));
     assert!(!acp.contains(signature));
+    client.shutdown().await;
+
+    let mut client = Client::launch_with_args(&cwd, None, &args, TIMEOUT).await;
+    client
+        .send(json!(5), "session/load", json!({"sessionId":id,"cwd":cwd}))
+        .await;
+    let (replayed, response) = client.collect_until(5).await;
+    assert!(response["result"].is_object());
+    assert_input(&replayed);
     client.shutdown().await;
 
     let run = Command::new(AGK)
@@ -330,7 +353,7 @@ async fn gemini_tool_signature_stays_private_across_acp_and_headless_replay() {
 }
 
 #[tokio::test]
-async fn gemini_effort_follows_the_active_model_and_leaves_acp_on_the_wire() {
+async fn gemini_effort_and_displayable_thought_summaries_follow_the_active_model() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -340,7 +363,13 @@ async fn gemini_effort_follows_the_active_model_and_leaves_acp_on_the_wire() {
     Mock::given(method("POST"))
         .and(path("/v1beta/openai/chat/completions"))
         .respond_with(ResponseTemplate::new(200).set_body_raw(
-            "data: {\"choices\":[{\"delta\":{\"content\":\"fixture reply\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"internal reasoning fixture\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<thought>I inspected \",\"extra_content\":{\"google\":{\"thought\":true}}}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"the pixel.\",\"extra_content\":{\"google\":{\"thought\":true}}}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"</thought>fixture reply\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
             "text/event-stream",
         ))
         .mount(&server)
@@ -365,6 +394,7 @@ async fn gemini_effort_follows_the_active_model_and_leaves_acp_on_the_wire() {
         "gemini-3.6-flash",
         "--tools",
         "none",
+        "--thought-summaries",
     ];
     let mut client = Client::launch_with_args(&cwd, None, &arguments, TIMEOUT).await;
     client
@@ -405,15 +435,34 @@ async fn gemini_effort_follows_the_active_model_and_leaves_acp_on_the_wire() {
             ]}),
         )
         .await;
+    let (frames, result) = client.collect_until(3).await;
+    assert_eq!(result["result"]["stopReason"], "end_turn");
+    let output: Vec<_> = frames
+        .iter()
+        .map(|frame| &frame["params"]["update"])
+        .filter_map(|update| {
+            Some((
+                update["sessionUpdate"].as_str()?,
+                update["content"]["text"].as_str()?,
+            ))
+        })
+        .collect();
     assert_eq!(
-        client.collect_until(3).await.1["result"]["stopReason"],
-        "end_turn"
+        output,
+        [
+            ("agent_thought_chunk", "I inspected the pixel."),
+            ("agent_message_chunk", "fixture reply")
+        ]
     );
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 1);
     let request: Value = serde_json::from_slice(&requests[0].body).unwrap();
     assert_eq!(request["model"], "gemini-4-neon");
-    assert_eq!(request["reasoning_effort"], "xhigh");
+    assert!(request.get("reasoning_effort").is_none());
+    assert_eq!(
+        request["extra_body"]["google"]["thinking_config"],
+        json!({"include_thoughts":true,"thinking_level":"xhigh"})
+    );
     assert!(
         request["messages"]
             .as_array()
@@ -1068,6 +1117,13 @@ async fn invalid_requests_do_not_create_or_replace_sessions() {
 async fn native_mcp_uses_only_host_approved_session_servers() {
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path().canonicalize().unwrap();
+    let skill = root.join(".agents/skills/fixture-check");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: fixture-check\ndescription: Check the session catalog.\n---\nInspect the catalog.\n",
+    )
+    .unwrap();
     let fixture = env!("CARGO_BIN_EXE_mcp_fixture_server");
     let config = root.join("host-mcp.json");
     let host_config = json!({"mcpServers": {
@@ -1115,6 +1171,18 @@ async fn native_mcp_uses_only_host_approved_session_servers() {
     let id = result["result"]["sessionId"]
         .as_str()
         .unwrap_or_else(|| panic!("{result}"));
+    const CATALOG: &str = "_io.github.pigitdev.agk/session/catalog";
+    for (kind, expected_id) in [("mcp", "mcp.docs.alpha"), ("skills", "fixture-check")] {
+        client
+            .send(json!(5), CATALOG, json!({"sessionId":id,"kind":kind}))
+            .await;
+        let reply = client.read().await;
+        let entries = reply["result"]["entries"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{reply}"));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["id"], expected_id);
+    }
     let read_tools = || async {
         let output = Command::new(AGK)
             .current_dir(&root)

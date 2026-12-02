@@ -211,6 +211,28 @@ impl ChatRequest {
             ThinkingParam::EnableThinking => (None, wants_reasoning.then_some(true)),
         };
         let mut extra = request.provider_options.clone();
+        if tool_replay_scope.is_some()
+            && let Some(config) = extra
+                .get_mut("extra_body")
+                .and_then(|body| body.pointer_mut("/google/thinking_config"))
+                .and_then(serde_json::Value::as_object_mut)
+            && let Some(effort) = reasoning_effort.take()
+            && !config.contains_key("thinking_level")
+            && !config.contains_key("thinking_budget")
+        {
+            // Gemini accepts either reasoning_effort or a custom thinking_config.
+            if routed_model_capabilities(&request.model).is_some_and(|caps| caps.budget) {
+                // Gemini documents these Chat Completions effort equivalents.
+                let budget = match effort {
+                    "high" | "xhigh" | "max" => 24_576,
+                    "medium" => 8_192,
+                    _ => 1_024,
+                };
+                config.insert("thinking_budget".into(), budget.into());
+            } else {
+                config.insert("thinking_level".into(), effort.into());
+            }
+        }
         // OpenRouter documents its advanced levels in the unified reasoning object.
         if request.model.provider() == Some("openrouter")
             && matches!(
@@ -762,6 +784,8 @@ pub(crate) struct StreamDelta {
     /// Incremental reasoning text from a reasoning model (W4).
     #[serde(default)]
     pub(crate) reasoning_content: Option<String>,
+    #[serde(default)]
+    pub(crate) extra_content: serde_json::Value,
     #[serde(default)]
     pub(crate) tool_calls: Vec<StreamToolCallDelta>,
 }

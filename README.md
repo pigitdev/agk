@@ -13,7 +13,9 @@ cargo run --locked -p agenkitty --bin agk
 
 The summary example uses a mock model and needs no API key. See the [Agenkit guide](docs/guides/agenkit/README.md) for runtime setup and the [Qwen example](examples/agenkitty-qwen/README.md) for running the `agk` CLI with a provider.
 
-In a terminal, `agk` opens the launcher on first use. Use ↑/↓ to choose TUI, MCP, ACP, or command help, Space to remember the choice, and Enter to open it. Use `agk launcher` to choose again. The TUI opens directly with `agk tui`. Type `/` for commands or press Ctrl+P to search them. Use `/model` to choose a model for the active session. `/accounts` shows configured providers and their key status. Press Ctrl+T for the detailed transcript. F4 focuses captured file changes, with ↑/↓ to move and Enter to expand or collapse. Use `/diff` to review the session’s captured changes.
+In a terminal, `agk` opens the launcher on first use. Use ↑/↓ to choose TUI, MCP, ACP, or command help, Space to remember the choice, and Enter to open it. Use `agk launcher` to choose again. The TUI opens directly with `agk tui`. Type `/` for commands or press Ctrl+P to search them. Use `/model` to choose a model for the active session. `/accounts` shows configured providers and their key status. Use `/skills` and `/mcp` to browse the active session’s available skills and MCP tools and add a selection to the draft. Press Ctrl+T for the detailed transcript. F4 focuses tool activity, with ↑/↓ to move and Enter to expand or collapse call arguments and file changes. Use `/diff` to review the session’s captured changes.
+
+The TUI requests live thought summaries from supported Gemini models. ACP clients can request the same summaries by starting `agk acp --provider gemini --thought-summaries`.
 
 The TUI remembers model, reasoning effort, and permission selections as defaults for new sessions in the same workspace. Explicit CLI settings take precedence. Use `/resume` to reopen an existing conversation with its saved session settings.
 

@@ -622,8 +622,12 @@ impl FrameworkRunner {
         if content.as_ref().is_some_and(has_images) && !model_accepts_images(&options.model) {
             return Err(UnsupportedImageModel.into());
         }
-        let config = AgentConfig::new()
-            .model(ModelRef::new(options.model.clone()))
+        let model = ModelRef::new(options.model.clone());
+        let thought_summaries = self.settings.as_ref().is_some_and(|settings| {
+            settings.thought_summaries && agk_oai::model_supports_reasoning(&model)
+        });
+        let mut config = AgentConfig::new()
+            .model(model)
             .system(options.system.clone())
             .tools(options.tool_ids.clone())
             .thinking(
@@ -633,6 +637,12 @@ impl FrameworkRunner {
                     .unwrap_or_default(),
             )
             .max_steps_per_turn(options.max_steps_per_turn);
+        if thought_summaries {
+            config = config.provider_option(
+                "extra_body",
+                serde_json::json!({"google": {"thinking_config": {"include_thoughts": true}}}),
+            );
+        }
         let current_session: Arc<Mutex<Option<CurrentSessionContext>>> = Arc::new(Mutex::new(None));
         let current_memory: Arc<Mutex<Option<CurrentMemoryContext>>> = Arc::new(Mutex::new(None));
         let current_artifact: Arc<Mutex<Option<CurrentArtifactContext>>> =
@@ -973,6 +983,18 @@ impl FrameworkRunner {
         let Some(settings) = &self.settings else {
             return Ok(None);
         };
+        let config = self
+            .session_configuration(options, settings, change)
+            .await?;
+        Ok(Some(settings.config_options(&config)))
+    }
+
+    async fn session_configuration(
+        &self,
+        options: &AgentRunOptions,
+        settings: &SessionSettings,
+        change: Option<&ConfigChange>,
+    ) -> Result<SessionConfiguration> {
         let id = options
             .thread_id
             .as_deref()
@@ -988,14 +1010,54 @@ impl FrameworkRunner {
             change.unwrap_or(&ConfigChange::default()),
             &policy,
         )?;
-        let response = settings.config_options(&config);
         if change.is_some() {
             identity.model.clone_from(&config.model);
             identity.tool_ids.clone_from(&config.tool_ids);
             identity.last_active_at_ms = current_time_ms();
-            store.upsert_configured_identity(identity, config).await?;
+            store
+                .upsert_configured_identity(identity, config.clone())
+                .await?;
         }
-        Ok(Some(response))
+        Ok(config)
+    }
+
+    pub(crate) async fn session_catalog(
+        &self,
+        options: &AgentRunOptions,
+        kind: &str,
+    ) -> Result<Vec<serde_json::Value>> {
+        let Some(settings) = &self.settings else {
+            return Ok(Vec::new());
+        };
+        let config = self.session_configuration(options, settings, None).await?;
+        let enabled = |id: &str| config.tool_ids.iter().any(|tool| tool == id);
+        let entry = |id: &str, description: &str| {
+            serde_json::json!({
+                "id": redact_text_to_limit(id, 256),
+                "description": redact_text_to_limit(description, 512)
+            })
+        };
+        const LIMIT: usize = 256;
+        match kind {
+            "skills" if enabled(crate::tools::SKILL_USE_TOOL_ID) => Ok(self
+                .skill_runtime
+                .catalog()
+                .iter()
+                .filter(|skill| skill.ext.user_invocable && !skill.ext.disable_model_invocation)
+                .take(LIMIT)
+                .map(|skill| entry(&skill.meta.name, skill.index_entry()))
+                .collect()),
+            #[cfg(unix)]
+            "mcp" => Ok(self
+                .mcp
+                .iter()
+                .flat_map(|mcp| mcp.tool_index())
+                .filter(|tool| enabled(&tool.id))
+                .take(LIMIT)
+                .map(|tool| entry(&tool.id, tool.description.as_deref().unwrap_or_default()))
+                .collect()),
+            _ => Ok(Vec::new()),
+        }
     }
 
     pub(crate) async fn session_replay(
@@ -1329,7 +1391,7 @@ pub(crate) fn qwen_builder(config: QwenProviderConfig) -> AgenkitBuilder {
 fn map_agent_event(event: AgentEvent) -> Option<FrameworkEvent> {
     Some(match event {
         AgentEvent::Started => FrameworkEvent::started("turn started"),
-        AgentEvent::AssistantDelta { .. } => return None,
+        AgentEvent::AssistantDelta { .. } | AgentEvent::ThoughtSummary { .. } => return None,
         AgentEvent::AssistantText { text } => {
             FrameworkEvent::assistant_text(redact_text_to_limit(&text, 4096))
         }
@@ -1368,12 +1430,18 @@ fn map_agent_event(event: AgentEvent) -> Option<FrameworkEvent> {
                 .with_payload(serde_json::json!({ "call_id": id }))
                 .with_source_ref(tool_call_ref(&id, &tool))
         }
-        AgentEvent::ToolBlocked { id, tool, reason } => {
-            FrameworkEvent::tool_blocked(tool.clone(), redact_text_to_limit(&reason, 4096))
-                .with_call_id(id.clone())
-                .with_payload(serde_json::json!({ "call_id": id }))
-                .with_source_ref(tool_call_ref(&id, &tool))
-        }
+        AgentEvent::ToolBlocked {
+            id,
+            tool,
+            args,
+            reason,
+        } => FrameworkEvent::tool_blocked(tool.clone(), redact_text_to_limit(&reason, 4096))
+            .with_call_id(id.clone())
+            .with_payload(serde_json::json!({
+                "call_id": id,
+                "args": redact_json_value(&args, 2048),
+            }))
+            .with_source_ref(tool_call_ref(&id, &tool)),
         AgentEvent::Steered { text } => FrameworkEvent::steered(redact_text_to_limit(&text, 4096)),
         AgentEvent::Compacted { folded } => FrameworkEvent::compacted(folded),
         AgentEvent::SessionUsage { usage } => FrameworkEvent::session_usage(usage),
@@ -1515,6 +1583,7 @@ mod tests {
             workspace: root.clone(),
             models: vec!["local/default".into()],
             default_effort: None,
+            thought_summaries: false,
             default_profile: Default::default(),
             overrides: Default::default(),
         });
@@ -1627,6 +1696,7 @@ mod tests {
             workspace: root.to_path_buf(),
             models: vec![default_model.into(), chosen_model.into()],
             default_effort: None,
+            thought_summaries: false,
             default_profile: Default::default(),
             overrides: ConfigChange::default(),
         });

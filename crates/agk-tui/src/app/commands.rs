@@ -12,10 +12,12 @@ pub(super) enum BuiltIn {
     Quit,
     Diff,
     Model,
+    Skills,
+    Mcp,
 }
 
 impl BuiltIn {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 12] = [
         Self::Accounts,
         Self::Permissions,
         Self::Effort,
@@ -26,6 +28,8 @@ impl BuiltIn {
         Self::Quit,
         Self::Diff,
         Self::Model,
+        Self::Skills,
+        Self::Mcp,
     ];
 
     pub fn name(self) -> &'static str {
@@ -40,6 +44,8 @@ impl BuiltIn {
             Self::Quit => "/quit",
             Self::Diff => "/diff",
             Self::Model => "/model",
+            Self::Skills => "/skills",
+            Self::Mcp => "/mcp",
         }
     }
 
@@ -55,6 +61,8 @@ impl BuiltIn {
             Self::Quit => "Exit the terminal UI",
             Self::Diff => "Inspect file changes captured in this session",
             Self::Model => "Choose the model for this session",
+            Self::Skills => "Browse available skills and add one to your prompt",
+            Self::Mcp => "Browse MCP tools available to this session",
         }
     }
 

@@ -183,7 +183,7 @@ struct App<'a> {
     permissions: VecDeque<Permission>,
     request: Option<(u64, RequestKind)>,
     status: String,
-    scroll: u16,
+    scroll: usize,
     slash_selected: usize,
     slash_hidden: bool,
 }

@@ -4,104 +4,64 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 
 use super::{App, Panel, Setting, account_rows, commands::BuiltIn};
 use crate::accounts::AccountAccess;
+use crate::kitty;
 use crate::surface;
 use crate::transcript::safe_text;
+use crate::upstream::footer_hint::first_fitting_line;
+use crate::upstream::owned_layout::{
+    ChatLayout, LIVE_PREFIX_COLS, max_editor_rows, prompt_style, render_composer, session_header,
+};
 
 pub(super) fn draw(frame: &mut Frame<'_>, app: &App<'_>) {
     let area = frame.area();
     if area.width < 8 || area.height < 5 {
         return;
     }
-    let body = surface::centered(area, 108, area.height);
-    let empty = app.transcript.is_empty() && !app.is_turn();
+    let editor_width = area.width.saturating_sub(LIVE_PREFIX_COLS + 1);
+    let (rows, (caret_row, caret_column)) = app.composer.rows(usize::from(editor_width));
+    let visible = rows.len().min(max_editor_rows(area));
+    let layout = ChatLayout::new(area, visible as u16);
     let modal = !matches!(app.panel, Panel::Compose) || !app.permissions.is_empty();
-    let home = empty && !modal && body.height >= 14;
-    let input_area = if home && body.width > 74 {
-        surface::centered(body, 74, body.height)
-    } else {
-        body
-    };
-    let (rows, (caret_row, caret_col)) = app.composer.rows(usize::from(input_area.width - 3));
-    let visible = rows.len().clamp(1, 5).min(usize::from(body.height - 4));
-    let [top, history, mut composer, mut footer, note] = Layout::vertical([
-        Constraint::Length(2),
-        Constraint::Min(0),
-        Constraint::Length(visible as u16),
-        Constraint::Length(1),
-        Constraint::Length(1),
-    ])
-    .areas(body);
-    header(frame, app, top);
 
-    if home {
-        let position = history.top() + history.height / 2;
-        composer = Rect {
-            x: input_area.x,
-            y: position,
-            width: input_area.width,
-            ..composer
-        };
-        footer = Rect {
-            x: input_area.x,
-            y: composer.bottom(),
-            width: input_area.width,
-            ..footer
-        };
+    header(frame, app, layout.header);
+    if app.transcript.is_empty() && !modal && !app.is_turn() && app.composer.text().is_empty() {
+        kitty::render(frame, layout.transcript);
     } else {
-        let transcript = Paragraph::new(app.transcript.lines()).wrap(Wrap { trim: false });
-        let bottom = transcript
-            .line_count(history.width)
-            .saturating_sub(usize::from(history.height))
-            .min(usize::from(u16::MAX)) as u16;
-        frame.render_widget(
-            transcript.scroll((bottom.saturating_sub(app.scroll), 0)),
-            history,
-        );
+        let lines = app.transcript.lines(layout.transcript.width);
+        let height = usize::from(layout.transcript.height);
+        let start = lines
+            .len()
+            .saturating_sub(height)
+            .saturating_sub(app.scroll);
+        let visible: Vec<_> = lines.into_iter().skip(start).take(height).collect();
+        frame.render_widget(Paragraph::new(visible), layout.transcript);
     }
-    let first = caret_row.saturating_sub(visible - 1);
-    let draft = if app.composer.text().is_empty() {
-        vec![Line::styled("Ask about this workspace", surface::quiet())]
-    } else {
-        rows.into_iter()
-            .skip(first)
-            .take(visible)
-            .map(Line::from)
-            .collect()
-    };
-    let gutter = Rect::new(composer.x, composer.y, 2, composer.height);
-    let editor = Rect::new(
-        composer.x + 2,
-        composer.y,
-        composer.width - 2,
-        composer.height,
-    );
+
     if !modal {
-        frame.render_widget(
-            Block::new()
-                .borders(Borders::LEFT)
-                .border_style(surface::accent()),
-            gutter,
+        let first = caret_row.saturating_sub(visible - 1);
+        let draft = if app.composer.text().is_empty() {
+            vec![Line::styled("Ask AGK to do anything", surface::quiet())]
+        } else {
+            rows.into_iter()
+                .skip(first)
+                .take(visible)
+                .map(Line::from)
+                .collect()
+        };
+        render_composer(
+            frame,
+            layout.composer,
+            draft,
+            (caret_row - first, caret_column),
+            prompt_style(false),
         );
-        frame.render_widget(Paragraph::new(draft), editor);
-        frame.set_cursor_position((
-            editor.x + caret_col.min(usize::from(editor.width - 1)) as u16,
-            editor.y + (caret_row - first).min(usize::from(editor.height - 1)) as u16,
-        ));
     }
-
-    let note = Rect {
-        x: footer.x,
-        y: footer.bottom(),
-        width: footer.width,
-        ..note
-    };
-    status(frame, app, footer, note);
-
+    status(frame, app, layout.status, layout.footer);
     if let Some(permission) = app.permissions.front() {
         let details = if permission.detail.is_empty() {
             permission.title.clone()
@@ -118,23 +78,22 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &App<'_>) {
     }
 
     match &app.panel {
-        Panel::Compose if app.slash_open() && composer.y > top.bottom() => {
+        Panel::Compose if app.slash_open() => {
             let commands = BuiltIn::matching(app.composer.text(), false);
-            let height = (commands.len().max(1) as u16 + 2).min(composer.y - top.bottom());
-            let rect = Rect::new(
-                composer.x,
-                composer.y - height,
-                composer.width.min(66),
-                height,
-            );
-            if height >= 3 {
-                let inner = dialog(
+            let area = layout.command_popup(commands.len().max(1) as u16 + 1);
+            if area.height > 1 {
+                frame.render_widget(Clear, area);
+                let [list, hint] =
+                    Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+                command_rows(frame, list, commands, app.slash_selected);
+                render_hint(
                     frame,
-                    rect,
-                    "Commands",
-                    "↑↓ Move · Tab Complete · Enter Run · Esc Close",
+                    hint,
+                    &[
+                        "  ↑↓ Move   Tab Complete   Enter Run   Esc Close",
+                        "  Tab Complete   Enter Run   Esc Close",
+                    ],
                 );
-                command_rows(frame, inner, commands, app.slash_selected);
             }
         }
         Panel::Compose => {}
@@ -157,7 +116,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &App<'_>) {
         Panel::Settings(setting, index) => settings(frame, app, *setting, *index),
         Panel::Usage => usage(frame, app),
         Panel::Commands { query, selected } => {
-            let area = surface::centered(frame.area(), 68, 14);
+            let area = panel_at_bottom(frame.area(), 14);
             let inner = dialog(
                 frame,
                 area,
@@ -189,32 +148,26 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &App<'_>) {
 }
 
 fn header(frame: &mut Frame<'_>, app: &App<'_>, area: Rect) {
-    let name = app
-        .options
-        .workspace
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("Workspace");
-    let mut spans = vec![
-        Span::styled(" AGK  ", surface::accent()),
-        Span::raw(safe_text(name)),
-    ];
-    if area.width >= 65
+    if area.is_empty() {
+        return;
+    }
+    let directory =
+        safe_text(&app.options.workspace.display().to_string()).replace(['\n', '\t'], " ");
+    frame.render_widget(Paragraph::new(session_header(&directory, area.width)), area);
+    if area.width >= 64
         && let Some(client) = &app.client
     {
-        spans.push(Span::styled(
-            format!("   {}", client.session),
-            surface::quiet(),
-        ));
+        let label = format!("{}  ", client.session);
+        let x = area
+            .right()
+            .saturating_sub(crate::upstream::width::display_width(&label) as u16);
+        frame.buffer_mut().set_span(
+            x,
+            area.y + 1,
+            &Span::styled(label, surface::quiet()),
+            area.right() - x,
+        );
     }
-    frame.render_widget(
-        Paragraph::new(Line::from(spans)).block(
-            Block::new()
-                .borders(Borders::BOTTOM)
-                .border_style(surface::quiet()),
-        ),
-        area,
-    );
 }
 
 fn status(frame: &mut Frame<'_>, app: &App<'_>, status: Rect, note: Rect) {
@@ -377,14 +330,14 @@ fn usage(frame: &mut Frame<'_>, app: &App<'_>) {
         );
         return;
     };
-    let width = frame.area().width.saturating_sub(4).min(70);
+    let width = frame.area().width;
     let text = usage_text(usage, width);
     message(
         frame,
         "Session usage",
         &text,
         "Esc Close",
-        (text.lines().count() as u16 + 3).min(frame.area().height),
+        (text.lines().count() as u16 + 4).min(frame.area().height),
     );
 }
 
@@ -501,18 +454,34 @@ fn accounts(frame: &mut Frame<'_>, app: &App<'_>, index: usize) {
     );
 }
 
+fn panel_at_bottom(screen: Rect, height: u16) -> Rect {
+    let end = screen.bottom().saturating_sub(2);
+    let height = height.min(end.saturating_sub(screen.top()));
+    Rect::new(screen.x, end - height, screen.width, height)
+}
+
 fn dialog(frame: &mut Frame<'_>, area: Rect, title: &str, footer: &str) -> Rect {
     frame.render_widget(Clear, area);
-    let border = Block::bordered()
-        .border_style(surface::quiet())
-        .title(Line::styled(
-            format!(" {title} "),
-            Style::new().add_modifier(Modifier::BOLD),
-        ))
-        .title_bottom(Line::styled(format!(" {footer} "), surface::quiet()));
-    let inner = border.inner(area);
-    frame.render_widget(border, area);
+    let [title_area, inner, hint_area] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    frame.render_widget(
+        Paragraph::new(format!("  {title}")).style(Style::new().add_modifier(Modifier::BOLD)),
+        title_area,
+    );
+    let hint = format!("  {footer}");
+    render_hint(frame, hint_area, &[&hint, "  Esc Close"]);
     inner
+}
+
+fn render_hint(frame: &mut Frame<'_>, area: Rect, candidates: &[&str]) {
+    let lines = candidates
+        .iter()
+        .map(|hint| Line::styled((*hint).to_owned(), surface::quiet()));
+    frame.render_widget(Paragraph::new(first_fitting_line(lines, area.width)), area);
 }
 
 fn list(frame: &mut Frame<'_>, area: Rect, items: Vec<ListItem<'_>>, index: usize) {
@@ -527,13 +496,13 @@ fn list(frame: &mut Frame<'_>, area: Rect, items: Vec<ListItem<'_>>, index: usiz
 }
 
 fn menu(frame: &mut Frame<'_>, title: &str, items: Vec<ListItem<'_>>, index: usize, footer: &str) {
-    let area = surface::centered(frame.area(), 72, items.len().clamp(1, 18) as u16 + 2);
+    let area = panel_at_bottom(frame.area(), items.len().clamp(1, 18) as u16 + 3);
     let inner = dialog(frame, area, title, footer);
     list(frame, inner, items, index);
 }
 
 fn message(frame: &mut Frame<'_>, title: &str, text: &str, footer: &str, height: u16) {
-    let area = surface::centered(frame.area(), 72, height);
+    let area = panel_at_bottom(frame.area(), height);
     let inner = dialog(frame, area, title, footer);
     frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
 }

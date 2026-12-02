@@ -6,6 +6,7 @@ mod accounts;
 mod acp;
 mod app;
 mod composer;
+mod kitty;
 mod launcher;
 mod surface;
 mod terminal;

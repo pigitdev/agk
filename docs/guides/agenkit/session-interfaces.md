@@ -25,7 +25,9 @@ OpenAI defaults to `gpt-5-mini`. OpenRouter defaults to `openai/gpt-5-mini` and 
 
 Type `/` for command completion or press Ctrl+P to search commands from the prompt. Use ↑/↓ and Enter to execute a command. Tab completes the selected slash command into the draft. `/permissions` opens the session's tool profiles and Shift+Tab cycles them. Approve an individual tool request with `y`, deny it with `n`, or dismiss it with Esc.
 
-Use `/effort` to see the reasoning levels available for the current model. `/usage` shows cumulative and last-turn token counts, including cache use, context, and estimated cost when available. The status line shows the active model, effort, permission profile, and usage. Use `/resume THREAD_ID` to reopen a thread from its provider, or `/help` for keyboard shortcuts. [Codex TUI code used by AGK](../../../crates/agk-tui/THIRD_PARTY.md)
+Use `/effort` to see the reasoning levels available for the current model. `/usage` shows cumulative and last-turn token counts, including cache use, context, and estimated cost when available. The status line shows the active model, effort, permission profile, and usage. Use `/resume THREAD_ID` to reopen a thread from its provider, or `/help` for keyboard shortcuts.
+
+The TUI uses Codex's full-width transcript layout, bottom composer, and command overlay. The empty transcript shows a text adaptation of the original Agenkitty loaf pose. [Source provenance](../../../crates/agk-tui/THIRD_PARTY.md)
 
 ## MCP discovery mode
 

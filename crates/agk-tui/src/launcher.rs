@@ -62,7 +62,8 @@ fn draw(
     can_remember: bool,
     remember: bool,
 ) {
-    let area = surface::centered(frame.area(), 62, interfaces.len() as u16 + 7);
+    let screen = frame.area();
+    let area = surface::centered(screen, screen.width, interfaces.len() as u16 + 7);
     let [title, items, choice, shortcuts] = Layout::vertical([
         Constraint::Length(2),
         Constraint::Min(1),

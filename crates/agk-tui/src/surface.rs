@@ -9,7 +9,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::upstream::width::display_width;
 
 pub(crate) fn centered(area: Rect, width: u16, height: u16) -> Rect {
-    let width = width.min(area.width.saturating_sub(2));
+    let width = width.min(area.width);
     let height = height.min(area.height);
     Rect::new(
         area.x + (area.width - width) / 2,
@@ -24,16 +24,25 @@ pub(crate) fn quiet() -> Style {
 }
 
 pub(crate) fn accent() -> Style {
-    static COLOR: OnceLock<Color> = OnceLock::new();
-    let color = COLOR.get_or_init(|| {
-        if std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()) {
-            return Color::Reset;
-        }
-        let light = std::env::var("COLORFGBG")
-            .is_ok_and(|value| matches!(value.rsplit(';').next(), Some("7" | "15")));
-        if light { Color::Blue } else { Color::LightBlue }
-    });
-    Style::new().fg(*color).add_modifier(Modifier::BOLD)
+    let color = match (color_enabled(), light_background()) {
+        (false, _) => Color::Reset,
+        (true, true) => Color::Blue,
+        (true, false) => Color::LightBlue,
+    };
+    Style::new().fg(color).add_modifier(Modifier::BOLD)
+}
+
+pub(crate) fn color_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()))
+}
+
+pub(crate) fn light_background() -> bool {
+    static LIGHT: OnceLock<bool> = OnceLock::new();
+    *LIGHT.get_or_init(|| {
+        std::env::var("COLORFGBG")
+            .is_ok_and(|value| matches!(value.rsplit(';').next(), Some("7" | "15")))
+    })
 }
 
 pub(crate) fn selected() -> Style {

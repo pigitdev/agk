@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
@@ -7,7 +8,12 @@ use ratatui::{
 };
 use serde_json::Value;
 
+use crate::surface;
+use crate::upstream::line_utils::prefix_lines;
 use crate::upstream::markdown_stream::MarkdownStreamCollector;
+use crate::upstream::owned_layout::{LIVE_PREFIX_COLS, prompt_style};
+use crate::upstream::sanitize::sanitize_user_text;
+use crate::upstream::wrapping::word_wrap_line;
 
 const MAX_ENTRIES: usize = 512;
 const MAX_ENTRY_BYTES: usize = 64 * 1024;
@@ -127,17 +133,39 @@ impl Transcript {
         }
     }
 
-    pub fn lines(&self) -> Vec<Line<'static>> {
+    pub fn lines(&self, width: u16) -> Vec<Line<'static>> {
         let mut out = Vec::new();
+        let width = usize::from(width);
         for entry in &self.entries {
             match entry {
                 Entry::User(text) => {
-                    out.push(label("You", Style::new().add_modifier(Modifier::BOLD)));
-                    out.extend(text.lines().map(|line| Line::from(line.to_owned())));
+                    let style = prompt_style(true);
+                    let draft = text
+                        .trim_end_matches('\n')
+                        .split('\n')
+                        .map(|line| Line::styled(line.to_owned().replace('\t', "    "), style))
+                        .collect();
+                    let mut rows = message_rows(
+                        draft,
+                        Span::styled("› ", surface::quiet().add_modifier(Modifier::BOLD)),
+                        width,
+                    );
+                    rows.insert(0, Line::styled("", style));
+                    rows.push(Line::styled("", style));
+                    for row in &mut rows {
+                        row.spans.push(Span::styled(
+                            " ".repeat(width.saturating_sub(row.width())),
+                            style,
+                        ));
+                    }
+                    out.extend(rows);
                 }
                 Entry::Assistant(text) => {
-                    out.push(label("AGK", crate::surface::accent()));
-                    out.extend(markdown(text));
+                    out.extend(message_rows(
+                        markdown(text),
+                        Span::styled("• ", surface::quiet()),
+                        width,
+                    ));
                 }
                 Entry::Tool {
                     title,
@@ -145,36 +173,59 @@ impl Transcript {
                     files,
                     ..
                 } => {
-                    out.push(Line::from(vec![
-                        Span::styled(format!("  {status}  "), Style::default().fg(Color::Yellow)),
+                    let mut rows = vec![Line::from(vec![
                         Span::raw(title.clone()),
-                    ]));
-                    for path in files {
-                        out.push(Line::from(format!("    changed {path}")));
-                    }
+                        Span::styled(format!("  {status}"), surface::quiet()),
+                    ])];
+                    rows.extend(
+                        files
+                            .iter()
+                            .map(|path| Line::from(format!("  changed {path}"))),
+                    );
+                    out.extend(message_rows(
+                        rows,
+                        Span::styled("• ", surface::quiet()),
+                        width,
+                    ));
                 }
             }
             out.push(Line::default());
         }
         if self.live_bytes > 0 {
-            out.push(label("AGK", crate::surface::accent()));
-            out.extend(markdown(self.live.committed_source()));
-            for line in self.live.pending_source().lines() {
-                out.push(Line::from(line.to_owned()));
-            }
+            let mut lines = markdown(self.live.committed_source());
+            lines.extend(
+                self.live
+                    .pending_source()
+                    .lines()
+                    .map(|line| Line::from(line.to_owned())),
+            );
+            out.extend(message_rows(
+                lines,
+                Span::styled("• ", surface::quiet()),
+                width,
+            ));
         }
         out
     }
 }
 
-fn label(text: &'static str, style: Style) -> Line<'static> {
-    Line::styled(text, style)
+fn message_rows(
+    lines: Vec<Line<'static>>,
+    first: Span<'static>,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let content_width = width
+        .saturating_sub(usize::from(LIVE_PREFIX_COLS) + 1)
+        .max(1);
+    let rows = lines
+        .iter()
+        .flat_map(|line| word_wrap_line(line, content_width))
+        .collect();
+    prefix_lines(rows, first, Span::raw("  "))
 }
 
 pub(crate) fn safe_text(text: &str) -> String {
-    text.chars()
-        .filter(|ch| *ch == '\n' || *ch == '\t' || !ch.is_control())
-        .collect()
+    sanitize_user_text(Cow::Borrowed(text)).into_owned()
 }
 
 fn bounded(mut text: String) -> String {

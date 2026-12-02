@@ -82,14 +82,16 @@ pub enum MaxTokensParam {
 ///
 /// OpenAI and most compatible gateways take a `reasoning_effort` string;
 /// DashScope (Alibaba Cloud Model Studio / Qwen3) takes an `enable_thinking`
-/// boolean instead and rejects `reasoning_effort`. Default is
+/// boolean for toggle-only models. Newer models can advertise effort levels
+/// in the model catalogue. Default is
 /// [`ThinkingParam::ReasoningEffort`]; `QwenProvider` overrides (see
 /// [`OpenAiProvider::with_thinking_param`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThinkingParam {
-    /// Send `reasoning_effort: "minimal" | "low" | "medium" | "high"`.
+    /// Send the selected `reasoning_effort`.
     ReasoningEffort,
-    /// Send `enable_thinking: true` for any requested level. `Off` omits the
+    /// Send `enable_thinking: true` for toggle-only models and
+    /// `reasoning_effort` when the model advertises levels. `Off` omits the
     /// field, preserving the endpoint's default; an explicit
     /// `enable_thinking: false` can ride `provider_options`.
     EnableThinking,

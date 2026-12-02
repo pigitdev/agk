@@ -25,12 +25,14 @@
 
 // The hand-written core; the file name mirrors this `catalog` module path on
 // purpose (the generated `generated.rs` sits alongside it).
+mod capabilities;
 #[allow(clippy::module_inception)]
 mod catalog;
 mod gemini;
 mod generated;
 mod generation;
 
+pub use capabilities::{ModelCapabilities, model_capabilities, routed_model_capabilities};
 pub use catalog::{Model, ModelPricing, all, lookup, register};
 pub use generation::{
     GenerationKind, GenerationModel, ImageGenerationConfig, VideoGenerationConfig,

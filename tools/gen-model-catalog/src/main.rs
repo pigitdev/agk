@@ -18,11 +18,17 @@
 //! cargo run -p gen-model-catalog -- --input /tmp/litellm.json
 //! cargo fmt && cargo test -p agk
 //! ```
+//!
+//! Refresh lifecycle and reasoning options from the Models.dev registry with
+//! `cargo run -p gen-model-catalog -- --capabilities`. Add `--input <file>`
+//! to use a pinned copy of its public `api.json` response.
 
 use std::fs;
 use std::process::ExitCode;
 
 use serde_json::{Map, Value};
+
+mod capabilities;
 
 const DEFAULT_URL: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
@@ -66,10 +72,15 @@ fn main() -> ExitCode {
     let mut input: Option<String> = None;
     let mut url = DEFAULT_URL.to_string();
     let mut out_dir = DEFAULT_OUT_DIR.to_string();
+    let mut capabilities = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--input" => input = args.next(),
+            "--capabilities" => {
+                capabilities = true;
+                url = "https://models.dev/api.json".to_owned();
+            }
             "--url" => {
                 if let Some(v) = args.next() {
                     url = v;
@@ -103,6 +114,16 @@ fn main() -> ExitCode {
             }
         },
     };
+
+    if capabilities {
+        return match capabilities::write(&raw, &out_dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("generate model capabilities: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     let data: Value = match serde_json::from_str(&raw) {
         Ok(data) => data,

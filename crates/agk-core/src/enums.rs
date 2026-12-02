@@ -168,8 +168,7 @@ pub enum ThreadRetention {
 
 /// How much reasoning ("thinking") budget a generation should request
 /// (roadmap W4). Providers map this to their own knob — Anthropic's
-/// `budget_tokens`, OpenAI's `reasoning_effort` — and only models whose catalog
-/// entry has `reasoning == true` actually request it; others ignore the level.
+/// `budget_tokens` or OpenAI's `reasoning_effort` — for models that support it.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
 )]
@@ -186,6 +185,11 @@ pub enum ThinkingLevel {
     Medium,
     /// A high reasoning budget.
     High,
+    /// Extra-high reasoning, when the selected model advertises it.
+    #[serde(rename = "xhigh")]
+    ExtraHigh,
+    /// Maximum reasoning, when the selected model advertises it.
+    Max,
 }
 
 #[cfg(test)]

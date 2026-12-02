@@ -1,6 +1,7 @@
 //! OpenAI Chat Completions wire types and the mapping to/from Agenkit's
 //! neutral request/response.
 
+use agk::server::catalog::routed_model_capabilities;
 use agk::server::{FinishReason, GenerateRequest, GenerateResponse};
 use agk_core::{
     AgenkitError, AgenkitResult, Content, ContentPart, Message, ModelRef, Role, ThinkingLevel,
@@ -29,13 +30,21 @@ pub(crate) fn with_tool_signature(
     }
 }
 
-/// Whether the catalog advertises reasoning for this Chat Completions model.
+/// Whether this Chat Completions model is known to accept reasoning controls.
 /// OpenRouter's model ID can name a catalogued model at its original vendor.
 pub fn model_supports_reasoning(model: &ModelRef) -> bool {
-    if model.provider() == Some("openrouter") {
-        return agk::server::catalog::lookup(&ModelRef::new(model.model()))
-            .is_some_and(|entry| entry.reasoning);
+    if routed_model_capabilities(model)
+        .is_some_and(|caps| !caps.efforts.is_empty() || caps.toggle || caps.budget)
+    {
+        return true;
     }
+    let routed;
+    let model = if model.provider() == Some("openrouter") {
+        routed = ModelRef::new(model.model());
+        &routed
+    } else {
+        model
+    };
     agk::server::catalog::lookup(model).is_some_and(|entry| entry.reasoning)
 }
 
@@ -55,6 +64,8 @@ fn reasoning_effort(level: ThinkingLevel) -> Option<&'static str> {
         ThinkingLevel::Low => Some("low"),
         ThinkingLevel::Medium => Some("medium"),
         ThinkingLevel::High => Some("high"),
+        ThinkingLevel::ExtraHigh => Some("xhigh"),
+        ThinkingLevel::Max => Some("max"),
     }
 }
 
@@ -180,12 +191,17 @@ impl ChatRequest {
             MaxTokensParam::MaxCompletionTokens => (None, request.max_tokens),
         };
         // Reasoning (W4): only for reasoning-capable models — `Off` and
-        // unknown/non-reasoning models send nothing. The endpoint dialect picks
-        // the field: OpenAI-style `reasoning_effort`, or DashScope's boolean
-        // `enable_thinking` (which has no level granularity).
+        // unknown/non-reasoning models send nothing. The endpoint dialect and
+        // capabilities decide whether to send a level or a thinking toggle.
         let wants_reasoning =
             model_supports_reasoning(&request.model) && request.thinking != ThinkingLevel::Off;
-        let (reasoning_effort, enable_thinking) = match thinking_param {
+        let explicit_qwen_effort = thinking_param == ThinkingParam::EnableThinking
+            && routed_model_capabilities(&request.model)
+                .is_some_and(|caps| caps.efforts.contains(&request.thinking));
+        let (mut reasoning_effort, enable_thinking) = match thinking_param {
+            ThinkingParam::EnableThinking if explicit_qwen_effort => {
+                (reasoning_effort(request.thinking), None)
+            }
             ThinkingParam::ReasoningEffort => (
                 wants_reasoning
                     .then(|| reasoning_effort(request.thinking))
@@ -194,6 +210,19 @@ impl ChatRequest {
             ),
             ThinkingParam::EnableThinking => (None, wants_reasoning.then_some(true)),
         };
+        let mut extra = request.provider_options.clone();
+        // OpenRouter documents its advanced levels in the unified reasoning object.
+        if request.model.provider() == Some("openrouter")
+            && matches!(
+                request.thinking,
+                ThinkingLevel::ExtraHigh | ThinkingLevel::Max
+            )
+            && let Some(effort) = reasoning_effort.take()
+        {
+            extra
+                .entry("reasoning")
+                .or_insert_with(|| serde_json::json!({"effort": effort}));
+        }
         Ok(Self {
             model: request.model.model().to_string(),
             messages,
@@ -215,7 +244,7 @@ impl ChatRequest {
             }),
             reasoning_effort,
             enable_thinking,
-            extra: request.provider_options.clone(),
+            extra,
         })
     }
 }

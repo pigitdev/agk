@@ -118,6 +118,8 @@ fn reasoning_effort(level: ThinkingLevel) -> Option<&'static str> {
         ThinkingLevel::Minimal | ThinkingLevel::Low => Some("low"),
         ThinkingLevel::Medium => Some("medium"),
         ThinkingLevel::High => Some("high"),
+        ThinkingLevel::ExtraHigh => Some("xhigh"),
+        ThinkingLevel::Max => Some("max"),
     }
 }
 
@@ -131,6 +133,7 @@ fn reasoning_budget(level: ThinkingLevel) -> Option<u32> {
         ThinkingLevel::Low => Some(4_096),
         ThinkingLevel::Medium => Some(8_192),
         ThinkingLevel::High => Some(16_384),
+        ThinkingLevel::ExtraHigh | ThinkingLevel::Max => Some(24_576),
     }
 }
 

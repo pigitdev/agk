@@ -30,6 +30,7 @@ use crate::tools::{
 
 mod launcher;
 mod mcp;
+mod model_catalogue;
 mod tui;
 
 /// AGK command-line interface.
@@ -865,7 +866,7 @@ fn compatible_provider(
         ProviderArg::OpenAi => OpenAiProvider::new("openai", api_key.expose())
             .with_max_tokens_param(MaxTokensParam::MaxCompletionTokens),
         ProviderArg::OpenRouter => OpenAiProvider::new("openrouter", api_key.expose())
-            .with_base_url("https://openrouter.ai/api/v1"),
+            .with_base_url(model_catalogue::OPENROUTER_BASE_URL),
         _ => bail!("The selected provider is not a Chat Completions preset"),
     };
     if let Some(base_url) = selection.configured_base_url(&env_file) {

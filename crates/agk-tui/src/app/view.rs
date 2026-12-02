@@ -144,7 +144,11 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App<'_>) {
                 9,
             );
         }
-        Panel::Settings(setting, index) => settings(frame, app, *setting, *index),
+        Panel::Settings {
+            setting,
+            index,
+            query,
+        } => settings(frame, app, *setting, *index, query),
         Panel::Usage => usage(frame, app),
         Panel::Commands { query, selected } => {
             let area = panel_at_bottom(frame.area(), 14);
@@ -343,12 +347,12 @@ fn command_rows(frame: &mut Frame<'_>, inner: Rect, commands: Vec<BuiltIn>, sele
     list(frame, inner, items, selected);
 }
 
-fn settings(frame: &mut Frame<'_>, app: &App<'_>, setting: Setting, index: usize) {
+fn settings(frame: &mut Frame<'_>, app: &App<'_>, setting: Setting, index: usize, query: &str) {
     let choices = app
         .client
         .as_ref()
-        .map_or_else(Vec::new, |client| client.choices(setting.key()));
-    if choices.is_empty() {
+        .map_or_else(Vec::new, |client| setting.choices(client, query));
+    if choices.is_empty() && query.is_empty() {
         let text = match (app.client.is_some(), setting) {
             (true, Setting::Effort) => "The selected model uses its default reasoning effort.",
             (true, Setting::Model) => "This session offers no model choices.",
@@ -362,20 +366,36 @@ fn settings(frame: &mut Frame<'_>, app: &App<'_>, setting: Setting, index: usize
         .client
         .as_ref()
         .and_then(|client| client.selected(setting.key()));
-    let items = choices
+    let items: Vec<ListItem<'_>> = choices
         .into_iter()
         .map(|(value, name)| {
             let marker = if Some(&value) == current { "  ✓" } else { "" };
             ListItem::new(format!("{}{marker}", safe_text(&name)))
         })
         .collect();
-    menu(
-        frame,
-        setting.title(),
-        items,
-        index,
-        "↑↓ Move · Enter Apply · Esc Close",
-    );
+    let hint = "↑↓ Move · Enter Apply · Esc Close";
+    if matches!(setting, Setting::Model) {
+        let area = panel_at_bottom(frame.area(), items.len().clamp(1, 18) as u16 + 4);
+        let inner = dialog(frame, area, setting.title(), hint);
+        let [search, results] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+        let search_line = if query.is_empty() {
+            Line::styled(" Type to filter", surface::quiet())
+        } else {
+            Line::from(format!(" / {query}"))
+        };
+        frame.render_widget(Paragraph::new(search_line), search);
+        if items.is_empty() {
+            frame.render_widget(
+                Paragraph::new(" No matching models").style(surface::quiet()),
+                results,
+            );
+        } else {
+            list(frame, results, items, index);
+        }
+    } else {
+        menu(frame, setting.title(), items, index, hint);
+    }
 }
 
 fn usage(frame: &mut Frame<'_>, app: &App<'_>) {

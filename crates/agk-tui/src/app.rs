@@ -108,12 +108,22 @@ enum Panel {
     Compose,
     Accounts(usize),
     Key(KeyEntry),
-    Settings(Setting, usize),
+    Settings {
+        setting: Setting,
+        index: usize,
+        query: String,
+    },
     Usage,
-    Commands { query: String, selected: usize },
+    Commands {
+        query: String,
+        selected: usize,
+    },
     Resume(String),
     Help,
-    Pager { view: PagerView, diffs_only: bool },
+    Pager {
+        view: PagerView,
+        diffs_only: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -130,6 +140,15 @@ impl Setting {
             Self::Effort => "effort",
             Self::Model => "model",
         }
+    }
+
+    fn choices(self, client: &Client, query: &str) -> Vec<(Value, String)> {
+        let mut choices = client.choices(self.key());
+        if !query.is_empty() {
+            let query = query.to_ascii_lowercase();
+            choices.retain(|(_, name)| name.to_ascii_lowercase().contains(&query));
+        }
+        choices
     }
 
     fn title(self) -> &'static str {
@@ -311,6 +330,14 @@ impl<'a> App<'a> {
                             paste_line(query, &text);
                             *selected = 0;
                         }
+                        Panel::Settings {
+                            setting: Setting::Model,
+                            index,
+                            query,
+                        } => {
+                            paste_line(query, &text);
+                            *index = 0;
+                        }
                         Panel::Resume(thread) => paste_line(thread, &text),
                         _ => {}
                     }
@@ -483,13 +510,17 @@ impl<'a> App<'a> {
                 }
                 _ => {}
             },
-            Panel::Settings(setting, index) => {
+            Panel::Settings {
+                setting,
+                index,
+                query,
+            } => {
                 let Some(client) = self.client.as_mut() else {
                     self.panel = Panel::Compose;
                     return Ok(false);
                 };
                 let config = setting.key();
-                let rows = client.choices(config);
+                let rows = setting.choices(client, query);
                 match key.code {
                     KeyCode::Up => *index = index.saturating_sub(1),
                     KeyCode::Down => *index = (*index + 1).min(rows.len().saturating_sub(1)),
@@ -501,7 +532,11 @@ impl<'a> App<'a> {
                             self.panel = Panel::Compose;
                         }
                     }
-                    _ => {}
+                    _ => {
+                        if matches!(setting, Setting::Model) && edit_line(query, key) {
+                            *index = 0;
+                        }
+                    }
                 }
             }
             Panel::Help | Panel::Usage => {
@@ -684,7 +719,11 @@ impl<'a> App<'a> {
                 .iter()
                 .position(|(value, _)| Some(value) == client.selected(setting.key()))
         });
-        self.panel = Panel::Settings(setting, selected.unwrap_or(0));
+        self.panel = Panel::Settings {
+            setting,
+            index: selected.unwrap_or(0),
+            query: String::new(),
+        };
     }
 
     fn account_cursor(&self) -> usize {

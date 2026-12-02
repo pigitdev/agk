@@ -8,7 +8,7 @@ use clap::{Args, ValueEnum};
 use tokio::io::{BufReader, duplex, split};
 use tokio::task::JoinSet;
 
-use super::{ProviderArg, ProviderOptions, SessionOptions, canonical_workspace};
+use super::{ProviderArg, ProviderOptions, SessionOptions, canonical_workspace, model_catalogue};
 
 #[derive(Debug, Args)]
 pub(super) struct TuiArgs {
@@ -26,6 +26,7 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
     let workspace = canonical_workspace(&args.path)?;
     let options = args.options.with_host_mcp()?;
     let mut template = options.provider.clone();
+    let explicit_models = !template.allow_model.is_empty();
     if template.provider.is_none() {
         if let Some(thread) = args.thread_id.as_deref() {
             let host = options
@@ -38,7 +39,7 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
             let model = config.map_or(identity.model, |config| config.model);
             template.provider =
                 Some(provider_for_model(&model).context("Session provider is unavailable")?);
-            if template.model.is_none() && !template.allow_model.contains(&model) {
+            if !explicit_models && template.model.is_none() {
                 template.allow_model.push(model);
             }
         } else {
@@ -70,6 +71,7 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
             let mut session = options.clone();
             session.provider = providers[index].clone();
             session.provider.api_key = key;
+            let discover = !explicit_models || session.provider.provider() != template.provider();
             if session.provider.provider() == ProviderArg::Qwen {
                 ensure!(
                     ProviderArg::Qwen
@@ -83,6 +85,9 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
             let mut tasks = tasks.borrow_mut();
             while tasks.try_join_next().is_some() {}
             tasks.spawn(async move {
+                if discover {
+                    model_catalogue::discover(&mut session.provider).await;
+                }
                 // The ACP client reports connection errors to the terminal.
                 let _ = crate::acp::run_stream(BufReader::new(reader), writer, session).await;
             });

@@ -593,7 +593,7 @@ fn apply_structured_fallback(request: &mut GenerateRequest, provider: &dyn Provi
 /// message matches a known "input too long" shape (W3), so callers and W7
 /// compaction can branch on the kind instead of an opaque provider error.
 pub(crate) fn reclassify_overflow(err: AgenkitError) -> AgenkitError {
-    if let AgenkitError::Provider { message } = &err
+    if let AgenkitError::Provider { message, .. } = &err
         && super::overflow::is_context_overflow(message)
     {
         return AgenkitError::context_overflow(message.clone());

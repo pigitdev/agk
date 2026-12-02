@@ -69,7 +69,7 @@ pub use enums::{
     BranchFailurePolicy, ParallelJoin, ReducerKind, ResourceKind, Role, StepKind, StepStatus,
     StreamMode, ThinkingLevel, ThreadRetention, ToolSideEffectPolicy,
 };
-pub use error::{AgenkitError, AgenkitResult};
+pub use error::{AgenkitError, AgenkitResult, ProviderFailure};
 pub use flow::{FlowDescriptor, FlowInputSchema, FlowOutputSchema};
 pub use id::{
     AgentThreadId, ModelRef, ParallelGroupId, ProviderRef, RunId, SessionId, StepId, TraceId,

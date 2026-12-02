@@ -656,7 +656,7 @@ async fn steered_and_compacted(model: &str, level: ThinkingLevel) -> bool {
             AgentEvent::Steered { .. } => Some("STEERED".into()),
             AgentEvent::Compacted { folded } => Some(format!("COMPACTED({folded})")),
             AgentEvent::Stopped { reason } => Some(format!("stopped {reason:?}")),
-            AgentEvent::Failed { error } => Some(format!("FAILED {error}")),
+            AgentEvent::Failed { error, .. } => Some(format!("FAILED {error}")),
             _ => None,
         })
         .collect();

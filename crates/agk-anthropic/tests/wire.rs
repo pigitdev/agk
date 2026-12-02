@@ -348,10 +348,7 @@ async fn streams_a_tool_call_from_input_json_deltas() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn truncated_stream_still_emits_tool_call_and_usage() {
-    // A stream that ends (EOF) before `content_block_stop`/`message_stop` — e.g.
-    // a proxy that closed the body mid-response — must still surface the
-    // accumulated tool call and the token usage, not silently drop them.
+async fn truncated_stream_reports_usage_and_withholds_the_tool_call() {
     let server = MockServer::start().await;
     let body = format!(
         "{}{}{}{}",
@@ -386,27 +383,16 @@ async fn truncated_stream_still_emits_tool_call_and_usage() {
     let client = provider(&server);
     let cx = ProviderContext::default();
     let mut stream = client.generate_stream(text_request("weather?"), &cx);
-    let mut tool_call = None;
-    let mut usage = None;
-    while let Some(chunk) = stream.next().await {
-        match chunk.unwrap() {
-            StreamChunk::ToolCall(call) => tool_call = Some(call),
-            StreamChunk::Usage(reported) => usage = Some(reported),
-            StreamChunk::Text(_)
-            | StreamChunk::Thinking { .. }
-            | StreamChunk::ThoughtSummary(_)
-            | StreamChunk::Media(_) => {}
-        }
-    }
-    let call = tool_call.expect("truncated stream must still emit the tool call");
-    assert_eq!(call.tool_id, "get_weather");
-    assert_eq!(call.args, json!({"city": "Paris"}));
+    let Some(Ok(StreamChunk::Usage(usage))) = stream.next().await else {
+        panic!("truncated stream must still emit usage");
+    };
+    assert_eq!(usage.total(), 8);
+    let failure = stream.next().await.unwrap().unwrap_err();
     assert_eq!(
-        usage
-            .expect("truncated stream must still emit usage")
-            .total(),
-        8
+        failure.failure(),
+        Some(agk_core::ProviderFailure::StreamInterrupted)
     );
+    assert!(stream.next().await.is_none());
 }
 
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]

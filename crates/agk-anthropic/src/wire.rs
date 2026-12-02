@@ -16,8 +16,8 @@
 
 use agk::server::{FinishReason, GenerateRequest, GenerateResponse};
 use agk_core::{
-    AgenkitError, AgenkitResult, Content, ContentPart, Message, ModelRef, Role, ThinkingLevel,
-    ToolCall, ToolDescriptor, ToolNameMap, Usage,
+    AgenkitError, AgenkitResult, Content, ContentPart, Message, ModelRef, ProviderFailure, Role,
+    ThinkingLevel, ToolCall, ToolDescriptor, ToolNameMap, Usage,
 };
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -824,12 +824,15 @@ pub(crate) struct StopDetails {
 pub(crate) fn refusal(details: Option<&StopDetails>) -> AgenkitError {
     let category = details.and_then(|d| d.category.as_deref());
     let explanation = details.and_then(|d| d.explanation.as_deref());
-    AgenkitError::provider(match (category, explanation) {
-        (Some(c), Some(e)) => format!("the model refused the request ({c}): {e}"),
-        (Some(c), None) => format!("the model refused the request ({c})"),
-        (None, Some(e)) => format!("the model refused the request: {e}"),
-        (None, None) => "the model refused the request".to_string(),
-    })
+    AgenkitError::classified_provider(
+        ProviderFailure::Refused,
+        match (category, explanation) {
+            (Some(c), Some(e)) => format!("the model refused the request ({c}): {e}"),
+            (Some(c), None) => format!("the model refused the request ({c})"),
+            (None, Some(e)) => format!("the model refused the request: {e}"),
+            (None, None) => "the model refused the request".to_string(),
+        },
+    )
 }
 
 pub(crate) fn finish_reason(raw: Option<&str>) -> FinishReason {
@@ -877,9 +880,18 @@ pub(crate) enum StreamEvent {
         delta: Option<MessageDeltaBody>,
     },
     MessageStop,
+    Error {
+        error: StreamError,
+    },
     /// `ping` and any future event types.
     #[serde(other)]
     Other,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct StreamError {
+    #[serde(rename = "type", default)]
+    pub(crate) kind: String,
 }
 
 #[derive(Deserialize)]
@@ -896,6 +908,7 @@ pub(crate) struct StreamBlockStart {
     pub(crate) id: Option<String>,
     #[serde(default)]
     pub(crate) name: Option<String>,
+    pub(crate) input: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]

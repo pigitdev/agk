@@ -37,7 +37,9 @@ use agk::server::{
     BoxFuture, BoxStream, GenerateRequest, GenerateResponse, Provider, ProviderCapabilities,
     ProviderContext, ProviderCredential, StreamChunk,
 };
-use agk_core::{AgenkitError, AgenkitResult, ModelRef, SseFraming, ToolCall, ToolNameMap};
+use agk_core::{
+    AgenkitError, AgenkitResult, ModelRef, ProviderFailure, SseFraming, ToolCall, ToolNameMap,
+};
 use futures::StreamExt;
 use serde::Deserialize;
 use tokio::sync::mpsc::UnboundedSender;
@@ -333,7 +335,10 @@ impl OpenAiProvider {
                         continue;
                     }
                     let body = response.text().await.unwrap_or_default();
-                    return Err(AgenkitError::provider(openai_error_message(status, &body)));
+                    return Err(AgenkitError::classified_provider(
+                        ProviderFailure::from_http_status(status),
+                        openai_error_message(status, &body),
+                    ));
                 }
                 Err(err) => {
                     if attempt < self.max_retries {
@@ -342,7 +347,10 @@ impl OpenAiProvider {
                         tokio::time::sleep(delay).await;
                         continue;
                     }
-                    return Err(AgenkitError::provider(format!("request failed: {err}")));
+                    return Err(AgenkitError::classified_provider(
+                        ProviderFailure::Unavailable,
+                        format!("request failed: {err}"),
+                    ));
                 }
             }
         }
@@ -401,29 +409,52 @@ impl OpenAiProvider {
         // `[DONE]` / EOF.
         let mut bytes = response.bytes_stream();
         let mut framing = SseFraming::new();
-        let mut tools = Vec::new();
-        let mut thinking = String::new();
-        let mut summaries = thought_summaries.then(String::new);
+        let mut state = StreamState {
+            summaries: thought_summaries.then(String::new),
+            ..StreamState::default()
+        };
 
         while let Some(chunk) = bytes.next().await {
             let chunk = chunk
-                .map_err(|err| AgenkitError::provider(format!("stream read failed: {err}")))?;
+                .map_err(|_| AgenkitError::provider_failure(ProviderFailure::StreamInterrupted))?;
             for data in framing.push(&chunk) {
-                if handle_event(&data, &mut tools, &mut thinking, &mut summaries, &tx)? {
-                    emit_thought_summary(&mut summaries, &tx);
-                    emit_thinking(thinking, &tx);
-                    return emit_tool_calls(tools, &tx, &names, scope.as_deref());
+                if handle_event(&data, &mut state, &tx)? {
+                    return state.finish(&tx, &names, scope.as_deref());
                 }
             }
         }
         // A gateway that closes the body right after the last `data:` (no
         // terminating blank line and no `[DONE]`): flush the buffered event.
         if let Some(data) = framing.flush() {
-            handle_event(&data, &mut tools, &mut thinking, &mut summaries, &tx)?;
+            handle_event(&data, &mut state, &tx)?;
         }
-        emit_thought_summary(&mut summaries, &tx);
-        emit_thinking(thinking, &tx);
-        emit_tool_calls(tools, &tx, &names, scope.as_deref())
+        state.finish(&tx, &names, scope.as_deref())
+    }
+}
+
+#[derive(Default)]
+struct StreamState {
+    tools: Vec<ToolAccumulator>,
+    thinking: String,
+    summaries: Option<String>,
+    finished: bool,
+}
+
+impl StreamState {
+    fn finish(
+        mut self,
+        tx: &UnboundedSender<AgenkitResult<StreamChunk>>,
+        names: &ToolNameMap,
+        scope: Option<&str>,
+    ) -> AgenkitResult<()> {
+        if !self.finished {
+            return Err(AgenkitError::provider_failure(
+                ProviderFailure::StreamInterrupted,
+            ));
+        }
+        emit_thought_summary(&mut self.summaries, tx);
+        emit_thinking(self.thinking, tx);
+        emit_tool_calls(self.tools, tx, names, scope)
     }
 }
 
@@ -433,18 +464,23 @@ impl OpenAiProvider {
 /// [`agk_core::SseFraming`].
 fn handle_event(
     data: &str,
-    tools: &mut Vec<ToolAccumulator>,
-    thinking: &mut String,
-    summaries: &mut Option<String>,
+    state: &mut StreamState,
     tx: &UnboundedSender<AgenkitResult<StreamChunk>>,
 ) -> AgenkitResult<bool> {
     let data = data.trim();
     if data == "[DONE]" {
+        state.finished = true;
         return Ok(true);
     }
-    // Ignore unparseable keep-alive / comment payloads.
-    if let Ok(event) = serde_json::from_str::<StreamEvent>(data) {
-        apply_event(event, tools, thinking, summaries, tx)?;
+    if !data.is_empty() && data != "ping" {
+        let event = serde_json::from_str::<StreamEvent>(data)
+            .map_err(|_| AgenkitError::provider_failure(ProviderFailure::InvalidResponse))?;
+        if let Some(error) = event.error {
+            return Err(AgenkitError::provider_failure(
+                ProviderFailure::from_stream_error(&error.kind),
+            ));
+        }
+        apply_event(event, state, tx)?;
     }
     Ok(false)
 }
@@ -453,17 +489,22 @@ fn handle_event(
 /// tool-call fragments, and forward usage.
 fn apply_event(
     event: StreamEvent,
-    tools: &mut Vec<ToolAccumulator>,
-    thinking: &mut String,
-    summaries: &mut Option<String>,
+    state: &mut StreamState,
     tx: &UnboundedSender<AgenkitResult<StreamChunk>>,
 ) -> AgenkitResult<()> {
     // Single completion only: the runtime never requests `n > 1`, and the neutral
     // `StreamChunk` model has no choice dimension. Process only the first choice —
     // iterating all of them would mix unrelated text and tool-call fragments.
     if let Some(choice) = event.choices.into_iter().next() {
+        wire::validate_stream_finish(choice.finish_reason.as_deref())?;
+        if state.finished && !choice.delta.tool_calls.is_empty() {
+            return Err(AgenkitError::provider_failure(
+                ProviderFailure::InvalidResponse,
+            ));
+        }
+        state.finished |= choice.finish_reason.is_some();
         if let Some(reasoning) = choice.delta.reasoning_content {
-            thinking.push_str(&reasoning);
+            state.thinking.push_str(&reasoning);
         }
         if let Some(content) = choice.delta.content
             && !content.is_empty()
@@ -475,11 +516,11 @@ fn apply_event(
                 .and_then(serde_json::Value::as_bool)
                 == Some(true)
             {
-                if let Some(summary) = summaries.as_mut() {
+                if let Some(summary) = state.summaries.as_mut() {
                     summary.push_str(&content);
                 }
             } else {
-                let after_summary = emit_thought_summary(summaries, tx);
+                let after_summary = emit_thought_summary(&mut state.summaries, tx);
                 let content = if after_summary {
                     content
                         .trim_start()
@@ -495,7 +536,7 @@ fn apply_event(
             }
         }
         for delta in choice.delta.tool_calls {
-            accumulate_tool_call(tools, delta)?;
+            accumulate_tool_call(&mut state.tools, delta)?;
         }
     }
     if let Some(usage) = event.usage {
@@ -594,7 +635,8 @@ fn accumulate_tool_call(
             .filter(|(_, call)| call.index == Some(index) && (id.is_none() || call.id.is_empty()));
         let slot = matches.next().map(|(slot, _)| slot);
         if matches.next().is_some() {
-            return Err(AgenkitError::provider(
+            return Err(AgenkitError::classified_provider(
+                ProviderFailure::InvalidResponse,
                 "OpenAI-compatible endpoint returned an ambiguous tool-call index",
             ));
         }
@@ -602,7 +644,8 @@ fn accumulate_tool_call(
     } else if id.is_some() {
         None
     } else {
-        return Err(AgenkitError::provider(
+        return Err(AgenkitError::classified_provider(
+            ProviderFailure::InvalidResponse,
             "OpenAI-compatible endpoint returned a tool call without an index or id",
         ));
     };
@@ -612,6 +655,11 @@ fn accumulate_tool_call(
         slot
     });
     let call = &mut tools[slot];
+    if matches!((call.index, delta.index), (Some(previous), Some(index)) if previous != index) {
+        return Err(AgenkitError::provider_failure(
+            ProviderFailure::InvalidResponse,
+        ));
+    }
     call.index = call.index.or(delta.index);
     if let Some(id) = id {
         call.id = id;
@@ -622,6 +670,11 @@ fn accumulate_tool_call(
     if let Some(function) = delta.function {
         // Some gateways emit empty ids and names on continuation fragments.
         if let Some(name) = function.name.filter(|name| !name.is_empty()) {
+            if !call.name.is_empty() && call.name != name {
+                return Err(AgenkitError::provider_failure(
+                    ProviderFailure::InvalidResponse,
+                ));
+            }
             call.name = name;
         }
         if let Some(arguments) = function.arguments {
@@ -672,6 +725,11 @@ fn emit_tool_calls(
     let calls = tools
         .into_iter()
         .map(|call| {
+            if call.name.is_empty() || call.id.is_empty() {
+                return Err(AgenkitError::provider_failure(
+                    ProviderFailure::InvalidResponse,
+                ));
+            }
             let args = wire::parse_tool_arguments(&call.arguments)?;
             let tool = ToolCall::new(call.id, names.resolve(&call.name), args);
             Ok(wire::with_tool_signature(tool, scope, call.signature))
@@ -741,15 +799,14 @@ mod tests {
         .as_bytes();
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut tools = Vec::new();
-        let mut thinking = String::new();
+        let mut state = StreamState::default();
         let mut framing = SseFraming::new();
         // Drive the buffering loop from `stream_into`, chunking every 3 bytes so
         // multi-byte sequences straddle chunk boundaries.
         let mut done = false;
         for chunk in sse.chunks(3) {
             for data in framing.push(chunk) {
-                if handle_event(&data, &mut tools, &mut thinking, &mut None, &tx).unwrap() {
+                if handle_event(&data, &mut state, &tx).unwrap() {
                     done = true;
                 }
             }
@@ -763,13 +820,12 @@ mod tests {
         // A spec-conformant gateway split one JSON payload across two `data:`
         // lines; they must join with `\n` and parse as a single event.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut tools = Vec::new();
-        let mut thinking = String::new();
+        let mut state = StreamState::default();
         let mut framing = SseFraming::new();
         for data in
             framing.push(b"data: {\"choices\":[{\"delta\":\ndata: {\"content\":\"joined\"}}]}\n\n")
         {
-            handle_event(&data, &mut tools, &mut thinking, &mut None, &tx).unwrap();
+            handle_event(&data, &mut state, &tx).unwrap();
         }
         assert_eq!(drain_text(&mut rx), "joined");
     }
@@ -778,14 +834,13 @@ mod tests {
     fn trailing_event_without_blank_line_is_flushed() {
         // A final `data:` event with no terminating blank line and no `[DONE]`.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut tools = Vec::new();
-        let mut thinking = String::new();
+        let mut state = StreamState::default();
         let mut framing = SseFraming::new();
         for data in framing.push(br#"data: {"choices":[{"delta":{"content":"last"}}]}"#) {
-            handle_event(&data, &mut tools, &mut thinking, &mut None, &tx).unwrap();
+            handle_event(&data, &mut state, &tx).unwrap();
         }
         if let Some(data) = framing.flush() {
-            handle_event(&data, &mut tools, &mut thinking, &mut None, &tx).unwrap();
+            handle_event(&data, &mut state, &tx).unwrap();
         }
         assert_eq!(drain_text(&mut rx), "last");
     }

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::task::{Context, Poll};
 
 use agk::server::{AgentEvent, AgentEventRedactor};
-use agk_core::{AgentWireEvent, Redactor, WireStopReason};
+use agk_core::{AgentWireEvent, ProviderFailure, Redactor, WireStopReason};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -24,6 +24,7 @@ pub(super) struct Turn {
     sequence: u64,
     cancelled: bool,
     terminal: Option<WireStopReason>,
+    failure: Option<ProviderFailure>,
     sent_text_delta: bool,
     redactor: AgentEventRedactor,
     calls: HashSet<String>,
@@ -59,6 +60,7 @@ impl Turn {
             sequence,
             cancelled: false,
             terminal: None,
+            failure: None,
             sent_text_delta: false,
             redactor: AgentEventRedactor::new(
                 Redactor::new().secret_classifier(agenkitty_core::looks_like_secret),
@@ -181,6 +183,10 @@ impl Turn {
                 self.terminal = Some(reason);
                 return None;
             }
+            AgentWireEvent::Failed { failure, .. } => {
+                self.failure = failure;
+                return None;
+            }
             _ => return None,
         };
         Some(rpc::update(&self.session_id, update))
@@ -214,7 +220,15 @@ impl Turn {
                     );
                 }
             },
-            _ => return rpc::error(self.request_id, -32603, "AGK turn failed"),
+            _ => {
+                if let Some(failure) = self.failure {
+                    return json!({"jsonrpc":"2.0", "id":self.request_id, "error": {
+                        "code":-32603, "message":failure.message(),
+                        "data":{"kind":failure, "retryable":failure.retryable() && self.calls.is_empty()}
+                    }});
+                }
+                return rpc::error(self.request_id, -32603, "AGK turn failed");
+            }
         };
         rpc::success(self.request_id, json!({"stopReason": stop}))
     }

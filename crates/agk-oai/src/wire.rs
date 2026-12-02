@@ -4,8 +4,8 @@
 use agk::server::catalog::routed_model_capabilities;
 use agk::server::{FinishReason, GenerateRequest, GenerateResponse};
 use agk_core::{
-    AgenkitError, AgenkitResult, Content, ContentPart, Message, ModelRef, Role, ThinkingLevel,
-    ToolCall, ToolNameMap, Usage,
+    AgenkitError, AgenkitResult, Content, ContentPart, Message, ModelRef, ProviderFailure, Role,
+    ThinkingLevel, ToolCall, ToolNameMap, Usage,
 };
 use serde::{Deserialize, Serialize};
 
@@ -34,9 +34,8 @@ pub(crate) fn parse_tool_arguments(arguments: &str) -> AgenkitResult<serde_json:
     if arguments.trim().is_empty() {
         return Ok(serde_json::json!({}));
     }
-    serde_json::from_str(arguments).map_err(|_| {
-        AgenkitError::provider("OpenAI-compatible endpoint returned malformed tool arguments")
-    })
+    serde_json::from_str(arguments)
+        .map_err(|_| AgenkitError::provider_failure(ProviderFailure::InvalidToolArguments))
 }
 
 /// Whether this Chat Completions model is known to accept reasoning controls.
@@ -642,6 +641,10 @@ impl ChatResponse {
             .into_iter()
             .next()
             .ok_or_else(|| AgenkitError::provider("OpenAI response contained no choices"))?;
+        let reason = choice.finish_reason.as_deref();
+        if reason != Some("length") || !choice.message.tool_calls.is_empty() {
+            validate_stream_finish(reason)?;
+        }
 
         // Reasoning ("thinking") content (W4): OpenAI-compatible reasoning models
         // return it in `reasoning_content`. It rides the response server-side
@@ -760,6 +763,16 @@ pub(crate) fn finish_reason(raw: Option<&str>) -> FinishReason {
     }
 }
 
+pub(crate) fn validate_stream_finish(reason: Option<&str>) -> AgenkitResult<()> {
+    let failure = match reason {
+        None | Some("stop" | "tool_calls") => return Ok(()),
+        Some("length") => ProviderFailure::OutputLimit,
+        Some("content_filter" | "refusal") => ProviderFailure::Refused,
+        Some(_) => ProviderFailure::InvalidResponse,
+    };
+    Err(AgenkitError::provider_failure(failure))
+}
+
 // ---- streaming response -----------------------------------------------------
 
 /// One SSE `data:` chunk from a streaming completion.
@@ -769,12 +782,20 @@ pub(crate) struct StreamEvent {
     pub(crate) choices: Vec<StreamChoice>,
     #[serde(default)]
     pub(crate) usage: Option<WireUsage>,
+    pub(crate) error: Option<StreamError>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct StreamError {
+    #[serde(rename = "type", default)]
+    pub(crate) kind: String,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct StreamChoice {
     #[serde(default)]
     pub(crate) delta: StreamDelta,
+    pub(crate) finish_reason: Option<String>,
 }
 
 #[derive(Deserialize, Default)]

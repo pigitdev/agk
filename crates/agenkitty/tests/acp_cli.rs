@@ -380,6 +380,79 @@ async fn gemini_unindexed_tool_calls_keep_arguments_and_private_signatures_acros
 }
 
 #[tokio::test]
+async fn invalid_stream_batches_reach_acp_with_typed_errors_and_no_tool_calls() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let valid = json!({"index":0,"id":"valid","type":"function","function":{"name":"fs_list","arguments":"{}"}});
+    let malformed = json!({"index":1,"id":"partial","type":"function","function":{"name":"fs_read","arguments":"{\"path\":"}});
+    let valid_only = json!({"choices":[{"delta":{"tool_calls":[valid]}}]});
+    let both = json!({"choices":[{"delta":{"tool_calls":[valid, malformed]}}]});
+    let interrupted = json!({"error":{"type":"server_error","message":"fixture details"}});
+    let length = json!({"choices":[{"delta":{},"finish_reason":"length"}]});
+    for (data, kind, retryable) in [
+        (
+            format!("data: {both}\n\ndata: [DONE]\n\n"),
+            "invalid_tool_arguments",
+            false,
+        ),
+        (
+            format!("data: {valid_only}\n\ndata: {interrupted}\n\n"),
+            "unavailable",
+            true,
+        ),
+        (
+            format!("data: {valid_only}\n\ndata: {length}\n\ndata: [DONE]\n\n"),
+            "output_limit",
+            false,
+        ),
+        (
+            format!("data: {valid_only}\n\n"),
+            "stream_interrupted",
+            true,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().canonicalize().unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(data, "text/event-stream"))
+            .mount(&server)
+            .await;
+        let env_file = cwd.join("gemini.env");
+        std::fs::write(&env_file, format!("GEMINI_API_KEY=fixture-key\nGEMINI_MODEL=gemini-4-hydrogen\nGEMINI_BASE_URL={}/v1beta/openai\n", server.uri())).unwrap();
+        let args = [
+            "--provider",
+            "gemini",
+            "--env-file",
+            env_file.to_str().unwrap(),
+        ];
+        let mut client = Client::launch_with_args(&cwd, None, &args, TIMEOUT).await;
+        let id = client.open(&cwd).await;
+        client
+            .send(
+                json!(2),
+                "session/prompt",
+                json!({"sessionId":id,"prompt":[{"type":"text","text":"Inspect the directory"}]}),
+            )
+            .await;
+        let (updates, result) = client.collect_until(2).await;
+        assert_eq!(
+            result["error"]["data"],
+            json!({"kind":kind,"retryable":retryable})
+        );
+        assert!(!result.to_string().contains("fixture details"));
+        assert!(
+            updates
+                .iter()
+                .all(|frame| frame["params"]["update"]["sessionUpdate"] != "tool_call")
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        client.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn gemini_effort_and_displayable_thought_summaries_follow_the_active_model() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};

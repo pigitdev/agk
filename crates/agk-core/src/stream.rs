@@ -368,6 +368,9 @@ pub enum AgentWireEvent {
     Failed {
         /// The error text (redacted).
         error: String,
+        /// Stable provider classification, when available.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<crate::ProviderFailure>,
     },
     /// Forward-compatibility fallback: an event tag this build does not know.
     /// Never constructed by the server; produced on the decode side so an

@@ -1458,7 +1458,15 @@ fn map_agent_event(event: AgentEvent) -> Option<FrameworkEvent> {
             StopReason::ContextFull => RunStatus::ContextFull,
             _ => RunStatus::Unknown,
         }),
-        AgentEvent::Failed { error } => FrameworkEvent::failed(redact_text_to_limit(&error, 4096)),
+        AgentEvent::Failed { error, failure } => {
+            let event = FrameworkEvent::failed(redact_text_to_limit(&error, 4096));
+            match failure {
+                Some(failure) => event.with_payload(
+                    serde_json::json!({"kind":failure,"retryable":failure.retryable()}),
+                ),
+                None => event,
+            }
+        }
         _ => FrameworkEvent::unknown("unknown agenkit event"),
     })
 }

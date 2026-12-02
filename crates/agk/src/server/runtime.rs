@@ -29,10 +29,10 @@ use tracing::Instrument as _;
 use crate::server::Principal;
 use agk_core::{
     AgenkitError, AgenkitResult, AgentThreadId, AgentWireEvent, ArtifactRef, Content, ContentPart,
-    CostEstimate, MediaGroupRef, Message, ModelRef, Redactor, Role, RunId, SessionContextUsage,
-    SessionUsage, StepId, StepKind, StepStatus, ThinkingLevel, ThreadRetention, ToolCall,
-    ToolDescriptor, ToolFileChange, TraceId, TurnUsage, Usage, WireArtifactOrigin, WireMediaMode,
-    WireStopReason, events,
+    CostEstimate, MediaGroupRef, Message, ModelRef, ProviderFailure, Redactor, Role, RunId,
+    SessionContextUsage, SessionUsage, StepId, StepKind, StepStatus, ThinkingLevel,
+    ThreadRetention, ToolCall, ToolDescriptor, ToolFileChange, TraceId, TurnUsage, Usage,
+    WireArtifactOrigin, WireMediaMode, WireStopReason, events,
 };
 use futures::future::BoxFuture;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -215,6 +215,8 @@ pub enum AgentEvent {
     Failed {
         /// The error kind/message.
         error: String,
+        /// Stable provider classification, when available.
+        failure: Option<ProviderFailure>,
     },
 }
 
@@ -533,8 +535,9 @@ fn redact_agent_event(event: &AgentEvent, redactor: &Redactor) -> AgentWireEvent
                 StopReason::ContextFull => WireStopReason::ContextFull,
             },
         },
-        AgentEvent::Failed { error } => AgentWireEvent::Failed {
+        AgentEvent::Failed { error, failure } => AgentWireEvent::Failed {
             error: redactor.text(error),
+            failure: *failure,
         },
     }
 }
@@ -1405,6 +1408,7 @@ impl AgentSession {
         {
             let _ = tx.send(AgentEvent::Failed {
                 error: "a turn is already running on this session".to_string(),
+                failure: None,
             });
             return UnboundedReceiverStream::new(rx);
         }
@@ -1433,6 +1437,7 @@ impl AgentSession {
                     Err(error) => {
                         let _ = tx.send(AgentEvent::Failed {
                             error: error.to_string(),
+                            failure: error.failure(),
                         });
                     }
                 }

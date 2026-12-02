@@ -11,6 +11,65 @@ use std::fmt;
 /// Convenient `Result` alias for Agenkit APIs.
 pub type AgenkitResult<T> = Result<T, AgenkitError>;
 
+/// Public categories for provider failures. These carry no response body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderFailure {
+    Unavailable,
+    RateLimited,
+    RequestRejected,
+    StreamInterrupted,
+    InvalidResponse,
+    InvalidToolArguments,
+    OutputLimit,
+    Refused,
+}
+
+impl ProviderFailure {
+    pub fn from_http_status(status: u16) -> Self {
+        match status {
+            429 => Self::RateLimited,
+            500..=599 => Self::Unavailable,
+            _ => Self::RequestRejected,
+        }
+    }
+
+    pub fn from_stream_error(kind: &str) -> Self {
+        match kind {
+            "rate_limit_error" | "rate_limit_exceeded" => Self::RateLimited,
+            "overloaded_error" | "api_error" | "server_error" | "internal_server_error" => {
+                Self::Unavailable
+            }
+            "invalid_request_error" | "authentication_error" | "permission_error" => {
+                Self::RequestRejected
+            }
+            _ => Self::StreamInterrupted,
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Unavailable => "The model provider is temporarily unavailable",
+            Self::RateLimited => "The model provider rate limit was reached",
+            Self::RequestRejected => "The model provider rejected the request",
+            Self::StreamInterrupted => "The model provider interrupted the response stream",
+            Self::InvalidResponse => "The model provider returned an invalid response",
+            Self::InvalidToolArguments => "The model provider returned malformed tool arguments",
+            Self::OutputLimit => {
+                "The model reached its output limit before completing the response"
+            }
+            Self::Refused => "The model declined to complete the response",
+        }
+    }
+
+    pub fn retryable(self) -> bool {
+        matches!(
+            self,
+            Self::Unavailable | Self::RateLimited | Self::StreamInterrupted
+        )
+    }
+}
+
 /// Every way an Agenkit operation can fail.
 ///
 /// Serializable so it can ride trace payloads and be asserted in tests; the
@@ -20,7 +79,11 @@ pub type AgenkitResult<T> = Result<T, AgenkitError>;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AgenkitError {
     /// A model provider call failed (network, provider error, bad response).
-    Provider { message: String },
+    Provider {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<ProviderFailure>,
+    },
     /// The request exceeded the model's context window (input + requested output
     /// too large). A refined provider failure callers can branch on to compact
     /// and retry, rather than treating it as an opaque provider error (W3).
@@ -55,6 +118,25 @@ impl AgenkitError {
     pub fn provider(message: impl Into<String>) -> Self {
         Self::Provider {
             message: message.into(),
+            failure: None,
+        }
+    }
+
+    pub fn provider_failure(failure: ProviderFailure) -> Self {
+        Self::classified_provider(failure, failure.message())
+    }
+
+    pub fn classified_provider(failure: ProviderFailure, message: impl Into<String>) -> Self {
+        Self::Provider {
+            message: message.into(),
+            failure: Some(failure),
+        }
+    }
+
+    pub fn failure(&self) -> Option<ProviderFailure> {
+        match self {
+            Self::Provider { failure, .. } => *failure,
+            _ => None,
         }
     }
 
@@ -135,13 +217,14 @@ impl AgenkitError {
     /// Validation, policy, and config errors are not retryable.
     pub fn is_retryable(&self) -> bool {
         matches!(self, Self::Provider { .. })
+            && self.failure().is_none_or(ProviderFailure::retryable)
     }
 }
 
 impl fmt::Display for AgenkitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Provider { message } => write!(f, "provider error: {message}"),
+            Self::Provider { message, .. } => write!(f, "provider error: {message}"),
             Self::ContextOverflow { message } => write!(f, "context overflow: {message}"),
             Self::Validation { message } => write!(f, "validation error: {message}"),
             Self::ToolPolicy { message } => write!(f, "tool policy error: {message}"),

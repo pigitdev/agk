@@ -35,10 +35,12 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use agk::server::{
-    BoxFuture, BoxStream, GenerateRequest, GenerateResponse, Provider, ProviderCapabilities,
-    ProviderContext, ProviderCredential, StreamChunk,
+    BoxFuture, BoxStream, FinishReason, GenerateRequest, GenerateResponse, Provider,
+    ProviderCapabilities, ProviderContext, ProviderCredential, StreamChunk,
 };
-use agk_core::{AgenkitError, AgenkitResult, SseFraming, ToolCall, ToolNameMap, Usage};
+use agk_core::{
+    AgenkitError, AgenkitResult, ProviderFailure, SseFraming, ToolCall, ToolNameMap, Usage,
+};
 use futures::StreamExt;
 use serde::Deserialize;
 use tokio::sync::mpsc::UnboundedSender;
@@ -251,9 +253,10 @@ impl AnthropicProvider {
                         continue;
                     }
                     let body = response.text().await.unwrap_or_default();
-                    return Err(AgenkitError::provider(anthropic_error_message(
-                        status, &body,
-                    )));
+                    return Err(AgenkitError::classified_provider(
+                        ProviderFailure::from_http_status(status),
+                        anthropic_error_message(status, &body),
+                    ));
                 }
                 Err(err) => {
                     if attempt < self.max_retries {
@@ -262,7 +265,10 @@ impl AnthropicProvider {
                         tokio::time::sleep(delay).await;
                         continue;
                     }
-                    return Err(AgenkitError::provider(format!("request failed: {err}")));
+                    return Err(AgenkitError::classified_provider(
+                        ProviderFailure::Unavailable,
+                        format!("request failed: {err}"),
+                    ));
                 }
             }
         }
@@ -283,7 +289,11 @@ impl AnthropicProvider {
         if parsed.stop_reason.as_deref() == Some("refusal") {
             return Err(wire::refusal(parsed.stop_details.as_ref()));
         }
-        Ok(parsed.into_agenkit(&names))
+        let response = parsed.into_agenkit(&names);
+        if response.finish_reason == FinishReason::Length && !response.tool_calls.is_empty() {
+            return Err(AgenkitError::provider_failure(ProviderFailure::OutputLimit));
+        }
+        Ok(response)
     }
 
     /// Read the SSE stream into `tx`, forwarding text deltas and accumulating
@@ -307,10 +317,10 @@ impl AnthropicProvider {
 
         while let Some(chunk) = bytes.next().await {
             let chunk = chunk
-                .map_err(|err| AgenkitError::provider(format!("stream read failed: {err}")))?;
+                .map_err(|_| AgenkitError::provider_failure(ProviderFailure::StreamInterrupted))?;
             for data in framing.push(&chunk) {
                 // `message_stop`: the decoder already drained tools + usage.
-                if decoder.apply_data(&data, &tx) {
+                if decoder.apply_data(&data, &tx)? {
                     return Ok(());
                 }
             }
@@ -318,15 +328,14 @@ impl AnthropicProvider {
         // A final event buffered with no terminating blank line — if it's
         // `message_stop`, the stream closed cleanly and `finish` already ran.
         if let Some(data) = framing.flush()
-            && decoder.apply_data(&data, &tx)
+            && decoder.apply_data(&data, &tx)?
         {
             return Ok(());
         }
-        // EOF before `message_stop`: a well-behaved Anthropic stream always ends
-        // in `message_stop`, so reaching here means the body was truncated. Drain
-        // any pending tool calls + usage rather than losing them silently.
-        decoder.finish(&tx);
-        Ok(())
+        decoder.emit_usage(&tx);
+        Err(AgenkitError::provider_failure(
+            ProviderFailure::StreamInterrupted,
+        ))
     }
 }
 
@@ -381,6 +390,7 @@ struct ToolAccumulator {
     id: String,
     name: String,
     json: String,
+    input: Option<serde_json::Value>,
     /// True for the synthetic structured-output tool, whose JSON input is
     /// forwarded as text deltas (so the runtime parses partial objects) rather
     /// than surfaced as a tool call.
@@ -401,6 +411,7 @@ struct ThinkingAccumulator {
 /// [`agk_core::SseFraming`].
 struct SseDecoder<'a> {
     tools: BTreeMap<u32, ToolAccumulator>,
+    completed: BTreeMap<u32, ToolCall>,
     thinking: BTreeMap<u32, ThinkingAccumulator>,
     input_tokens: u64,
     output_tokens: u64,
@@ -408,6 +419,7 @@ struct SseDecoder<'a> {
     cache_creation_tokens: u64,
     /// Set when the message stopped on a refusal: reported after the usage.
     refused: Option<wire::StopDetails>,
+    failure: Option<ProviderFailure>,
     name_map: &'a ToolNameMap,
 }
 
@@ -415,31 +427,39 @@ impl<'a> SseDecoder<'a> {
     fn new(name_map: &'a ToolNameMap) -> Self {
         Self {
             tools: BTreeMap::new(),
+            completed: BTreeMap::new(),
             thinking: BTreeMap::new(),
             input_tokens: 0,
             output_tokens: 0,
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
             refused: None,
+            failure: None,
             name_map,
         }
     }
 
     /// Parse and apply one SSE event payload (its joined `data:` fields). Returns
-    /// `true` on `message_stop` (after which `apply` has already drained tools +
-    /// usage via `finish`). Unparseable keep-alive payloads are ignored.
-    fn apply_data(&mut self, data: &str, tx: &UnboundedSender<AgenkitResult<StreamChunk>>) -> bool {
-        match serde_json::from_str::<StreamEvent>(data.trim()) {
-            Ok(event) => self.apply(event, tx),
-            Err(_) => false,
+    /// `true` on a successfully completed message.
+    fn apply_data(
+        &mut self,
+        data: &str,
+        tx: &UnboundedSender<AgenkitResult<StreamChunk>>,
+    ) -> AgenkitResult<bool> {
+        let data = data.trim();
+        if data.is_empty() || data == "ping" {
+            return Ok(false);
         }
+        let event = serde_json::from_str::<StreamEvent>(data)
+            .map_err(|_| AgenkitError::provider_failure(ProviderFailure::InvalidResponse))?;
+        self.apply(event, tx)
     }
 
     fn apply(
         &mut self,
         event: StreamEvent,
         tx: &UnboundedSender<AgenkitResult<StreamChunk>>,
-    ) -> bool {
+    ) -> AgenkitResult<bool> {
         match event {
             StreamEvent::MessageStart { message } => {
                 if let Some(usage) = message.usage {
@@ -452,16 +472,34 @@ impl<'a> SseDecoder<'a> {
                 index,
                 content_block,
             } => {
-                let StreamBlockStart { kind, id, name } = content_block;
+                let StreamBlockStart {
+                    kind,
+                    id,
+                    name,
+                    input,
+                } = content_block;
                 if kind == "tool_use" {
                     let name = name.unwrap_or_default();
+                    let id = id.unwrap_or_default();
+                    if id.is_empty()
+                        || name.is_empty()
+                        || self.tools.contains_key(&index)
+                        || self.completed.contains_key(&index)
+                        || self.tools.values().any(|call| call.id == id)
+                        || self.completed.values().any(|call| call.id == id)
+                    {
+                        return Err(AgenkitError::provider_failure(
+                            ProviderFailure::InvalidResponse,
+                        ));
+                    }
                     let structured = name == STRUCTURED_TOOL_NAME;
                     self.tools.insert(
                         index,
                         ToolAccumulator {
-                            id: id.unwrap_or_default(),
+                            id,
                             name,
                             json: String::new(),
+                            input,
                             structured,
                         },
                     );
@@ -476,16 +514,14 @@ impl<'a> SseDecoder<'a> {
                     }
                 }
                 StreamDelta::InputJsonDelta { partial_json } => {
-                    if let Some(acc) = self.tools.get_mut(&index) {
-                        if acc.structured {
-                            // Forward as text so the runtime parses partial
-                            // structured objects and assembles the final value.
-                            if !partial_json.is_empty() {
-                                let _ = tx.send(Ok(StreamChunk::Text(partial_json)));
-                            }
-                        } else {
-                            acc.json.push_str(&partial_json);
-                        }
+                    let Some(acc) = self.tools.get_mut(&index) else {
+                        return Err(AgenkitError::provider_failure(
+                            ProviderFailure::InvalidResponse,
+                        ));
+                    };
+                    acc.json.push_str(&partial_json);
+                    if acc.structured && !partial_json.is_empty() {
+                        let _ = tx.send(Ok(StreamChunk::Text(partial_json)));
                     }
                 }
                 // Reasoning deltas (W4) accumulate per block; the completed block
@@ -503,14 +539,21 @@ impl<'a> SseDecoder<'a> {
                 StreamDelta::Other => {}
             },
             StreamEvent::ContentBlockStop { index } => {
-                self.emit_tool(index, tx);
+                self.complete_tool(index, tx)?;
                 self.emit_thinking(index, tx);
             }
             StreamEvent::MessageDelta { usage, delta } => {
-                if let Some(delta) = delta
-                    && delta.stop_reason.as_deref() == Some("refusal")
-                {
-                    self.refused = Some(delta.stop_details.unwrap_or_default());
+                if let Some(delta) = delta {
+                    match delta.stop_reason.as_deref() {
+                        Some("refusal") => {
+                            self.refused = Some(delta.stop_details.unwrap_or_default())
+                        }
+                        Some("max_tokens" | "model_context_window_exceeded") => {
+                            self.failure = Some(ProviderFailure::OutputLimit)
+                        }
+                        None | Some("tool_use" | "end_turn" | "stop_sequence" | "pause_turn") => {}
+                        Some(_) => self.failure = Some(ProviderFailure::InvalidResponse),
+                    }
                 }
                 if let Some(usage) = usage {
                     // `message_delta` usage is cumulative, so the latest value
@@ -529,29 +572,44 @@ impl<'a> SseDecoder<'a> {
                 }
             }
             StreamEvent::MessageStop => {
-                self.finish(tx);
-                return true;
+                self.finish(tx)?;
+                return Ok(true);
+            }
+            StreamEvent::Error { error } => {
+                self.emit_usage(tx);
+                return Err(AgenkitError::provider_failure(
+                    ProviderFailure::from_stream_error(&error.kind),
+                ));
             }
             StreamEvent::Other => {}
         }
-        false
+        Ok(false)
     }
 
-    /// Close out the stream: drain any tool block that never received a stop,
-    /// then emit the final usage. Called on `message_stop` and — crucially — on
-    /// a truncated stream (EOF before `message_stop`, e.g. a proxy that closed
-    /// the body mid-response), so accumulated tool calls and usage are never
-    /// silently dropped. Runs at most once per stream (the `message_stop` path
-    /// returns early before the EOF path can re-run it).
-    fn finish(&mut self, tx: &UnboundedSender<AgenkitResult<StreamChunk>>) {
-        let indices: Vec<u32> = self.tools.keys().copied().collect();
-        for index in indices {
-            self.emit_tool(index, tx);
+    /// Release the tool batch only after a successful message terminal.
+    fn finish(&mut self, tx: &UnboundedSender<AgenkitResult<StreamChunk>>) -> AgenkitResult<()> {
+        if let Some(details) = self.refused.take() {
+            self.emit_usage(tx);
+            return Err(wire::refusal(Some(&details)));
         }
-        let thinking_indices: Vec<u32> = self.thinking.keys().copied().collect();
-        for index in thinking_indices {
-            self.emit_thinking(index, tx);
+        if let Some(failure) = self.failure {
+            self.emit_usage(tx);
+            return Err(AgenkitError::provider_failure(failure));
         }
+        if !self.tools.is_empty() || !self.thinking.is_empty() {
+            self.emit_usage(tx);
+            return Err(AgenkitError::provider_failure(
+                ProviderFailure::StreamInterrupted,
+            ));
+        }
+        for (_, call) in std::mem::take(&mut self.completed) {
+            let _ = tx.send(Ok(StreamChunk::ToolCall(call)));
+        }
+        self.emit_usage(tx);
+        Ok(())
+    }
+
+    fn emit_usage(&self, tx: &UnboundedSender<AgenkitResult<StreamChunk>>) {
         if self.input_tokens > 0
             || self.output_tokens > 0
             || self.cache_read_tokens > 0
@@ -562,28 +620,42 @@ impl<'a> SseDecoder<'a> {
                     .with_cache(self.cache_read_tokens, self.cache_creation_tokens),
             )));
         }
-        // After the usage, so the refused call is still metered.
-        if let Some(details) = self.refused.take() {
-            let _ = tx.send(Err(wire::refusal(Some(&details))));
-        }
     }
 
     /// Emit a finished (non-structured) tool call, resolving its name back to
     /// the original tool id. Structured-tool blocks were already streamed as text.
-    fn emit_tool(&mut self, index: u32, tx: &UnboundedSender<AgenkitResult<StreamChunk>>) {
+    fn complete_tool(
+        &mut self,
+        index: u32,
+        tx: &UnboundedSender<AgenkitResult<StreamChunk>>,
+    ) -> AgenkitResult<()> {
         let Some(acc) = self.tools.remove(&index) else {
-            return;
+            return Ok(());
+        };
+        let initial = acc.input.filter(|value| !value.is_null());
+        let args = if acc.json.trim().is_empty() {
+            initial.unwrap_or_else(|| serde_json::json!({}))
+        } else {
+            let args = serde_json::from_str(&acc.json).map_err(|_| {
+                AgenkitError::provider_failure(ProviderFailure::InvalidToolArguments)
+            })?;
+            if initial.is_some_and(|value| value != serde_json::json!({}) && value != args) {
+                return Err(AgenkitError::provider_failure(
+                    ProviderFailure::InvalidToolArguments,
+                ));
+            }
+            args
         };
         if acc.structured {
-            return;
+            if acc.json.trim().is_empty() {
+                let _ = tx.send(Ok(StreamChunk::Text(args.to_string())));
+            }
+            return Ok(());
         }
-        let args = if acc.json.trim().is_empty() {
-            serde_json::json!({})
-        } else {
-            serde_json::from_str(&acc.json).unwrap_or_else(|_| serde_json::json!({}))
-        };
         let name = self.name_map.resolve(&acc.name);
-        let _ = tx.send(Ok(StreamChunk::ToolCall(ToolCall::new(acc.id, name, args))));
+        self.completed
+            .insert(index, ToolCall::new(acc.id, name, args));
+        Ok(())
     }
 
     /// Emit a finished reasoning block (W4) as an internal `Thinking` chunk; the

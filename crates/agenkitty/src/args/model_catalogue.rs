@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use agk::server::catalog;
+use agk_core::ModelRef;
 use reqwest::header::HeaderValue;
 use serde_json::Value;
 use url::Url;
@@ -44,8 +45,13 @@ pub(super) async fn discover(options: &mut ProviderOptions) {
 async fn fetch(provider: ProviderArg, env: &ProviderEnvFile) -> Option<Vec<String>> {
     let key = env.key(provider).ok()?;
     let endpoint = model_endpoint(provider, provider.configured_base_url(env).as_deref())?;
-    let official_openai =
-        provider == ProviderArg::OpenAi && endpoint.host_str() == Some("api.openai.com");
+    let host = endpoint.host_str().unwrap_or_default();
+    let official = match provider {
+        ProviderArg::OpenAi => host == "api.openai.com",
+        ProviderArg::Gemini => host == "generativelanguage.googleapis.com",
+        ProviderArg::Qwen => host.ends_with(".aliyuncs.com"),
+        _ => false,
+    };
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -73,7 +79,7 @@ async fn fetch(provider: ProviderArg, env: &ProviderEnvFile) -> Option<Vec<Strin
         body.extend(chunk);
     }
     let document = serde_json::from_slice(&body).ok()?;
-    listed_models(provider, &document, official_openai)
+    listed_models(provider, &document, official)
 }
 
 fn model_endpoint(provider: ProviderArg, configured_base_url: Option<&str>) -> Option<Url> {
@@ -111,17 +117,12 @@ fn model_endpoint(provider: ProviderArg, configured_base_url: Option<&str>) -> O
     Some(url)
 }
 
-fn listed_models(
-    provider: ProviderArg,
-    document: &Value,
-    official_openai: bool,
-) -> Option<Vec<String>> {
+fn listed_models(provider: ProviderArg, document: &Value, official: bool) -> Option<Vec<String>> {
     let entries = document.get("data")?.as_array()?;
-    let known_chat: HashSet<_> = if official_openai {
-        bundled(provider).into_iter().collect()
-    } else {
-        HashSet::new()
-    };
+    // OpenAI's list reports IDs for multiple API surfaces without capability
+    // fields. The bundled catalogue identifies its chat models.
+    let known_chat: Option<HashSet<_>> = (official && provider == ProviderArg::OpenAi)
+        .then(|| bundled(provider).into_iter().collect());
     let mut seen = HashSet::new();
     let models = entries
         .iter()
@@ -130,17 +131,15 @@ fn listed_models(
                 .as_array()
                 .is_none_or(|modalities| modalities.iter().any(|modality| modality == "text"))
         })
-        .filter_map(|entry| model_alias(provider, entry["id"].as_str()?))
-        // OpenAI's list reports IDs for multiple API surfaces without
-        // a capability field. The bundled catalogue identifies chat models.
-        .filter(|id| !official_openai || known_chat.contains(id))
+        .filter_map(|entry| model_alias(provider, entry["id"].as_str()?, official))
+        .filter(|id| known_chat.as_ref().is_none_or(|known| known.contains(id)))
         .filter(|id| seen.insert(id.clone()))
         .take(MAX_MODELS)
         .collect();
     Some(models)
 }
 
-fn model_alias(provider: ProviderArg, id: &str) -> Option<String> {
+fn model_alias(provider: ProviderArg, id: &str, official: bool) -> Option<String> {
     let namespace = provider.model_namespace();
     let id = if provider == ProviderArg::Gemini {
         id.strip_prefix("models/").unwrap_or(id)
@@ -166,14 +165,42 @@ fn model_alias(provider: ProviderArg, id: &str) -> Option<String> {
     {
         return None;
     }
-    let alias = format!("{namespace}/{id}");
-    if catalog::generation_models()
-        .iter()
-        .any(|model| model.id.as_str() == alias)
-    {
+    if official && uses_specialized_api(provider, id) {
         return None;
     }
-    Some(alias)
+    let alias = format!("{namespace}/{id}");
+    catalog::lookup_generation(&ModelRef::new(alias.as_str()))
+        .is_none()
+        .then_some(alias)
+}
+
+/// Gemini and Model Studio include models for other APIs in their listings.
+/// Apply their published model family conventions only on their own endpoints.
+fn uses_specialized_api(provider: ProviderArg, id: &str) -> bool {
+    match provider {
+        ProviderArg::Gemini => {
+            [
+                "nano-banana",
+                "gemini-nano-banana",
+                "imagen-",
+                "veo-",
+                "lyria-",
+            ]
+            .iter()
+            .any(|family| id.starts_with(family))
+                || id.starts_with("gemini-")
+                    && id
+                        .split('-')
+                        .any(|part| matches!(part, "image" | "tts" | "embedding" | "live"))
+        }
+        ProviderArg::Qwen => id.split('-').any(|part| {
+            matches!(
+                part,
+                "image" | "tts" | "asr" | "embedding" | "realtime" | "livetranslate"
+            )
+        }),
+        _ => false,
+    }
 }
 
 fn bundled(provider: ProviderArg) -> Vec<String> {
@@ -260,5 +287,36 @@ mod tests {
                 .contains(&"openai/vendor/coder".to_owned())
         );
         assert!(bundled(ProviderArg::OpenAi).contains(&"openai/gpt-4.1".to_owned()));
+    }
+
+    #[test]
+    fn direct_catalogues_keep_chat_models_and_exclude_specialized_variants() {
+        let gemini = json!({"data": [
+            {"id":"models/gemini-3.8-flash"},
+            {"id":"models/gemini-3.8-flash-tts"},
+            {"id":"models/gemini-3-pro-image-preview"},
+            {"id":"models/gemini-nano-banana-2.1"},
+            {"id":"models/gemini-embedding-2"}
+        ]});
+        assert_eq!(
+            listed_models(ProviderArg::Gemini, &gemini, true).unwrap(),
+            ["gemini/gemini-3.8-flash"]
+        );
+        let qwen = json!({"data": [
+            {"id":"qwen3.8-omni-flash"},
+            {"id":"qwen3.8-omni-flash-realtime"},
+            {"id":"qwen-image-3.0"},
+            {"id":"qwen-audio-3.0-asr-flash"},
+            {"id":"text-embedding-v4"}
+        ]});
+        assert_eq!(
+            listed_models(ProviderArg::Qwen, &qwen, true).unwrap(),
+            ["qwen/qwen3.8-omni-flash"]
+        );
+        assert!(
+            listed_models(ProviderArg::Qwen, &qwen, false)
+                .unwrap()
+                .contains(&"qwen/qwen3.8-omni-flash-realtime".to_owned())
+        );
     }
 }

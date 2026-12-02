@@ -8,12 +8,14 @@ The workspace builds independently from Pocopine. Use `agk` for the runtime, `ag
 
 ```sh
 cargo run --locked -p agk --example summarize
-cargo run --locked -p agenkitty --bin agk -- --help
+cargo run --locked -p agenkitty --bin agk
 ```
 
 The summary example uses a mock model and needs no API key. See the [Agenkit guide](docs/guides/agenkit/README.md) for runtime setup and the [Qwen example](examples/agenkitty-qwen/README.md) for running the `agk` CLI with a provider.
 
-Use `agk run --format stream-jsonl` for a headless turn or `agk acp` for a native ACP client connection. The [session guide](docs/guides/agenkit/session-interfaces.md) covers shared session IDs, client configuration, and the tooling comparison with OpenCode, Codex, and Pi.
+In a terminal, `agk` opens the launcher on first use. Choose TUI, MCP, ACP, or command help and optionally remember the choice. Use `agk launcher` to choose again. The TUI opens directly with `agk tui`. Inside it, `/accounts` shows providers, API key status, and selectable models.
+
+Use `agk run --format stream-jsonl` for a headless turn, `agk acp` for an ACP client, or `agk mcp` to serve read-only session and model discovery over MCP. The [session guide](docs/guides/agenkit/session-interfaces.md) covers shared session IDs and client configuration.
 
 ## Host integration
 

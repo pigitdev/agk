@@ -11,6 +11,7 @@ members = [
     "crates/agk-macros",
     "crates/agk-oai",
     "crates/agk-qwen",
+    "crates/agk-tui",
     "tools/gen-model-catalog",
 ]
 
@@ -40,6 +41,7 @@ agk-core = { path = "crates/agk-core", version = "0.2.0" }
 agk-macros = { path = "crates/agk-macros", version = "0.2.0" }
 agk-oai = { path = "crates/agk-oai", version = "0.2.0" }
 agk-qwen = { path = "crates/agk-qwen", version = "0.2.0" }
+agk-tui = { path = "crates/agk-tui", version = "0.2.0" }
 proc-macro2 = "1"
 quote = "1"
 serde = { version = "1", features = ["derive"] }

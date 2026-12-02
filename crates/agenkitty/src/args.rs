@@ -12,7 +12,7 @@ use agk_anthropic::AnthropicProvider;
 use agk_core::{AgenkitResult, Content, DecisionRequest, ModelRef, Redactor, ThinkingLevel};
 use agk_oai::{DecisionFormat, OpenAiProvider};
 use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 
 use crate::attachments::{PromptContent, UnsupportedImageModel, has_images, model_accepts_images};
 use crate::events::{render_human, render_jsonl};
@@ -28,17 +28,27 @@ use crate::tools::{
     resolve_tool_ids_with_extra,
 };
 
+mod launcher;
+mod mcp;
+mod tui;
+
 /// AGK command-line interface.
 #[derive(Debug, Parser)]
 #[command(name = "agk")]
 #[command(about = "Open agent framework on top of AGK")]
 pub struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Open the interactive terminal client.
+    Tui(tui::TuiArgs),
+    /// Serve workspace session and model discovery over MCP on stdio.
+    Mcp(mcp::McpArgs),
+    /// Choose which interface to open, with an option to save a default.
+    Launcher,
     /// Validate project discovery and framework configuration.
     Doctor(DoctorArgs),
     /// Run one prompt through the local framework runner.
@@ -189,6 +199,8 @@ struct ProviderOptions {
     /// Additional selectable models for this provider. Repeat or separate with commas.
     #[arg(long, value_delimiter = ',')]
     allow_model: Vec<String>,
+    #[arg(skip)]
+    api_key: Option<SecretString>,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -224,7 +236,7 @@ struct EgressShimArgs {
     command: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum ProviderArg {
     Mock,
     Qwen,
@@ -264,7 +276,13 @@ impl ProviderArg {
 impl ProviderOptions {
     fn read_env_file(&self) -> Result<ProviderEnvFile> {
         match self.provider.env_prefix() {
-            Some(prefix) => read_provider_env_file(self.env_file.as_deref(), prefix),
+            Some(prefix) => {
+                let mut env = read_provider_env_file(self.env_file.as_deref(), prefix)?;
+                if let Some(key) = &self.api_key {
+                    env.api_key = Some(key.clone());
+                }
+                Ok(env)
+            }
             None => Ok(ProviderEnvFile::default()),
         }
     }
@@ -315,7 +333,19 @@ enum OutputFormat {
 
 pub async fn run() -> Result<()> {
     let cli = Cli::parse();
-    match cli.command {
+    let launch = match cli.command {
+        None if launcher::interactive() => launcher::choose(false)?,
+        None => return print_help(),
+        Some(Command::Launcher) => launcher::choose(true)?,
+        command => command,
+    };
+    let Some(command) = launch else {
+        return Ok(());
+    };
+    match command {
+        Command::Tui(args) => tui::run(args).await,
+        Command::Mcp(args) => mcp::run(args).await,
+        Command::Launcher => print_help(),
         Command::Doctor(args) => doctor(args).await,
         Command::Run(args) => run_prompt(args).await,
         Command::Decide(args) => decide(args).await,
@@ -336,6 +366,12 @@ pub async fn run() -> Result<()> {
             std::process::exit(code);
         }
     }
+}
+
+fn print_help() -> Result<()> {
+    Cli::command().print_help()?;
+    writeln!(io::stdout())?;
+    Ok(())
 }
 
 async fn decide(args: DecisionArgs) -> Result<()> {
@@ -388,13 +424,20 @@ async fn decide(args: DecisionArgs) -> Result<()> {
 }
 
 fn list_models(options: ProviderOptions) -> Result<()> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&model_entries(&options)?)?
+    );
+    Ok(())
+}
+
+fn model_entries(options: &ProviderOptions) -> Result<Vec<serde_json::Value>> {
     let env = options.read_env_file()?;
     let entries: Vec<_> = options.models(&env)?.into_iter().enumerate().map(|(index, model)| {
         let metadata = agk::server::catalog::lookup(&ModelRef::new(model.clone()));
         serde_json::json!({"id":model,"default":index == 0,"effort_options":effort_options(&model),"metadata":metadata})
     }).collect();
-    println!("{}", serde_json::to_string_pretty(&entries)?);
-    Ok(())
+    Ok(entries)
 }
 
 fn list_tools(args: ToolsArgs) -> Result<()> {
@@ -894,6 +937,7 @@ mod tests {
             model: None,
             env_file: None,
             allow_model: Vec::new(),
+            api_key: None,
         };
         assert_eq!(provider.models(&env).unwrap(), ["qwen/qwen-max"]);
         provider.model = Some("qwen-turbo".to_owned());

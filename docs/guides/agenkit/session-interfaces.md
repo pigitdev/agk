@@ -1,6 +1,23 @@
 # Native AGK sessions
 
-The `agk` executable runs native Agenkit sessions through the headless CLI or ACP v1 on stdio. Both entry points use the same workspace configuration, tool policy, and durable thread store. The default session root is `.agenkitty/sessions` under the workspace. Set `--session-root` to use a different location.
+The `agk` executable runs native Agenkit sessions through the TUI, headless CLI, or ACP v1 on stdio. All three use the same workspace configuration, tool policy, and durable thread store. The default session root is `.agenkitty/sessions` under the workspace. Set `--session-root` to use a different location.
+
+## Launcher and terminal UI
+
+Run `agk` from a terminal to choose TUI, MCP, ACP, or command help. TUI is the initial selection. Save a choice when prompted to open that mode on subsequent interactive launches. Run `agk launcher` to change it. On Linux and macOS, the preference is in `$XDG_CONFIG_HOME/agk/launch-mode` or `~/.config/agk/launch-mode`. Set `AGK_CONFIG_DIR` to override the configuration directory. Launch MCP, ACP, and headless automation using their explicit subcommands.
+
+```sh
+agk tui --provider gemini --allow-model gemini-3.8-flash
+agk tui --thread-id THREAD_ID
+```
+
+Open `/accounts` to see the model allowlist and which of Mock, Qwen, Anthropic, and Gemini have a key configured. Select a model with Enter. Press `k` to enter a masked API key for the selected provider. Keys entered here live only in the current process. Use the provider's environment variable or `--env-file` for credentials reused across launches. Qwen also requires `QWEN_BASE_URL`. Switching providers opens a new thread. Use `/resume THREAD_ID` to reopen a thread with its original provider.
+
+Use `/mode` to view and change the session's tool profile. Approve an individual tool request with `y`, deny it with `n`, or dismiss it with Esc. Use `/help` for terminal key bindings. The TUI uses code adapted from Codex for paste detection, terminal text width, and Markdown streaming. [Upstream provenance](../../../crates/agk-tui/THIRD_PARTY.md)
+
+## MCP discovery mode
+
+Clients can start `agk mcp --path /absolute/workspace` as a stdio server. It exposes `agk_models` for the host's configured model allowlist and `agk_sessions` for durable session IDs in that workspace. Both are read-only and take no arguments. Model discovery accepts the same host flags as `agk models`.
 
 ## Headless CLI
 

@@ -235,9 +235,22 @@ struct Agent {
 }
 
 pub(crate) async fn run(options: SessionOptions) -> Result<()> {
-    serve(
+    run_stream(
         BufReader::new(tokio::io::stdin()),
         tokio::io::stdout(),
+        options,
+    )
+    .await
+}
+
+pub(crate) async fn run_stream(
+    input: impl AsyncBufRead + Unpin,
+    output: impl AsyncWrite + Unpin,
+    options: SessionOptions,
+) -> Result<()> {
+    serve(
+        input,
+        output,
         Agent {
             options,
             initialized: false,

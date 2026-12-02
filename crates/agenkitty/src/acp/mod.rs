@@ -6,4 +6,4 @@ mod replay;
 mod rpc;
 mod turn;
 
-pub(crate) use agent::run;
+pub(crate) use agent::{run, run_stream};

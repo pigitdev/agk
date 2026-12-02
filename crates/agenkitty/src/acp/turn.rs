@@ -155,8 +155,9 @@ impl Turn {
             AgentWireEvent::ToolStarted { id, tool, args } => {
                 rpc::with_tool_input(self.tool_update(id, tool, "in_progress"), args)
             }
-            AgentWireEvent::ToolCompleted { id, tool, .. } => {
-                self.tool_update(id, tool, "completed")
+            AgentWireEvent::ToolCompleted { id, tool, output } => {
+                let update = self.tool_update(id, tool.clone(), "completed");
+                rpc::with_tool_result(update, &tool, &output)
             }
             AgentWireEvent::ToolFileChanges { id, changes, .. } => {
                 rpc::file_changes(&id, &changes)?
@@ -164,10 +165,18 @@ impl Turn {
             AgentWireEvent::SessionUsage { usage } => {
                 return rpc::usage_frame(&self.session_id, &usage, self.usage_extension);
             }
-            AgentWireEvent::ToolBlocked { id, tool, args, .. } => {
-                rpc::with_tool_input(self.tool_update(id, tool, "failed"), args)
+            AgentWireEvent::ToolBlocked {
+                id,
+                tool,
+                args,
+                reason,
+            } => {
+                let update = rpc::with_tool_input(self.tool_update(id, tool, "failed"), args);
+                rpc::with_tool_text(update, &reason)
             }
-            AgentWireEvent::ToolFailed { id, tool, .. } => self.tool_update(id, tool, "failed"),
+            AgentWireEvent::ToolFailed { id, tool, error } => {
+                rpc::with_tool_text(self.tool_update(id, tool, "failed"), &error)
+            }
             AgentWireEvent::Stopped { reason } => {
                 self.terminal = Some(reason);
                 return None;

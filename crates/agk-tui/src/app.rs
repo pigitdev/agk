@@ -133,6 +133,7 @@ enum Panel {
         kind: CatalogKind,
         items: Vec<CatalogItem>,
         selected: usize,
+        query: String,
     },
     Resume(String),
     Help,
@@ -174,15 +175,43 @@ impl CatalogKind {
 struct CatalogItem {
     id: String,
     description: String,
+    server: Option<String>,
+    name: Option<String>,
 }
 
 impl CatalogItem {
     fn from_entry(entry: &Value) -> Option<Self> {
+        let text = |field: &str| {
+            entry[field]
+                .as_str()
+                .map(|text| safe_text(text).replace(['\n', '\t'], " "))
+        };
         Some(Self {
-            id: safe_text(entry["id"].as_str()?).replace(['\n', '\t'], " "),
-            description: safe_text(entry["description"].as_str().unwrap_or_default())
-                .replace(['\n', '\t'], " "),
+            id: text("id")?,
+            description: text("description").unwrap_or_default(),
+            server: text("server"),
+            name: text("name"),
         })
+    }
+
+    fn matches<'a>(items: &'a [Self], query: &str) -> Vec<&'a Self> {
+        let query = query.trim().to_ascii_lowercase();
+        items
+            .iter()
+            .filter(|item| {
+                query.is_empty()
+                    || item.id.to_ascii_lowercase().contains(&query)
+                    || item
+                        .name
+                        .as_ref()
+                        .is_some_and(|name| name.to_ascii_lowercase().contains(&query))
+                    || item
+                        .server
+                        .as_ref()
+                        .is_some_and(|name| name.to_ascii_lowercase().contains(&query))
+                    || item.description.to_ascii_lowercase().contains(&query)
+            })
+            .collect()
     }
 }
 
@@ -383,10 +412,22 @@ impl<'a> App<'a> {
                 && matches!(self.panel, Panel::Compose)
                 && let Some(entries) = frame["result"]["entries"].as_array()
             {
+                let mut items: Vec<_> =
+                    entries.iter().filter_map(CatalogItem::from_entry).collect();
+                if kind == CatalogKind::Mcp {
+                    items.sort_by(|left, right| {
+                        (&left.server, &left.name, &left.id).cmp(&(
+                            &right.server,
+                            &right.name,
+                            &right.id,
+                        ))
+                    });
+                }
                 self.panel = Panel::Catalog {
                     kind,
-                    items: entries.iter().filter_map(CatalogItem::from_entry).collect(),
+                    items,
                     selected: 0,
+                    query: String::new(),
                 };
             }
             if kind != RequestKind::Prompt && frame["result"]["configOptions"].is_array() {
@@ -425,6 +466,15 @@ impl<'a> App<'a> {
                             self.slash_selected = 0;
                         }
                         Panel::Commands { query, selected } => {
+                            paste_line(query, &text);
+                            *selected = 0;
+                        }
+                        Panel::Catalog {
+                            kind: CatalogKind::Mcp,
+                            query,
+                            selected,
+                            ..
+                        } => {
                             paste_line(query, &text);
                             *selected = 0;
                         }
@@ -535,23 +585,33 @@ impl<'a> App<'a> {
                 kind,
                 items,
                 selected,
-            } => match key.code {
-                KeyCode::Esc => self.panel = Panel::Compose,
-                KeyCode::Up => *selected = selected.saturating_sub(1),
-                KeyCode::Down => *selected = (*selected + 1).min(items.len().saturating_sub(1)),
-                KeyCode::Enter if key.kind == KeyEventKind::Press => {
-                    if let Some(item) = items.get(*selected) {
-                        let mut draft = self.composer.text().to_owned();
-                        if !draft.is_empty() {
-                            draft.push('\n');
+                query,
+            } => {
+                let matches = CatalogItem::matches(items, query);
+                match key.code {
+                    KeyCode::Esc => self.panel = Panel::Compose,
+                    KeyCode::Up => *selected = selected.saturating_sub(1),
+                    KeyCode::Down => {
+                        *selected = (*selected + 1).min(matches.len().saturating_sub(1))
+                    }
+                    KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                        if let Some(item) = matches.get(*selected) {
+                            let mut draft = self.composer.text().to_owned();
+                            if !draft.is_empty() {
+                                draft.push('\n');
+                            }
+                            draft.push_str(&kind.instruction(&item.id));
+                            self.composer.replace(&draft);
+                            self.panel = Panel::Compose;
                         }
-                        draft.push_str(&kind.instruction(&item.id));
-                        self.composer.replace(&draft);
-                        self.panel = Panel::Compose;
+                    }
+                    _ => {
+                        if *kind == CatalogKind::Mcp && edit_line(query, key) {
+                            *selected = 0;
+                        }
                     }
                 }
-                _ => {}
-            },
+            }
             Panel::Commands { query, selected } => {
                 let commands = BuiltIn::matching(query, true);
                 match key.code {

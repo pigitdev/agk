@@ -146,3 +146,32 @@ pub(super) fn with_tool_input(mut update: Value, args: Value) -> Value {
     };
     update
 }
+
+pub(super) fn with_tool_result(mut update: Value, tool: &str, output: &Value) -> Value {
+    if tool == "mcp.call"
+        || tool
+            .strip_prefix("mcp.")
+            .is_some_and(|name| name.contains('.'))
+    {
+        if output["isError"] == true {
+            update["status"] = json!("failed");
+        }
+        if let Some(blocks) = output["content"].as_array() {
+            let text: Vec<_> = blocks
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .take(8)
+                .collect();
+            if !text.is_empty() {
+                update = with_tool_text(update, &text.join("\n"));
+            }
+        }
+    }
+    update
+}
+
+pub(super) fn with_tool_text(mut update: Value, text: &str) -> Value {
+    let text = crate::tools::session::redact_text_to_limit(text, 4096);
+    update["content"] = json!([{"type":"content","content":{"type":"text","text":text}}]);
+    update
+}

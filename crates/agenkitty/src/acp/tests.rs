@@ -160,6 +160,7 @@ async fn replay_uses_the_live_invocation_ids_and_keeps_tool_events_in_turn_order
         .max_steps_per_turn = 2;
     let mut ids = Vec::new();
     let mut recorded_diff = None;
+    let mut recorded_error = None;
     for (id, choice) in [(12, "allow-once"), (13, "reject-once")] {
         assert!(agent.prompt(json!(id), json!({"sessionId":session_id,"prompt":[{"type":"text","text":"write a fixture"}]})).is_none());
         let turn = agent.active.front_mut().unwrap();
@@ -182,7 +183,7 @@ async fn replay_uses_the_live_invocation_ids_and_keeps_tool_events_in_turn_order
         let diff: Vec<_> = live
             .iter()
             .map(|frame| &frame["params"]["update"])
-            .filter(|update| update["content"].is_array())
+            .filter(|update| update["content"][0]["type"] == "diff")
             .collect();
         if choice == "allow-once" {
             assert_eq!(diff.len(), 1);
@@ -194,6 +195,19 @@ async fn replay_uses_the_live_invocation_ids_and_keeps_tool_events_in_turn_order
             recorded_diff = Some(diff[0].clone());
         } else {
             assert!(diff.is_empty());
+            let failed = live
+                .iter()
+                .map(|frame| &frame["params"]["update"])
+                .find(|update| update["status"] == "failed")
+                .unwrap();
+            assert_eq!(failed["content"][0]["type"], "content");
+            assert!(
+                failed["content"][0]["content"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("declined")
+            );
+            recorded_error = Some(failed.clone());
         }
     }
 
@@ -222,6 +236,7 @@ async fn replay_uses_the_live_invocation_ids_and_keeps_tool_events_in_turn_order
         .collect();
     assert_eq!(updates.len(), 9);
     assert_eq!(updates[3], &recorded_diff.unwrap());
+    assert_eq!(updates[7], &recorded_error.unwrap());
     for (turn, first, response, status) in [(0, 0, 4, "completed"), (1, 5, 8, "failed")] {
         assert_eq!(updates[first]["sessionUpdate"], "user_message_chunk");
         assert_eq!(updates[first + 1]["toolCallId"], ids[turn]);

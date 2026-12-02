@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
-    style::{Color, Modifier, Style},
+    style::Modifier,
     text::{Line, Span},
 };
 use serde_json::Value;
@@ -21,6 +21,7 @@ mod diff;
 mod highlight;
 mod markdown;
 pub(crate) mod pager;
+mod tool;
 
 const MESSAGE_INDENT: usize = 2;
 
@@ -56,6 +57,7 @@ enum Entry {
         title: String,
         status: String,
         arguments: Option<Value>,
+        text: Option<String>,
         files: Vec<FileDiff>,
         expanded: bool,
     },
@@ -145,6 +147,14 @@ impl Transcript {
         let arguments = update.get("rawInput").filter(|value| {
             !value.is_null() && !value.as_object().is_some_and(serde_json::Map::is_empty)
         });
+        let text = update["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"] == "content" && block["content"]["type"] == "text")
+            .filter_map(|block| block["content"]["text"].as_str())
+            .next()
+            .map(|text| bounded(safe_text(text)));
         let files: Vec<_> = update["content"]
             .as_array()
             .into_iter()
@@ -156,6 +166,7 @@ impl Transcript {
             title: previous_title,
             status: previous_status,
             arguments: previous_arguments,
+            text: previous_text,
             files: previous_files,
             ..
         }) = self
@@ -172,6 +183,9 @@ impl Transcript {
             }
             if let Some(arguments) = arguments {
                 *previous_arguments = Some(arguments.clone());
+            }
+            if let Some(text) = text {
+                *previous_text = Some(text);
             }
             if !files.is_empty() {
                 for file in files {
@@ -192,6 +206,7 @@ impl Transcript {
                 title: title.unwrap_or_else(|| "Tool".to_owned()),
                 status: status.unwrap_or_default(),
                 arguments: arguments.cloned(),
+                text,
                 files,
                 expanded: false,
             });
@@ -219,7 +234,13 @@ impl Transcript {
         let viewport_width = width;
         let width = usize::from(width);
         let content_width = width.saturating_sub(MESSAGE_INDENT + 1).max(1);
+        let mut previous_was_tool = false;
         for entry in &mut self.entries {
+            let is_tool = matches!(entry, Entry::Tool { .. });
+            if !(out.is_empty() || previous_was_tool && is_tool) {
+                out.push(Line::default());
+            }
+            previous_was_tool = is_tool;
             match entry {
                 Entry::User(text) => out.extend(user_rows(text, width, content_width)),
                 Entry::ThoughtSummary(text) => {
@@ -251,6 +272,7 @@ impl Transcript {
                     title,
                     status,
                     arguments,
+                    text,
                     files,
                     expanded,
                 } => {
@@ -259,45 +281,24 @@ impl Transcript {
                         focused_row = Some(out.len());
                     }
                     let open = detailed || *expanded;
-                    let (marker, status_style) = tool_indicator(status);
-                    let title_style = if focused {
-                        surface::selected()
-                    } else {
-                        surface::quiet().bold()
+                    let activity = tool::Activity {
+                        tool: title,
+                        status,
+                        arguments: arguments.as_ref(),
+                        text: text.as_deref(),
+                        changed_files: files.len(),
                     };
-                    let mut header = vec![
-                        Span::styled(title.clone(), title_style),
-                        Span::styled(format!("  {status}"), status_style),
-                    ];
-                    if let Some(arguments) = arguments.as_ref().filter(|_| !open) {
-                        let used = header.iter().map(Span::width).sum::<usize>();
-                        let available = content_width.saturating_sub(used + 5).max(16);
-                        let summary = surface::fit(&safe_text(&arguments.to_string()), available);
-                        header.push(Span::styled(format!("  ▸ {summary}"), surface::quiet()));
-                    }
-                    if !files.is_empty() {
-                        let disclosure = if open { "▾" } else { "▸" };
-                        header.push(Span::styled(
-                            format!("  {disclosure} {} changed", files.len()),
-                            surface::quiet(),
-                        ));
-                    }
-                    out.extend(prefix_lines(
-                        wrap_rows(&[Line::from(header)], content_width),
-                        Span::styled(format!("{marker} "), status_style),
-                        Span::raw("  "),
-                    ));
+                    out.extend(activity.rows(width, focused, open));
                     if open {
-                        if let Some(arguments) = arguments {
-                            out.extend(argument_rows(arguments, content_width));
-                        }
                         out.extend(file_rows(files, content_width));
                     }
                 }
             }
-            out.push(Line::default());
         }
         if self.live_bytes > 0 {
+            if !out.is_empty() {
+                out.push(Line::default());
+            }
             out.extend(assistant_rows(self.live.source(), content_width, true));
         }
         TranscriptRows {
@@ -340,9 +341,12 @@ impl Transcript {
                 Entry::Tool {
                     id,
                     arguments,
+                    text,
                     files,
                     ..
-                } if arguments.is_some() || !files.is_empty() => Some((index, id.clone())),
+                } if arguments.is_some() || text.is_some() || !files.is_empty() => {
+                    Some((index, id.clone()))
+                }
                 _ => None,
             })
             .collect();
@@ -454,28 +458,6 @@ fn assistant_rows(source: &str, width: usize, streaming: bool) -> Vec<Line<'stat
     prefix_lines(rows, Span::styled("• ", surface::quiet()), Span::raw("  "))
 }
 
-fn argument_rows(arguments: &Value, width: usize) -> Vec<Line<'static>> {
-    let json = serde_json::to_string_pretty(arguments).unwrap_or_else(|_| arguments.to_string());
-    let rows: Vec<_> = format!("Arguments: {json}")
-        .lines()
-        .map(|line| Line::styled(safe_text(line), surface::quiet()))
-        .collect();
-    prefix_lines(
-        wrap_rows(&rows, width.saturating_sub(2).max(1)),
-        Span::styled("  └ ", surface::quiet()),
-        Span::raw("    "),
-    )
-}
-
-fn tool_indicator(status: &str) -> (&'static str, Style) {
-    match status {
-        "completed" => ("✓", surface::ink(Color::Green, Color::LightGreen)),
-        "failed" => ("×", surface::ink(Color::Red, Color::LightRed)),
-        "in_progress" => ("◦", surface::accent()),
-        _ => ("·", surface::quiet()),
-    }
-}
-
 fn bounded(mut text: String) -> String {
     text.truncate(text.floor_char_boundary(MAX_ENTRY_BYTES.min(text.len())));
     text
@@ -496,14 +478,21 @@ mod tests {
         let mut transcript = Transcript::default();
         transcript.update(&json!({
             "sessionUpdate":"tool_call", "toolCallId":"search","title":"fs.search",
-            "rawInput":{"path":"src","query":"kitty"}
+            "rawInput":{"glob":"src/**/*.rs","query":"kitty"}
         }));
         transcript.update(&json!({
-            "sessionUpdate":"tool_call_update","toolCallId":"search","status":"failed"
+            "sessionUpdate":"tool_call_update","toolCallId":"search","status":"failed",
+            "content":[{"type":"content","content":{"type":"text","text":"Search pattern is invalid"}}]
         }));
         let row = transcript.viewport(80, false).lines[0].to_string();
-        assert!(row.contains("fs.search  failed"));
-        assert!(row.contains(r#""query":"kitty""#));
+        assert!(row.contains("Search  “kitty”"));
+        assert!(row.contains("in src/**/*.rs"));
+        assert!(row.contains("Failed"));
+        assert!(
+            transcript.viewport(80, false).lines[1]
+                .to_string()
+                .contains("Search pattern is invalid")
+        );
         assert!(transcript.activity_key(KeyCode::F(4).into()));
         assert!(transcript.activity_key(KeyCode::Enter.into()));
         let has_arguments = |rows: &TranscriptRows| {

@@ -1054,7 +1054,13 @@ impl FrameworkRunner {
                 .flat_map(|mcp| mcp.tool_index())
                 .filter(|tool| enabled(&tool.id))
                 .take(LIMIT)
-                .map(|tool| entry(&tool.id, tool.description.as_deref().unwrap_or_default()))
+                .map(|tool| {
+                    let mut value =
+                        entry(&tool.id, tool.description.as_deref().unwrap_or_default());
+                    value["server"] = redact_text_to_limit(&tool.server, 256).into();
+                    value["name"] = redact_text_to_limit(&tool.name, 256).into();
+                    value
+                })
                 .collect()),
             _ => Ok(Vec::new()),
         }

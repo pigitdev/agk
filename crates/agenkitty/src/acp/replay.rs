@@ -10,7 +10,8 @@ use crate::attachments::{decode_image, has_images};
 use crate::tools::session::{redact_json_value, redact_text_to_limit};
 
 use super::rpc::{
-    file_changes, message_chunk, tool_update, update, usage_frame, with_tool_input, write_frame,
+    file_changes, message_chunk, tool_update, update, usage_frame, with_tool_input,
+    with_tool_result, with_tool_text, write_frame,
 };
 
 /// Replay transcript text and tool events in each recorded turn's order.
@@ -169,6 +170,19 @@ fn replay_tool(event: &SessionEvent, calls: &mut HashSet<String>) -> Option<Valu
         .and_then(|payload| payload.get("args"))
     {
         update = with_tool_input(update, redact_json_value(args, 2048));
+    }
+    if status == "failed"
+        && let Some(message) = &event.message
+    {
+        update = with_tool_text(update, message);
+    }
+    if event.kind == SessionEventKind::ToolCompleted
+        && let Some(output) = event
+            .payload
+            .as_ref()
+            .and_then(|payload| payload.get("output"))
+    {
+        update = with_tool_result(update, title, output);
     }
     Some(update)
 }

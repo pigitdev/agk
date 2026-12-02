@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use agk_core::{SessionUsage, Usage};
 use ratatui::{
     Frame,
@@ -154,7 +156,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App<'_>) {
             kind,
             items,
             selected,
-        } => catalog(frame, *kind, items, *selected),
+            query,
+        } => catalog(frame, *kind, items, *selected, query),
         Panel::Commands { query, selected } => {
             let area = panel_at_bottom(frame.area(), 14);
             let inner = dialog(
@@ -358,7 +361,13 @@ fn command_rows(frame: &mut Frame<'_>, inner: Rect, commands: Vec<BuiltIn>, sele
     list(frame, inner, items, selected);
 }
 
-fn catalog(frame: &mut Frame<'_>, kind: CatalogKind, items: &[CatalogItem], selected: usize) {
+fn catalog(
+    frame: &mut Frame<'_>,
+    kind: CatalogKind,
+    items: &[CatalogItem],
+    selected: usize,
+    query: &str,
+) {
     let title = kind.title();
     if items.is_empty() {
         let body = match kind {
@@ -366,6 +375,10 @@ fn catalog(frame: &mut Frame<'_>, kind: CatalogKind, items: &[CatalogItem], sele
             CatalogKind::Mcp => "No MCP tools are available in this session.",
         };
         message(frame, title, body, "Esc Close", 6);
+        return;
+    }
+    if kind == CatalogKind::Mcp {
+        mcp_catalog(frame, items, selected, query);
         return;
     }
     let items = items
@@ -388,6 +401,97 @@ fn catalog(frame: &mut Frame<'_>, kind: CatalogKind, items: &[CatalogItem], sele
         selected,
         "↑↓ Move · Enter Add to prompt · Esc Close",
     );
+}
+
+fn mcp_catalog(frame: &mut Frame<'_>, items: &[CatalogItem], selected: usize, query: &str) {
+    let mut totals = BTreeMap::new();
+    for item in items {
+        *totals.entry(item.server.as_deref()).or_insert(0_usize) += 1;
+    }
+    let matches = CatalogItem::matches(items, query);
+    let title = format!(
+        "MCP tools  ·  {} {}  ·  {} {}",
+        totals.len(),
+        if totals.len() == 1 {
+            "server"
+        } else {
+            "servers"
+        },
+        items.len(),
+        if items.len() == 1 { "tool" } else { "tools" }
+    );
+    let preferred_height = (matches.len() + totals.len()).clamp(3, 15) as u16 + 9;
+    let area = panel_at_bottom(frame.area(), preferred_height);
+    let inner = dialog(
+        frame,
+        area,
+        &title,
+        "↑↓ Move · Enter Add to prompt · Esc Close",
+    );
+    let [filter, results, details] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(4),
+    ])
+    .areas(inner);
+    let search = if query.is_empty() {
+        Line::styled(
+            "  /  Filter by server, tool or description",
+            surface::quiet(),
+        )
+    } else {
+        Line::from(vec![
+            Span::styled("  /  ", surface::accent()),
+            Span::raw(query),
+        ])
+    };
+    frame.render_widget(Paragraph::new(search), filter);
+    if matches.is_empty() {
+        frame.render_widget(
+            Paragraph::new("  No matching tools").style(surface::quiet()),
+            results,
+        );
+        return;
+    }
+
+    let mut rows = Vec::new();
+    let mut server = None;
+    let mut selected_row = 0;
+    for (index, item) in matches.iter().enumerate() {
+        if index == 0 || server != item.server.as_deref() {
+            server = item.server.as_deref();
+            let count = totals[&server];
+            let label = server.unwrap_or("Tools");
+            rows.push(ListItem::new(Line::from(vec![
+                Span::styled(format!("  {label}"), surface::accent()),
+                Span::styled(
+                    format!("  {count} {}", if count == 1 { "tool" } else { "tools" }),
+                    surface::quiet(),
+                ),
+            ])));
+        }
+        if index == selected {
+            selected_row = rows.len();
+        }
+        rows.push(ListItem::new(format!(
+            "  {}",
+            item.name.as_deref().unwrap_or(&item.id)
+        )));
+    }
+    list(frame, results, rows, selected_row);
+    if let Some(item) = matches.get(selected) {
+        let inner = Rect {
+            x: details.x + 2,
+            y: details.y + 1,
+            width: details.width.saturating_sub(4),
+            height: details.height.saturating_sub(1),
+        };
+        let lines = vec![
+            Line::styled(item.id.as_str(), surface::accent()),
+            Line::styled(item.description.as_str(), surface::quiet()),
+        ];
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+    }
 }
 
 fn settings(frame: &mut Frame<'_>, app: &App<'_>, setting: Setting, index: usize, query: &str) {

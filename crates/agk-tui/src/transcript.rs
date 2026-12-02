@@ -31,6 +31,10 @@ enum Entry {
 }
 
 impl Transcript {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.live_bytes == 0
+    }
+
     pub fn user(&mut self, text: &str) {
         self.finish();
         let text = safe_text(text);
@@ -128,11 +132,11 @@ impl Transcript {
         for entry in &self.entries {
             match entry {
                 Entry::User(text) => {
-                    out.push(label("You", Color::Cyan));
+                    out.push(label("You", Style::new().add_modifier(Modifier::BOLD)));
                     out.extend(text.lines().map(|line| Line::from(line.to_owned())));
                 }
                 Entry::Assistant(text) => {
-                    out.push(label("AGK", Color::Green));
+                    out.push(label("AGK", crate::surface::accent()));
                     out.extend(markdown(text));
                 }
                 Entry::Tool {
@@ -153,7 +157,7 @@ impl Transcript {
             out.push(Line::default());
         }
         if self.live_bytes > 0 {
-            out.push(label("AGK", Color::Green));
+            out.push(label("AGK", crate::surface::accent()));
             out.extend(markdown(self.live.committed_source()));
             for line in self.live.pending_source().lines() {
                 out.push(Line::from(line.to_owned()));
@@ -163,11 +167,8 @@ impl Transcript {
     }
 }
 
-fn label(text: &'static str, color: Color) -> Line<'static> {
-    Line::styled(
-        text,
-        Style::default().fg(color).add_modifier(Modifier::BOLD),
-    )
+fn label(text: &'static str, style: Style) -> Line<'static> {
+    Line::styled(text, style)
 }
 
 pub(crate) fn safe_text(text: &str) -> String {

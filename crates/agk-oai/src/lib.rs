@@ -47,6 +47,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use wire::{ChatRequest, ChatResponse, StreamEvent};
 
 pub use decisions::DecisionFormat;
+pub use wire::model_supports_reasoning;
 
 /// The default OpenAI API base URL.
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";

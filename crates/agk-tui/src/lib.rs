@@ -6,9 +6,12 @@ mod accounts;
 mod acp;
 mod app;
 mod composer;
+mod launcher;
+mod surface;
 mod terminal;
 mod transcript;
 mod upstream;
 
 pub use accounts::{Account, AccountAccess};
 pub use app::{Options, run};
+pub use launcher::{Interface, choose_interface};

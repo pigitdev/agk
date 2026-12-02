@@ -5,7 +5,10 @@ use crossterm::{
     cursor::Show,
     event::{DisableBracketedPaste, EnableBracketedPaste},
     execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+    terminal::{
+        Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+        enable_raw_mode,
+    },
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
 
@@ -21,7 +24,12 @@ impl Screen {
         );
         enable_raw_mode()?;
         let terminal = (|| {
-            execute!(stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+            execute!(
+                stdout(),
+                EnterAlternateScreen,
+                Clear(ClearType::All),
+                EnableBracketedPaste
+            )?;
             Terminal::new(CrosstermBackend::new(stdout()))
         })();
         match terminal {

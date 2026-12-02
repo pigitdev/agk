@@ -10,7 +10,7 @@ use agk::server::{
 };
 use agk_anthropic::AnthropicProvider;
 use agk_core::{AgenkitResult, Content, DecisionRequest, ModelRef, Redactor, ThinkingLevel};
-use agk_oai::{DecisionFormat, OpenAiProvider};
+use agk_oai::{DecisionFormat, MaxTokensParam, OpenAiProvider};
 use anyhow::{Context, Result, bail};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 
@@ -186,9 +186,9 @@ impl std::error::Error for McpServerNotAllowed {}
 
 #[derive(Clone, Debug, Args)]
 struct ProviderOptions {
-    /// Provider selection.
-    #[arg(long, default_value = "mock")]
-    provider: ProviderArg,
+    /// Provider selection. Defaults to Mock for protocol and headless commands.
+    #[arg(long)]
+    provider: Option<ProviderArg>,
     /// Read provider settings from a dotenv-style file. Uses QWEN_,
     /// ANTHROPIC_, or GEMINI_ variables for the selected provider.
     #[arg(long, value_name = "PATH")]
@@ -242,6 +242,10 @@ enum ProviderArg {
     Qwen,
     Anthropic,
     Gemini,
+    #[value(name = "openai")]
+    OpenAi,
+    #[value(name = "openrouter")]
+    OpenRouter,
 }
 
 impl ProviderArg {
@@ -251,6 +255,8 @@ impl ProviderArg {
             Self::Qwen => "qwen",
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
+            Self::OpenAi => "openai",
+            Self::OpenRouter => "openrouter",
         }
     }
 
@@ -260,6 +266,8 @@ impl ProviderArg {
             Self::Qwen => Some("QWEN_"),
             Self::Anthropic => Some("ANTHROPIC_"),
             Self::Gemini => Some("GEMINI_"),
+            Self::OpenAi => Some("OPENAI_"),
+            Self::OpenRouter => Some("OPENROUTER_"),
         }
     }
 
@@ -269,13 +277,40 @@ impl ProviderArg {
             Self::Qwen => "qwen-plus",
             Self::Anthropic => "claude-sonnet-4-6",
             Self::Gemini => "gemini-4-hydrogen",
+            Self::OpenAi => "gpt-5-mini",
+            Self::OpenRouter => "openai/gpt-5-mini",
         }
+    }
+
+    fn key_variable(self) -> Option<String> {
+        self.env_prefix().map(|prefix| format!("{prefix}API_KEY"))
+    }
+
+    fn environment_key(self) -> Option<SecretString> {
+        let key = std::env::var(self.key_variable()?).ok()?;
+        nonblank_key(SecretString::new(key))
+    }
+
+    fn configured_base_url(self, env: &ProviderEnvFile) -> Option<String> {
+        env.base_url
+            .clone()
+            .filter(|url| !url.trim().is_empty())
+            .or_else(|| {
+                let prefix = self.env_prefix()?;
+                std::env::var(format!("{prefix}BASE_URL"))
+                    .ok()
+                    .filter(|url| !url.trim().is_empty())
+            })
     }
 }
 
 impl ProviderOptions {
+    fn provider(&self) -> ProviderArg {
+        self.provider.unwrap_or(ProviderArg::Mock)
+    }
+
     fn read_env_file(&self) -> Result<ProviderEnvFile> {
-        match self.provider.env_prefix() {
+        match self.provider().env_prefix() {
             Some(prefix) => {
                 let mut env = read_provider_env_file(self.env_file.as_deref(), prefix)?;
                 if let Some(key) = &self.api_key {
@@ -288,26 +323,36 @@ impl ProviderOptions {
     }
 
     fn models(&self, env: &ProviderEnvFile) -> Result<Vec<String>> {
+        let selection = self.provider();
         let model = self
             .model
             .clone()
             .or_else(|| env.model.clone())
             .or_else(|| {
-                self.provider
+                selection
                     .env_prefix()
                     .and_then(|prefix| std::env::var(format!("{prefix}MODEL")).ok())
             })
-            .unwrap_or_else(|| self.provider.default_model().to_owned());
-        let provider = self.provider.model_namespace();
+            .unwrap_or_else(|| selection.default_model().to_owned());
+        let provider = selection.model_namespace();
         let mut models = Vec::new();
         for model in std::iter::once(model).chain(self.allow_model.iter().cloned()) {
-            let model = namespaced_model(provider, model);
+            let model = if selection == ProviderArg::OpenRouter && !model.starts_with("openrouter/")
+            {
+                format!("openrouter/{model}")
+            } else {
+                namespaced_model(provider, model)
+            };
             anyhow::ensure!(
                 model
                     .split_once('/')
                     .is_some_and(|(namespace, id)| namespace == provider
                         && !id.is_empty()
-                        && !id.chars().any(char::is_whitespace)),
+                        && !id.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+                        && (selection != ProviderArg::OpenRouter
+                            || id.split_once('/').is_some_and(|(vendor, name)| {
+                                !vendor.is_empty() && !name.is_empty() && !name.contains('/')
+                            }))),
                 "invalid model alias for the selected provider"
             );
             if !models.contains(&model) {
@@ -610,11 +655,14 @@ impl SessionOptions {
         let models = self.provider.models(&provider_env)?;
         let model = models[0].clone();
         let session_root = resolve_session_root(&project.root, self.session_root.as_deref());
-        let builder = match self.provider.provider {
+        let selection = self.provider.provider();
+        let builder = match selection {
             ProviderArg::Mock => mock_builder(),
             ProviderArg::Qwen => qwen_provider(model.clone(), provider_env)?,
             ProviderArg::Anthropic => anthropic_provider(model.clone(), provider_env)?,
-            ProviderArg::Gemini => gemini_provider(model.clone(), provider_env)?,
+            ProviderArg::Gemini | ProviderArg::OpenAi | ProviderArg::OpenRouter => {
+                compatible_provider(selection, model.clone(), provider_env)?
+            }
         };
         let build_local = |builder| {
             FrameworkRunner::from_builder_with_repo_tools_and_session_root(
@@ -782,52 +830,45 @@ fn resolve_session_root(project_root: &Path, session_root: Option<&Path>) -> Pat
 }
 
 fn qwen_provider(model: String, env_file: ProviderEnvFile) -> Result<AgenkitBuilder> {
-    let api_key = env_file
-        .api_key
-        .or_else(|| std::env::var("QWEN_API_KEY").ok().map(SecretString::new))
-        .context("QWEN_API_KEY is not set")?;
-    let base_url = env_file
-        .base_url
-        .or_else(|| std::env::var("QWEN_BASE_URL").ok())
+    let api_key = env_file.key(ProviderArg::Qwen)?;
+    let base_url = ProviderArg::Qwen
+        .configured_base_url(&env_file)
         .context("QWEN_BASE_URL is not set")?;
     Ok(qwen_builder(QwenProviderConfig {
         api_key,
         base_url,
         default_model: model,
-    }))
+    })
+    .credentials(Arc::new(UseConfiguredCredential)))
 }
 
 fn anthropic_provider(model: String, env_file: ProviderEnvFile) -> Result<AgenkitBuilder> {
-    let api_key = env_file
-        .api_key
-        .or_else(|| {
-            std::env::var("ANTHROPIC_API_KEY")
-                .ok()
-                .map(SecretString::new)
-        })
-        .context("ANTHROPIC_API_KEY is not set")?;
+    let api_key = env_file.key(ProviderArg::Anthropic)?;
     let mut provider = AnthropicProvider::new("anthropic", api_key.expose());
-    if let Some(base_url) = env_file
-        .base_url
-        .or_else(|| std::env::var("ANTHROPIC_BASE_URL").ok())
-    {
+    if let Some(base_url) = ProviderArg::Anthropic.configured_base_url(&env_file) {
         provider = provider.with_base_url(base_url);
     }
     Ok(Agenkit::builder()
         .provider(provider)
+        .credentials(Arc::new(UseConfiguredCredential))
         .default_model(ModelRef::new(model)))
 }
 
-fn gemini_provider(model: String, env_file: ProviderEnvFile) -> Result<AgenkitBuilder> {
-    let api_key = env_file
-        .api_key
-        .or_else(|| std::env::var("GEMINI_API_KEY").ok().map(SecretString::new))
-        .context("GEMINI_API_KEY is not set")?;
-    let mut provider = OpenAiProvider::gemini(api_key.expose());
-    if let Some(base_url) = env_file
-        .base_url
-        .or_else(|| std::env::var("GEMINI_BASE_URL").ok())
-    {
+fn compatible_provider(
+    selection: ProviderArg,
+    model: String,
+    env_file: ProviderEnvFile,
+) -> Result<AgenkitBuilder> {
+    let api_key = env_file.key(selection)?;
+    let mut provider = match selection {
+        ProviderArg::Gemini => OpenAiProvider::gemini(api_key.expose()),
+        ProviderArg::OpenAi => OpenAiProvider::new("openai", api_key.expose())
+            .with_max_tokens_param(MaxTokensParam::MaxCompletionTokens),
+        ProviderArg::OpenRouter => OpenAiProvider::new("openrouter", api_key.expose())
+            .with_base_url("https://openrouter.ai/api/v1"),
+        _ => bail!("The selected provider is not a Chat Completions preset"),
+    };
+    if let Some(base_url) = selection.configured_base_url(&env_file) {
         provider = provider.with_base_url(base_url);
     }
     Ok(Agenkit::builder()
@@ -862,6 +903,30 @@ struct ProviderEnvFile {
     api_key: Option<SecretString>,
     base_url: Option<String>,
     model: Option<String>,
+}
+
+impl ProviderEnvFile {
+    fn file_key(&self) -> Option<&SecretString> {
+        self.api_key
+            .as_ref()
+            .filter(|key| !key.expose().trim().is_empty())
+    }
+
+    fn key(&self, provider: ProviderArg) -> Result<SecretString> {
+        self.file_key()
+            .cloned()
+            .or_else(|| provider.environment_key())
+            .with_context(|| {
+                format!(
+                    "{} is not set",
+                    provider.key_variable().as_deref().unwrap_or("API key")
+                )
+            })
+    }
+}
+
+fn nonblank_key(key: SecretString) -> Option<SecretString> {
+    (!key.expose().trim().is_empty()).then_some(key)
 }
 
 fn read_provider_env_file(path: Option<&Path>, prefix: &str) -> Result<ProviderEnvFile> {
@@ -933,7 +998,7 @@ mod tests {
     fn qwen_model_ref_prefers_explicit_then_env_file_model() {
         let env = parse_provider_env_file("QWEN_MODEL=qwen-max", "QWEN_").unwrap();
         let mut provider = ProviderOptions {
-            provider: ProviderArg::Qwen,
+            provider: Some(ProviderArg::Qwen),
             model: None,
             env_file: None,
             allow_model: Vec::new(),

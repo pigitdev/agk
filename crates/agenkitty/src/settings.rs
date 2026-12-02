@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use agenkitty_core::{
     PolicyEvaluator, SessionConfiguration, SessionIdentity, ToolMode, ToolProfile,
 };
-use agk::server::catalog;
 use agk_core::{ModelRef, ThinkingLevel, ToolSideEffectPolicy};
 use anyhow::{Result, ensure};
 use serde::de::DeserializeOwned;
@@ -167,12 +166,12 @@ pub(crate) fn profile_tools(
 
 pub(crate) fn effort_levels(model: &str) -> &'static [ThinkingLevel] {
     use ThinkingLevel::{High, Low, Medium, Off};
-    if !catalog::lookup(&ModelRef::new(model)).is_some_and(|model| model.reasoning) {
+    if !agk_oai::model_supports_reasoning(&ModelRef::new(model)) {
         return &[Off];
     }
     match model.split_once('/').map(|(provider, _)| provider) {
         Some("qwen") => &[Off, Medium],
-        Some("anthropic" | "gemini") => &[Off, Low, Medium, High],
+        Some("anthropic" | "gemini" | "openai" | "openrouter") => &[Off, Low, Medium, High],
         _ => &[Off],
     }
 }

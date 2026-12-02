@@ -8,7 +8,7 @@ use clap::Parser;
 
 use super::{Cli, Command, print_help};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Tui,
     Mcp,
@@ -48,52 +48,38 @@ pub(super) fn choose(force: bool) -> Result<Option<Command>> {
     );
     let preference = preference_path();
 
-    if !force
-        && let Some(path) = preference.as_deref()
-        && let Some(mode) = load(path)?
-    {
+    let previous = preference.as_deref().map(load).transpose()?.flatten();
+    if !force && let Some(mode) = previous {
         return mode.command();
     }
 
-    let input = io::stdin();
-    let mut output = io::stderr().lock();
-    writeln!(output, "Open AGK")?;
-    writeln!(output, "  1  Terminal UI")?;
-    writeln!(output, "  2  MCP server (stdio)")?;
-    writeln!(output, "  3  ACP agent (stdio)")?;
-    writeln!(output, "  4  Command help")?;
-    let mut line = String::new();
-    let mode = loop {
-        write!(output, "Choose a mode [1], q to quit: ")?;
-        output.flush()?;
-        line.clear();
-        if input.read_line(&mut line)? == 0 || line.trim() == "q" {
-            return Ok(None);
-        }
-        let choice = match line.trim() {
-            "" => Some(Mode::Tui),
-            value => value.parse::<usize>().ok().and_then(|index| {
-                index
-                    .checked_sub(1)
-                    .and_then(|index| MODES.get(index).copied())
-            }),
-        };
-        if let Some(mode) = choice {
-            break mode;
-        }
-        writeln!(output, "Choose 1, 2, 3, or 4.")?;
+    let choices = [
+        agk_tui::Interface {
+            label: "Terminal UI",
+            description: "Chat, models, and sessions",
+        },
+        agk_tui::Interface {
+            label: "MCP server",
+            description: "Model and session discovery on stdio",
+        },
+        agk_tui::Interface {
+            label: "ACP agent",
+            description: "Connect an editor on stdio",
+        },
+        agk_tui::Interface {
+            label: "Command help",
+            description: "Show CLI commands and options",
+        },
+    ];
+    let saved = previous.and_then(|mode| MODES.iter().position(|candidate| *candidate == mode));
+    let Some((selected, remember)) =
+        agk_tui::choose_interface(&choices, saved, preference.is_some())?
+    else {
+        return Ok(None);
     };
-
-    if let Some(path) = preference {
-        write!(output, "Use {} for future launches? [y/N] ", mode.name())?;
-        output.flush()?;
-        line.clear();
-        if input.read_line(&mut line)? == 0 {
-            return Ok(None);
-        }
-        if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-            save(&path, mode)?;
-        }
+    let mode = MODES[selected];
+    if remember && let Some(path) = preference {
+        save(&path, mode)?;
     }
 
     mode.command()

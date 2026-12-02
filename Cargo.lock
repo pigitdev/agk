@@ -177,6 +177,7 @@ dependencies = [
 name = "agk-tui"
 version = "0.2.0"
 dependencies = [
+ "agk-core",
  "agk-primitives",
  "anyhow",
  "crossterm",

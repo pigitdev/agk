@@ -20,6 +20,19 @@ pub(crate) struct Composer {
 }
 
 impl Composer {
+    pub fn text(&self) -> &str {
+        &self.draft
+    }
+
+    pub fn replace(&mut self, text: &str) {
+        self.paste.clear_after_explicit_paste();
+        self.draft.clear();
+        self.cursor = 0;
+        self.recall = None;
+        self.before_recall.clear();
+        self.insert(text);
+    }
+
     pub fn active(&self) -> bool {
         self.paste.is_active()
     }

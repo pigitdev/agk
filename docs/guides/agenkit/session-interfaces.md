@@ -4,16 +4,28 @@ The `agk` executable runs native Agenkit sessions through the TUI, headless CLI,
 
 ## Launcher and terminal UI
 
-Run `agk` from a terminal to choose TUI, MCP, ACP, or command help. TUI is the initial selection. Save a choice when prompted to open that mode on subsequent interactive launches. Run `agk launcher` to change it. On Linux and macOS, the preference is in `$XDG_CONFIG_HOME/agk/launch-mode` or `~/.config/agk/launch-mode`. Set `AGK_CONFIG_DIR` to override the configuration directory. Launch MCP, ACP, and headless automation using their explicit subcommands.
+Run `agk` from a terminal to choose TUI, MCP, ACP, or command help. Use ↑/↓ to move and Enter to open the selected interface. Toggle the remember checkbox with Space. Run `agk launcher` to change it. On Linux and macOS, the preference is in `$XDG_CONFIG_HOME/agk/launch-mode` or `~/.config/agk/launch-mode`. Set `AGK_CONFIG_DIR` to override the configuration directory. Launch MCP, ACP, and headless automation using their explicit subcommands.
 
 ```sh
 agk tui --provider gemini --allow-model gemini-3.8-flash
 agk tui --thread-id THREAD_ID
 ```
 
-Open `/accounts` to see the model allowlist and which of Mock, Qwen, Anthropic, and Gemini have a key configured. Select a model with Enter. Press `k` to enter a masked API key for the selected provider. Keys entered here live only in the current process. Use the provider's environment variable or `--env-file` for credentials reused across launches. Qwen also requires `QWEN_BASE_URL`. Switching providers opens a new thread. Use `/resume THREAD_ID` to reopen a thread with its original provider.
+Open `/accounts` to see configured model IDs and where AGK found each key. Select a model with Enter or press `k` to enter a masked key held until AGK exits. Use the provider's environment variable or `--env-file` for credentials reused across launches. Without `--provider`, a new interactive session uses the first configured account in this order: OpenAI, Anthropic, Gemini, OpenRouter, Qwen, then Mock. `agk tui --thread-id` selects the saved provider. Switching providers within `/accounts` opens a new thread.
 
-Use `/mode` to view and change the session's tool profile. Approve an individual tool request with `y`, deny it with `n`, or dismiss it with Esc. Use `/help` for terminal key bindings. The TUI uses code adapted from Codex for paste detection, terminal text width, and Markdown streaming. [Upstream provenance](../../../crates/agk-tui/THIRD_PARTY.md)
+| Provider | API key |
+| --- | --- |
+| OpenAI | `OPENAI_API_KEY` |
+| OpenRouter | `OPENROUTER_API_KEY` |
+| Anthropic | `ANTHROPIC_API_KEY` |
+| Gemini | `GEMINI_API_KEY` |
+| Qwen | `QWEN_API_KEY` and `QWEN_BASE_URL` |
+
+OpenAI defaults to `gpt-5-mini`. OpenRouter defaults to `openai/gpt-5-mini` and accepts `vendor/model` IDs with `--model`, `--allow-model`, or `OPENROUTER_MODEL`. Both use the shared Chat Completions adapter. Set `OPENAI_BASE_URL` or `OPENROUTER_BASE_URL` for a compatible gateway. [OpenAI model](https://developers.openai.com/api/docs/models/gpt-5-mini) · [OpenRouter API](https://openrouter.ai/docs/quickstart)
+
+Type `/` for command completion or press Ctrl+P to search commands from the prompt. Use ↑/↓ and Enter to execute a command. Tab completes the selected slash command into the draft. `/permissions` opens the session's tool profiles and Shift+Tab cycles them. Approve an individual tool request with `y`, deny it with `n`, or dismiss it with Esc.
+
+Use `/effort` to see the reasoning levels available for the current model. `/usage` shows cumulative and last-turn token counts, including cache use, context, and estimated cost when available. The status line shows the active model, effort, permission profile, and usage. Use `/resume THREAD_ID` to reopen a thread from its provider, or `/help` for keyboard shortcuts. [Codex TUI code used by AGK](../../../crates/agk-tui/THIRD_PARTY.md)
 
 ## MCP discovery mode
 

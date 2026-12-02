@@ -17,6 +17,9 @@ use crate::terminal::Screen;
 use crate::transcript::{Transcript, safe_text};
 use crate::upstream::paste_burst::PasteBurst;
 
+use self::commands::{BuiltIn, edit_line, paste_line, slash_query};
+
+mod commands;
 mod view;
 
 /// ACP workspace and credential metadata for an interactive terminal.
@@ -98,8 +101,33 @@ enum Panel {
     Compose,
     Accounts(usize),
     Key(KeyEntry),
-    Modes(usize),
+    Settings(Setting, usize),
+    Usage,
+    Commands { query: String, selected: usize },
+    Resume(String),
     Help,
+}
+
+#[derive(Clone, Copy)]
+enum Setting {
+    Permissions,
+    Effort,
+}
+
+impl Setting {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Permissions => "tools",
+            Self::Effort => "effort",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Permissions => "Permission profile",
+            Self::Effort => "Reasoning effort",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -156,6 +184,8 @@ struct App<'a> {
     request: Option<(u64, RequestKind)>,
     status: String,
     scroll: u16,
+    slash_selected: usize,
+    slash_hidden: bool,
 }
 
 impl<'a> App<'a> {
@@ -173,6 +203,8 @@ impl<'a> App<'a> {
             request: None,
             status: "Opening session…".to_owned(),
             scroll: 0,
+            slash_selected: 0,
+            slash_hidden: false,
         }
     }
 
@@ -219,6 +251,9 @@ impl<'a> App<'a> {
     }
 
     fn receive(&mut self, frame: &Value) {
+        if let Some(client) = self.client.as_mut() {
+            client.update_usage(frame);
+        }
         if frame["method"] == "session/request_permission" {
             self.permissions.push_back(Permission::from_frame(frame));
         } else if frame["method"] == "session/update" {
@@ -253,7 +288,16 @@ impl<'a> App<'a> {
                 if self.permissions.is_empty() {
                     match &mut self.panel {
                         Panel::Key(input) => input.insert(text.trim()),
-                        Panel::Compose => self.composer.explicit_paste(&text),
+                        Panel::Compose => {
+                            self.composer.explicit_paste(&text);
+                            self.slash_hidden = false;
+                            self.slash_selected = 0;
+                        }
+                        Panel::Commands { query, selected } => {
+                            paste_line(query, &text);
+                            *selected = 0;
+                        }
+                        Panel::Resume(thread) => paste_line(thread, &text),
                         _ => {}
                     }
                 }
@@ -302,7 +346,61 @@ impl<'a> App<'a> {
             return Ok(true);
         }
 
+        if key.code == KeyCode::Char('p')
+            && key.modifiers == KeyModifiers::CONTROL
+            && key.kind == KeyEventKind::Press
+            && matches!(self.panel, Panel::Compose)
+            && self.request.is_none()
+        {
+            self.panel = Panel::Commands {
+                query: String::new(),
+                selected: 0,
+            };
+            return Ok(false);
+        }
+        if (key.code == KeyCode::BackTab
+            || (key.code == KeyCode::Tab && key.modifiers == KeyModifiers::SHIFT))
+            && matches!(self.panel, Panel::Compose)
+            && self.request.is_none()
+            && key.kind == KeyEventKind::Press
+        {
+            self.cycle_permissions().await?;
+            return Ok(false);
+        }
+
         match &mut self.panel {
+            Panel::Commands { query, selected } => {
+                let commands = BuiltIn::matching(query, true);
+                match key.code {
+                    KeyCode::Esc => self.panel = Panel::Compose,
+                    KeyCode::Up => *selected = selected.saturating_sub(1),
+                    KeyCode::Down => {
+                        *selected = (*selected + 1).min(commands.len().saturating_sub(1))
+                    }
+                    KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                        if let Some(command) = commands.get(*selected).copied() {
+                            self.panel = Panel::Compose;
+                            return self.run_command(command, "").await;
+                        }
+                    }
+                    _ => {
+                        if edit_line(query, key) {
+                            *selected = 0;
+                        }
+                    }
+                }
+            }
+            Panel::Resume(thread) => match key.code {
+                KeyCode::Esc => self.panel = Panel::Compose,
+                KeyCode::Enter if key.kind == KeyEventKind::Press && !thread.trim().is_empty() => {
+                    let thread = thread.trim().to_owned();
+                    self.panel = Panel::Compose;
+                    self.open(self.active, Some(&thread), None).await;
+                }
+                _ => {
+                    edit_line(thread, key);
+                }
+            },
             Panel::Accounts(index) => {
                 let rows = account_rows(&self.options);
                 match key.code {
@@ -348,19 +446,20 @@ impl<'a> App<'a> {
                 }
                 _ => {}
             },
-            Panel::Modes(index) => {
+            Panel::Settings(setting, index) => {
                 let Some(client) = self.client.as_mut() else {
                     self.panel = Panel::Compose;
                     return Ok(false);
                 };
-                let rows = client.choices("tools");
+                let config = setting.key();
+                let rows = client.choices(config);
                 match key.code {
                     KeyCode::Up => *index = index.saturating_sub(1),
                     KeyCode::Down => *index = (*index + 1).min(rows.len().saturating_sub(1)),
                     KeyCode::Esc => self.panel = Panel::Compose,
                     KeyCode::Enter => {
                         if let Some((value, _)) = rows.get(*index) {
-                            let id = client.configure("tools", value.clone()).await?;
+                            let id = client.configure(config, value.clone()).await?;
                             self.request = Some((id, RequestKind::Configuration));
                             self.panel = Panel::Compose;
                         }
@@ -368,20 +467,95 @@ impl<'a> App<'a> {
                     _ => {}
                 }
             }
-            Panel::Help => {
+            Panel::Help | Panel::Usage => {
                 if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
                     self.panel = Panel::Compose;
                 }
             }
-            Panel::Compose => match key.code {
-                KeyCode::PageUp => self.scroll = self.scroll.saturating_add(8),
-                KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(8),
-                _ => {
-                    if let Some(prompt) = self.composer.key(key, self.request.is_none()) {
-                        return self.submit(prompt).await;
-                    }
+            Panel::Compose => return self.compose_key(key).await,
+        }
+        Ok(false)
+    }
+
+    async fn cycle_permissions(&mut self) -> Result<()> {
+        let Some(client) = self.client.as_mut() else {
+            self.status = "Open a session to select a permission profile".to_owned();
+            return Ok(());
+        };
+        let values = client.choices("tools");
+        if !values.is_empty() {
+            let next = values
+                .iter()
+                .position(|(value, _)| Some(value) == client.selected("tools"))
+                .map_or(0, |index| (index + 1) % values.len());
+            let id = client.configure("tools", values[next].0.clone()).await?;
+            self.request = Some((id, RequestKind::Configuration));
+        }
+        Ok(())
+    }
+
+    fn slash_open(&self) -> bool {
+        self.request.is_none() && !self.slash_hidden && slash_query(self.composer.text())
+    }
+
+    async fn compose_key(&mut self, key: KeyEvent) -> Result<bool> {
+        self.composer.tick();
+        if self.slash_open() && key.modifiers.is_empty() {
+            let commands = BuiltIn::matching(self.composer.text(), false);
+            match key.code {
+                KeyCode::Up => {
+                    self.slash_selected = self.slash_selected.saturating_sub(1);
+                    return Ok(false);
                 }
-            },
+                KeyCode::Down => {
+                    self.slash_selected =
+                        (self.slash_selected + 1).min(commands.len().saturating_sub(1));
+                    return Ok(false);
+                }
+                KeyCode::Tab | KeyCode::Enter
+                    if key.kind == KeyEventKind::Press && !self.composer.active() =>
+                {
+                    if let Some(command) = commands.get(self.slash_selected).copied() {
+                        if key.code == KeyCode::Tab {
+                            let text = if command == BuiltIn::Resume {
+                                "/resume "
+                            } else {
+                                command.name()
+                            };
+                            self.composer.replace(text);
+                            self.slash_hidden = true;
+                            return Ok(false);
+                        }
+                        self.composer.replace("");
+                        return self.run_command(command, "").await;
+                    }
+                    self.status = "No matching command".to_owned();
+                    return Ok(false);
+                }
+                KeyCode::Esc => {
+                    self.slash_hidden = true;
+                    return Ok(false);
+                }
+                _ => {}
+            }
+        }
+        match key.code {
+            KeyCode::PageUp => self.scroll = self.scroll.saturating_add(8),
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(8),
+            _ => {
+                self.slash_selected = 0;
+                // Leaving the menu with Esc keeps the typed draft. Editing
+                // it opens the filtered menu again.
+                if matches!(
+                    key.code,
+                    KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
+                ) {
+                    self.slash_hidden = false;
+                }
+                if let Some(prompt) = self.composer.key(key, self.request.is_none()) {
+                    return self.submit(prompt).await;
+                }
+            }
         }
         Ok(false)
     }
@@ -416,34 +590,55 @@ impl<'a> App<'a> {
     }
 
     async fn submit(&mut self, prompt: String) -> Result<bool> {
-        match prompt.trim() {
-            "/quit" | "/exit" => return Ok(true),
-            "/accounts" => self.panel = Panel::Accounts(self.account_cursor()),
-            "/mode" if self.client.is_some() => self.panel = Panel::Modes(0),
-            "/mode" => self.status = "Open a session to select a tool profile".to_owned(),
-            "/help" => self.panel = Panel::Help,
-            "/new" => {
+        if let Some((command, args)) = BuiltIn::parse(&prompt) {
+            return self.run_command(command, args).await;
+        }
+        if let Some(client) = self.client.as_mut() {
+            let id = client.prompt(&prompt).await?;
+            self.request = Some((id, RequestKind::Prompt));
+            self.status = String::new();
+            self.composer.remember(&prompt);
+            self.transcript.user(&prompt);
+            self.scroll = 0;
+        } else {
+            self.composer.replace(&prompt);
+            self.status = "Select an account to start a session".to_owned();
+            self.panel = Panel::Accounts(self.account_cursor());
+        }
+        Ok(false)
+    }
+
+    async fn run_command(&mut self, command: BuiltIn, args: &str) -> Result<bool> {
+        if !args.is_empty() && command != BuiltIn::Resume {
+            self.status = format!("{} takes no arguments", command.name());
+            return Ok(false);
+        }
+        match command {
+            BuiltIn::Quit => return Ok(true),
+            BuiltIn::Accounts => self.panel = Panel::Accounts(self.account_cursor()),
+            BuiltIn::Permissions => self.open_setting(Setting::Permissions),
+            BuiltIn::Effort => self.open_setting(Setting::Effort),
+            BuiltIn::Usage => self.panel = Panel::Usage,
+            BuiltIn::Help => self.panel = Panel::Help,
+            BuiltIn::New => {
                 self.open(self.active, None, None).await;
             }
-            text if text.starts_with("/resume ") => {
-                self.open(self.active, Some(text["/resume ".len()..].trim()), None)
-                    .await;
-            }
-            _ => {
-                if let Some(client) = self.client.as_mut() {
-                    let id = client.prompt(&prompt).await?;
-                    self.request = Some((id, RequestKind::Prompt));
-                    self.status = String::new();
-                    self.composer.remember(&prompt);
-                    self.transcript.user(&prompt);
-                    self.scroll = 0;
-                } else {
-                    self.status = "Select an account to start a session".to_owned();
-                    self.panel = Panel::Accounts(self.account_cursor());
-                }
+            BuiltIn::Resume if args.is_empty() => self.panel = Panel::Resume(String::new()),
+            BuiltIn::Resume => {
+                self.open(self.active, Some(args), None).await;
             }
         }
         Ok(false)
+    }
+
+    fn open_setting(&mut self, setting: Setting) {
+        let selected = self.client.as_ref().and_then(|client| {
+            client
+                .choices(setting.key())
+                .iter()
+                .position(|(value, _)| Some(value) == client.selected(setting.key()))
+        });
+        self.panel = Panel::Settings(setting, selected.unwrap_or(0));
     }
 
     fn account_cursor(&self) -> usize {

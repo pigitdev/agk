@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use agk_core::{SessionContextUsage, SessionUsage};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use tokio::io::{
@@ -10,6 +11,8 @@ use tokio::io::{
 
 const FRAME_LIMIT: usize = 1024 * 1024;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+const USAGE_CAPABILITY: &str = "io.github.pigitdev.agk/usage";
+const USAGE_NOTIFICATION: &str = "_io.github.pigitdev.agk/session/usage";
 
 pub(crate) struct Client {
     reader: BufReader<ReadHalf<DuplexStream>>,
@@ -18,6 +21,7 @@ pub(crate) struct Client {
     next_id: u64,
     pub session: String,
     pub model: String,
+    pub usage: Option<SessionUsage>,
     config: Vec<Value>,
 }
 
@@ -37,12 +41,17 @@ impl Client {
                 next_id: 1,
                 session: String::new(),
                 model: String::new(),
+                usage: None,
                 config: Vec::new(),
             };
             let initialize = client
                 .request(
                     "initialize",
-                    json!({"protocolVersion": 1, "clientInfo": {"name": "agk-tui"}}),
+                    json!({
+                        "protocolVersion": 1,
+                        "clientInfo": {"name": "agk-tui"},
+                        "clientCapabilities": {"_meta": {(USAGE_CAPABILITY): true}}
+                    }),
                 )
                 .await?;
             let init = client.result(initialize, |_| {}).await?;
@@ -148,17 +157,31 @@ impl Client {
             if frame["method"] == "session/update" {
                 update(&frame["params"]["update"]);
             }
+            self.update_usage(&frame);
+        }
+    }
+
+    pub fn update_usage(&mut self, frame: &Value) {
+        if let Some(usage) = read_usage(frame) {
+            self.usage = Some(usage);
         }
     }
 
     pub fn update_config(&mut self, result: &Value) {
         if let Some(options) = result["configOptions"].as_array() {
             self.config.clone_from(options);
-            self.model = self
+            let model = self
                 .selected("model")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
+            if !self.model.is_empty()
+                && model != self.model
+                && let Some(usage) = self.usage.as_mut()
+            {
+                usage.context = None;
+            }
+            self.model = model;
         }
     }
 
@@ -182,5 +205,27 @@ impl Client {
                 ))
             })
             .collect()
+    }
+}
+
+fn read_usage(frame: &Value) -> Option<SessionUsage> {
+    let params = frame.get("params")?;
+    match frame["method"].as_str()? {
+        USAGE_NOTIFICATION => serde_json::from_value(params.get("usage")?.clone()).ok(),
+        "session/update" if params["update"]["sessionUpdate"] == "usage_update" => {
+            let update = &params["update"];
+            let mut usage: SessionUsage =
+                serde_json::from_value(update["_meta"][USAGE_CAPABILITY].clone()).ok()?;
+            let size = u32::try_from(update["size"].as_u64()?).ok()?;
+            usage.context = Some(SessionContextUsage {
+                used: update["used"].as_u64()?,
+                size,
+            });
+            usage.cost = update
+                .get("cost")
+                .and_then(|cost| serde_json::from_value(cost.clone()).ok());
+            Some(usage)
+        }
+        _ => None,
     }
 }

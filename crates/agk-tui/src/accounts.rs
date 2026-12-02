@@ -7,6 +7,7 @@ const KEY_LIMIT: usize = 4096;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AccountAccess {
     NoKeyRequired,
+    Environment,
     Configured,
     MissingKey,
 }

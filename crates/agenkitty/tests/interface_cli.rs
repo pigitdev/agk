@@ -95,3 +95,52 @@ async fn mcp_lists_models_and_only_sessions_in_its_workspace() {
     client.cancel().await.unwrap();
     assert!(child.wait().await.unwrap().success());
 }
+
+#[tokio::test]
+async fn openai_and_openrouter_use_their_own_environment_credentials_and_model_ids() {
+    use serde_json::json;
+    use wiremock::matchers::{body_partial_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    for (provider, prefix, model) in [
+        ("openai", "OPENAI", "gpt-5-mini"),
+        ("openrouter", "OPENROUTER", "openai/gpt-5-mini"),
+    ] {
+        let key = format!("{provider}-fixture-key");
+        let route = format!("/{provider}/chat/completions");
+        Mock::given(method("POST"))
+            .and(path(route))
+            .and(header("Authorization", format!("Bearer {key}").as_str()))
+            .and(body_partial_json(json!({"model": model, "reasoning_effort": "high"})))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"wire fixture matched\"}}]}\n\ndata: [DONE]\n\n",
+                "text/event-stream",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_agk"))
+            .args(["run", "--provider", provider, "--effort", "high", "--path"])
+            .arg(workspace.path())
+            .args(["--format", "stream-jsonl", "Test the fixture"])
+            .env_clear()
+            .env(format!("{prefix}_API_KEY"), &key)
+            .env(
+                format!("{prefix}_BASE_URL"),
+                format!("{}/{provider}", server.uri()),
+            )
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            output.status.success(),
+            "Provider {provider} fixture failed"
+        );
+        assert!(stdout.contains("wire fixture matched"));
+        assert!(!stdout.contains(&key) && !stderr.contains(&key));
+    }
+}

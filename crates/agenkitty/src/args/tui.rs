@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use agk_tui::{Account, AccountAccess};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Args, ValueEnum};
 use tokio::io::{BufReader, duplex, split};
 use tokio::task::JoinSet;
@@ -25,17 +25,37 @@ pub(super) struct TuiArgs {
 pub(super) async fn run(args: TuiArgs) -> Result<()> {
     let workspace = canonical_workspace(&args.path)?;
     let options = args.options.with_host_mcp()?;
+    let mut template = options.provider.clone();
+    if template.provider.is_none() {
+        if let Some(thread) = args.thread_id.as_deref() {
+            let host = options
+                .session_host(&workspace)?
+                .context("Session not found in this workspace")?;
+            let (identity, config) = host
+                .open_local_configured(thread, workspace.to_str())
+                .await?
+                .context("Session not found in this workspace")?;
+            let model = config.map_or(identity.model, |config| config.model);
+            template.provider =
+                Some(provider_for_model(&model).context("Session provider is unavailable")?);
+            if template.model.is_none() && !template.allow_model.contains(&model) {
+                template.allow_model.push(model);
+            }
+        } else {
+            template.provider = Some(available_provider(&template)?);
+        }
+    }
     let providers = ProviderArg::value_variants();
     let initial_account = providers
         .iter()
-        .position(|provider| *provider == options.provider.provider);
+        .position(|provider| *provider == template.provider());
     let Some(initial_account) = initial_account else {
         anyhow::bail!("Invalid terminal provider");
     };
     let providers = providers
         .iter()
         .copied()
-        .map(|provider| provider_options(&options.provider, provider))
+        .map(|provider| provider_options(&template, provider))
         .collect::<Vec<_>>();
     let accounts = providers.iter().map(account).collect::<Result<_>>()?;
     let tasks = RefCell::new(JoinSet::new());
@@ -50,10 +70,11 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
             let mut session = options.clone();
             session.provider = providers[index].clone();
             session.provider.api_key = key;
-            if session.provider.provider == ProviderArg::Qwen {
+            if session.provider.provider() == ProviderArg::Qwen {
                 ensure!(
-                    session.provider.read_env_file()?.base_url.is_some()
-                        || std::env::var_os("QWEN_BASE_URL").is_some_and(|url| !url.is_empty()),
+                    ProviderArg::Qwen
+                        .configured_base_url(&session.provider.read_env_file()?)
+                        .is_some(),
                     "Set QWEN_BASE_URL to use Qwen"
                 );
             }
@@ -80,36 +101,61 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
 
 fn provider_options(template: &ProviderOptions, provider: ProviderArg) -> ProviderOptions {
     let mut options = template.clone();
-    if options.provider != provider {
-        options.provider = provider;
+    if options.provider() != provider {
+        options.provider = Some(provider);
         options.model = None;
         options.allow_model.clear();
     }
     options
 }
 
+fn provider_for_model(model: &str) -> Option<ProviderArg> {
+    let (namespace, _) = model.split_once('/')?;
+    ProviderArg::value_variants()
+        .iter()
+        .copied()
+        .find(|provider| provider.model_namespace() == namespace)
+}
+
+fn available_provider(template: &ProviderOptions) -> Result<ProviderArg> {
+    if let Some(provider) = template.model.as_deref().and_then(provider_for_model) {
+        return Ok(provider);
+    }
+    for provider in [
+        ProviderArg::OpenAi,
+        ProviderArg::Anthropic,
+        ProviderArg::Gemini,
+        ProviderArg::OpenRouter,
+        ProviderArg::Qwen,
+    ] {
+        let env = provider_options(template, provider).read_env_file()?;
+        if (env.file_key().is_some() || provider.environment_key().is_some())
+            && (provider != ProviderArg::Qwen || provider.configured_base_url(&env).is_some())
+        {
+            return Ok(provider);
+        }
+    }
+    Ok(ProviderArg::Mock)
+}
+
 fn account(options: &ProviderOptions) -> Result<Account> {
     let env = options.read_env_file()?;
     let models = options.models(&env)?;
-    let key_variable = options
-        .provider
-        .env_prefix()
-        .map(|prefix| format!("{prefix}API_KEY"));
+    let provider = options.provider();
+    let key_variable = provider.key_variable();
     let access = match &key_variable {
         None => AccountAccess::NoKeyRequired,
-        Some(variable)
-            if env.api_key.is_some()
-                || std::env::var_os(variable).is_some_and(|key| !key.is_empty()) =>
-        {
-            AccountAccess::Configured
-        }
+        Some(_) if env.file_key().is_some() => AccountAccess::Configured,
+        Some(_) if provider.environment_key().is_some() => AccountAccess::Environment,
         Some(_) => AccountAccess::MissingKey,
     };
-    let name = match options.provider {
+    let name = match provider {
         ProviderArg::Mock => "Mock",
         ProviderArg::Qwen => "Qwen",
         ProviderArg::Anthropic => "Anthropic",
         ProviderArg::Gemini => "Gemini",
+        ProviderArg::OpenAi => "OpenAI",
+        ProviderArg::OpenRouter => "OpenRouter",
     };
     Ok(Account {
         name: name.to_owned(),

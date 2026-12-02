@@ -29,14 +29,14 @@ pub(crate) fn with_tool_signature(
     }
 }
 
-/// Whether a model is reasoning-capable per the W1 catalog. Only such models get
-/// a `reasoning_effort`; everything else ignores [`ThinkingLevel`]. An unknown
-/// alias (e.g. an OpenRouter model the catalog doesn't index) is treated as
-/// non-reasoning.
-fn model_supports_reasoning(model: &ModelRef) -> bool {
-    agk::server::catalog::lookup(model)
-        .map(|m| m.reasoning)
-        .unwrap_or(false)
+/// Whether the catalog advertises reasoning for this Chat Completions model.
+/// OpenRouter's model ID can name a catalogued model at its original vendor.
+pub fn model_supports_reasoning(model: &ModelRef) -> bool {
+    if model.provider() == Some("openrouter") {
+        return agk::server::catalog::lookup(&ModelRef::new(model.model()))
+            .is_some_and(|entry| entry.reasoning);
+    }
+    agk::server::catalog::lookup(model).is_some_and(|entry| entry.reasoning)
 }
 
 /// Whether the catalog **positively** denies native schema-constrained output

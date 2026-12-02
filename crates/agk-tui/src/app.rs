@@ -164,6 +164,7 @@ impl Setting {
 enum RequestKind {
     Prompt,
     Configuration,
+    ModelSelection,
 }
 
 struct Permission {
@@ -311,6 +312,16 @@ impl<'a> App<'a> {
                 None if frame["result"]["stopReason"] == "cancelled" => "Turn cancelled".to_owned(),
                 None => String::new(),
             };
+            if kind == RequestKind::ModelSelection
+                && frame["result"]["configOptions"].is_array()
+                && matches!(self.panel, Panel::Compose)
+                && self
+                    .client
+                    .as_ref()
+                    .is_some_and(|client| client.choices(Setting::Effort.key()).len() > 1)
+            {
+                self.open_setting(Setting::Effort);
+            }
         }
     }
 
@@ -525,10 +536,14 @@ impl<'a> App<'a> {
                     KeyCode::Up => *index = index.saturating_sub(1),
                     KeyCode::Down => *index = (*index + 1).min(rows.len().saturating_sub(1)),
                     KeyCode::Esc => self.panel = Panel::Compose,
-                    KeyCode::Enter => {
+                    KeyCode::Enter if key.kind == KeyEventKind::Press => {
                         if let Some((value, _)) = rows.get(*index) {
                             let id = client.configure(config, value.clone()).await?;
-                            self.request = Some((id, RequestKind::Configuration));
+                            let kind = match setting {
+                                Setting::Model => RequestKind::ModelSelection,
+                                _ => RequestKind::Configuration,
+                            };
+                            self.request = Some((id, kind));
                             self.panel = Panel::Compose;
                         }
                     }

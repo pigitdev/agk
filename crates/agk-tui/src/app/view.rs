@@ -175,9 +175,9 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App<'_>) {
         Panel::Help => message(
             frame,
             "Keyboard shortcuts",
-            "/          Show commands that match the draft\nCtrl+P     Search all commands\nCtrl+T     Open detailed transcript\nF4         Focus file changes, Enter to expand\nShift+Tab  Cycle permission profiles\nEnter      Send prompt\nAlt+Enter  Insert a newline\n↑↓         Move through the draft, then recall prompts\nPgUp/PgDn  Scroll transcript\nEsc        Cancel a running turn\nCtrl+C     Cancel or exit",
+            "/          Show commands that match the draft\n/model     Choose the session model\n/effort    Choose the model's reasoning effort\nCtrl+P     Search all commands\nCtrl+T     Open detailed transcript\nF4         Focus file changes, Enter to expand\nShift+Tab  Cycle permission profiles\nEnter      Send prompt\nAlt+Enter  Insert a newline\n↑↓         Move through the draft, then recall prompts\nPgUp/PgDn  Scroll transcript\nEsc        Cancel a running turn\nCtrl+C     Cancel or exit",
             "Esc Close",
-            15,
+            17,
         ),
     }
 }
@@ -302,11 +302,20 @@ fn status(frame: &mut Frame<'_>, app: &App<'_>, status: Rect, note: Rect) {
     let caption = if !app.status.is_empty() {
         format!("  {}", app.status)
     } else if let Some(usage) = usage_hint {
-        format!("  / Commands    Ctrl+P    {usage}")
-    } else if note.width >= 57 {
-        "  / Commands    Ctrl+P Search    Shift+Tab Permissions    Ctrl+T Transcript".to_owned()
+        format!("  / Commands    /effort    {usage}")
     } else {
-        "  / Commands    Ctrl+P Search".to_owned()
+        render_hint(
+            frame,
+            note,
+            &[
+                "  / Commands    /effort    Ctrl+P Search    Shift+Tab Permissions    Ctrl+T Transcript",
+                "  / Commands    /effort    Ctrl+P Search    Shift+Tab Permissions",
+                "  / Commands    /effort    Ctrl+P Search",
+                "  / Commands    /effort",
+                "  / Commands",
+            ],
+        );
+        return;
     };
     frame.render_widget(Paragraph::new(caption).style(surface::quiet()), note);
 }
@@ -348,6 +357,12 @@ fn command_rows(frame: &mut Frame<'_>, inner: Rect, commands: Vec<BuiltIn>, sele
 }
 
 fn settings(frame: &mut Frame<'_>, app: &App<'_>, setting: Setting, index: usize, query: &str) {
+    let title = match (setting, &app.client) {
+        (Setting::Effort, Some(client)) => {
+            format!("{} · {}", setting.title(), safe_text(&client.model))
+        }
+        _ => setting.title().to_owned(),
+    };
     let choices = app
         .client
         .as_ref()
@@ -359,7 +374,7 @@ fn settings(frame: &mut Frame<'_>, app: &App<'_>, setting: Setting, index: usize
             (false, Setting::Model) => "Open a session from /accounts to select a model.",
             _ => "Open a session to change this setting.",
         };
-        message(frame, setting.title(), text, "Esc Close", 6);
+        message(frame, &title, text, "Esc Close", 6);
         return;
     }
     let current = app
@@ -376,7 +391,7 @@ fn settings(frame: &mut Frame<'_>, app: &App<'_>, setting: Setting, index: usize
     let hint = "↑↓ Move · Enter Apply · Esc Close";
     if matches!(setting, Setting::Model) {
         let area = panel_at_bottom(frame.area(), items.len().clamp(1, 18) as u16 + 4);
-        let inner = dialog(frame, area, setting.title(), hint);
+        let inner = dialog(frame, area, &title, hint);
         let [search, results] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
         let search_line = if query.is_empty() {
@@ -394,7 +409,7 @@ fn settings(frame: &mut Frame<'_>, app: &App<'_>, setting: Setting, index: usize
             list(frame, results, items, index);
         }
     } else {
-        menu(frame, setting.title(), items, index, hint);
+        menu(frame, &title, items, index, hint);
     }
 }
 

@@ -12,15 +12,17 @@ use zeroize::Zeroizing;
 
 use crate::accounts::{Account, AccountAccess, KeyEntry};
 use crate::acp::Client;
-use crate::composer::Composer;
+use crate::composer::{Composer, paste_burst::PasteBurst};
 use crate::terminal::Screen;
-use crate::transcript::{Transcript, safe_text};
-use crate::upstream::pager::PagerView;
-use crate::upstream::paste_burst::PasteBurst;
+use crate::text::safe_text;
+use crate::transcript::{Transcript, pager::PagerView};
 
 use self::commands::{BuiltIn, edit_line, paste_line, slash_query};
 
 mod commands;
+mod footer_hint;
+mod layout;
+mod status;
 mod view;
 
 /// ACP workspace and credential metadata for an interactive terminal.
@@ -90,7 +92,7 @@ pub async fn run(
                     app.status = error.to_string();
                 }
             },
-            () = tokio::time::sleep(crate::upstream::summary_shimmer::frame_interval()), if working => {},
+            () = tokio::time::sleep(status::frame_interval()), if working => {},
             () = tokio::time::sleep(timer), if !timer.is_zero() => app.composer.tick(),
         }
     }

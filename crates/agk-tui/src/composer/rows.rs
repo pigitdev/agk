@@ -2,10 +2,8 @@ use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::upstream::{
-    textarea_wrapping::{cursor_position, text_for_display, visible_prefix, wrapped_lines},
-    width::display_width,
-};
+use super::wrapping::{cursor_position, text_for_display, visible_prefix, wrapped_lines};
+use crate::text::width::display_width;
 
 pub(super) struct VisualRows {
     ranges: Vec<Range<usize>>,

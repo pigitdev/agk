@@ -7,15 +7,14 @@ use ratatui::{
     widgets::{Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 
+use super::footer_hint::first_fitting_line;
+use super::layout::{ChatLayout, editor_width, max_editor_rows, render_composer};
+use super::status::{fmt_elapsed_compact, summary_shimmer};
 use super::{App, Panel, Setting, account_rows, commands::BuiltIn};
 use crate::accounts::AccountAccess;
 use crate::kitty;
 use crate::surface;
-use crate::transcript::safe_text;
-use crate::upstream::footer_hint::first_fitting_line;
-use crate::upstream::owned_layout::{
-    ChatLayout, editor_width, max_editor_rows, prompt_style, render_composer,
-};
+use crate::text::{safe_text, width::display_width};
 
 pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App<'_>) {
     let area = frame.area();
@@ -72,10 +71,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App<'_>) {
                 &app.status
             };
             let mut spans = vec![Span::styled("• ", surface::quiet())];
-            spans.extend(crate::upstream::summary_shimmer::summary_shimmer(
-                label, elapsed,
-            ));
-            let time = crate::upstream::summary_shimmer::fmt_elapsed_compact(elapsed.as_secs());
+            spans.extend(summary_shimmer(label, elapsed));
+            let time = fmt_elapsed_compact(elapsed.as_secs());
             spans.push(Span::styled(
                 format!(" ({time} • esc to interrupt)"),
                 surface::quiet(),
@@ -87,7 +84,13 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App<'_>) {
         } else {
             rows.into_iter().map(Line::from).collect()
         };
-        render_composer(frame, layout.composer, draft, caret, prompt_style(false));
+        render_composer(
+            frame,
+            layout.composer,
+            draft,
+            caret,
+            surface::prompt_style(false),
+        );
     }
     status(frame, app, layout.status, layout.footer);
     if let Some(permission) = app.permissions.front() {
@@ -214,7 +217,7 @@ fn header(frame: &mut Frame<'_>, app: &App<'_>, area: Rect) {
     {
         let label = safe_text(&client.session);
         let label = surface::fit(&label, usize::from(area.width / 2));
-        let x = area.right() - crate::upstream::width::display_width(&label) as u16 - 2;
+        let x = area.right() - display_width(&label) as u16 - 2;
         frame.buffer_mut().set_span(
             x,
             area.y + 1,
@@ -277,9 +280,7 @@ fn status(frame: &mut Frame<'_>, app: &App<'_>, status: Rect, note: Rect) {
         };
         let provider = format!("  {provider}  ");
         let remaining = usize::from(status.width).saturating_sub(
-            crate::upstream::width::display_width(&provider)
-                + crate::upstream::width::display_width(&settings)
-                + crate::upstream::width::display_width(&indicator),
+            display_width(&provider) + display_width(&settings) + display_width(&indicator),
         );
         labels.push(Span::styled(provider, surface::accent()));
         labels.push(Span::raw(surface::fit(&safe_text(model), remaining)));

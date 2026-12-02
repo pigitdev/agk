@@ -5,11 +5,12 @@ use ratatui::text::{Line, Span};
 use serde_json::Value;
 use similar::{ChangeTag, TextDiff};
 
-use crate::{
-    highlight, surface,
-    transcript::safe_text,
-    upstream::diff_render::{line_number_width, render_line},
-};
+use crate::{surface, text::safe_text};
+
+use self::render::{line_number_width, render_line};
+use super::highlight;
+
+mod render;
 
 pub(crate) struct FileDiff {
     pub path: String,

@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -8,14 +7,20 @@ use ratatui::{
 };
 use serde_json::Value;
 
-use crate::diff::FileDiff;
 use crate::surface;
-use crate::upstream::line_utils::prefix_lines;
-use crate::upstream::markdown_render;
-use crate::upstream::markdown_stream::MarkdownStreamCollector;
-use crate::upstream::owned_layout::prompt_style;
-use crate::upstream::sanitize::sanitize_user_text;
-use crate::upstream::wrapping::{RtOptions, adaptive_wrap_line, word_wrap_line};
+use crate::text::{
+    lines::{line_to_static, prefix_lines},
+    safe_text,
+    wrapping::{RtOptions, adaptive_wrap_line, word_wrap_line},
+};
+
+use self::diff::FileDiff;
+use self::markdown::MarkdownStreamCollector;
+
+mod diff;
+mod highlight;
+mod markdown;
+pub(crate) mod pager;
 
 const MESSAGE_INDENT: usize = 2;
 
@@ -347,7 +352,7 @@ fn file_rows(files: &mut [FileDiff], width: usize) -> Vec<Line<'static>> {
 }
 
 fn user_rows(text: &str, width: usize, content_width: usize) -> Vec<Line<'static>> {
-    let style = prompt_style(true);
+    let style = surface::prompt_style(true);
     // Codex's history_cell/messages.rs wraps the prompt body before adding
     // the gutter and background padding. AGK user turns are ACP text blocks.
     let wrap_options =
@@ -359,7 +364,7 @@ fn user_rows(text: &str, width: usize, content_width: usize) -> Vec<Line<'static
             let logical = Line::from(line.replace('\t', "    "));
             adaptive_wrap_line(&logical, wrap_options.clone())
                 .iter()
-                .map(crate::upstream::line_utils::line_to_static)
+                .map(line_to_static)
                 .collect::<Vec<_>>()
         })
         .collect();
@@ -383,14 +388,14 @@ fn wrap_rows(rows: &[Line<'static>], width: usize) -> Vec<Line<'static>> {
         .flat_map(|line| {
             word_wrap_line(line, width)
                 .iter()
-                .map(crate::upstream::line_utils::line_to_static)
+                .map(line_to_static)
                 .collect::<Vec<_>>()
         })
         .collect()
 }
 
 fn assistant_rows(source: &str, width: usize, streaming: bool) -> Vec<Line<'static>> {
-    let rows = markdown_render::render(source, width, streaming);
+    let rows = markdown::render(source, width, streaming);
     prefix_lines(rows, Span::styled("• ", surface::quiet()), Span::raw("  "))
 }
 
@@ -401,10 +406,6 @@ fn tool_indicator(status: &str) -> (&'static str, Style) {
         "in_progress" => ("◦", surface::accent()),
         _ => ("·", surface::quiet()),
     }
-}
-
-pub(crate) fn safe_text(text: &str) -> String {
-    sanitize_user_text(Cow::Borrowed(text)).into_owned()
 }
 
 fn bounded(mut text: String) -> String {

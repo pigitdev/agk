@@ -4,9 +4,12 @@ use std::time::Instant;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
-use crate::composer_rows::VisualRows;
+use self::paste_burst::{CharDecision, FlushResult, PasteBurst};
+use self::rows::VisualRows;
 
-use crate::upstream::paste_burst::{CharDecision, FlushResult, PasteBurst};
+pub(crate) mod paste_burst;
+mod rows;
+mod wrapping;
 
 const DRAFT_LIMIT: usize = 64 * 1024;
 

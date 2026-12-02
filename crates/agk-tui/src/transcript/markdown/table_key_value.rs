@@ -2,14 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Vertical key/value rendering for markdown tables that no longer scan well as grids.
 
-use super::super::line_utils::line_to_static;
-use super::super::width::display_width;
-use super::super::wrapping::RtOptions;
-use super::super::wrapping::word_wrap_line;
 use super::TABLE_BODY_SEPARATOR_CHAR;
 use super::TableCell;
 use super::TableColumnKind;
 use super::TableColumnMetrics;
+use crate::text::{
+    lines::line_to_static,
+    width::display_width,
+    wrapping::{RtOptions, word_wrap_line},
+};
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::text::Span;

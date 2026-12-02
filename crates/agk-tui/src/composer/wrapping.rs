@@ -5,7 +5,7 @@
 //! Source ranges include a sentinel byte for cursor placement. Separators at soft breaks hang off
 //! the preceding row without changing the source text. Full logical lines reserve an insertion row.
 
-use super::width::display_width;
+use crate::text::{width::display_width, wrapping::wrap_ranges};
 use std::borrow::Cow;
 use std::ops::Range;
 use textwrap::Options;
@@ -57,7 +57,7 @@ pub(crate) fn visible_prefix(text: &str, width: u16) -> &str {
 pub(crate) fn wrapped_lines(text: &str, width: u16) -> Vec<Range<usize>> {
     let width = usize::from(width);
     let options = Options::new(width).wrap_algorithm(textwrap::WrapAlgorithm::FirstFit);
-    let wrapped_lines = super::wrapping::wrap_ranges(text, &options);
+    let wrapped_lines = wrap_ranges(text, &options);
     if width == 0 || (wrapped_lines.len() == 1 && text.len() < width) {
         return wrapped_lines;
     }

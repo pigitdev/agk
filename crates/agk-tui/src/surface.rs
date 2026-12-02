@@ -6,7 +6,24 @@ use ratatui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::upstream::width::display_width;
+use crate::text::width::display_width;
+
+/// Codex shades submitted prompts separately from the editable composer.
+pub(crate) fn prompt_style(history: bool) -> Style {
+    if !color_enabled() {
+        return Style::default();
+    }
+    let (_, background) = terminal_colors();
+    // Codex's editable and submitted prompt background blends.
+    let (foreground, alpha) = match (light_background(), history) {
+        (true, true) => ((0, 0, 0), 0.02),
+        (true, false) => ((0, 0, 0), 0.04),
+        (false, true) => ((255, 255, 255), 0.16),
+        (false, false) => ((255, 255, 255), 0.12),
+    };
+    let (r, g, b) = blend(foreground, background, alpha);
+    Style::default().bg(Color::Rgb(r, g, b))
+}
 
 pub(crate) fn centered(area: Rect, width: u16, height: u16) -> Rect {
     let width = width.min(area.width);

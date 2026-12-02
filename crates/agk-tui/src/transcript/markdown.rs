@@ -15,16 +15,23 @@ use ratatui::{
 };
 use std::ops::Range;
 
-use super::diff_render::wrap_styled_spans;
-use super::line_utils::line_to_static;
-use super::markdown_text_merge::DecodedTextMerge;
-use super::width::display_width;
-use super::wrapping::{RtOptions, adaptive_wrap_line, word_wrap_line};
-use crate::{highlight, surface, transcript::safe_text};
+use super::highlight;
+use crate::surface;
+use crate::text::{
+    lines::line_to_static,
+    safe_text,
+    width::display_width,
+    wrapping::{RtOptions, adaptive_wrap_line, word_wrap_line, wrap_styled_spans},
+};
+
+pub(super) use self::stream::MarkdownStreamCollector;
+use self::text_merge::DecodedTextMerge;
 
 mod list_spacing;
+mod stream;
 mod table_key_value;
 mod task_lists;
+mod text_merge;
 use list_spacing::{ListSpacing, UniformList};
 
 pub(crate) fn render(input: &str, width: usize, streaming: bool) -> Vec<Line<'static>> {

@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 
 /// Remove CSI sequences and control characters, preserving tabs and newlines.
-pub(crate) fn sanitize_user_text(text: Cow<'_, str>) -> Cow<'_, str> {
+fn sanitize_user_text(text: Cow<'_, str>) -> Cow<'_, str> {
     fn sanitize_borrowed(text: &str) -> Cow<'_, str> {
         let mut remaining = Some(text);
         let mut spans = std::iter::from_fn(move || {
@@ -66,4 +66,8 @@ pub(crate) fn sanitize_user_text(text: Cow<'_, str>) -> Cow<'_, str> {
             }
         },
     }
+}
+
+pub(crate) fn safe_text(text: &str) -> String {
+    sanitize_user_text(Cow::Borrowed(text)).into_owned()
 }

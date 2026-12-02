@@ -36,9 +36,7 @@ use textwrap::core::Word;
 use textwrap::word_splitters::split_words;
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::width::line_width;
-
-use super::width::display_width;
+use super::width::{display_width, line_width};
 
 /// Projected text keeps source-offset lookup separate from legal grapheme split points.
 struct ProjectedText {
@@ -1092,4 +1090,105 @@ fn slice_line_spans<'a>(
         alignment: original.alignment,
         spans: acc,
     }
+}
+
+/// Replacement for a tab character in styled terminal text.
+const TAB_REPLACEMENT: &str = "    ";
+/// Display width of a tab character in columns.
+const TAB_WIDTH: usize = TAB_REPLACEMENT.len();
+
+/// Split styled spans into chunks that fit within `max_cols` display columns.
+///
+/// Returns one `Vec<Span>` per output line.  Styles are preserved across
+/// split boundaries so that wrapping never loses syntax coloring.
+///
+/// The algorithm walks graphemes using their Unicode display width (with tabs
+/// expanded to [`TAB_WIDTH`] columns).  When a character would overflow the
+/// current line, the accumulated text is flushed and a new line begins.  A
+/// single character wider than the remaining space forces a line break *before*
+/// the character so that progress is always made (avoiding infinite loops on
+/// CJK characters or tabs at the end of a line).
+pub(crate) fn wrap_styled_spans(
+    spans: &[Span<'static>],
+    max_cols: usize,
+) -> Vec<Vec<Span<'static>>> {
+    let mut result: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut current_line: Vec<Span<'static>> = Vec::new();
+    let mut col: usize = 0;
+
+    for span in spans {
+        let style = span.style;
+        let text = span.content.as_ref();
+        let mut remaining = text;
+
+        while !remaining.is_empty() {
+            // Accumulate characters until we fill the line.
+            let mut byte_end = 0;
+            let mut chars_col = 0;
+
+            for grapheme in remaining.graphemes(/*is_extended*/ true) {
+                // Tabs have no Unicode width; treat them as TAB_WIDTH columns.
+                let w = if grapheme == "\t" {
+                    TAB_WIDTH
+                } else {
+                    display_width(grapheme)
+                };
+                if col + chars_col + w > max_cols {
+                    // Adding this character would exceed the line width.
+                    // Break here; if this is the first character in `remaining`
+                    // we will flush/start a new line in the `byte_end == 0`
+                    // branch below before consuming it.
+                    break;
+                }
+                byte_end += grapheme.len();
+                chars_col += w;
+            }
+
+            if byte_end == 0 {
+                // Single character wider than remaining space — force onto a
+                // new line so we make progress.
+                if !current_line.is_empty() {
+                    result.push(std::mem::take(&mut current_line));
+                }
+                // Take at least one character to avoid an infinite loop.
+                let Some(grapheme) = remaining.graphemes(/*is_extended*/ true).next() else {
+                    break;
+                };
+                let ch_len = grapheme.len();
+                current_line.push(Span::styled(
+                    remaining[..ch_len].replace('\t', TAB_REPLACEMENT),
+                    style,
+                ));
+                // Use fallback width 1 (not 0) so this branch always advances
+                // even if `ch` has unknown/zero display width.
+                col = if grapheme == "\t" {
+                    TAB_WIDTH
+                } else {
+                    display_width(grapheme).max(/*other*/ 1)
+                };
+                remaining = &remaining[ch_len..];
+                continue;
+            }
+
+            let (chunk, rest) = remaining.split_at(byte_end);
+            current_line.push(Span::styled(chunk.replace('\t', TAB_REPLACEMENT), style));
+            col += chars_col;
+            remaining = rest;
+
+            // If we exactly filled or exceeded the line, start a new one.
+            // Do not gate on !remaining.is_empty() — the next span in the
+            // outer loop may still have content that must start on a fresh line.
+            if col >= max_cols {
+                result.push(std::mem::take(&mut current_line));
+                col = 0;
+            }
+        }
+    }
+
+    // Push the last line (always at least one, even if empty).
+    if !current_line.is_empty() || result.is_empty() {
+        result.push(current_line);
+    }
+
+    result
 }

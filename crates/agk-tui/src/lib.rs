@@ -6,15 +6,12 @@ mod accounts;
 mod acp;
 mod app;
 mod composer;
-mod composer_rows;
-mod diff;
-mod highlight;
 mod kitty;
 mod launcher;
 mod surface;
 mod terminal;
+mod text;
 mod transcript;
-mod upstream;
 
 pub use accounts::{Account, AccountAccess};
 pub use app::{Options, run};

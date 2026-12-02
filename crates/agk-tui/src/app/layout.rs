@@ -5,29 +5,10 @@
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Position, Rect},
-    style::{Color, Style, Stylize},
+    style::{Style, Stylize},
     text::Line,
     widgets::{Block, Paragraph},
 };
-
-use crate::surface;
-
-/// Codex shades submitted prompts separately from the editable composer.
-pub(crate) fn prompt_style(history: bool) -> Style {
-    if !surface::color_enabled() {
-        return Style::default();
-    }
-    let (_, background) = surface::terminal_colors();
-    // Codex's editable and submitted prompt background blends.
-    let (foreground, alpha) = match (surface::light_background(), history) {
-        (true, true) => ((0, 0, 0), 0.02),
-        (true, false) => ((0, 0, 0), 0.04),
-        (false, true) => ((255, 255, 255), 0.16),
-        (false, false) => ((255, 255, 255), 0.12),
-    };
-    let (r, g, b) = surface::blend(foreground, background, alpha);
-    Style::default().bg(Color::Rgb(r, g, b))
-}
 
 pub(crate) const LIVE_PREFIX_COLS: u16 = 2;
 
@@ -135,7 +116,7 @@ pub(crate) fn render_composer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::{Terminal, backend::TestBackend};
+    use ratatui::{Terminal, backend::TestBackend, style::Color};
 
     #[test]
     fn codex_layout_uses_every_column_on_wide_and_narrow_terminals() {

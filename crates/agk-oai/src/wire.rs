@@ -30,6 +30,15 @@ pub(crate) fn with_tool_signature(
     }
 }
 
+pub(crate) fn parse_tool_arguments(arguments: &str) -> AgenkitResult<serde_json::Value> {
+    if arguments.trim().is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    serde_json::from_str(arguments).map_err(|_| {
+        AgenkitError::provider("OpenAI-compatible endpoint returned malformed tool arguments")
+    })
+}
+
 /// Whether this Chat Completions model is known to accept reasoning controls.
 /// OpenRouter's model ID can name a catalogued model at its original vendor.
 pub fn model_supports_reasoning(model: &ModelRef) -> bool {
@@ -651,7 +660,7 @@ impl ChatResponse {
             .tool_calls
             .into_iter()
             .map(|call| call.into_call(names, tool_replay_scope))
-            .collect();
+            .collect::<AgenkitResult<Vec<_>>>()?;
         let finish_reason = finish_reason(choice.finish_reason.as_deref());
         let usage = self.usage.map(WireUsage::into_usage);
 
@@ -693,22 +702,13 @@ pub(crate) struct ResponseToolCall {
 }
 
 impl ResponseToolCall {
-    fn into_call(self, names: &ToolNameMap, scope: Option<&str>) -> ToolCall {
-        // Empty (zero-argument tool) or unparseable args default to `{}`, not
-        // `null` — a struct-typed tool input deserializes from `{}` but not from
-        // `null`, so `null` would turn a valid no-arg call into a cryptic
-        // "expected object" validation error downstream. Mirrors the streaming
-        // path's `emit_tool_calls`.
-        let args = if self.function.arguments.trim().is_empty() {
-            serde_json::json!({})
-        } else {
-            serde_json::from_str(&self.function.arguments).unwrap_or_else(|_| serde_json::json!({}))
-        };
-        with_tool_signature(
+    fn into_call(self, names: &ToolNameMap, scope: Option<&str>) -> AgenkitResult<ToolCall> {
+        let args = parse_tool_arguments(&self.function.arguments)?;
+        Ok(with_tool_signature(
             ToolCall::new(self.id, names.resolve(&self.function.name), args),
             scope,
             thought_signature(&self.extra_content).map(str::to_owned),
-        )
+        ))
     }
 }
 
@@ -790,12 +790,12 @@ pub(crate) struct StreamDelta {
     pub(crate) tool_calls: Vec<StreamToolCallDelta>,
 }
 
-/// A partial tool call: `id`/`name` arrive once, `arguments` in fragments,
-/// correlated by `index`.
+/// A tool-call fragment. OpenAI supplies an index, while some compatible
+/// endpoints send complete calls identified only by id.
 #[derive(Deserialize)]
 pub(crate) struct StreamToolCallDelta {
     #[serde(default)]
-    pub(crate) index: u32,
+    pub(crate) index: Option<u32>,
     #[serde(default)]
     pub(crate) id: Option<String>,
     #[serde(default)]

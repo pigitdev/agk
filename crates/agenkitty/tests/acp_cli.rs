@@ -210,7 +210,7 @@ async fn live_provider_smoke_runs_acp_and_headless() {
 }
 
 #[tokio::test]
-async fn gemini_tool_signature_stays_private_across_acp_and_headless_replay() {
+async fn gemini_unindexed_tool_calls_keep_arguments_and_private_signatures_across_replay() {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -219,30 +219,33 @@ async fn gemini_tool_signature_stays_private_across_acp_and_headless_replay() {
     let server = MockServer::start().await;
     let signature = "fixture-gemini-replay-state";
     let secret = "fixture-sensitive-tool-input";
-    let tool_call = json!({"index":0,"id":"fixture-call","type":"function",
-        "function":{"name":"fs_read","arguments":json!({"path":"fixture.txt","api_key":secret}).to_string()},
+    let search = json!({"id":"fixture-search","type":"function",
+        "function":{"name":"fs_search","arguments":json!({"query":"fixture content"}).to_string()},
         "extra_content":{"google":{"thought_signature":signature}}
+    });
+    let read = json!({"id":"fixture-read","type":"function",
+        "function":{"name":"fs_read","arguments":json!({"path":"fixture.txt","api_key":secret}).to_string()}
     });
     Mock::given(method("POST"))
         .and(path("/v1beta/openai/chat/completions"))
         .and(header("authorization", "Bearer fixture-gemini-key"))
         .respond_with(move |request: &Request| {
             let body: Value = serde_json::from_slice(&request.body).unwrap();
-            let delta = if body["messages"]
+            let stream = if body["messages"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|message| message["role"] == "tool")
             {
-                json!({"content":"signed fixture was read"})
+                let event = json!({"choices":[{"delta":{"content":"signed fixture was read"}}]});
+                format!("data: {event}\n\n")
             } else {
-                json!({"tool_calls":[tool_call]})
+                let first = json!({"choices":[{"delta":{"tool_calls":[search]}}]});
+                let second = json!({"choices":[{"delta":{"tool_calls":[read]}}]});
+                format!("data: {first}\n\ndata: {second}\n\n")
             };
-            let event = json!({"choices":[{"delta":delta}]});
-            ResponseTemplate::new(200).set_body_raw(
-                format!("data: {event}\n\ndata: [DONE]\n\n"),
-                "text/event-stream",
-            )
+            ResponseTemplate::new(200)
+                .set_body_raw(format!("{stream}data: [DONE]\n\n"), "text/event-stream")
         })
         .mount(&server)
         .await;
@@ -259,7 +262,7 @@ async fn gemini_tool_signature_stays_private_across_acp_and_headless_replay() {
         "--env-file",
         env_file.to_str().unwrap(),
         "--tools",
-        "fs.read",
+        "fs.search,fs.read",
         "--effort",
         "low",
     ];
@@ -277,15 +280,25 @@ async fn gemini_tool_signature_stays_private_across_acp_and_headless_replay() {
     let (acp, result) = client.collect_until(2).await;
     assert_eq!(result["result"]["stopReason"], "end_turn");
     let assert_input = |updates: &[Value]| {
-        let call = updates
+        let calls: Vec<_> = updates
             .iter()
             .map(|frame| &frame["params"]["update"])
-            .find(|update| update["sessionUpdate"] == "tool_call" && update["title"] == "fs.read")
-            .unwrap();
+            .filter(|update| update["sessionUpdate"] == "tool_call")
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["title"], "fs.search");
+        assert_eq!(calls[0]["rawInput"], json!({"query":"fixture content"}));
+        assert_eq!(calls[1]["title"], "fs.read");
         assert_eq!(
-            call["rawInput"],
+            calls[1]["rawInput"],
             json!({"path":"fixture.txt","api_key":"[redacted]"})
         );
+        for call in calls {
+            assert!(updates.iter().any(|frame| {
+                let update = &frame["params"]["update"];
+                update["toolCallId"] == call["toolCallId"] && update["status"] == "completed"
+            }));
+        }
         assert!(!serde_json::to_string(updates).unwrap().contains(secret));
     };
     assert_input(&acp);
@@ -338,13 +351,27 @@ async fn gemini_tool_signature_stays_private_across_acp_and_headless_replay() {
             call["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
             signature
         );
-        let result = messages
+        assert_eq!(call["tool_calls"][0]["id"], "fixture-search");
+        assert_eq!(call["tool_calls"][1]["id"], "fixture-read");
+        assert!(call["tool_calls"][1].get("extra_content").is_none());
+        let search_result = messages
             .iter()
-            .find(|message| message["role"] == "tool")
+            .find(|message| {
+                message["role"] == "tool" && message["tool_call_id"] == "fixture-search"
+            })
             .unwrap();
-        assert_eq!(result["tool_call_id"], "fixture-call");
         assert!(
-            result["content"]
+            search_result["content"]
+                .as_str()
+                .unwrap()
+                .contains("fixture.txt")
+        );
+        let read_result = messages
+            .iter()
+            .find(|message| message["role"] == "tool" && message["tool_call_id"] == "fixture-read")
+            .unwrap();
+        assert!(
+            read_result["content"]
                 .as_str()
                 .unwrap()
                 .contains("fixture content")

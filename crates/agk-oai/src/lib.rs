@@ -31,7 +31,6 @@
 mod decisions;
 mod wire;
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use agk::server::{
@@ -372,7 +371,7 @@ impl OpenAiProvider {
     }
 
     /// Read the SSE stream into `tx`, forwarding text deltas and accumulating
-    /// tool-call fragments by index.
+    /// tool-call fragments by call identity.
     async fn stream_into(
         &self,
         request: GenerateRequest,
@@ -402,7 +401,7 @@ impl OpenAiProvider {
         // `[DONE]` / EOF.
         let mut bytes = response.bytes_stream();
         let mut framing = SseFraming::new();
-        let mut tools: BTreeMap<u32, ToolAccumulator> = BTreeMap::new();
+        let mut tools = Vec::new();
         let mut thinking = String::new();
         let mut summaries = thought_summaries.then(String::new);
 
@@ -410,23 +409,21 @@ impl OpenAiProvider {
             let chunk = chunk
                 .map_err(|err| AgenkitError::provider(format!("stream read failed: {err}")))?;
             for data in framing.push(&chunk) {
-                if handle_event(&data, &mut tools, &mut thinking, &mut summaries, &tx) {
+                if handle_event(&data, &mut tools, &mut thinking, &mut summaries, &tx)? {
                     emit_thought_summary(&mut summaries, &tx);
                     emit_thinking(thinking, &tx);
-                    emit_tool_calls(tools, &tx, &names, scope.as_deref());
-                    return Ok(());
+                    return emit_tool_calls(tools, &tx, &names, scope.as_deref());
                 }
             }
         }
         // A gateway that closes the body right after the last `data:` (no
         // terminating blank line and no `[DONE]`): flush the buffered event.
         if let Some(data) = framing.flush() {
-            handle_event(&data, &mut tools, &mut thinking, &mut summaries, &tx);
+            handle_event(&data, &mut tools, &mut thinking, &mut summaries, &tx)?;
         }
         emit_thought_summary(&mut summaries, &tx);
         emit_thinking(thinking, &tx);
-        emit_tool_calls(tools, &tx, &names, scope.as_deref());
-        Ok(())
+        emit_tool_calls(tools, &tx, &names, scope.as_deref())
     }
 }
 
@@ -436,36 +433,34 @@ impl OpenAiProvider {
 /// [`agk_core::SseFraming`].
 fn handle_event(
     data: &str,
-    tools: &mut BTreeMap<u32, ToolAccumulator>,
+    tools: &mut Vec<ToolAccumulator>,
     thinking: &mut String,
     summaries: &mut Option<String>,
     tx: &UnboundedSender<AgenkitResult<StreamChunk>>,
-) -> bool {
+) -> AgenkitResult<bool> {
     let data = data.trim();
     if data == "[DONE]" {
-        return true;
+        return Ok(true);
     }
     // Ignore unparseable keep-alive / comment payloads.
     if let Ok(event) = serde_json::from_str::<StreamEvent>(data) {
-        apply_event(event, tools, thinking, summaries, tx);
+        apply_event(event, tools, thinking, summaries, tx)?;
     }
-    false
+    Ok(false)
 }
 
 /// Apply one decoded stream event: forward text deltas, accumulate reasoning and
 /// tool-call fragments, and forward usage.
 fn apply_event(
     event: StreamEvent,
-    tools: &mut BTreeMap<u32, ToolAccumulator>,
+    tools: &mut Vec<ToolAccumulator>,
     thinking: &mut String,
     summaries: &mut Option<String>,
     tx: &UnboundedSender<AgenkitResult<StreamChunk>>,
-) {
+) -> AgenkitResult<()> {
     // Single completion only: the runtime never requests `n > 1`, and the neutral
     // `StreamChunk` model has no choice dimension. Process only the first choice —
-    // iterating all of them would interleave their text into one stream and key
-    // every choice's tool calls into the same per-choice `index` accumulator,
-    // corrupting both.
+    // iterating all of them would mix unrelated text and tool-call fragments.
     if let Some(choice) = event.choices.into_iter().next() {
         if let Some(reasoning) = choice.delta.reasoning_content {
             thinking.push_str(&reasoning);
@@ -500,31 +495,13 @@ fn apply_event(
             }
         }
         for delta in choice.delta.tool_calls {
-            let acc = tools.entry(delta.index).or_default();
-            if acc.signature.is_none() {
-                acc.signature = wire::thought_signature(&delta.extra_content).map(str::to_owned);
-            }
-            // Some OpenAI-compatible gateways (observed with Kimi Code on
-            // DashScope) repeat `id: ""` and `function.name: ""` on every
-            // argument fragment after sending the real values in the first
-            // chunk. Those empty continuation fields mean "unchanged"; they
-            // must not erase the identity required to dispatch the call.
-            if let Some(id) = delta.id.filter(|id| !id.is_empty()) {
-                acc.id = id;
-            }
-            if let Some(function) = delta.function {
-                if let Some(name) = function.name.filter(|name| !name.is_empty()) {
-                    acc.name = name;
-                }
-                if let Some(arguments) = function.arguments {
-                    acc.arguments.push_str(&arguments);
-                }
-            }
+            accumulate_tool_call(tools, delta)?;
         }
     }
     if let Some(usage) = event.usage {
         let _ = tx.send(Ok(StreamChunk::Usage(usage.into_usage())));
     }
+    Ok(())
 }
 
 /// Whether a non-2xx status is worth retrying: rate limits and server errors.
@@ -591,10 +568,67 @@ impl Provider for OpenAiProvider {
 
 #[derive(Default)]
 struct ToolAccumulator {
+    index: Option<u32>,
     id: String,
     name: String,
     arguments: String,
     signature: Option<String>,
+}
+
+fn accumulate_tool_call(
+    tools: &mut Vec<ToolAccumulator>,
+    delta: wire::StreamToolCallDelta,
+) -> AgenkitResult<()> {
+    let id = delta.id.filter(|id| !id.is_empty());
+    let by_id = id
+        .as_deref()
+        .and_then(|id| tools.iter().position(|call| call.id == id));
+    let slot = if let Some(slot) = by_id {
+        Some(slot)
+    } else if let Some(index) = delta.index {
+        // A new id identifies a new call, even if the endpoint reuses an index.
+        // Without an id, a fragment must have an unambiguous index.
+        let mut matches = tools
+            .iter()
+            .enumerate()
+            .filter(|(_, call)| call.index == Some(index) && (id.is_none() || call.id.is_empty()));
+        let slot = matches.next().map(|(slot, _)| slot);
+        if matches.next().is_some() {
+            return Err(AgenkitError::provider(
+                "OpenAI-compatible endpoint returned an ambiguous tool-call index",
+            ));
+        }
+        slot
+    } else if id.is_some() {
+        None
+    } else {
+        return Err(AgenkitError::provider(
+            "OpenAI-compatible endpoint returned a tool call without an index or id",
+        ));
+    };
+    let slot = slot.unwrap_or_else(|| {
+        let slot = tools.len();
+        tools.push(ToolAccumulator::default());
+        slot
+    });
+    let call = &mut tools[slot];
+    call.index = call.index.or(delta.index);
+    if let Some(id) = id {
+        call.id = id;
+    }
+    if call.signature.is_none() {
+        call.signature = wire::thought_signature(&delta.extra_content).map(str::to_owned);
+    }
+    if let Some(function) = delta.function {
+        // Some gateways emit empty ids and names on continuation fragments.
+        if let Some(name) = function.name.filter(|name| !name.is_empty()) {
+            call.name = name;
+        }
+        if let Some(arguments) = function.arguments {
+            call.arguments.push_str(&arguments);
+        }
+    }
+    Ok(())
 }
 
 fn emit_thinking(thinking: String, tx: &UnboundedSender<AgenkitResult<StreamChunk>>) {
@@ -627,27 +661,26 @@ fn emit_thought_summary(
 }
 
 fn emit_tool_calls(
-    tools: BTreeMap<u32, ToolAccumulator>,
+    mut tools: Vec<ToolAccumulator>,
     tx: &UnboundedSender<AgenkitResult<StreamChunk>>,
     names: &ToolNameMap,
     scope: Option<&str>,
-) {
-    for (_, acc) in tools {
-        // Empty (zero-argument tool) or truncated args default to `{}`, not
-        // `null` — a struct-typed tool input deserializes from `{}` but not from
-        // `null`, so `null` would turn a valid no-arg call into a cryptic
-        // "expected object" validation error downstream.
-        let args = if acc.arguments.trim().is_empty() {
-            serde_json::json!({})
-        } else {
-            serde_json::from_str(&acc.arguments).unwrap_or_else(|_| serde_json::json!({}))
-        };
-        // Reverse the outbound name sanitization so dispatch finds the real tool.
-        let name = names.resolve(&acc.name);
-        let call =
-            wire::with_tool_signature(ToolCall::new(acc.id, name, args), scope, acc.signature);
+) -> AgenkitResult<()> {
+    if tools.iter().all(|call| call.index.is_some()) {
+        tools.sort_by_key(|call| call.index);
+    }
+    let calls = tools
+        .into_iter()
+        .map(|call| {
+            let args = wire::parse_tool_arguments(&call.arguments)?;
+            let tool = ToolCall::new(call.id, names.resolve(&call.name), args);
+            Ok(wire::with_tool_signature(tool, scope, call.signature))
+        })
+        .collect::<AgenkitResult<Vec<_>>>()?;
+    for call in calls {
         let _ = tx.send(Ok(StreamChunk::ToolCall(call)));
     }
+    Ok(())
 }
 
 /// Build a client-safe error string from an OpenAI error body. Deliberately
@@ -708,7 +741,7 @@ mod tests {
         .as_bytes();
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut tools = BTreeMap::new();
+        let mut tools = Vec::new();
         let mut thinking = String::new();
         let mut framing = SseFraming::new();
         // Drive the buffering loop from `stream_into`, chunking every 3 bytes so
@@ -716,7 +749,7 @@ mod tests {
         let mut done = false;
         for chunk in sse.chunks(3) {
             for data in framing.push(chunk) {
-                if handle_event(&data, &mut tools, &mut thinking, &mut None, &tx) {
+                if handle_event(&data, &mut tools, &mut thinking, &mut None, &tx).unwrap() {
                     done = true;
                 }
             }
@@ -730,13 +763,13 @@ mod tests {
         // A spec-conformant gateway split one JSON payload across two `data:`
         // lines; they must join with `\n` and parse as a single event.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut tools = BTreeMap::new();
+        let mut tools = Vec::new();
         let mut thinking = String::new();
         let mut framing = SseFraming::new();
         for data in
             framing.push(b"data: {\"choices\":[{\"delta\":\ndata: {\"content\":\"joined\"}}]}\n\n")
         {
-            handle_event(&data, &mut tools, &mut thinking, &mut None, &tx);
+            handle_event(&data, &mut tools, &mut thinking, &mut None, &tx).unwrap();
         }
         assert_eq!(drain_text(&mut rx), "joined");
     }
@@ -745,14 +778,14 @@ mod tests {
     fn trailing_event_without_blank_line_is_flushed() {
         // A final `data:` event with no terminating blank line and no `[DONE]`.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut tools = BTreeMap::new();
+        let mut tools = Vec::new();
         let mut thinking = String::new();
         let mut framing = SseFraming::new();
         for data in framing.push(br#"data: {"choices":[{"delta":{"content":"last"}}]}"#) {
-            handle_event(&data, &mut tools, &mut thinking, &mut None, &tx);
+            handle_event(&data, &mut tools, &mut thinking, &mut None, &tx).unwrap();
         }
         if let Some(data) = framing.flush() {
-            handle_event(&data, &mut tools, &mut thinking, &mut None, &tx);
+            handle_event(&data, &mut tools, &mut thinking, &mut None, &tx).unwrap();
         }
         assert_eq!(drain_text(&mut rx), "last");
     }
@@ -760,17 +793,12 @@ mod tests {
     #[test]
     fn empty_tool_arguments_default_to_object_not_null() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut tools = BTreeMap::new();
-        tools.insert(
-            0,
-            ToolAccumulator {
-                id: "call_1".to_string(),
-                name: "now".to_string(),
-                arguments: String::new(), // a zero-argument tool call
-                signature: None,
-            },
-        );
-        emit_tool_calls(tools, &tx, &ToolNameMap::default(), None);
+        let tools = vec![ToolAccumulator {
+            id: "call_1".to_string(),
+            name: "now".to_string(),
+            ..ToolAccumulator::default()
+        }];
+        emit_tool_calls(tools, &tx, &ToolNameMap::default(), None).unwrap();
         let Ok(StreamChunk::ToolCall(call)) = rx.try_recv().unwrap() else {
             panic!("expected a tool call");
         };
@@ -782,23 +810,42 @@ mod tests {
         // The model replies with the sanitized name; the reverse map restores
         // the original tool id so dispatch finds the real tool.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut tools = BTreeMap::new();
-        tools.insert(
-            0,
-            ToolAccumulator {
-                id: "call_1".to_string(),
-                name: "weather_lookup".to_string(),
-                arguments: "{}".to_string(),
-                signature: None,
-            },
-        );
+        let tools = vec![ToolAccumulator {
+            id: "call_1".to_string(),
+            name: "weather_lookup".to_string(),
+            arguments: "{}".to_string(),
+            ..ToolAccumulator::default()
+        }];
         let names =
             ToolNameMap::from_descriptors(&[agk_core::ToolDescriptor::new("weather.lookup", "w")]);
-        emit_tool_calls(tools, &tx, &names, None);
+        emit_tool_calls(tools, &tx, &names, None).unwrap();
         let Ok(StreamChunk::ToolCall(call)) = rx.try_recv().unwrap() else {
             panic!("expected a tool call");
         };
         assert_eq!(call.tool_id, "weather.lookup");
+    }
+
+    #[test]
+    fn malformed_tool_arguments_do_not_emit_calls_or_expose_the_payload() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let tools = vec![
+            ToolAccumulator {
+                id: "first".to_owned(),
+                name: "now".to_owned(),
+                ..ToolAccumulator::default()
+            },
+            ToolAccumulator {
+                id: "second".to_owned(),
+                name: "read".to_owned(),
+                arguments: r#"{"path":"private-fixture"}{"path":"other"}"#.to_owned(),
+                ..ToolAccumulator::default()
+            },
+        ];
+        let error = emit_tool_calls(tools, &tx, &ToolNameMap::default(), None).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("malformed tool arguments"));
+        assert!(!message.contains("private-fixture"));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

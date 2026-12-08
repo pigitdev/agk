@@ -219,6 +219,40 @@ pub enum FlowStreamEvent {
 /// ACP tool update metadata which links nested tool calls to their script.
 pub const TOOL_PARENT_META: &str = "io.github.pigitdev.agk/parentToolCallId";
 
+/// Process result details used by ACP clients for compact command rows.
+pub const PROCESS_RESULT_META: &str = "io.github.pigitdev.agk/processResult";
+
+/// Display metadata for model choices advertised to ACP clients.
+pub const MODEL_DETAILS_META: &str = "io.github.pigitdev.agk/modelDetails";
+
+/// Opt-in transcript boundaries and diagnostics during ACP session replay.
+pub const TURN_REPLAY_META: &str = "io.github.pigitdev.agk/turnReplay";
+
+/// Marks the first ACP replay chunk of a user message, including a steer.
+pub const USER_MESSAGE_START_META: &str = "io.github.pigitdev.agk/userMessageStart";
+
+/// The ACP display text was shortened before reaching the client.
+pub const TEXT_TRUNCATED_META: &str = "io.github.pigitdev.agk/textTruncated";
+
+/// Session title metadata shared by the native terminal and ACP host.
+pub const SESSION_TITLE_META: &str = "io.github.pigitdev.agk/sessionTitle";
+pub const SESSION_TITLE_EVENT: &str = "_io.github.pigitdev.agk/session/title";
+pub const SESSION_COMPACT_REQUEST: &str = "_io.github.pigitdev.agk/session/compact";
+
+pub fn session_title_preview(prompt: &str) -> Option<String> {
+    const MAX_CHARS: usize = 60;
+    let line = prompt.lines().find(|line| !line.trim().is_empty())?;
+    let normalized = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = normalized.chars();
+    let mut title: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        title.pop();
+        title.truncate(title.trim_end().len());
+        title.push('…');
+    }
+    Some(title)
+}
+
 /// The public, client-safe projection of a conversational agent turn — the
 /// session analogue of [`FlowStreamEvent`]. Produced by
 /// `agk::server::AgentEventRedactor`, the stateful adapter that

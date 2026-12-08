@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use agk::server::catalog;
@@ -8,6 +8,7 @@ use serde_json::Value;
 use url::Url;
 
 use super::{ProviderArg, ProviderEnvFile, ProviderOptions};
+use crate::settings::ModelListing;
 
 mod lifecycle;
 
@@ -34,7 +35,13 @@ pub(super) async fn discover(options: &mut ProviderOptions) {
         .await
         .ok()
         .flatten()
-        .unwrap_or_else(|| bundled(provider));
+        .map_or_else(
+            || bundled(provider),
+            |(models, listing)| {
+                options.model_listing = listing;
+                models
+            },
+        );
     let mut seen: HashSet<_> = configured.into_iter().collect();
     for model in models {
         if seen.insert(model.clone()) {
@@ -43,7 +50,10 @@ pub(super) async fn discover(options: &mut ProviderOptions) {
     }
 }
 
-async fn fetch(provider: ProviderArg, env: &ProviderEnvFile) -> Option<Vec<String>> {
+async fn fetch(
+    provider: ProviderArg,
+    env: &ProviderEnvFile,
+) -> Option<(Vec<String>, BTreeMap<String, ModelListing>)> {
     let key = env.key(provider).ok()?;
     let endpoint = model_endpoint(provider, provider.configured_base_url(env).as_deref())?;
     let official = official_endpoint(provider, &endpoint);
@@ -74,7 +84,39 @@ async fn fetch(provider: ProviderArg, env: &ProviderEnvFile) -> Option<Vec<Strin
         body.extend(chunk);
     }
     let document = serde_json::from_slice(&body).ok()?;
-    listed_models(provider, &document, official)
+    let models = listed_models(provider, &document, official)?;
+    let included: HashSet<_> = models.iter().map(String::as_str).collect();
+    let listing = document["data"]
+        .as_array()?
+        .iter()
+        .filter_map(|entry| {
+            let id = model_alias(provider, entry["id"].as_str()?, official)?;
+            if !included.contains(id.as_str()) {
+                return None;
+            }
+            Some((id, listing_details(entry)))
+        })
+        .collect();
+    Some((models, listing))
+}
+
+fn listing_details(entry: &Value) -> ModelListing {
+    ModelListing {
+        context: ["context_length", "inputTokenLimit", "max_input_tokens"]
+            .iter()
+            .filter_map(|key| entry[key].as_u64())
+            .find(|limit| *limit > 0),
+        images: entry["architecture"]["input_modalities"]
+            .as_array()
+            .map(|items| items.iter().any(|item| item == "image")),
+        reasoning: entry["thinking"].as_bool().or_else(|| {
+            entry["supported_parameters"].as_array().map(|items| {
+                items
+                    .iter()
+                    .any(|item| item == "reasoning" || item == "include_reasoning")
+            })
+        }),
+    }
 }
 
 fn official_endpoint(provider: ProviderArg, endpoint: &Url) -> bool {
@@ -117,14 +159,7 @@ pub(super) fn interactive_default(
 }
 
 fn model_endpoint(provider: ProviderArg, configured_base_url: Option<&str>) -> Option<Url> {
-    let base = match (provider, configured_base_url) {
-        (_, Some(base)) => base,
-        (ProviderArg::OpenAi, None) => agk_oai::DEFAULT_BASE_URL,
-        (ProviderArg::OpenRouter, None) => OPENROUTER_BASE_URL,
-        (ProviderArg::Anthropic, None) => agk_anthropic::DEFAULT_BASE_URL,
-        (ProviderArg::Gemini, None) => agk_oai::GEMINI_BASE_URL,
-        (ProviderArg::Mock | ProviderArg::Qwen, None) => return None,
-    };
+    let base = configured_base_url.or_else(|| provider.default_base_url())?;
     let mut url = Url::parse(base).ok()?;
     // Discovery uses the provider's configured origin and never follows a
     // redirect or a URL supplied by the catalogue.

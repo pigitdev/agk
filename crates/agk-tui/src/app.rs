@@ -1,39 +1,55 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::pending;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
+use agk_core::stream::{SESSION_COMPACT_REQUEST, session_title_preview};
 use agk_primitives::SecretString;
 use anyhow::{Result, ensure};
-use crossterm::event::{
-    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent,
-};
-use futures::StreamExt;
-use ratatui::layout::{Position, Rect};
+use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use futures::{FutureExt, StreamExt};
+use ratatui::layout::Rect;
 use serde_json::{Value, json};
 use tokio::io::DuplexStream;
-use zeroize::Zeroizing;
 
 use crate::accounts::{Account, AccountAccess, KeyEntry};
-use crate::acp::Client;
+use crate::acp::{Client, STEER_NOTIFICATION};
+use crate::bindings::Action;
 use crate::composer::{Composer, paste_burst::PasteBurst};
 use crate::terminal::Screen;
 use crate::text::safe_text;
+use crate::theme::Theme;
 use crate::transcript::{Transcript, pager::PagerView, viewport::Viewport};
 
-use self::attachments::Image;
-use self::commands::{BuiltIn, edit_line, paste_line, slash_query};
-use self::permission::{Decision, Permission};
+use self::attachments::{FileMention, Image};
+use self::choice_panels::{Accounts, Catalog, Commands, CopyReply, Queue, Settings, Themes};
+use self::commands::{BuiltIn, slash_query};
+use self::followups::{FollowUps, PromptDraft};
+use self::models::{ModelActivity, ModelChoice, ModelHistory, ModelPicker, ModelRow};
+use self::notice::{Flash, Notice};
+use self::permission::Permission;
+use self::picker::Picker;
 use self::sessions::Sessions;
 
 pub(crate) mod attachments;
+mod choice_panels;
 mod commands;
+mod followups;
 mod footer_hint;
+mod input;
 mod layout;
+mod mentions;
+pub(crate) mod models;
+mod notice;
 mod permission;
+mod picker;
 mod pointer;
+mod search;
 pub(crate) mod sessions;
-mod status;
-mod view;
+pub(crate) mod status;
+mod text_panel;
+pub(crate) mod view;
+pub(crate) mod workflows;
 
 /// ACP workspace and credential metadata for an interactive terminal.
 pub struct Options {
@@ -44,6 +60,36 @@ pub struct Options {
 }
 
 type Connector<'a> = dyn Fn(usize, Option<SecretString>) -> Result<DuplexStream> + 'a;
+type KeyStore<'a> = dyn Fn(usize, &SecretString) -> Result<()> + 'a;
+type ModelObserver<'a> = dyn Fn(&str, ModelActivity) -> Result<Option<ModelHistory>> + 'a;
+
+#[derive(Default)]
+struct ModelPreferences<'a> {
+    history: ModelHistory,
+    observe: Option<&'a ModelObserver<'a>>,
+}
+
+/// Host-provided appearance and persistence for the terminal.
+#[derive(Default)]
+pub struct AppearancePreferences<'a> {
+    pub status_line: workflows::StatusLinePreferences<'a>,
+    pub theme: Theme,
+    pub save_theme: Option<&'a dyn Fn(Theme) -> Result<()>>,
+    /// Leave terminal mouse events to the terminal emulator.
+    pub no_mouse: bool,
+    /// Ring the terminal bell when AGK needs attention while unfocused.
+    pub notify_when_unfocused: bool,
+    pub prompt_history: PromptHistory<'a>,
+}
+
+/// Prompt recall and storage supplied by the host for this workspace.
+#[derive(Default)]
+pub struct PromptHistory<'a> {
+    pub entries: Vec<String>,
+    pub record: Option<&'a PromptHistoryStore<'a>>,
+}
+
+pub type PromptHistoryStore<'a> = dyn Fn(&str) -> Result<()> + 'a;
 
 /// Run the terminal using an ACP connection supplied by the host for each account.
 /// Keys entered in the terminal are process-local and go only to the connector.
@@ -62,17 +108,131 @@ pub async fn run_with_config_observer(
     connect: impl Fn(usize, Option<SecretString>) -> Result<DuplexStream>,
     on_config: impl Fn(&[Value]) -> Result<()>,
 ) -> Result<()> {
+    run_observed(
+        options,
+        &connect,
+        &on_config,
+        None,
+        ModelPreferences::default(),
+        AppearancePreferences::default(),
+    )
+    .await
+}
+
+/// Run with host-owned storage for keys explicitly entered in the account picker.
+pub async fn run_with_key_store(
+    options: Options,
+    connect: impl Fn(usize, Option<SecretString>) -> Result<DuplexStream>,
+    on_config: impl Fn(&[Value]) -> Result<()>,
+    save_key: impl Fn(usize, &SecretString) -> Result<()>,
+) -> Result<()> {
+    run_observed(
+        options,
+        &connect,
+        &on_config,
+        Some(&save_key),
+        ModelPreferences::default(),
+        AppearancePreferences::default(),
+    )
+    .await
+}
+
+/// Run with host-owned credential storage and model usage preferences.
+pub async fn run_with_model_history(
+    options: Options,
+    connect: impl Fn(usize, Option<SecretString>) -> Result<DuplexStream>,
+    on_config: impl Fn(&[Value]) -> Result<()>,
+    save_key: impl Fn(usize, &SecretString) -> Result<()>,
+    history: ModelHistory,
+    observe_model: impl Fn(&str, ModelActivity) -> Result<Option<ModelHistory>>,
+) -> Result<()> {
+    run_with_preferences(
+        options,
+        connect,
+        on_config,
+        save_key,
+        history,
+        observe_model,
+        workflows::StatusLinePreferences::default(),
+    )
+    .await
+}
+
+/// Run an interactive terminal with host-owned model and status line preferences.
+pub async fn run_with_preferences(
+    options: Options,
+    connect: impl Fn(usize, Option<SecretString>) -> Result<DuplexStream>,
+    on_config: impl Fn(&[Value]) -> Result<()>,
+    save_key: impl Fn(usize, &SecretString) -> Result<()>,
+    history: ModelHistory,
+    observe_model: impl Fn(&str, ModelActivity) -> Result<Option<ModelHistory>>,
+    status_line: workflows::StatusLinePreferences<'_>,
+) -> Result<()> {
+    run_with_appearance(
+        options,
+        connect,
+        on_config,
+        save_key,
+        history,
+        observe_model,
+        AppearancePreferences {
+            status_line,
+            ..AppearancePreferences::default()
+        },
+    )
+    .await
+}
+
+/// Run an interactive terminal with host-owned appearance and model preferences.
+pub async fn run_with_appearance(
+    options: Options,
+    connect: impl Fn(usize, Option<SecretString>) -> Result<DuplexStream>,
+    on_config: impl Fn(&[Value]) -> Result<()>,
+    save_key: impl Fn(usize, &SecretString) -> Result<()>,
+    history: ModelHistory,
+    observe_model: impl Fn(&str, ModelActivity) -> Result<Option<ModelHistory>>,
+    appearance: AppearancePreferences<'_>,
+) -> Result<()> {
+    let models = ModelPreferences {
+        history,
+        observe: Some(&observe_model),
+    };
+    run_observed(
+        options,
+        &connect,
+        &on_config,
+        Some(&save_key),
+        models,
+        appearance,
+    )
+    .await
+}
+
+async fn run_observed(
+    options: Options,
+    connect: &Connector<'_>,
+    on_config: &dyn Fn(&[Value]) -> Result<()>,
+    save_key: Option<&KeyStore<'_>>,
+    models: ModelPreferences<'_>,
+    appearance: AppearancePreferences<'_>,
+) -> Result<()> {
     ensure!(
         options.accounts.get(options.initial_account).is_some(),
         "The initial TUI account is unavailable"
     );
-    let mut screen = Screen::open(true)?;
+    let mut screen = Screen::open(!appearance.no_mouse)?;
     let mut input = EventStream::new();
-    let mut app = App::new(options, &connect, &on_config);
-    screen.terminal.draw(|frame| view::draw(frame, &mut app))?;
+    let mut app = App::new(options, connect, on_config, save_key, models);
+    app.status_line = appearance.status_line;
+    app.theme = appearance.theme;
+    app.save_theme = appearance.save_theme;
+    app.composer.load_history(appearance.prompt_history.entries);
+    app.record_prompt = appearance.prompt_history.record;
+    app.notify_when_unfocused = appearance.notify_when_unfocused;
+    screen.draw_linked(|frame, links| view::draw(frame, &mut app, links))?;
 
     if app.options.accounts[app.active].access == AccountAccess::MissingKey {
-        app.panel = Panel::Accounts(app.account_cursor());
+        app.panel = Panel::Accounts(Accounts::at(app.account_cursor()));
         app.status = "Select a configured account or enter an API key".to_owned();
     } else {
         let thread = app.options.thread.clone();
@@ -80,7 +240,24 @@ pub async fn run_with_config_observer(
     }
 
     loop {
-        screen.terminal.draw(|frame| view::draw(frame, &mut app))?;
+        let mention = matches!(app.panel, Panel::Compose)
+            .then(|| app.composer.file_mention().map(|(_, query)| query))
+            .flatten();
+        app.mentions.update(&app.options.workspace, mention);
+        if std::mem::take(&mut app.clear_screen) {
+            screen.clear()?;
+        }
+        if std::mem::take(&mut app.attention_pending) && !app.focused {
+            screen.bell()?;
+        }
+        screen.title(&app.terminal_title())?;
+        screen.draw_linked(|frame, links| view::draw(frame, &mut app, links))?;
+        if app.follow_up_ready() {
+            if app.send_next_follow_up().await? {
+                break;
+            }
+            continue;
+        }
         let timer = if app.composer.active() {
             PasteBurst::recommended_flush_delay()
         } else {
@@ -88,8 +265,42 @@ pub async fn run_with_config_observer(
         };
         let working =
             app.is_turn() && app.permissions.is_empty() && matches!(app.panel, Panel::Compose);
+        let quit_deadline = app.quit_deadline;
+        let flash_deadline = app.flash.as_ref().map(|flash| flash.expires);
+        let mode_deadline = app.mode_flash;
+        let welcome_deadline = app.welcome_next_tip;
         tokio::select! {
             event = input.next() => match event.transpose()? {
+                Some(Event::Key(key)) if key.kind == KeyEventKind::Press
+                    && Action::Editor.matches(key)
+                    && matches!(app.panel, Panel::Compose) && app.permissions.is_empty() => {
+                    app.composer.finish_paste();
+                    let draft = app.composer.text().to_owned();
+                    let workspace = app.options.workspace.clone();
+                    drop(input);
+                    screen.relinquish();
+                    let edited = tokio::task::spawn_blocking(move || crate::composer::external::edit(&draft, &workspace))
+                        .await.map_err(anyhow::Error::from).and_then(|result| result);
+                    screen.resume()?;
+                    input = EventStream::new();
+                    match edited {
+                        Ok(draft) => app.composer.edit_draft(&draft),
+                        Err(error) => app.show_notice(Notice::error(&error.to_string())),
+                    }
+                },
+                #[cfg(unix)]
+                Some(Event::Key(key)) if key.kind == KeyEventKind::Press
+                    && Action::Suspend.matches(key) => {
+                    drop(input);
+                    let suspended = screen.with_cooked_terminal(|| {
+                        signal_hook::low_level::raise(signal_hook::consts::SIGTSTP)?;
+                        Ok(())
+                    })?;
+                    input = EventStream::new();
+                    if let Err(error) = suspended {
+                        app.show_notice(Notice::error(&error.to_string()));
+                    }
+                },
                 Some(event) => {
                     if app.event(event).await? {
                         break;
@@ -102,20 +313,34 @@ pub async fn run_with_config_observer(
                     Some(client) => client.receive().await,
                     None => pending().await,
                 }
-            } => match frame {
-                Ok(frame) => app.receive(&frame),
-                Err(error) => {
-                    app.client = None;
-                    app.request = None;
-                    app.turn_started_at = None;
-                    app.permissions.clear();
-                    app.summary.clear();
-                    app.transcript.end_turn(false);
-                    app.status = error.to_string();
+            } => app.receive_batch(frame),
+            scanned = async {
+                match app.mentions.scan.as_mut() {
+                    Some(scan) => scan.await,
+                    None => pending().await,
                 }
-            },
+            } => app.mentions.loaded(scanned.unwrap_or_default()),
             () = tokio::time::sleep(status::frame_interval()), if working => {},
+            () = tokio::time::sleep_until(welcome_deadline.into()), if app.transcript.is_empty() => {
+                app.welcome_tip = app.welcome_tip.wrapping_add(1);
+                app.welcome_next_tip = Instant::now() + Duration::from_secs(9);
+            },
             () = tokio::time::sleep(timer), if !timer.is_zero() => app.composer.tick(),
+            () = async {
+                if let Some(deadline) = quit_deadline {
+                    tokio::time::sleep_until(deadline.into()).await;
+                }
+            }, if quit_deadline.is_some() => app.quit_deadline = None,
+            () = async {
+                if let Some(deadline) = flash_deadline {
+                    tokio::time::sleep_until(deadline.into()).await;
+                }
+            }, if flash_deadline.is_some() => app.flash = None,
+            () = async {
+                if let Some(deadline) = mode_deadline {
+                    tokio::time::sleep_until(deadline.into()).await;
+                }
+            }, if mode_deadline.is_some() => app.mode_flash = None,
         }
     }
     if app.is_turn()
@@ -128,35 +353,24 @@ pub async fn run_with_config_observer(
 
 enum Panel {
     Compose,
-    Accounts(usize),
+    Accounts(Accounts),
     Key(KeyEntry),
-    Settings {
-        setting: Setting,
-        index: usize,
-        query: String,
-    },
+    Settings(Settings),
+    Models(ModelPicker),
     Usage,
-    Commands {
-        query: String,
-        selected: usize,
-    },
-    Catalog {
-        kind: CatalogKind,
-        items: Vec<CatalogItem>,
-        selected: usize,
-        query: String,
-    },
-    Resume(String),
+    Status,
+    Theme(Themes),
+    Statusline(workflows::StatusLinePanel),
+    TextCommand(text_panel::TextCommand),
+    Copy(CopyReply),
+    Queue(Queue),
+    Commands(Commands),
+    Catalog(Catalog),
+    Resume(text_panel::TextPanel),
     Sessions(Sessions),
-    Attach {
-        path: String,
-        selected: usize,
-    },
-    Help,
-    Pager {
-        view: PagerView,
-        diffs_only: bool,
-    },
+    Attach(attachments::AttachmentPanel),
+    Help(PagerView),
+    Pager { view: PagerView, diffs_only: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -211,23 +425,26 @@ impl CatalogItem {
     }
 
     fn matches<'a>(items: &'a [Self], query: &str) -> Vec<&'a Self> {
-        let query = query.trim().to_ascii_lowercase();
-        items
+        if query.trim().is_empty() {
+            return items.iter().collect();
+        }
+        let query = search::Query::new(query);
+        let mut matches: Vec<_> = items
             .iter()
-            .filter(|item| {
-                query.is_empty()
-                    || item.id.to_ascii_lowercase().contains(&query)
-                    || item
-                        .name
-                        .as_ref()
-                        .is_some_and(|name| name.to_ascii_lowercase().contains(&query))
-                    || item
-                        .server
-                        .as_ref()
-                        .is_some_and(|name| name.to_ascii_lowercase().contains(&query))
-                    || item.description.to_ascii_lowercase().contains(&query)
+            .filter_map(|item| {
+                Some((
+                    query.score(&[
+                        (&item.id, 300),
+                        (item.name.as_deref().unwrap_or_default(), 300),
+                        (item.server.as_deref().unwrap_or_default(), 100),
+                        (&item.description, 0),
+                    ])?,
+                    item,
+                ))
             })
-            .collect()
+            .collect();
+        matches.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        matches.into_iter().map(|(_, item)| item).collect()
     }
 }
 
@@ -235,7 +452,6 @@ impl CatalogItem {
 enum Setting {
     Permissions,
     Effort,
-    Model,
 }
 
 impl Setting {
@@ -243,24 +459,13 @@ impl Setting {
         match self {
             Self::Permissions => "tools",
             Self::Effort => "effort",
-            Self::Model => "model",
         }
-    }
-
-    fn choices(self, client: &Client, query: &str) -> Vec<(Value, String)> {
-        let mut choices = client.choices(self.key());
-        if !query.is_empty() {
-            let query = query.to_ascii_lowercase();
-            choices.retain(|(_, name)| name.to_ascii_lowercase().contains(&query));
-        }
-        choices
     }
 
     fn title(self) -> &'static str {
         match self {
             Self::Permissions => "Permission mode",
             Self::Effort => "Reasoning effort",
-            Self::Model => "Select model",
         }
     }
 }
@@ -272,6 +477,8 @@ enum RequestKind {
     ModelSelection,
     Catalog(CatalogKind),
     SessionList,
+    SavedSessionEdit,
+    Compact,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -280,35 +487,118 @@ enum TranscriptClick {
     Latest,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PickerPanel {
+    Command,
+    Account,
+    Setting,
+    Catalog,
+    Session,
+    Queue,
+    Copy,
+    Theme,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuClick {
+    Slash(usize),
+    Picker(PickerPanel, usize),
+    Attachment(usize),
+    Mention(usize),
+    Welcome(usize),
+}
+
+impl MenuClick {
+    fn rows(panel: PickerPanel) -> impl Fn(usize) -> Self {
+        move |row| Self::Picker(panel, row)
+    }
+}
+
+impl Panel {
+    fn picker(&mut self, kind: PickerPanel) -> Option<&mut Picker> {
+        match (self, kind) {
+            (Self::Commands(panel), PickerPanel::Command) => Some(&mut panel.picker),
+            (Self::Catalog(panel), PickerPanel::Catalog) => Some(&mut panel.picker),
+            (Self::Settings(panel), PickerPanel::Setting) => Some(&mut panel.picker),
+            (Self::Sessions(panel), PickerPanel::Session) => Some(&mut panel.picker),
+            (Self::Copy(panel), PickerPanel::Copy) => Some(&mut panel.picker),
+            (Self::Accounts(panel), PickerPanel::Account) => Some(&mut panel.picker),
+            (Self::Theme(panel), PickerPanel::Theme) => Some(&mut panel.picker),
+            (Self::Queue(panel), PickerPanel::Queue) => Some(&mut panel.picker),
+            _ => None,
+        }
+    }
+}
+
 struct App<'a> {
     options: Options,
     connect: &'a Connector<'a>,
     on_config: &'a dyn Fn(&[Value]) -> Result<()>,
     active: usize,
     keys: Vec<Option<SecretString>>,
+    save_key: Option<&'a KeyStore<'a>>,
+    models: ModelPreferences<'a>,
+    status_line: workflows::StatusLinePreferences<'a>,
+    theme: Theme,
+    save_theme: Option<&'a dyn Fn(Theme) -> Result<()>>,
+    record_prompt: Option<&'a PromptHistoryStore<'a>>,
     client: Option<Client>,
     composer: Composer,
+    mentions: mentions::Mentions,
     images: Vec<Image>,
+    files: Vec<FileMention>,
     sent_prompt: Option<SentPrompt>,
-    retry_prompt: Option<SentPrompt>,
+    retry_prompt: Option<PromptDraft>,
+    followups: FollowUps,
+    parked_followups: HashMap<String, FollowUps>,
     transcript: Transcript,
     panel: Panel,
     permissions: VecDeque<Permission>,
     request: Option<(u64, RequestKind)>,
+    welcome_request: Option<u64>,
+    welcome_sessions: Sessions,
+    welcome_tip: usize,
+    welcome_next_tip: Instant,
     turn_started_at: Option<std::time::Instant>,
+    turn_token_baseline: u64,
     summary: status::LiveSummary,
     status: String,
+    flash: Option<Flash>,
+    mode_flash: Option<Instant>,
+    focused: bool,
+    notify_when_unfocused: bool,
+    attention_pending: bool,
+    notice: Option<Notice>,
+    quit_deadline: Option<Instant>,
+    clear_screen: bool,
     scroll: Viewport,
     transcript_area: Rect,
+    composer_area: Rect,
     transcript_hits: Vec<(Rect, TranscriptClick)>,
     transcript_pointer: pointer::Pointer<TranscriptClick>,
+    menu_hits: Vec<(Rect, MenuClick)>,
+    menu_pointer: pointer::Pointer<MenuClick>,
     slash_selected: usize,
     slash_hidden: bool,
 }
 
+const QUIT_CONFIRMATION: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptSource {
+    Composer,
+    Queue,
+}
+
 struct SentPrompt {
-    text: String,
-    images: Vec<Image>,
+    draft: PromptDraft,
+    source: PromptSource,
+}
+
+fn confirm_quit(deadline: &mut Option<Instant>, now: Instant) -> bool {
+    deadline
+        .replace(now + QUIT_CONFIRMATION)
+        .is_some_and(|previous| now < previous)
 }
 
 impl<'a> App<'a> {
@@ -316,29 +606,57 @@ impl<'a> App<'a> {
         options: Options,
         connect: &'a Connector<'a>,
         on_config: &'a dyn Fn(&[Value]) -> Result<()>,
+        save_key: Option<&'a KeyStore<'a>>,
+        models: ModelPreferences<'a>,
     ) -> Self {
         Self {
             active: options.initial_account,
             keys: vec![None; options.accounts.len()],
+            save_key,
+            models,
+            status_line: workflows::StatusLinePreferences::default(),
+            theme: Theme::default(),
+            save_theme: None,
+            record_prompt: None,
             options,
             connect,
             on_config,
             client: None,
             composer: Composer::default(),
+            mentions: mentions::Mentions::default(),
             images: Vec::new(),
+            files: Vec::new(),
             sent_prompt: None,
             retry_prompt: None,
+            followups: FollowUps::default(),
+            parked_followups: HashMap::new(),
             transcript: Transcript::default(),
             panel: Panel::Compose,
             permissions: VecDeque::new(),
             request: None,
+            welcome_request: None,
+            welcome_sessions: Sessions::default(),
+            welcome_tip: 0,
+            welcome_next_tip: Instant::now() + Duration::from_secs(9),
             turn_started_at: None,
+            turn_token_baseline: 0,
             summary: status::LiveSummary::default(),
             status: "Opening session…".to_owned(),
+            flash: None,
+            mode_flash: None,
+            focused: true,
+            notify_when_unfocused: false,
+            attention_pending: false,
+            notice: None,
+            quit_deadline: None,
+            clear_screen: false,
             scroll: Viewport::default(),
             transcript_area: Rect::ZERO,
+            composer_area: Rect::ZERO,
             transcript_hits: Vec::new(),
             transcript_pointer: pointer::Pointer::default(),
+            menu_hits: Vec::new(),
+            menu_pointer: pointer::Pointer::default(),
             slash_selected: 0,
             slash_hidden: false,
         }
@@ -351,7 +669,7 @@ impl<'a> App<'a> {
         key: Option<SecretString>,
     ) -> bool {
         let key = key.or_else(|| self.keys[account].clone());
-        let mut transcript = Transcript::default();
+        let mut transcript = Transcript::in_workspace(self.options.workspace.clone());
         let result = match (self.connect)(account, key.clone()) {
             Ok(transport) => {
                 Client::open(transport, &self.options.workspace, thread, |update| {
@@ -362,9 +680,21 @@ impl<'a> App<'a> {
             Err(error) => Err(error),
         };
         match result {
-            Ok(client) => {
+            Ok(mut client) => {
                 transcript.end_turn(false);
+                self.switch_follow_ups(&client.session);
                 self.transcript = transcript;
+                self.welcome_request = if self.transcript.is_empty() {
+                    client
+                        .list_sessions(&self.options.workspace, None)
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
+                self.welcome_sessions = Sessions::default();
+                self.welcome_tip = 0;
+                self.welcome_next_tip = Instant::now() + Duration::from_secs(9);
                 self.client = Some(client);
                 self.active = account;
                 self.keys[account] = key;
@@ -373,12 +703,14 @@ impl<'a> App<'a> {
                 self.transcript_pointer.reset();
                 self.summary.clear();
                 self.retry_prompt = None;
+                self.notice = None;
                 self.status = String::new();
                 self.options.thread = None;
+                self.record_model(ModelActivity::Selected);
                 true
             }
             Err(error) => {
-                self.status = safe_text(&error.to_string());
+                self.show_notice(Notice::error(&error.to_string()));
                 false
             }
         }
@@ -389,28 +721,242 @@ impl<'a> App<'a> {
             .is_some_and(|(_, kind)| kind == RequestKind::Prompt)
     }
 
+    async fn open_saved_session(&mut self, id: &str, model: &str) {
+        let account = self.account_for_model(model).unwrap_or(self.active);
+        if self.options.accounts[account].access == AccountAccess::MissingKey
+            && self.keys[account].is_none()
+        {
+            self.flash(format!(
+                "Configure {} in /accounts to open this session",
+                self.options.accounts[account].name
+            ));
+        } else {
+            self.open(account, Some(id), None).await;
+        }
+    }
+
+    async fn edit_saved_session(&mut self, target: &str, title: Option<&str>) -> Result<()> {
+        let Some(client) = &mut self.client else {
+            return Ok(());
+        };
+        let action = if title.is_some() { "rename" } else { "delete" };
+        let id = client.request(
+            "_io.github.pigitdev.agk/session/manageSaved",
+            json!({"sessionId":client.session,"targetSessionId":target,"action":action,"title":title}),
+        ).await?;
+        self.request = Some((id, RequestKind::SavedSessionEdit));
+        Ok(())
+    }
+
+    fn remember_prompt(&mut self, text: &str) {
+        self.composer.remember(text);
+        if let Some(record) = self.record_prompt
+            && let Err(error) = record(text)
+        {
+            self.show_notice(Notice::warning(&format!(
+                "Could not save prompt history: {error}"
+            )));
+        }
+    }
+
+    fn flash(&mut self, message: impl Into<String>) {
+        self.flash = Some(Flash::new(message));
+    }
+
+    fn show_notice(&mut self, notice: Notice) {
+        self.transcript
+            .notice(&notice.text, &notice.detail, notice.warning);
+        self.notice = Some(notice);
+    }
+
+    fn attention(&mut self) {
+        self.attention_pending |= self.notify_when_unfocused && !self.focused;
+    }
+
+    fn terminal_title(&self) -> String {
+        let mut title = "AGK".to_owned();
+        if let Some(client) = &self.client {
+            let name = client.title.as_deref().unwrap_or(&client.session);
+            title.push_str(" · ");
+            title.push_str(&crate::surface::fit(
+                &safe_text(name).replace(['\n', '\t'], " "),
+                80,
+            ));
+        }
+        if !self.permissions.is_empty() {
+            title.push_str(" · △ Approval needed");
+        } else if self.is_turn() {
+            title.push_str(" · Working…");
+        }
+        title
+    }
+
+    fn apply_configuration(&mut self, configuration: &Value) {
+        if let Some(client) = self.client.as_mut() {
+            let previous = client.selected("tools").cloned();
+            client.update_config(configuration);
+            if previous.as_ref() != client.selected("tools") {
+                self.mode_flash = Some(Instant::now() + Duration::from_millis(700));
+            }
+        }
+    }
+
+    fn attach_mention(&mut self, selected: usize) {
+        let Some(path) = self.mentions.choices.get(selected) else {
+            return;
+        };
+        let Some((range, _)) = self.composer.file_mention() else {
+            return;
+        };
+        match FileMention::new(&self.options.workspace, path) {
+            Ok(file) if self.files.contains(&file) => self.composer.remove_file_mention(range),
+            Ok(file) if self.files.len() < attachments::MAX_FILES => {
+                self.files.push(file);
+                self.composer.remove_file_mention(range);
+            }
+            Ok(_) => self.show_notice(Notice::error("The draft already has eight files")),
+            Err(error) => self.show_notice(Notice::error(&error.to_string())),
+        }
+        self.mentions.dismiss();
+    }
+
+    fn mention_key(&mut self, key: KeyEvent) -> bool {
+        if self.mentions.query.is_none() || key.modifiers != KeyModifiers::NONE {
+            return false;
+        }
+        match key.code {
+            KeyCode::Esc => self.mentions.dismiss(),
+            KeyCode::Up => self.mentions.selected = self.mentions.selected.saturating_sub(1),
+            KeyCode::Down => {
+                self.mentions.selected =
+                    (self.mentions.selected + 1).min(self.mentions.choices.len().saturating_sub(1))
+            }
+            KeyCode::Tab | KeyCode::Enter
+                if key.kind == KeyEventKind::Press && !self.mentions.choices.is_empty() =>
+            {
+                self.attach_mention(self.mentions.selected)
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn displayed_theme(&self) -> Theme {
+        match self.panel {
+            Panel::Theme(ref panel) => panel.preview(),
+            _ => self.theme,
+        }
+    }
+
+    fn apply_theme(&mut self, theme: Theme) {
+        if let Some(save) = self.save_theme
+            && let Err(error) = save(theme)
+        {
+            self.show_notice(Notice::error(&format!("Could not save the theme: {error}")));
+            return;
+        }
+        self.theme = theme;
+        self.panel = Panel::Compose;
+    }
+
+    fn receive_batch(&mut self, first: Result<Value>) {
+        const MAX_FRAMES_PER_DRAW: usize = 64;
+        let mut next = Some(first);
+        for index in 0..MAX_FRAMES_PER_DRAW {
+            match next.take() {
+                Some(Ok(frame)) => self.receive(&frame),
+                Some(Err(error)) => {
+                    self.disconnected(error);
+                    return;
+                }
+                None => return,
+            }
+            if index + 1 < MAX_FRAMES_PER_DRAW
+                && let Some(client) = self.client.as_mut()
+            {
+                // Only poll ready data. Client keeps partial frame bytes across a pending poll.
+                next = client.receive().now_or_never();
+            }
+        }
+    }
+
+    fn disconnected(&mut self, error: anyhow::Error) {
+        self.request = None;
+        self.permissions.clear();
+        self.summary.clear();
+        self.transcript.end_turn(false);
+        self.followups.finish_turn(false);
+        if let Some(sent) = self.sent_prompt.take()
+            && sent.source == PromptSource::Queue
+        {
+            self.followups.queued.push_front(sent.draft);
+            self.followups.paused = true;
+        }
+        self.show_notice(Notice::error(&error.to_string()));
+        self.summarize_turn();
+        self.client = None;
+    }
+
+    fn session_tokens(&self) -> u64 {
+        self.client
+            .as_ref()
+            .and_then(|client| client.usage.as_ref())
+            .map_or(0, |usage| usage.turns.merge(usage.compaction).total())
+    }
+
+    fn summarize_turn(&mut self) {
+        if let Some(started) = self.turn_started_at.take() {
+            let elapsed = status::fmt_elapsed_compact(started.elapsed().as_secs());
+            let tokens = self
+                .session_tokens()
+                .saturating_sub(self.turn_token_baseline);
+            let tokens = (tokens > 0).then(|| view::compact_count(tokens));
+            self.transcript.summarize_turn(&elapsed, tokens.as_deref());
+        }
+    }
+
     fn receive(&mut self, frame: &Value) {
+        if self.welcome_request.is_some() && frame["id"].as_u64() == self.welcome_request {
+            self.welcome_request = None;
+            self.welcome_sessions.update(&frame["result"]);
+            return;
+        }
         if let Some(client) = self.client.as_mut() {
             client.update_usage(frame);
+            client.update_title(frame);
+        }
+        if frame["method"] == STEER_NOTIFICATION {
+            self.confirm_steer(&frame["params"]);
+            return;
+        }
+        if self.receive_steer_response(frame) {
+            return;
         }
         if frame["method"] == "session/request_permission" {
-            if let Some(permission) = Permission::from_frame(frame)
+            if let Some(permission) = Permission::from_frame(frame, &self.options.workspace)
                 && !self
                     .permissions
                     .iter()
                     .any(|pending| pending.id == permission.id)
             {
+                self.quit_deadline = None;
                 self.transcript
                     .update(&json!({"sessionUpdate":"tool_call_update",
                     "toolCallId":permission.call,"title":permission.tool,"status":"pending"}));
                 self.transcript_pointer.reset();
+                self.menu_pointer.reset();
                 self.permissions.push_back(permission);
+                self.attention();
             }
         } else if frame["method"] == "session/update" {
             let update = &frame["params"]["update"];
-            if let Some(client) = self.client.as_mut() {
-                client.update_config(update);
+            if update["configOptions"].is_array() {
+                self.menu_pointer.reset();
+                if let Panel::Models(picker) = &mut self.panel {
+                    picker.pointer.reset();
+                }
             }
+            self.apply_configuration(update);
             match update["sessionUpdate"].as_str() {
                 Some("agent_thought_chunk") if self.is_turn() => {
                     if let Some(text) = update["content"]["text"].as_str() {
@@ -434,26 +980,86 @@ impl<'a> App<'a> {
             && frame["id"].as_u64() == Some(id)
         {
             self.request = None;
+            let stop_reason = frame["result"]["stopReason"].as_str();
+            let previous_model = self.client.as_ref().map(|client| client.model.clone());
             if kind == RequestKind::Prompt {
-                self.turn_started_at = None;
+                self.attention();
                 self.summary.clear();
-                self.transcript
-                    .end_turn(frame["result"]["stopReason"] == "cancelled");
+                self.transcript.end_turn(stop_reason == Some("cancelled"));
                 self.permissions.clear();
+                self.followups.finish_turn(stop_reason == Some("end_turn"));
                 self.finish_prompt(frame);
             }
-            if let Some(client) = self.client.as_mut() {
-                client.update_config(&frame["result"]);
+            self.apply_configuration(&frame["result"]);
+            if kind == RequestKind::Compact
+                && let Some(client) = self.client.as_mut()
+                && let Ok(usage) = serde_json::from_value(frame["result"]["usage"].clone())
+            {
+                client.usage = Some(usage);
             }
-            self.status = match frame["error"]["message"].as_str() {
-                Some(error) => safe_text(error),
-                None if frame["result"]["stopReason"] == "cancelled" => "Turn cancelled".to_owned(),
-                None => String::new(),
-            };
+            if let Some(notice) = Notice::from_rpc(
+                &frame["error"],
+                &self.options.accounts[self.active].name,
+                self.client
+                    .as_ref()
+                    .map_or("", |client| client.model.as_str()),
+            ) {
+                self.show_notice(notice);
+            } else if kind == RequestKind::Prompt
+                && let Some(reason) = stop_reason
+            {
+                self.notice = None;
+                if let Some(notice) = Notice::from_stop_reason(reason, self.transcript.has_reply())
+                {
+                    self.show_notice(notice);
+                }
+            }
+            self.status.clear();
+            if stop_reason == Some("cancelled") {
+                self.flash = Some(Flash::new("Turn cancelled"));
+            } else if kind == RequestKind::Compact && frame["result"]["compacted"].is_boolean() {
+                self.flash = Some(Flash::new(if frame["result"]["compacted"] == true {
+                    "Older context compacted"
+                } else {
+                    "No context to compact for this session"
+                }));
+            }
+            if kind == RequestKind::Prompt {
+                self.summarize_turn();
+                if stop_reason.is_some_and(|reason| reason != "cancelled") {
+                    self.record_model(ModelActivity::CompletedTurn);
+                }
+            } else if frame["result"]["configOptions"].is_array()
+                && (kind == RequestKind::ModelSelection
+                    || self.client.as_ref().map(|client| &client.model) != previous_model.as_ref())
+            {
+                self.record_model(ModelActivity::Selected);
+            }
             if kind == RequestKind::SessionList
                 && let Panel::Sessions(picker) = &mut self.panel
             {
+                self.menu_pointer.reset();
                 picker.update(&frame["result"]);
+            }
+            if kind == RequestKind::SavedSessionEdit
+                && let Some(target) = frame["result"]["sessionId"].as_str()
+            {
+                let title = frame["result"]["title"].as_str();
+                self.welcome_sessions.apply_edit(target, title);
+                if let Panel::Sessions(picker) = &mut self.panel {
+                    picker.apply_edit(target, title);
+                }
+                if let Some(client) = &mut self.client
+                    && client.session == target
+                    && let Some(title) = title
+                {
+                    client.title = Some(title.to_owned());
+                }
+                self.flash(if title.is_some() {
+                    "Session renamed"
+                } else {
+                    "Session deleted from history"
+                });
             }
             if let RequestKind::Catalog(kind) = kind
                 && matches!(self.panel, Panel::Compose)
@@ -470,12 +1076,11 @@ impl<'a> App<'a> {
                         ))
                     });
                 }
-                self.panel = Panel::Catalog {
+                self.panel = Panel::Catalog(Catalog {
                     kind,
                     items,
-                    selected: 0,
-                    query: String::new(),
-                };
+                    picker: Picker::default(),
+                });
             }
             if kind != RequestKind::Prompt && frame["result"]["configOptions"].is_array() {
                 self.remember_config();
@@ -496,433 +1101,32 @@ impl<'a> App<'a> {
         if let Some(client) = &self.client
             && let Err(error) = (self.on_config)(client.config_options())
         {
-            self.status = safe_text(&error.to_string());
+            self.show_notice(Notice::warning(&error.to_string()));
         }
     }
 
-    async fn event(&mut self, event: Event) -> Result<bool> {
-        match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => return self.key(key).await,
-            Event::Mouse(event) => self.mouse(event).await?,
-            Event::Resize(..) | Event::FocusLost => {
-                self.transcript_pointer.reset();
-                if let Some(permission) = self.permissions.front_mut() {
-                    permission.reset_pointer();
-                }
-            }
-            Event::Paste(mut text) => {
-                if self.permissions.is_empty() {
-                    match &mut self.panel {
-                        Panel::Key(input) => input.insert(text.trim()),
-                        Panel::Compose => {
-                            self.composer.explicit_paste(&text);
-                            self.slash_hidden = false;
-                            self.slash_selected = 0;
-                        }
-                        Panel::Commands { query, selected } => {
-                            paste_line(query, &text);
-                            *selected = 0;
-                        }
-                        Panel::Catalog {
-                            kind: CatalogKind::Mcp,
-                            query,
-                            selected,
-                            ..
-                        } => {
-                            paste_line(query, &text);
-                            *selected = 0;
-                        }
-                        Panel::Settings {
-                            setting: Setting::Model,
-                            index,
-                            query,
-                        } => {
-                            paste_line(query, &text);
-                            *index = 0;
-                        }
-                        Panel::Resume(thread) => paste_line(thread, &text),
-                        Panel::Sessions(picker) => {
-                            paste_line(&mut picker.query, &text);
-                            picker.selected = 0;
-                        }
-                        Panel::Attach { path, .. } => paste_line(path, &text),
-                        Panel::Pager { view, .. } => view.paste(&text),
-                        _ => {}
-                    }
-                }
-                // The terminal library owns the initial paste string.
-                // Clear the buffer before dropping it, including in non-input views.
-                use zeroize::Zeroize;
-                text.zeroize();
-            }
-            _ => {}
-        }
-        Ok(false)
-    }
-
-    async fn mouse(&mut self, event: MouseEvent) -> Result<()> {
-        if let Some(permission) = self.permissions.front_mut()
-            && let Some(decision) = permission.mouse(event)
-        {
-            self.respond_to_permission(decision).await?;
-            return Ok(());
-        }
-        if self.permissions.is_empty()
-            && let Panel::Pager { view, .. } = &mut self.panel
-        {
-            view.mouse(event);
-            return Ok(());
-        }
-        if self.permissions.is_empty()
-            && (!matches!(self.panel, Panel::Compose) || self.slash_open())
-        {
-            self.transcript_pointer.reset();
-            return Ok(());
-        }
-        let click = self.transcript_pointer.click(event, &self.transcript_hits);
-        if self
-            .transcript_area
-            .contains(Position::new(event.column, event.row))
-            && self.scroll.wheel(event.kind)
-        {
-            self.transcript.clear_activity_focus();
-        }
-        match click {
-            Some(TranscriptClick::Tool(id)) => {
-                self.scroll.pin();
-                self.transcript.toggle_tool(&id);
-            }
-            Some(TranscriptClick::Latest) => {
-                self.transcript.clear_activity_focus();
-                self.scroll.latest();
-            }
-            None => {}
-        }
-        Ok(())
-    }
-
-    async fn respond_to_permission(&mut self, decision: Decision) -> Result<()> {
-        if let Some(permission) = self.permissions.pop_front()
-            && let Some(client) = self.client.as_mut()
-        {
-            let option = permission.option(decision);
-            client.respond(permission.id, option).await?;
-            let status = match decision {
-                Decision::Allow => "in_progress",
-                Decision::Deny => "denied",
-                Decision::Cancel => "cancelled",
-            };
-            self.transcript
-                .update(&json!({"sessionUpdate":"tool_call_update",
-                "toolCallId":permission.call,"status":status}));
-        }
-        Ok(())
-    }
-
-    async fn key(&mut self, key: KeyEvent) -> Result<bool> {
-        let control_c =
-            key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
-        if let Some(permission) = self.permissions.front_mut() {
-            if let Some(decision) = permission.key(key) {
-                self.respond_to_permission(decision).await?;
-            } else if control_c && let Some(client) = self.client.as_mut() {
-                client.cancel().await?;
-                self.status = "Cancelling…".to_owned();
-            }
-            return Ok(false);
-        }
-
-        if let Panel::Pager { view, .. } = &mut self.panel {
-            if let Some(text) = view.copy(key) {
-                crate::terminal::copy_transcript_selection(&text)?;
-            } else if view.handle_key_event(key) {
-                self.panel = Panel::Compose;
-            }
-            return Ok(false);
-        }
-
-        if matches!(self.panel, Panel::Compose) {
-            if key.code == KeyCode::Char('r')
-                && key.modifiers == KeyModifiers::CONTROL
-                && self.request.is_none()
-                && self.composer.text().is_empty()
-                && self.images.is_empty()
-                && let Some(retry) = self.retry_prompt.take()
-            {
-                self.images = retry.images;
-                return self.submit(retry.text).await;
-            }
-            if self.scroll.key(key) {
-                self.transcript.clear_activity_focus();
-                self.transcript_pointer.reset();
-                return Ok(false);
-            }
-            if key.code == KeyCode::Char('t')
-                && key.modifiers == KeyModifiers::CONTROL
-                && key.kind == KeyEventKind::Press
-            {
-                self.panel = Panel::Pager {
-                    view: PagerView::new(true),
-                    diffs_only: false,
-                };
-                return Ok(false);
-            }
-            if self.transcript.activity_key(key) {
-                return Ok(false);
+    fn record_model(&mut self, activity: ModelActivity) {
+        let Some(model) = self
+            .client
+            .as_ref()
+            .map(|client| client.model.as_str())
+            .filter(|id| !id.is_empty())
+        else {
+            return;
+        };
+        self.models.history.record(model, activity);
+        if let Some(observe) = self.models.observe {
+            match observe(model, activity) {
+                Ok(Some(history)) => self.models.history = history,
+                Ok(None) => {}
+                Err(_) => self.flash("Could not remember model history"),
             }
         }
-
-        if control_c
-            || (key.code == KeyCode::Esc && self.is_turn() && matches!(self.panel, Panel::Compose))
-        {
-            if self.is_turn()
-                && let Some(client) = self.client.as_mut()
-            {
-                client.cancel().await?;
-                self.status = "Cancelling…".to_owned();
-                return Ok(false);
-            }
-            return Ok(true);
-        }
-
-        if key.code == KeyCode::Char('p')
-            && key.modifiers == KeyModifiers::CONTROL
-            && key.kind == KeyEventKind::Press
-            && matches!(self.panel, Panel::Compose)
-            && self.request.is_none()
-        {
-            self.panel = Panel::Commands {
-                query: String::new(),
-                selected: 0,
-            };
-            return Ok(false);
-        }
-        if (key.code == KeyCode::BackTab
-            || (key.code == KeyCode::Tab && key.modifiers == KeyModifiers::SHIFT))
-            && matches!(self.panel, Panel::Compose)
-            && self.request.is_none()
-            && key.kind == KeyEventKind::Press
-        {
-            self.cycle_permissions().await?;
-            return Ok(false);
-        }
-
-        match &mut self.panel {
-            Panel::Catalog {
-                kind,
-                items,
-                selected,
-                query,
-            } => {
-                let matches = CatalogItem::matches(items, query);
-                match key.code {
-                    KeyCode::Esc => self.panel = Panel::Compose,
-                    KeyCode::Up => *selected = selected.saturating_sub(1),
-                    KeyCode::Down => {
-                        *selected = (*selected + 1).min(matches.len().saturating_sub(1))
-                    }
-                    KeyCode::Enter if key.kind == KeyEventKind::Press => {
-                        if let Some(item) = matches.get(*selected) {
-                            let mut draft = self.composer.text().to_owned();
-                            if !draft.is_empty() {
-                                draft.push('\n');
-                            }
-                            draft.push_str(&kind.instruction(&item.id));
-                            self.composer.replace(&draft);
-                            self.panel = Panel::Compose;
-                        }
-                    }
-                    _ => {
-                        if *kind == CatalogKind::Mcp && edit_line(query, key) {
-                            *selected = 0;
-                        }
-                    }
-                }
-            }
-            Panel::Commands { query, selected } => {
-                let commands = BuiltIn::matching(query, true);
-                match key.code {
-                    KeyCode::Esc => self.panel = Panel::Compose,
-                    KeyCode::Up => *selected = selected.saturating_sub(1),
-                    KeyCode::Down => {
-                        *selected = (*selected + 1).min(commands.len().saturating_sub(1))
-                    }
-                    KeyCode::Enter if key.kind == KeyEventKind::Press => {
-                        if let Some(command) = commands.get(*selected).copied() {
-                            self.panel = Panel::Compose;
-                            return self.run_command(command, "").await;
-                        }
-                    }
-                    _ => {
-                        if edit_line(query, key) {
-                            *selected = 0;
-                        }
-                    }
-                }
-            }
-            Panel::Resume(thread) => match key.code {
-                KeyCode::Esc => self.panel = Panel::Compose,
-                KeyCode::Enter if key.kind == KeyEventKind::Press && !thread.trim().is_empty() => {
-                    let thread = thread.trim().to_owned();
-                    self.panel = Panel::Compose;
-                    self.open(self.active, Some(&thread), None).await;
-                }
-                _ => {
-                    edit_line(thread, key);
-                }
-            },
-            Panel::Sessions(picker) => {
-                let items = picker.matching();
-                match key.code {
-                    KeyCode::Esc => self.panel = Panel::Compose,
-                    KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
-                    KeyCode::Down => picker.selected = (picker.selected + 1).min(items.len()),
-                    KeyCode::PageDown if self.request.is_none() && picker.next.is_some() => {
-                        if let Some(client) = self.client.as_mut() {
-                            let id = client
-                                .list_sessions(&self.options.workspace, picker.next.as_deref())
-                                .await?;
-                            self.request = Some((id, RequestKind::SessionList));
-                        }
-                    }
-                    KeyCode::Enter if key.kind == KeyEventKind::Press && self.request.is_none() => {
-                        if let Some(thread) = items.get(picker.selected) {
-                            let id = thread.id.clone();
-                            let model = thread.model.clone();
-                            let account = self.account_for_model(&model).unwrap_or(self.active);
-                            if self.options.accounts[account].access == AccountAccess::MissingKey
-                                && self.keys[account].is_none()
-                            {
-                                self.status = format!(
-                                    "Configure {} in /accounts to open this session",
-                                    self.options.accounts[account].name
-                                );
-                            } else {
-                                self.open(account, Some(&id), None).await;
-                            }
-                        } else {
-                            self.panel = Panel::Resume(String::new());
-                        }
-                    }
-                    _ => {
-                        if edit_line(&mut picker.query, key) {
-                            picker.selected = 0;
-                        }
-                    }
-                }
-            }
-            Panel::Attach { path, selected } => match key.code {
-                KeyCode::Esc => self.panel = Panel::Compose,
-                KeyCode::Up => *selected = selected.saturating_sub(1),
-                KeyCode::Down => {
-                    *selected = (*selected + 1).min(self.images.len().saturating_sub(1))
-                }
-                KeyCode::Delete if !self.images.is_empty() => {
-                    self.images.remove((*selected).min(self.images.len() - 1));
-                    *selected = (*selected).min(self.images.len().saturating_sub(1));
-                }
-                KeyCode::Enter if key.kind == KeyEventKind::Press && !path.trim().is_empty() => {
-                    let path = path.clone();
-                    if self.add_image(&path) {
-                        self.panel = Panel::Compose;
-                    }
-                }
-                _ => {
-                    edit_line(path, key);
-                }
-            },
-            Panel::Accounts(index) => {
-                let rows = account_rows(&self.options);
-                match key.code {
-                    KeyCode::Up => *index = index.saturating_sub(1),
-                    KeyCode::Down => *index = (*index + 1).min(rows.len().saturating_sub(1)),
-                    KeyCode::Esc => self.panel = Panel::Compose,
-                    KeyCode::Char('k') | KeyCode::Enter => {
-                        if let Some(&(account, model)) = rows.get(*index) {
-                            if self.options.accounts[account].key_variable.is_some()
-                                && (key.code == KeyCode::Char('k')
-                                    || (self.keys[account].is_none()
-                                        && self.options.accounts[account].access
-                                            == AccountAccess::MissingKey))
-                            {
-                                self.panel = Panel::Key(KeyEntry::new(account, model));
-                            } else if key.code == KeyCode::Enter {
-                                self.select_account(account, model, None).await?;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Panel::Key(input) => match key.code {
-                KeyCode::Esc => self.panel = Panel::Accounts(self.account_cursor()),
-                KeyCode::Backspace => input.backspace(),
-                KeyCode::Char(ch)
-                    if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) =>
-                {
-                    let mut buffer = Zeroizing::new([0; 4]);
-                    input.insert(ch.encode_utf8(buffer.as_mut()));
-                }
-                KeyCode::Enter => {
-                    let cursor = self.account_cursor();
-                    if let Panel::Key(input) =
-                        std::mem::replace(&mut self.panel, Panel::Accounts(cursor))
-                    {
-                        let (account, model) = (input.account, input.model);
-                        if let Some(key) = input.finish() {
-                            self.select_account(account, model, Some(key)).await?;
-                        }
-                    }
-                }
-                _ => {}
-            },
-            Panel::Settings {
-                setting,
-                index,
-                query,
-            } => {
-                let Some(client) = self.client.as_mut() else {
-                    self.panel = Panel::Compose;
-                    return Ok(false);
-                };
-                let config = setting.key();
-                let rows = setting.choices(client, query);
-                match key.code {
-                    KeyCode::Up => *index = index.saturating_sub(1),
-                    KeyCode::Down => *index = (*index + 1).min(rows.len().saturating_sub(1)),
-                    KeyCode::Esc => self.panel = Panel::Compose,
-                    KeyCode::Enter if key.kind == KeyEventKind::Press => {
-                        if let Some((value, _)) = rows.get(*index) {
-                            let id = client.configure(config, value.clone()).await?;
-                            let kind = match setting {
-                                Setting::Model => RequestKind::ModelSelection,
-                                _ => RequestKind::Configuration,
-                            };
-                            self.request = Some((id, kind));
-                            self.panel = Panel::Compose;
-                        }
-                    }
-                    _ => {
-                        if matches!(setting, Setting::Model) && edit_line(query, key) {
-                            *index = 0;
-                        }
-                    }
-                }
-            }
-            Panel::Help | Panel::Usage => {
-                if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
-                    self.panel = Panel::Compose;
-                }
-            }
-            Panel::Compose => return self.compose_key(key).await,
-            Panel::Pager { .. } => {}
-        }
-        Ok(false)
     }
 
     async fn cycle_permissions(&mut self) -> Result<()> {
         let Some(client) = self.client.as_mut() else {
-            self.status = "Open a session to select a permission mode".to_owned();
+            self.flash("Open a session to select a permission mode");
             return Ok(());
         };
         let mut values = client.choices("tools");
@@ -938,8 +1142,21 @@ impl<'a> App<'a> {
         Ok(())
     }
 
+    async fn interrupt_turn(&mut self) -> Result<()> {
+        if self.is_turn()
+            && let Some(client) = self.client.as_mut()
+        {
+            client.cancel().await?;
+            if !self.followups.queued.is_empty() || !self.followups.steering.is_empty() {
+                self.followups.paused = true;
+            }
+            self.status = "Cancelling…".to_owned();
+        }
+        Ok(())
+    }
+
     fn slash_open(&self) -> bool {
-        self.request.is_none() && !self.slash_hidden && slash_query(self.composer.text())
+        !self.slash_hidden && slash_query(self.composer.text())
     }
 
     async fn compose_key(&mut self, key: KeyEvent) -> Result<bool> {
@@ -961,6 +1178,10 @@ impl<'a> App<'a> {
                 {
                     if let Some(command) = commands.get(self.slash_selected).copied() {
                         if key.code == KeyCode::Tab {
+                            if self.is_turn() && BuiltIn::parse(self.composer.text()).is_some() {
+                                self.enqueue_draft();
+                                return Ok(false);
+                            }
                             let text = if command == BuiltIn::Resume {
                                 "/resume "
                             } else {
@@ -970,10 +1191,13 @@ impl<'a> App<'a> {
                             self.slash_hidden = true;
                             return Ok(false);
                         }
+                        if self.command_waits(command) {
+                            return Ok(false);
+                        }
                         self.composer.replace("");
                         return self.run_command(command, "").await;
                     }
-                    self.status = "No matching command".to_owned();
+                    self.flash("No matching command");
                     return Ok(false);
                 }
                 KeyCode::Esc => {
@@ -983,19 +1207,32 @@ impl<'a> App<'a> {
                 _ => {}
             }
         }
-        if key.code == KeyCode::Tab
-            && key.modifiers.is_empty()
+        if Action::Queue.matches(key) && key.kind == KeyEventKind::Press && self.is_turn() {
+            self.composer.key(key, false);
+            self.enqueue_draft();
+            return Ok(false);
+        }
+        if Action::Queue.matches(key)
             && key.kind == KeyEventKind::Press
             && !self.images.is_empty()
             && self.request.is_none()
         {
-            self.panel = Panel::Attach {
-                path: String::new(),
-                selected: 0,
-            };
+            self.panel = Panel::Attach(attachments::AttachmentPanel::default());
             return Ok(false);
         }
         self.slash_selected = 0;
+        if self.request.is_some()
+            && Action::Send.matches(key)
+            && key.kind == KeyEventKind::Press
+            && let Some((command, args)) = BuiltIn::parse(self.composer.text())
+        {
+            let args = args.to_owned();
+            if self.command_waits(command) {
+                return Ok(false);
+            }
+            self.composer.replace("");
+            return self.run_command(command, &args).await;
+        }
         // Leaving the menu with Esc keeps the typed draft. Editing it reopens the matches.
         if matches!(
             key.code,
@@ -1003,7 +1240,12 @@ impl<'a> App<'a> {
         ) {
             self.slash_hidden = false;
         }
-        if let Some(prompt) = self.composer.key(key, self.request.is_none()) {
+        let allow_submit = self.request.is_none() || self.is_turn();
+        if let Some(prompt) = self.composer.key(key, allow_submit) {
+            if self.is_turn() {
+                self.steer_turn(prompt).await;
+                return Ok(false);
+            }
             return self.submit(prompt).await;
         }
         if key.code == KeyCode::Enter
@@ -1011,7 +1253,7 @@ impl<'a> App<'a> {
             && key.kind == KeyEventKind::Press
             && self.request.is_none()
             && self.composer.text().is_empty()
-            && !self.images.is_empty()
+            && self.has_attachments()
         {
             return self.submit(String::new()).await;
         }
@@ -1024,7 +1266,8 @@ impl<'a> App<'a> {
         model: usize,
         key: Option<SecretString>,
     ) -> Result<()> {
-        if key.is_some() || self.client.is_none() || account != self.active {
+        let entered_key = key.is_some();
+        if entered_key || self.client.is_none() || account != self.active {
             let thread = self
                 .options
                 .thread
@@ -1046,6 +1289,19 @@ impl<'a> App<'a> {
         } else {
             self.remember_config();
         }
+        if entered_key {
+            self.options.accounts[account].access = AccountAccess::Session;
+            if let (Some(save), Some(key)) = (self.save_key, self.keys[account].as_ref()) {
+                if save(account, key).is_ok() {
+                    self.options.accounts[account].access = AccountAccess::Keyring;
+                    self.flash("API key saved in the system keyring");
+                } else {
+                    self.show_notice(Notice::warning(
+                        "Could not save to the system keyring. Key kept for this AGK process.",
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1053,53 +1309,104 @@ impl<'a> App<'a> {
         if let Some((command, args)) = BuiltIn::parse(&prompt) {
             return self.run_command(command, args).await;
         }
-        if let Some(client) = self.client.as_mut() {
-            if !self.images.is_empty() && !client.accepts_images() {
-                self.composer.replace(&prompt);
-                self.status =
-                    "This model cannot receive images · /model Choose or /attach Remove".to_owned();
-                return Ok(false);
-            }
-            let id = client.prompt(&prompt, &self.images).await?;
-            self.request = Some((id, RequestKind::Prompt));
-            self.turn_started_at = Some(std::time::Instant::now());
-            self.status = String::new();
-            self.composer.remember(&prompt);
-            let mut label = prompt.clone();
-            for image in &self.images {
-                if !label.is_empty() {
-                    label.push('\n');
-                }
-                label.push_str(&format!("[Image: {}]", safe_text(&image.name)));
-            }
-            self.transcript.submit(&label);
-            self.sent_prompt = Some(SentPrompt {
+        if self.client.is_some() {
+            let draft = PromptDraft {
                 text: prompt,
                 images: std::mem::take(&mut self.images),
-            });
-            self.retry_prompt = None;
-            self.scroll.latest();
-            self.summary.clear();
+                files: std::mem::take(&mut self.files),
+            };
+            if let Err((draft, error)) = self.send_prompt(draft, PromptSource::Composer).await {
+                self.composer.replace(&draft.text);
+                self.images = draft.images;
+                self.files = draft.files;
+                self.show_notice(Notice::error(&error.to_string()));
+            }
         } else {
             self.composer.replace(&prompt);
-            self.status = "Select an account to start a session".to_owned();
-            self.panel = Panel::Accounts(self.account_cursor());
+            self.flash("Select an account to start a session");
+            self.panel = Panel::Accounts(Accounts::at(self.account_cursor()));
         }
         Ok(false)
     }
 
+    async fn send_prompt(
+        &mut self,
+        draft: PromptDraft,
+        source: PromptSource,
+    ) -> std::result::Result<(), (PromptDraft, anyhow::Error)> {
+        let sent = async {
+            let client = self
+                .client
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("Open a session to send a prompt"))?;
+            ensure!(
+                draft.images.is_empty() || client.accepts_images(),
+                "This model cannot receive images · /model Choose or /attach Remove"
+            );
+            let parts = attachments::prompt_parts(&draft.text, &draft.images)?;
+            let mut label = attachments::prompt_label(&parts);
+            for file in &draft.files {
+                if !label.is_empty() {
+                    label.push(' ');
+                }
+                label.push_str(&format!("[File: {}]", file.name));
+            }
+            Ok((client.prompt(&parts, &draft.files).await?, label))
+        }
+        .await;
+        let (id, label) = match sent {
+            Ok(sent) => sent,
+            Err(error) => return Err((draft, error)),
+        };
+        self.request = Some((id, RequestKind::Prompt));
+        self.turn_started_at = Some(Instant::now());
+        self.turn_token_baseline = self.session_tokens();
+        self.status.clear();
+        self.notice = None;
+        self.remember_prompt(&draft.text);
+        self.transcript.submit(&label);
+        self.transcript.begin_turn();
+        if let Some(client) = self.client.as_mut()
+            && client.title.is_none()
+        {
+            client.title = session_title_preview(&safe_text(&draft.text));
+        }
+        self.sent_prompt = Some(SentPrompt { draft, source });
+        self.retry_prompt = None;
+        if source == PromptSource::Composer {
+            self.scroll.latest();
+        }
+        self.summary.clear();
+        Ok(())
+    }
+
     fn finish_prompt(&mut self, frame: &Value) {
-        let Some(prompt) = self.sent_prompt.take() else {
+        let Some(SentPrompt {
+            draft: prompt,
+            source,
+        }) = self.sent_prompt.take()
+        else {
             return;
         };
-        if frame["error"]["data"]["retryable"] == true {
-            self.retry_prompt = Some(prompt);
-        } else if !prompt.images.is_empty() && frame["error"]["code"] == -32602 {
-            self.transcript.remove_unsent();
-            if self.composer.text().is_empty() {
-                self.composer.replace(&prompt.text);
+        if source == PromptSource::Queue && frame.get("error").is_some() {
+            if frame["error"]["code"] == -32602 {
+                self.transcript.remove_unsent();
             }
-            self.images = prompt.images;
+            self.followups.queued.push_front(prompt);
+            self.followups.paused = true;
+        } else if frame["error"]["data"]["retryable"] == true {
+            self.retry_prompt = Some(prompt);
+        } else if (!prompt.images.is_empty() || !prompt.files.is_empty())
+            && frame["error"]["code"] == -32602
+        {
+            self.transcript.remove_unsent();
+            if self.composer.text().is_empty() && !self.has_attachments() {
+                self.composer.replace(&prompt.text);
+                self.images = prompt.images;
+                self.files = prompt.files;
+            } else {
+                self.retry_prompt = Some(prompt);
+            }
         }
     }
 
@@ -1119,45 +1426,99 @@ impl<'a> App<'a> {
             }
             Ok(())
         })();
-        self.status = pending
-            .as_ref()
-            .err()
-            .map_or_else(String::new, |error| safe_text(&error.to_string()));
+        self.notice = None;
+        if let Err(error) = &pending {
+            self.show_notice(Notice::error(&error.to_string()));
+        }
         pending.is_ok()
     }
 
+    fn has_attachments(&self) -> bool {
+        !self.images.is_empty() || !self.files.is_empty()
+    }
+
     async fn run_command(&mut self, command: BuiltIn, args: &str) -> Result<bool> {
-        if !args.is_empty() && !matches!(command, BuiltIn::Resume | BuiltIn::Attach) {
-            self.status = format!("{} takes no arguments", command.name());
+        if !args.is_empty() && !command.accepts_args() {
+            self.show_notice(Notice::error(&format!(
+                "{} takes no arguments",
+                command.name()
+            )));
             return Ok(false);
         }
+        self.status.clear();
         match command {
             BuiltIn::Quit => return Ok(true),
-            BuiltIn::Accounts => self.panel = Panel::Accounts(self.account_cursor()),
-            BuiltIn::Model => self.open_setting(Setting::Model),
+            BuiltIn::Accounts => self.panel = Panel::Accounts(Accounts::at(self.account_cursor())),
+            BuiltIn::Model => self.open_model_picker(),
             BuiltIn::Permissions => self.open_setting(Setting::Permissions),
             BuiltIn::Effort => self.open_setting(Setting::Effort),
             BuiltIn::Usage => self.panel = Panel::Usage,
+            BuiltIn::Status => self.panel = Panel::Status,
+            BuiltIn::Theme if args.is_empty() => {
+                let selected = Theme::ALL
+                    .iter()
+                    .position(|&theme| theme == self.theme)
+                    .unwrap_or(0);
+                self.panel = Panel::Theme(Themes::at(selected));
+            }
+            BuiltIn::Theme => {
+                if let Some(theme) = Theme::ALL
+                    .into_iter()
+                    .find(|theme| theme.name().eq_ignore_ascii_case(args))
+                {
+                    self.apply_theme(theme);
+                } else {
+                    self.show_notice(Notice::error(
+                        "Unknown theme. Open /theme to see available themes.",
+                    ));
+                }
+            }
+            BuiltIn::Compact => {
+                if let Some(client) = self.client.as_mut() {
+                    let id = client
+                        .request(SESSION_COMPACT_REQUEST, json!({"sessionId":client.session}))
+                        .await?;
+                    self.request = Some((id, RequestKind::Compact));
+                    self.status = "Compacting context…".to_owned();
+                } else {
+                    self.flash("Open a session first");
+                }
+            }
+            BuiltIn::Statusline => self.configure_status_line(args),
+            BuiltIn::Copy => self.open_copy_menu(),
+            BuiltIn::Pwd => self.flash(self.options.workspace.display().to_string()),
+            BuiltIn::Export | BuiltIn::Rename | BuiltIn::Fork => {
+                self.session_command(command, args).await;
+            }
+            BuiltIn::Queue => self.panel = Panel::Queue(Queue::default()),
             BuiltIn::Skills => self.open_catalog(CatalogKind::Skills).await?,
             BuiltIn::Mcp => self.open_catalog(CatalogKind::Mcp).await?,
             BuiltIn::Attach if args.is_empty() => {
-                self.panel = Panel::Attach {
-                    path: String::new(),
-                    selected: 0,
-                }
+                self.panel = Panel::Attach(attachments::AttachmentPanel::default())
             }
             BuiltIn::Attach => {
                 self.add_image(args);
             }
-            BuiltIn::Help => self.panel = Panel::Help,
+            BuiltIn::Mention => self.mention_file(args),
+            BuiltIn::Help => self.panel = Panel::Help(PagerView::new(false)),
             BuiltIn::Diff => {
                 self.panel = Panel::Pager {
                     view: PagerView::new(false),
                     diffs_only: true,
                 }
             }
-            BuiltIn::New => {
-                self.open(self.active, None, None).await;
+            BuiltIn::New | BuiltIn::Clear => {
+                if self.open(self.active, None, None).await && command == BuiltIn::Clear {
+                    self.composer.replace("");
+                    self.images.clear();
+                    self.files.clear();
+                    self.slash_selected = 0;
+                    self.slash_hidden = false;
+                    self.clear_screen = true;
+                }
+                if !args.is_empty() && self.notice.is_none() {
+                    self.session_command(BuiltIn::Rename, args).await;
+                }
             }
             BuiltIn::Resume if args.is_empty() => {
                 if let Some(client) = self.client.as_mut() {
@@ -1166,7 +1527,7 @@ impl<'a> App<'a> {
                     self.status.clear();
                     self.panel = Panel::Sessions(Sessions::default());
                 } else {
-                    self.panel = Panel::Resume(String::new());
+                    self.panel = Panel::Resume(text_panel::TextPanel::default());
                 }
             }
             BuiltIn::Resume => {
@@ -1176,12 +1537,31 @@ impl<'a> App<'a> {
         Ok(false)
     }
 
+    fn command_waits(&mut self, command: BuiltIn) -> bool {
+        let Some((_, kind)) = self.request else {
+            return false;
+        };
+        if command.runs_while_waiting() {
+            return false;
+        }
+        let pending = if kind == RequestKind::Prompt {
+            "the current turn"
+        } else {
+            "the current request"
+        };
+        self.flash(format!(
+            "{} is available when {pending} finishes",
+            command.name()
+        ));
+        true
+    }
+
     async fn open_catalog(&mut self, kind: CatalogKind) -> Result<()> {
         if let Some(client) = self.client.as_mut() {
             let id = client.catalog(kind.key()).await?;
             self.request = Some((id, RequestKind::Catalog(kind)));
         } else {
-            self.status = "Open a session from /accounts to browse its catalog".to_owned();
+            self.flash("Open a session from /accounts to browse its catalog");
         }
         Ok(())
     }
@@ -1193,22 +1573,58 @@ impl<'a> App<'a> {
                 .iter()
                 .position(|(value, _)| Some(value) == client.selected(setting.key()))
         });
-        self.panel = Panel::Settings {
+        self.panel = Panel::Settings(Settings {
             setting,
-            index: selected.unwrap_or(0),
-            query: String::new(),
+            picker: Picker::at(selected.unwrap_or(0)),
+        });
+    }
+
+    fn open_model_picker(&mut self) {
+        let (choices, current) = self.client.as_ref().map_or_else(
+            || (Vec::new(), ""),
+            |client| {
+                (
+                    ModelChoice::from_options(client.choices("model")),
+                    client.model.as_str(),
+                )
+            },
+        );
+        self.panel = Panel::Models(ModelPicker::new(&choices, &self.models.history, current));
+    }
+
+    async fn activate_model_row(&mut self, index: usize) -> Result<()> {
+        let (Panel::Models(picker), Some(client)) = (&mut self.panel, self.client.as_mut()) else {
+            return Ok(());
         };
+        let choices = ModelChoice::from_options(client.choices("model"));
+        let rows = picker.rows(&choices, &self.models.history, &client.model);
+        match rows.get(index) {
+            Some(ModelRow::ShowOlder) => {
+                picker.older = true;
+                picker.picker.selected = 0;
+                picker.pointer.reset();
+            }
+            Some(ModelRow::Back) => self.open_model_picker(),
+            Some(ModelRow::Choice(choice)) if self.request.is_none() => {
+                let id = client.configure("model", json!(choice.id)).await?;
+                self.request = Some((id, RequestKind::ModelSelection));
+                self.panel = Panel::Compose;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn account_cursor(&self) -> usize {
-        account_rows(&self.options)
-            .iter()
+        let rows = account_rows(&self.options);
+        rows.iter()
             .position(|&(account, model)| {
                 self.active == account
                     && self.client.as_ref().is_none_or(|client| {
                         self.options.accounts[account].models.get(model) == Some(&client.model)
                     })
             })
+            .or_else(|| rows.iter().position(|&(account, _)| account == self.active))
             .unwrap_or(0)
     }
 
@@ -1233,4 +1649,144 @@ fn account_rows(options: &Options) -> Vec<(usize, usize)> {
             (0..details.models.len().max(1)).map(move |model| (account, model))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_expired_quit_confirmation_arms_a_new_window() {
+        let now = Instant::now();
+        let mut deadline = None;
+        assert!(!confirm_quit(&mut deadline, now));
+        assert!(!confirm_quit(&mut deadline, now + QUIT_CONFIRMATION));
+        assert!(confirm_quit(
+            &mut deadline,
+            now + QUIT_CONFIRMATION + Duration::from_millis(200)
+        ));
+    }
+
+    fn test_app() -> App<'static> {
+        App::new(
+            Options {
+                workspace: PathBuf::new(),
+                thread: None,
+                accounts: vec![Account {
+                    name: "Mock".to_owned(),
+                    access: AccountAccess::NoKeyRequired,
+                    key_variable: None,
+                    models: vec!["local/default".to_owned()],
+                }],
+                initial_account: 0,
+            },
+            &|_, _| unreachable!(),
+            &|_| Ok(()),
+            None,
+            ModelPreferences::default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn only_a_second_ctrl_c_press_confirms_quit() {
+        let mut app = test_app();
+        app.composer.replace("Keep this draft");
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let repeat = KeyEvent::new_with_kind(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Repeat,
+        );
+        assert!(!app.key(ctrl_c).await.unwrap());
+        assert!(!app.key(repeat).await.unwrap());
+        assert_eq!(app.composer.text(), "Keep this draft");
+
+        app.event(Event::FocusLost).await.unwrap();
+        assert!(app.quit_deadline.is_none());
+        assert!(!app.key(ctrl_c).await.unwrap());
+        assert!(app.key(ctrl_c).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn slash_menu_shows_during_a_turn_and_dispatches_local_commands() {
+        let mut app = test_app();
+        app.request = Some((17, RequestKind::Prompt));
+        app.composer.replace("/mo");
+        assert!(app.slash_open());
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!app.key(enter).await.unwrap());
+        assert_eq!(app.composer.text(), "/mo");
+        assert!(
+            app.flash
+                .as_ref()
+                .unwrap()
+                .text
+                .starts_with("/model is available")
+        );
+        assert!(matches!(app.request, Some((17, RequestKind::Prompt))));
+
+        app.composer.replace("/clear");
+        app.key(enter).await.unwrap();
+        assert_eq!(app.composer.text(), "/clear");
+        assert!(
+            app.flash
+                .as_ref()
+                .unwrap()
+                .text
+                .starts_with("/clear is available")
+        );
+        assert!(!app.clear_screen);
+
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert!(!app.slash_open());
+        app.composer.replace("/usage");
+        app.key(enter).await.unwrap();
+        assert!(matches!(app.panel, Panel::Usage));
+        assert!(matches!(app.request, Some((17, RequestKind::Prompt))));
+    }
+
+    #[tokio::test]
+    async fn confirmed_steers_are_consumed_and_unread_steers_pause_in_their_own_queue() {
+        use self::followups::PendingSteer;
+
+        let mut app = test_app();
+        app.switch_follow_ups("original");
+        app.request = Some((7, RequestKind::Prompt));
+        for (request, text) in [(8, "delivered"), (9, "unread")] {
+            app.followups.steering.push(PendingSteer {
+                request,
+                id: None,
+                text: text.to_owned(),
+            });
+            app.receive(&json!({"id":request,"result":{"steerId":request - 7}}));
+        }
+        let confirmation = json!({"method":STEER_NOTIFICATION,"params":{
+            "sessionId":"original","steerId":1,"text":"delivered"
+        }});
+        app.receive(&confirmation);
+        app.receive(&confirmation);
+        assert_eq!(app.followups.steering.len(), 1);
+
+        app.composer.replace("queued follow-up");
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        app.key(tab).await.unwrap();
+        assert!(app.composer.text().is_empty());
+        app.receive(&json!({"id":7,"result":{"stopReason":"cancelled"}}));
+        assert!(app.followups.paused);
+        assert!(app.followups.steering.is_empty());
+        let drafts: Vec<_> = app
+            .followups
+            .queued
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect();
+        assert_eq!(drafts, ["unread", "queued follow-up"]);
+        app.switch_follow_ups("other");
+        assert!(app.followups.queued.is_empty());
+        app.switch_follow_ups("original");
+        assert_eq!(app.followups.queued.len(), 2);
+        assert!(app.followups.paused);
+    }
 }

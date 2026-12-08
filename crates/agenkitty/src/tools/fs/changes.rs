@@ -7,9 +7,50 @@ use agk::server::AiToolContext;
 use agk_core::ToolFileChange;
 
 use super::common::{
-    checked_descendant_target_path, checked_existing_entry_path, open_workspace_file,
-    reject_secret_path,
+    checked_descendant_target_path, checked_existing_entry_path, checked_target_path,
+    is_ordinary_edit_target, open_workspace_file, reject_secret_path,
 };
+
+/// Preview the exact bounded text operation without touching the destination.
+pub(crate) fn preview_text_change(
+    root: &Path,
+    tool: &str,
+    input: &serde_json::Value,
+) -> Option<ToolFileChange> {
+    let path = input["path"].as_str()?;
+    let content = input["content"].as_str()?;
+    let target = checked_target_path(root, path, tool).ok()?;
+    if !is_ordinary_edit_target(root, Path::new(path), &target) {
+        return None;
+    }
+    let old_text = Snapshot::read(root, path, tool)?.text();
+    let before = old_text.as_deref().unwrap_or_default();
+    let append = tool == super::FS_APPEND_TOOL_ID;
+    if content
+        .len()
+        .saturating_add(if append { before.len() } else { 0 })
+        > ToolFileChange::MAX_TEXT_BYTES
+        || content.as_bytes().contains(&0)
+        || [path, before, content]
+            .into_iter()
+            .any(agenkitty_core::looks_like_secret)
+    {
+        return None;
+    }
+    let new_text = if append {
+        format!("{before}{content}")
+    } else {
+        content.to_owned()
+    };
+    if agenkitty_core::looks_like_secret(&new_text) {
+        return None;
+    }
+    Some(ToolFileChange {
+        path: target.to_str()?.to_owned(),
+        old_text,
+        new_text: Some(new_text),
+    })
+}
 
 /// An unavailable snapshot differs from a file that is absent. Skip the former
 /// so a large, binary, or unreadable file never looks like an add or deletion.
@@ -150,4 +191,28 @@ fn tree_files(root: &Path, tree: &Path, tool: &str) -> Vec<PathBuf> {
     }
     files.sort();
     files
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn approval_previews_are_bounded_and_use_the_checked_workspace_path() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        fs::write(root.join("source.txt"), "first line\n").unwrap();
+        let preview = |tool, path, content| {
+            preview_text_change(&root, tool, &json!({"path":path,"content":content}))
+        };
+        let edit = preview("fs.append", "source.txt", "second line\n").unwrap();
+        assert_eq!(edit.old_text.as_deref(), Some("first line\n"));
+        assert_eq!(edit.new_text.as_deref(), Some("first line\nsecond line\n"));
+        assert!(preview("fs.write", "../outside", "outside").is_none());
+        assert!(preview("fs.write", ".env", "replacement").is_none());
+        assert!(preview("fs.write", "source.txt", "api_key=abc").is_none());
+        fs::write(root.join("source.txt"), b"binary\0text").unwrap();
+        assert!(preview("fs.write", "source.txt", "replacement").is_none());
+    }
 }

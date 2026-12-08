@@ -1,63 +1,102 @@
-use std::collections::BTreeMap;
 use std::time::Instant;
 
 use agk_core::{SessionUsage, Usage};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    style::{Modifier, Style, Stylize},
+    style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
-    widgets::{Clear, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Clear, ListItem, Paragraph, Wrap},
 };
 
+use super::choice_panels::command_rows;
 use super::footer_hint::first_fitting_line;
-use super::layout::{ChatLayout, editor_width, max_dock_rows, max_editor_rows, render_composer};
-use super::status::{fmt_elapsed_compact, shimmer_tool, summary_shimmer};
-use super::{
-    App, CatalogItem, CatalogKind, Panel, Setting, TranscriptClick, account_rows, commands::BuiltIn,
+use super::layout::{
+    ChatLayout, Header, editor_width, max_dock_rows, max_editor_rows, render_composer,
+    show_welcome_kitty,
 };
-use crate::accounts::AccountAccess;
+use super::picker::{ListRows, list};
+use super::search::Query;
+use super::status::{activity_dot, fmt_elapsed_compact, shimmer_tool, summary_shimmer};
+use super::workflows::StatusField;
+use super::{App, MenuClick, Panel, PickerPanel, TranscriptClick, commands::BuiltIn};
+use crate::bindings::Action;
 use crate::kitty;
 use crate::surface;
+use crate::terminal::links::Links;
 use crate::text::{safe_text, width::display_width};
+use crate::theme;
 
-pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App<'_>) {
+pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App<'_>, links: &mut Links) {
+    let theme = app.displayed_theme();
+    app.transcript.set_theme(theme);
+    theme::with_theme(theme, || draw_themed(frame, app, links));
+}
+
+fn draw_themed(frame: &mut Frame<'_>, app: &mut App<'_>, links: &mut Links) {
     let area = frame.area();
+    frame.buffer_mut().set_style(area, surface::screen_style());
     app.transcript_area = Rect::ZERO;
+    app.composer_area = Rect::ZERO;
     app.transcript_hits.clear();
+    app.menu_hits.clear();
     if area.width < 8 || area.height < 5 {
+        return;
+    }
+    if app.permissions.is_empty()
+        && let Panel::Help(view) = &mut app.panel
+    {
+        view.render_help(frame);
         return;
     }
     if app.permissions.is_empty()
         && let Panel::Pager { view, diffs_only } = &mut app.panel
     {
+        let paths = app.transcript.link_paths();
+        let paths: Vec<_> = paths.iter().map(String::as_str).collect();
         if *diffs_only {
             let lines = app.transcript.diff_lines(area.width);
             view.render_diff(frame, &lines);
+            let (area, visible) = view.visible(&lines);
+            links.collect(area, visible, &app.options.workspace, &paths);
         } else {
             let rows = app.transcript.viewport(area.width, true);
             view.render_transcript(frame, rows);
+            let (area, visible) = view.visible(&rows.lines);
+            links.collect(area, visible, &app.options.workspace, &paths);
         }
         return;
     }
     let working = app.turn_started_at.filter(|_| app.is_turn());
-    let image_row = u16::from(!app.images.is_empty());
+    let image_row = u16::from(app.has_attachments());
+    let header_style = if show_welcome_kitty(area, app.transcript.is_empty()) {
+        Header::Welcome
+    } else if app.transcript.has_completed_turn() {
+        Header::Compact
+    } else {
+        Header::Details
+    };
     let (rows, caret) = app.composer.viewport(
         editor_width(area.width),
-        max_editor_rows(area)
+        max_editor_rows(area, header_style)
             .saturating_sub(image_row as usize)
             .max(1),
     );
     let workspace = app.options.workspace.to_string_lossy();
     let dock_height = app
         .permissions
-        .front()
-        .map(|permission| permission.height(area, &workspace, max_dock_rows(area)));
-    let layout = ChatLayout::new(area, rows.len() as u16 + image_row, dock_height);
+        .front_mut()
+        .map(|permission| permission.height(area, &workspace, max_dock_rows(area, header_style)));
+    let layout = ChatLayout::new(
+        area,
+        rows.len() as u16 + image_row,
+        dock_height,
+        header_style,
+    );
     let modal = !matches!(app.panel, Panel::Compose) || !app.permissions.is_empty();
 
-    header(frame, app, layout.header);
-    conversation(frame, app, &layout, !modal, working);
+    header(frame, app, layout.header, header_style);
+    conversation(frame, app, &layout, !modal, working, links);
 
     if !modal {
         let draft = if app.composer.text().is_empty() {
@@ -70,13 +109,12 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App<'_>) {
             let names = app
                 .images
                 .iter()
-                .map(|image| safe_text(&image.name))
+                .map(|image| image.name.as_str())
+                .chain(app.files.iter().map(|file| file.name.as_str()))
+                .map(safe_text)
                 .collect::<Vec<_>>()
                 .join(" · ");
-            let label = surface::fit(
-                &format!("  Image · {names}  ·  Tab Manage"),
-                composer.width as usize,
-            );
+            let label = surface::fit(&format!("  Attachments · {names}"), composer.width as usize);
             frame.render_widget(
                 Paragraph::new(label).style(surface::raised()),
                 Rect::new(composer.x, composer.y, composer.width, 1),
@@ -84,7 +122,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App<'_>) {
             composer.y += 1;
             composer.height -= 1;
         }
-        render_composer(
+        app.composer_area = render_composer(
             frame,
             composer,
             draft,
@@ -100,15 +138,74 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App<'_>) {
         return;
     }
 
+    if let Panel::Models(picker) = &mut app.panel {
+        picker.render(frame, app.client.as_ref(), &app.models.history);
+        return;
+    }
+    let mut menu_hits = std::mem::take(&mut app.menu_hits);
     match &app.panel {
+        Panel::Compose if let Some(query) = &app.mentions.query => {
+            let keep_activity = u16::from(app.is_turn());
+            let mut area =
+                layout.command_popup(app.mentions.choices.len().max(1) as u16 + 1 + keep_activity);
+            area.height = area.height.saturating_sub(keep_activity);
+            if area.height > 1 {
+                clear_themed(frame, area);
+                let [results, hint] =
+                    Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+                let matcher = Query::new(query);
+                let items = app
+                    .mentions
+                    .choices
+                    .iter()
+                    .map(|file| {
+                        let name = surface::fit(
+                            &safe_text(file),
+                            usize::from(results.width.saturating_sub(2)),
+                        );
+                        ListItem::new(Line::from(matcher.spans(&name, Style::default())))
+                    })
+                    .collect();
+                if app.mentions.choices.is_empty() {
+                    let status = if app.mentions.scan.is_some() {
+                        "  Indexing workspace files…"
+                    } else {
+                        "  No matching workspace files"
+                    };
+                    frame.render_widget(Paragraph::new(status).style(surface::quiet()), results);
+                }
+                menu_hits.extend(
+                    list(frame, results, items, app.mentions.selected).hits(MenuClick::Mention),
+                );
+                render_hint(
+                    frame,
+                    hint,
+                    &[
+                        "  ↑↓ Move   Tab/Enter Attach   Esc Close",
+                        "  Tab Attach   Esc Close",
+                    ],
+                );
+            }
+        }
         Panel::Compose if app.slash_open() => {
             let commands = BuiltIn::matching(app.composer.text(), false);
-            let area = layout.command_popup(commands.len().max(1) as u16 + 1);
+            let keep_activity = u16::from(app.is_turn());
+            let mut area = layout.command_popup(commands.len().max(1) as u16 + 1 + keep_activity);
+            area.height = area.height.saturating_sub(keep_activity);
             if area.height > 1 {
-                frame.render_widget(Clear, area);
+                clear_themed(frame, area);
                 let [list, hint] =
                     Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
-                command_rows(frame, list, commands, app.slash_selected);
+                menu_hits.extend(
+                    command_rows(
+                        frame,
+                        list,
+                        commands,
+                        app.slash_selected,
+                        app.composer.text(),
+                    )
+                    .hits(MenuClick::Slash),
+                );
                 render_hint(
                     frame,
                     hint,
@@ -119,15 +216,21 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App<'_>) {
                 );
             }
         }
-        Panel::Compose | Panel::Pager { .. } => {}
-        Panel::Accounts(index) => accounts(frame, app, *index),
+        Panel::Compose | Panel::Help(_) | Panel::Pager { .. } => {}
+        Panel::Accounts(picker) => menu_hits.extend(
+            picker
+                .render(frame, app)
+                .hits(MenuClick::rows(PickerPanel::Account)),
+        ),
         Panel::Key(input) => {
             let account = &app.options.accounts[input.account];
             let hint = account.key_variable.as_deref().unwrap_or("API key");
-            let text = format!(
-                "{hint}\n\n{}\n\nHeld in memory until AGK exits.",
-                input.mask()
-            );
+            let storage = if app.save_key.is_some() {
+                "Saved in the system keyring when available."
+            } else {
+                "Held in memory until AGK exits."
+            };
+            let text = format!("{hint}\n\n{}\n\n{storage}", input.mask());
             message(
                 frame,
                 &format!("{} API key", account.name),
@@ -136,169 +239,46 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App<'_>) {
                 9,
             );
         }
-        Panel::Settings {
-            setting,
-            index,
-            query,
-        } => settings(frame, app, *setting, *index, query),
-        Panel::Usage => usage(frame, app),
-        Panel::Catalog {
-            kind,
-            items,
-            selected,
-            query,
-        } => catalog(frame, *kind, items, *selected, query),
-        Panel::Commands { query, selected } => {
-            let area = panel_at_bottom(frame.area(), 14);
-            let inner = dialog(
-                frame,
-                area,
-                "Command palette",
-                "↑↓ Move · Enter Run · Esc Close",
-            );
-            let [search, results] =
-                Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).areas(inner);
-            let text = if query.is_empty() {
-                Line::styled(" Search commands", surface::quiet())
-            } else {
-                Line::raw(format!(" {query}"))
-            };
-            frame.render_widget(Paragraph::new(text), search);
-            command_rows(frame, results, BuiltIn::matching(query, true), *selected);
-        }
-        Panel::Resume(thread) => {
-            let text = format!("Session ID\n\n› {thread}");
-            message(frame, "Resume session", &text, "Enter Open · Esc Cancel", 7);
-        }
-        Panel::Sessions(picker) => sessions(frame, app, picker),
-        Panel::Attach { path, selected } => attachments(frame, app, path, *selected),
-        Panel::Help => message(
-            frame,
-            "Keyboard shortcuts",
-            "Composer\n  Enter             Send prompt\n  Alt/Shift+Enter   Insert a newline\n  ↑↓                Move through the draft, then recall prompts\n  / or Ctrl+P       Browse commands\nTranscript\n  Wheel / PgUp/PgDn Scroll\n  Ctrl+Home/End     First / latest\n  Click / F4        Inspect tools, then Enter to toggle\n  Ctrl+T            Open detailed transcript\nPermissions\n  Shift+Tab         Cycle permission modes\n  ←→ / Enter       Pick an approval decision\n  y / n / Esc      Allow once / deny / cancel request\n  Esc / Ctrl+C    Interrupt a turn or exit",
-            "Esc Close",
-            19,
+        Panel::Settings(panel) => menu_hits.extend(
+            panel
+                .render(frame, app.client.as_ref())
+                .hits(MenuClick::rows(PickerPanel::Setting)),
         ),
+        Panel::Models(_) => {}
+        Panel::Usage => usage(frame, app),
+        Panel::Status => session_status(frame, app),
+        Panel::Theme(panel) => menu_hits.extend(
+            panel
+                .render(frame, app.theme)
+                .hits(MenuClick::rows(PickerPanel::Theme)),
+        ),
+        Panel::Statusline(panel) => panel.render(frame),
+        Panel::TextCommand(panel) => panel.render(frame),
+        Panel::Copy(panel) => {
+            menu_hits.extend(panel.render(frame).hits(MenuClick::rows(PickerPanel::Copy)))
+        }
+        Panel::Queue(panel) => menu_hits.extend(
+            panel
+                .render(frame, &app.followups)
+                .hits(MenuClick::rows(PickerPanel::Queue)),
+        ),
+        Panel::Catalog(panel) => menu_hits.extend(panel.render(frame)),
+        Panel::Commands(panel) => menu_hits.extend(
+            panel
+                .render(frame)
+                .hits(MenuClick::rows(PickerPanel::Command)),
+        ),
+        Panel::Resume(input) => input.render_session_id(frame),
+        Panel::Sessions(picker) => menu_hits.extend(
+            picker
+                .render(frame, app)
+                .hits(MenuClick::rows(PickerPanel::Session)),
+        ),
+        Panel::Attach(panel) => {
+            menu_hits.extend(panel.render(frame, app).hits(MenuClick::Attachment))
+        }
     }
-}
-
-fn attachments(frame: &mut Frame<'_>, app: &App<'_>, path: &str, index: usize) {
-    let area = panel_at_bottom(frame.area(), (app.images.len() + 7) as u16);
-    let inner = dialog(
-        frame,
-        area,
-        "Attach workspace image",
-        "↑↓ Move · Enter Add · Del Remove · Esc Close",
-    );
-    let [editor, list_area, info] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Min(0),
-        Constraint::Length(1),
-    ])
-    .areas(inner);
-    let label = if path.is_empty() {
-        "  Enter a workspace image path".to_owned()
-    } else {
-        format!("  › {path}")
-    };
-    frame.render_widget(
-        Paragraph::new(surface::fit(&label, editor.width as usize)).style(surface::raised()),
-        editor,
-    );
-    if !list_area.is_empty() && !app.images.is_empty() {
-        let items = app
-            .images
-            .iter()
-            .map(|image| ListItem::new(safe_text(&image.name)))
-            .collect();
-        list(frame, list_area, items, index);
-    }
-    let text = if !app.status.is_empty() {
-        &app.status
-    } else if !app
-        .client
-        .as_ref()
-        .is_some_and(crate::acp::Client::accepts_images)
-    {
-        "The active model cannot receive images · /model Choose"
-    } else {
-        "PNG, JPEG, GIF, WebP · Files are checked when you send"
-    };
-    frame.render_widget(
-        Paragraph::new(surface::fit(text, info.width as usize)).style(surface::quiet()),
-        info,
-    );
-}
-
-fn sessions(frame: &mut Frame<'_>, app: &App<'_>, picker: &super::sessions::Sessions) {
-    let matches = picker.matching();
-    let area = panel_at_bottom(frame.area(), (matches.len() + 6).clamp(8, 17) as u16);
-    let hint = if picker.next.is_some() {
-        "↑↓ Move · Enter Open · PgDn More · Esc Close"
-    } else {
-        "↑↓ Move · Enter Open · Esc Close"
-    };
-    let inner = dialog(frame, area, "Resume session", hint);
-    let [search, body, detail] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Min(1),
-        Constraint::Length(1),
-    ])
-    .areas(inner);
-    let query = if picker.query.is_empty() {
-        "  Filter by model or session ID".to_owned()
-    } else {
-        format!("  / {}", picker.query)
-    };
-    frame.render_widget(Paragraph::new(query).style(surface::raised()), search);
-    let mut items: Vec<_> = matches
-        .iter()
-        .map(|session| {
-            let title = safe_text(session.title.as_deref().unwrap_or(&session.id));
-            let label = Span::styled(
-                surface::fit(&title, usize::from(body.width.saturating_sub(4))),
-                Style::new().bold(),
-            );
-            let mut row = Line::from(label);
-            let description = match (session.model.is_empty(), session.age()) {
-                (true, Some(age)) => age,
-                (false, Some(age)) => format!("{} · {age}", safe_text(model_alias(&session.model))),
-                (false, None) => safe_text(model_alias(&session.model)),
-                _ => String::new(),
-            };
-            let room = usize::from(body.width).saturating_sub(row.width() + 6);
-            if room > 6 && !description.is_empty() {
-                row.push_span(Span::styled(
-                    format!("  {}", surface::fit(&description, room)),
-                    surface::quiet(),
-                ));
-            }
-            ListItem::new(row)
-        })
-        .collect();
-    items.push(ListItem::new(Line::styled(
-        "Open by ID…",
-        surface::accent(),
-    )));
-    list(frame, body, items, picker.selected.min(matches.len()));
-    let text = if app
-        .request
-        .is_some_and(|(_, kind)| kind == super::RequestKind::SessionList)
-    {
-        "Loading workspace sessions…"
-    } else if !app.status.is_empty() {
-        &app.status
-    } else if matches.is_empty() && !picker.query.is_empty() {
-        "No matching sessions"
-    } else if matches.is_empty() {
-        "No saved sessions in this workspace"
-    } else {
-        ""
-    };
-    frame.render_widget(
-        Paragraph::new(surface::fit(text, usize::from(detail.width))).style(surface::quiet()),
-        detail,
-    );
+    app.menu_hits = menu_hits;
 }
 
 fn conversation(
@@ -307,9 +287,19 @@ fn conversation(
     layout: &ChatLayout,
     interactive: bool,
     working: Option<Instant>,
+    links: &mut Links,
 ) {
     let area = layout.transcript;
+    if app.transcript.is_empty() && interactive {
+        welcome(frame, app, area);
+        return;
+    }
     let live_answer = app.transcript.has_live_answer();
+    let paths = if interactive && !app.slash_open() && app.mentions.query.is_none() {
+        Some(app.transcript.link_paths())
+    } else {
+        None
+    };
     let disclosure = app.transcript.take_disclosure();
     let transcript = app.transcript.viewport(area.width, false);
     let mut window = transcript.window(&mut app.scroll, usize::from(area.height));
@@ -323,6 +313,19 @@ fn conversation(
     let mut tool_running = false;
     for tool in &transcript.tools {
         tool_running |= tool.started.is_some();
+        if interactive
+            && let (Some(row), Some(id)) = (tool.disclosure, &tool.expandable)
+            && window.contains(&row)
+        {
+            let row = row - window.start;
+            let target = Rect::new(area.x, area.y + row as u16, area.width, 1);
+            if app.transcript_pointer.hovers(target) {
+                visible[row] =
+                    std::mem::take(&mut visible[row]).patch_style(surface::activity_hover());
+            }
+            app.transcript_hits
+                .push((target, TranscriptClick::Tool(id.clone())));
+        }
         if let Some(row) = tool
             .row
             .checked_sub(window.start)
@@ -347,6 +350,10 @@ fn conversation(
         }
     }
     let activity_y = area.y + ((visible.len() + 1).min(usize::from(area.height)) as u16);
+    if let Some(paths) = paths {
+        let paths: Vec<_> = paths.iter().map(String::as_str).collect();
+        links.collect(area, &visible, &app.options.workspace, &paths);
+    }
     frame.render_widget(Paragraph::new(visible), area);
 
     if !interactive || layout.working.is_empty() {
@@ -366,18 +373,81 @@ fn conversation(
         && !tool_running
         && !live_answer
     {
-        let row = Rect::new(area.x, activity_y, area.width, 1);
+        let y = if app.slash_open() {
+            layout.working.y
+        } else {
+            activity_y
+        };
+        let row = Rect::new(area.x, y, area.width, 1);
         frame.render_widget(Paragraph::new(activity_line(app, area.width, started)), row);
     }
 }
 
+fn welcome(frame: &mut Frame<'_>, app: &mut App<'_>, area: Rect) {
+    const TIPS: [&str; 4] = [
+        "Type / to see the available commands.",
+        "Use @ to attach a workspace file.",
+        "Use Shift+Tab to change permission mode.",
+        "Use /model to switch models.",
+    ];
+    let client = app.client.as_ref();
+    let current = client.map_or("", |client| client.session.as_str());
+    let fresh_draft = app.composer.text().is_empty() && !app.has_attachments();
+    let sessions: Vec<_> = app.welcome_sessions.recent(current).collect();
+    let width = usize::from(area.width);
+    let mut rows = vec![Line::default()];
+    if !sessions.is_empty() && area.height >= 5 {
+        let mut heading = Line::styled("  Recent sessions", surface::secondary().bold());
+        if fresh_draft {
+            heading.push_span(Span::styled(" · ↓ Select · Enter Resume", surface::quiet()));
+        }
+        rows.push(heading);
+        for (index, session) in sessions
+            .iter()
+            .take(usize::from(area.height.saturating_sub(4)))
+            .enumerate()
+        {
+            let title = session.title.as_deref().unwrap_or(&session.id);
+            let selected = fresh_draft && app.welcome_sessions.picker.selected == index;
+            let style = if selected {
+                surface::accent().bold()
+            } else {
+                surface::quiet()
+            };
+            if fresh_draft {
+                app.menu_hits.push((
+                    Rect::new(area.x, area.y + rows.len() as u16, area.width, 1),
+                    MenuClick::Welcome(index),
+                ));
+            }
+            let age = session
+                .age()
+                .map_or_else(String::new, |age| format!(" · {age}"));
+            rows.push(Line::styled(
+                surface::fit(
+                    &format!(
+                        "  {} {}{age}",
+                        if selected { "›" } else { " " },
+                        safe_text(title)
+                    ),
+                    width,
+                ),
+                style,
+            ));
+        }
+        rows.push(Line::default());
+    }
+    rows.push(Line::styled(
+        surface::fit(&format!("  {}", TIPS[app.welcome_tip % TIPS.len()]), width),
+        surface::quiet(),
+    ));
+    frame.render_widget(Paragraph::new(rows), area);
+}
+
 fn activity_line(app: &App<'_>, width: u16, started: Instant) -> Line<'static> {
-    let (label, phase) = if app.status.is_empty() {
-        app.summary.label().unwrap_or(("Working", started))
-    } else {
-        (app.status.as_str(), started)
-    };
-    let elapsed = fmt_elapsed_compact(started.elapsed().as_secs());
+    let (label, phase) = app.summary.label().unwrap_or(("Working", started));
+    let turn_time = started.elapsed();
+    let elapsed = fmt_elapsed_compact(turn_time.as_secs());
     let hint = if width >= 36 {
         format!("  {elapsed} · Esc interrupt")
     } else {
@@ -387,7 +457,7 @@ fn activity_line(app: &App<'_>, width: u16, started: Instant) -> Line<'static> {
         label,
         usize::from(width).saturating_sub(display_width(&hint) + 2),
     );
-    let mut spans = vec![Span::styled("• ", surface::quiet())];
+    let mut spans = vec![activity_dot(turn_time)];
     spans.extend(summary_shimmer(&label, phase.elapsed()));
     if width >= 64 {
         let used = spans.iter().map(Span::width).sum::<usize>() + display_width(&hint);
@@ -399,10 +469,35 @@ fn activity_line(app: &App<'_>, width: u16, started: Instant) -> Line<'static> {
     Line::from(spans)
 }
 
-fn header(frame: &mut Frame<'_>, app: &App<'_>, area: Rect) {
+fn header(frame: &mut Frame<'_>, app: &App<'_>, area: Rect, header: Header) {
     if area.is_empty() {
         return;
     }
+    if header == Header::Compact {
+        let client = app.client.as_ref();
+        let title = client
+            .and_then(|client| client.title.as_deref())
+            .unwrap_or("AGK");
+        let id = client.map_or("", |client| client.session.as_str());
+        let width = usize::from(area.width);
+        let id = surface::fit(&safe_text(id), width / 2);
+        let title = surface::fit(
+            &safe_text(title),
+            width.saturating_sub(display_width(&id) + 4),
+        );
+        let gap = width.saturating_sub(display_width(&title) + display_width(&id) + 2);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::raw(" "),
+                Span::raw(title).bold(),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(id, surface::quiet()),
+            ])),
+            area,
+        );
+        return;
+    }
+    let show_kitty = header == Header::Welcome;
     let directory =
         safe_text(&app.options.workspace.display().to_string()).replace(['\n', '\t'], " ");
     let session = app.client.as_ref().map_or_else(
@@ -417,24 +512,50 @@ fn header(frame: &mut Frame<'_>, app: &App<'_>, area: Rect) {
             )
         },
     );
-    let show_kitty = app.transcript.is_empty() && area.width >= kitty::WIDTH + 16;
     let indent = if show_kitty { kitty::WIDTH + 3 } else { 1 };
     let cells = usize::from(area.width.saturating_sub(indent + 1));
     let version = env!("CARGO_PKG_VERSION");
+    let mut heading = vec![
+        "AGK".bold(),
+        Span::styled(format!(" v{version}"), surface::quiet()),
+    ];
+    if let Some(title) = app
+        .client
+        .as_ref()
+        .and_then(|client| client.title.as_deref())
+    {
+        heading.push(Span::raw("  "));
+        heading.push(Span::raw(surface::fit(&safe_text(title), cells / 2)));
+    }
     let details = [
-        Line::from(vec!["AGK".bold(), format!(" v{version}").dim()]),
-        Line::styled(surface::fit(&safe_text(&session), cells), surface::quiet()),
+        Line::from(heading),
+        Line::styled(
+            surface::fit(&safe_text(&session), cells),
+            surface::secondary(),
+        ),
         Line::styled(surface::fit(&directory, cells), surface::quiet()),
     ];
     let mut lines = vec![Line::default()];
-    for (row, detail) in kitty::mark().into_iter().zip(details) {
-        let mut spans = vec![Span::raw(" ")];
-        if show_kitty {
+    if show_kitty {
+        let detail_offset = (usize::from(kitty::HEIGHT).saturating_sub(details.len())) / 2;
+        let mut details = details.into_iter();
+        for (index, row) in kitty::mark().into_iter().enumerate() {
+            let mut spans = vec![Span::raw(" ")];
             spans.extend(row);
-            spans.push(Span::raw("  "));
+            if index >= detail_offset
+                && let Some(detail) = details.next()
+            {
+                spans.push(Span::raw("  "));
+                spans.extend(detail.spans);
+            }
+            lines.push(Line::from(spans));
         }
-        spans.extend(detail.spans);
-        lines.push(Line::from(spans));
+    } else {
+        for detail in details {
+            let mut spans = vec![Span::raw(" ")];
+            spans.extend(detail.spans);
+            lines.push(Line::from(spans));
+        }
     }
     frame.render_widget(Paragraph::new(lines), area);
     if !show_kitty
@@ -462,41 +583,135 @@ fn effort(client: &crate::acp::Client) -> &str {
     }
 }
 
-fn model_alias(model: &str) -> &str {
+pub(super) fn model_alias(model: &str) -> &str {
     model.split_once('/').map_or(model, |(_, alias)| alias)
+}
+
+fn session_status(frame: &mut Frame<'_>, app: &App<'_>) {
+    let Some(client) = &app.client else {
+        message(frame, "Session status", "No open session", "Esc Close", 6);
+        return;
+    };
+    let mut lines = vec![
+        format!("Session     {}", safe_text(&client.session)),
+        format!(
+            "Workspace   {}",
+            safe_text(&app.options.workspace.display().to_string())
+        ),
+        format!("Model       {}", safe_text(&client.model)),
+        format!("Effort      {}", effort(client)),
+        format!("Permissions {}", permission_label(client)),
+    ];
+    if let Some(title) = &client.title {
+        lines.insert(0, format!("Title       {}", safe_text(title)));
+    }
+    if let Some(usage) = &client.usage {
+        lines.push(String::new());
+        lines.push(usage_text(usage, frame.area().width));
+    }
+    let text = lines.join("\n");
+    let height = (text.lines().count() as u16 + 4).min(frame.area().height);
+    message(frame, "Session status", &text, "Esc Close", height);
+}
+
+fn permission_label(client: &crate::acp::Client) -> &'static str {
+    match client.selected("tools").and_then(|value| value.as_str()) {
+        Some("auto") => "Auto",
+        Some("configured" | "manual") => "Manual",
+        Some("read-only") => "Read only",
+        Some("none") => "No tools",
+        _ => "",
+    }
+}
+
+fn permission_badge(label: &str, changed: bool) -> Span<'static> {
+    let (light, dark) = match label {
+        "Auto" => ((206, 239, 221), (28, 73, 55)),
+        "Manual" => ((255, 235, 188), (96, 61, 22)),
+        "Read only" => ((213, 231, 253), (32, 59, 90)),
+        _ => ((235, 218, 239), (72, 49, 79)),
+    };
+    let mut style = Style::new().bold();
+    if surface::color_enabled() {
+        let (r, g, b) = if surface::light_background() {
+            light
+        } else {
+            dark
+        };
+        style = surface::ink(Color::Rgb(24, 29, 36), Color::Rgb(250, 250, 250))
+            .bold()
+            .bg(Color::Rgb(r, g, b));
+    }
+    if changed {
+        style = style.add_modifier(Modifier::REVERSED);
+    }
+    Span::styled(format!(" {label} "), style)
+}
+
+fn context_percent(client: &crate::acp::Client) -> Option<u64> {
+    let context = client
+        .usage
+        .as_ref()?
+        .context
+        .filter(|context| context.size > 0)?;
+    Some(context.used.saturating_mul(100) / u64::from(context.size))
+}
+
+fn usage_indicator(client: &crate::acp::Client) -> Option<String> {
+    client.usage.as_ref().map(|usage| {
+        if let Some(percent) = context_percent(client) {
+            let filled = ((percent.min(100) * 4 + 50) / 100) as usize;
+            format!(
+                "Context {}{} {percent}%",
+                "▰".repeat(filled),
+                "▱".repeat(4 - filled)
+            )
+        } else {
+            format!(
+                "{} tokens",
+                compact_count(usage.turns.merge(usage.compaction).total())
+            )
+        }
+    })
+}
+
+fn status_field_style(field: StatusField, context_warning: bool) -> Style {
+    match field {
+        StatusField::Provider => surface::accent(),
+        StatusField::Model => Style::new().bold(),
+        StatusField::Effort => surface::secondary(),
+        StatusField::Usage if context_warning => surface::warning(),
+        StatusField::Usage => surface::usage(),
+        _ => surface::quiet(),
+    }
 }
 
 fn status(frame: &mut Frame<'_>, app: &App<'_>, status: Rect, note: Rect) {
     let mut labels = Vec::new();
     let mut usage_hint = None;
+    let mode_changed = app.mode_flash.is_some_and(|until| Instant::now() < until);
+    let context_warning = app
+        .client
+        .as_ref()
+        .and_then(context_percent)
+        .is_some_and(|percent| percent >= 80);
     if let Some(client) = &app.client {
         let provider = safe_text(&app.options.accounts[app.active].name);
         let model = model_alias(&client.model);
         let effort = effort(client);
-        let permission = match client.selected("tools").and_then(|value| value.as_str()) {
-            Some("auto") => "Auto",
-            Some("configured" | "manual") => "Manual",
-            Some("read-only") => "Read only",
-            Some("none") => "No tools",
-            _ => "",
+        let permission = permission_label(client);
+        let show_mode = !permission.is_empty() && status.width >= 18;
+        let mode_width = if show_mode {
+            3 + display_width(permission) + 2
+        } else {
+            0
         };
         let settings = match status.width {
-            60.. => format!("  ·  Effort {effort}  ·  {permission}"),
-            44.. => format!(" · {effort} · {permission}"),
-            18.. if !permission.is_empty() => format!(" · {permission}"),
+            60.. => format!("  ·  Effort {effort}"),
+            44.. => format!(" · {effort}"),
             _ => String::new(),
         };
-        let usage = client.usage.as_ref().map(|usage| {
-            if let Some(context) = usage.context.filter(|context| context.size > 0) {
-                let percent = context.used.saturating_mul(100) / u64::from(context.size);
-                format!("Context {percent}%")
-            } else {
-                format!(
-                    "{} tokens",
-                    compact_count(usage.turns.merge(usage.compaction).total())
-                )
-            }
-        });
+        let usage = usage_indicator(client);
         let indicator = if status.width >= 76 {
             usage.map_or_else(String::new, |value| format!("  ·  {value}"))
         } else if status.width >= 28
@@ -515,33 +730,111 @@ fn status(frame: &mut Frame<'_>, app: &App<'_>, status: Rect, note: Rect) {
             "  ".to_owned()
         };
         let remaining = usize::from(status.width).saturating_sub(
-            display_width(&provider) + display_width(&settings) + display_width(&indicator),
+            display_width(&provider)
+                + display_width(&settings)
+                + mode_width
+                + display_width(&indicator),
         );
-        labels.push(Span::styled(provider, surface::accent()));
-        labels.push(Span::raw(surface::fit(&safe_text(model), remaining)));
-        labels.push(Span::styled(settings, surface::quiet()));
-        let usage_style = if client
-            .usage
-            .as_ref()
-            .and_then(|usage| usage.context)
-            .is_some_and(|context| {
-                context.size > 0 && context.used.saturating_mul(100) >= u64::from(context.size) * 90
-            }) {
-            surface::warning()
-        } else {
-            surface::quiet()
-        };
-        labels.push(Span::styled(indicator, usage_style));
+        labels.push(Span::styled(
+            provider,
+            status_field_style(StatusField::Provider, context_warning),
+        ));
+        labels.push(Span::styled(
+            surface::fit(&safe_text(model), remaining),
+            status_field_style(StatusField::Model, context_warning),
+        ));
+        labels.push(Span::styled(
+            settings,
+            status_field_style(StatusField::Effort, context_warning),
+        ));
+        if show_mode {
+            labels.push(Span::styled(" · ", surface::quiet()));
+            labels.push(permission_badge(permission, mode_changed));
+        }
+        labels.push(Span::styled(
+            indicator,
+            status_field_style(StatusField::Usage, context_warning),
+        ));
     } else {
         labels.push(Span::styled(
             "  /accounts to choose a provider",
             surface::quiet(),
         ));
     }
-    frame.render_widget(Paragraph::new(Line::from(labels)), status);
-    let caption = if !app.status.is_empty() && app.retry_prompt.is_some() {
-        format!("  {} · Ctrl+R Retry", app.status)
-    } else if !app.status.is_empty() {
+    let line = if let (Some(client), Some(fields)) = (&app.client, &app.status_line.fields) {
+        usage_hint = None;
+        let values = fields.iter().filter_map(|field| {
+            let text = match field {
+                StatusField::Provider => Some(app.options.accounts[app.active].name.clone()),
+                StatusField::Model => Some(model_alias(&client.model).to_owned()),
+                StatusField::Effort => Some(format!("Effort {}", effort(client))),
+                StatusField::Permissions => Some(permission_label(client).to_owned()),
+                StatusField::Usage => usage_indicator(client),
+                StatusField::Session => Some(client.session.clone()),
+                StatusField::Workspace => Some(app.options.workspace.display().to_string()),
+            }?;
+            if text.is_empty() {
+                return None;
+            }
+            Some(if *field == StatusField::Permissions {
+                permission_badge(&text, mode_changed)
+            } else {
+                Span::styled(
+                    safe_text(&text),
+                    status_field_style(*field, context_warning),
+                )
+            })
+        });
+        let mut line = Line::default();
+        for value in values {
+            if !line.spans.is_empty() {
+                line.push_span(Span::styled(" · ", surface::quiet()));
+            }
+            line.push_span(value);
+        }
+        line
+    } else {
+        Line::from(labels)
+    };
+    frame.render_widget(Paragraph::new(line).style(surface::status_line()), status);
+    if app
+        .quit_deadline
+        .is_some_and(|deadline| Instant::now() < deadline)
+    {
+        let reminder = surface::fit("  Ctrl+C again to quit", usize::from(note.width));
+        frame.render_widget(Paragraph::new(reminder).style(surface::warning()), note);
+        return;
+    }
+    if let Some(notice) = &app.notice {
+        let composing = matches!(app.panel, Panel::Compose) && app.permissions.is_empty();
+        let ready =
+            app.composer.text().is_empty() && !app.has_attachments() && app.request.is_none();
+        let hint = if notice.retryable && app.retry_prompt.is_some() && ready {
+            Some(if composing {
+                "Ctrl+R Retry"
+            } else {
+                "Esc, then Ctrl+R"
+            })
+        } else if composing && !app.is_turn() && !app.slash_open() {
+            Some("Esc Dismiss")
+        } else {
+            None
+        };
+        notice.render(frame, note, hint);
+        return;
+    }
+    if let Some(flash) = app
+        .flash
+        .as_ref()
+        .filter(|flash| Instant::now() < flash.expires)
+    {
+        frame.render_widget(
+            Paragraph::new(format!("  {}", flash.text)).style(surface::secondary()),
+            note,
+        );
+        return;
+    }
+    let caption = if !app.status.is_empty() {
         format!("  {}", app.status)
     } else if app.transcript.activity_focused() {
         render_hint(
@@ -554,18 +847,74 @@ fn status(frame: &mut Frame<'_>, app: &App<'_>, status: Rect, note: Rect) {
             ],
         );
         return;
-    } else if let Some(usage) = usage_hint {
-        format!("  / Commands    /effort    {usage}")
-    } else {
+    } else if matches!(app.panel, Panel::Compose)
+        && app.permissions.is_empty()
+        && (app.is_turn() || !app.followups.queued.is_empty())
+    {
+        let queue = &app.followups;
+        let mut pending = Vec::new();
+        if !queue.steering.is_empty() {
+            pending.push(format!("{} steering", queue.steering.len()));
+        }
+        if !queue.queued.is_empty() {
+            pending.push(format!(
+                "{} queued{}",
+                queue.queued.len(),
+                if queue.paused { " (paused)" } else { "" }
+            ));
+        }
+        pending.push("/queue Manage".to_owned());
+        let summary = pending.join(" · ");
+        let steer = app.is_turn()
+            && !app.has_attachments()
+            && app
+                .client
+                .as_ref()
+                .is_some_and(|client| client.supports_steering);
+        let keys = if steer {
+            "Enter Steer · Tab Queue"
+        } else {
+            "Tab Queue"
+        };
+        let full = if app.is_turn() {
+            format!("  {keys} · {summary}")
+        } else {
+            format!("  {summary}")
+        };
+        render_hint(frame, note, &[&full, &format!("  {summary}"), "  /queue"]);
+        return;
+    } else if context_warning {
+        let percent = app
+            .client
+            .as_ref()
+            .and_then(context_percent)
+            .unwrap_or_default();
         render_hint(
             frame,
             note,
             &[
-                "  / Commands    Ctrl+P Palette    Wheel Scroll    F4 Calls    Shift+Tab Permissions    Ctrl+T Transcript",
-                "  / Commands    Ctrl+P Palette    Wheel Scroll    F4 Calls    Ctrl+T Transcript",
-                "  / Commands    /effort    Ctrl+P Search    Shift+Tab Permissions",
-                "  / Commands    /effort    Ctrl+P Search",
-                "  / Commands    /effort",
+                &format!("  {percent}% context used · /compact Summarize older context"),
+                "  /compact Summarize context",
+            ],
+        );
+        return;
+    } else if let Some(usage) = usage_hint {
+        format!("  / Commands    /effort    {usage}")
+    } else {
+        let palette = Action::Palette.hint("Palette");
+        let calls = Action::Calls.hint("Calls");
+        let permissions = Action::Permissions.hint("Permissions");
+        let transcript = Action::Transcript.hint("Transcript");
+        render_hint(
+            frame,
+            note,
+            &[
+                &format!(
+                    "  / Commands    {palette}    Wheel Scroll    {calls}    {permissions}    {transcript}"
+                ),
+                &format!("  / Commands    {palette}    Wheel Scroll    {calls}    {transcript}"),
+                &format!("  / Commands    /effort    {palette}    {permissions}"),
+                &format!("  / Commands    /effort    {palette}"),
                 "  / Commands",
             ],
         );
@@ -574,259 +923,13 @@ fn status(frame: &mut Frame<'_>, app: &App<'_>, status: Rect, note: Rect) {
     frame.render_widget(Paragraph::new(caption).style(surface::quiet()), note);
 }
 
-fn compact_count(value: u64) -> String {
+pub(crate) fn compact_count(value: u64) -> String {
     if value >= 1_000_000 {
         format!("{:.1}M", value as f64 / 1_000_000.0)
     } else if value >= 1_000 {
         format!("{:.1}k", value as f64 / 1_000.0)
     } else {
         value.to_string()
-    }
-}
-
-fn command_rows(frame: &mut Frame<'_>, inner: Rect, commands: Vec<BuiltIn>, selected: usize) {
-    if commands.is_empty() {
-        frame.render_widget(
-            Paragraph::new(" No matching commands").style(surface::quiet()),
-            inner,
-        );
-        return;
-    }
-    let items = commands
-        .into_iter()
-        .map(|command| {
-            ListItem::new(Line::from(vec![
-                Span::raw(format!("{:<16}", command.name())),
-                Span::styled(
-                    surface::fit(
-                        command.description(),
-                        usize::from(inner.width.saturating_sub(18)),
-                    ),
-                    surface::quiet(),
-                ),
-            ]))
-        })
-        .collect();
-    list(frame, inner, items, selected);
-}
-
-fn catalog(
-    frame: &mut Frame<'_>,
-    kind: CatalogKind,
-    items: &[CatalogItem],
-    selected: usize,
-    query: &str,
-) {
-    let title = kind.title();
-    if items.is_empty() {
-        let body = match kind {
-            CatalogKind::Skills => "No skills are available to add in this session.",
-            CatalogKind::Mcp => "No MCP tools are available in this session.",
-        };
-        message(frame, title, body, "Esc Close", 6);
-        return;
-    }
-    if kind == CatalogKind::Mcp {
-        mcp_catalog(frame, items, selected, query);
-        return;
-    }
-    let items = items
-        .iter()
-        .map(|item| {
-            let mut line = Line::from(item.id.as_str());
-            if !item.description.is_empty() {
-                line.push_span(Span::styled(
-                    format!("  {}", item.description),
-                    surface::quiet(),
-                ));
-            }
-            ListItem::new(line)
-        })
-        .collect();
-    menu(
-        frame,
-        title,
-        items,
-        selected,
-        "↑↓ Move · Enter Add to prompt · Esc Close",
-    );
-}
-
-fn mcp_catalog(frame: &mut Frame<'_>, items: &[CatalogItem], selected: usize, query: &str) {
-    let mut totals = BTreeMap::new();
-    for item in items {
-        *totals.entry(item.server.as_deref()).or_insert(0_usize) += 1;
-    }
-    let matches = CatalogItem::matches(items, query);
-    let title = format!(
-        "MCP tools  ·  {} {}  ·  {} {}",
-        totals.len(),
-        if totals.len() == 1 {
-            "server"
-        } else {
-            "servers"
-        },
-        items.len(),
-        if items.len() == 1 { "tool" } else { "tools" }
-    );
-    let preferred_height = (matches.len() + totals.len()).clamp(3, 15) as u16 + 9;
-    let area = panel_at_bottom(frame.area(), preferred_height);
-    let inner = dialog(
-        frame,
-        area,
-        &title,
-        "↑↓ Move · Enter Add to prompt · Esc Close",
-    );
-    let [filter, results, details] = Layout::vertical([
-        Constraint::Length(2),
-        Constraint::Min(1),
-        Constraint::Length(4),
-    ])
-    .areas(inner);
-    let search = if query.is_empty() {
-        Line::styled(
-            "  /  Filter by server, tool or description",
-            surface::quiet(),
-        )
-    } else {
-        Line::from(vec![
-            Span::styled("  /  ", surface::accent()),
-            Span::raw(query),
-        ])
-    };
-    frame.render_widget(Paragraph::new(search), filter);
-    if matches.is_empty() {
-        frame.render_widget(
-            Paragraph::new("  No matching tools").style(surface::quiet()),
-            results,
-        );
-        return;
-    }
-
-    let mut rows = Vec::new();
-    let mut server = None;
-    let mut selected_row = 0;
-    for (index, item) in matches.iter().enumerate() {
-        if index == 0 || server != item.server.as_deref() {
-            server = item.server.as_deref();
-            let count = totals[&server];
-            let label = server.unwrap_or("Tools");
-            rows.push(ListItem::new(Line::from(vec![
-                Span::styled(format!("  {label}"), surface::accent()),
-                Span::styled(
-                    format!("  {count} {}", if count == 1 { "tool" } else { "tools" }),
-                    surface::quiet(),
-                ),
-            ])));
-        }
-        if index == selected {
-            selected_row = rows.len();
-        }
-        rows.push(ListItem::new(format!(
-            "  {}",
-            item.name.as_deref().unwrap_or(&item.id)
-        )));
-    }
-    list(frame, results, rows, selected_row);
-    if let Some(item) = matches.get(selected) {
-        let inner = Rect {
-            x: details.x + 2,
-            y: details.y + 1,
-            width: details.width.saturating_sub(4),
-            height: details.height.saturating_sub(1),
-        };
-        let lines = vec![
-            Line::styled(item.id.as_str(), surface::accent()),
-            Line::styled(item.description.as_str(), surface::quiet()),
-        ];
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
-    }
-}
-
-fn settings(frame: &mut Frame<'_>, app: &App<'_>, setting: Setting, index: usize, query: &str) {
-    let title = match (setting, &app.client) {
-        (Setting::Effort, Some(client)) => {
-            format!("{} · {}", setting.title(), safe_text(&client.model))
-        }
-        _ => setting.title().to_owned(),
-    };
-    let choices = app
-        .client
-        .as_ref()
-        .map_or_else(Vec::new, |client| setting.choices(client, query));
-    if choices.is_empty() && query.is_empty() {
-        let text = match (app.client.is_some(), setting) {
-            (true, Setting::Effort) => "The selected model uses its default reasoning effort.",
-            (true, Setting::Model) => "This session offers no model choices.",
-            (false, Setting::Model) => "Open a session from /accounts to select a model.",
-            _ => "Open a session to change this setting.",
-        };
-        message(frame, &title, text, "Esc Close", 6);
-        return;
-    }
-    let current = app
-        .client
-        .as_ref()
-        .and_then(|client| client.selected(setting.key()));
-    let items: Vec<ListItem<'_>> = choices
-        .into_iter()
-        .map(|(value, name)| {
-            let marker = if Some(&value) == current {
-                if matches!(setting, Setting::Permissions) {
-                    "  ✓ Current"
-                } else {
-                    "  ✓"
-                }
-            } else {
-                ""
-            };
-            let mut line = Line::from(format!("{}{marker}", safe_text(&name)));
-            if let Some(description) = app
-                .client
-                .as_ref()
-                .and_then(|client| client.choice_description(setting.key(), &value))
-            {
-                let remaining = usize::from(frame.area().width).saturating_sub(line.width() + 4);
-                if remaining >= 16 {
-                    line.push_span(Span::styled(
-                        format!("  {}", surface::fit(&safe_text(description), remaining)),
-                        surface::quiet(),
-                    ));
-                }
-            }
-            ListItem::new(line)
-        })
-        .collect();
-    let hint = "↑↓ Move · Enter Apply · Esc Close";
-    if matches!(setting, Setting::Model) {
-        let area = panel_at_bottom(frame.area(), items.len().clamp(1, 18) as u16 + 4);
-        let inner = dialog(frame, area, &title, hint);
-        let [search, results] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
-        let search_line = if query.is_empty() {
-            Line::styled(" Type to filter", surface::quiet())
-        } else {
-            Line::from(format!(" / {query}"))
-        };
-        frame.render_widget(Paragraph::new(search_line), search);
-        if items.is_empty() {
-            frame.render_widget(
-                Paragraph::new(" No matching models").style(surface::quiet()),
-                results,
-            );
-        } else {
-            list(frame, results, items, index);
-        }
-    } else if matches!(setting, Setting::Permissions) {
-        let area = panel_at_bottom(frame.area(), items.len().clamp(1, 4) as u16 + 3);
-        let inner = dialog(frame, area, &title, hint);
-        frame.render_widget(
-            ratatui::widgets::Block::default().style(surface::raised()),
-            inner,
-        );
-        list(frame, inner, items, index);
-    } else {
-        menu(frame, &title, items, index, hint);
     }
 }
 
@@ -912,69 +1015,14 @@ fn usage_text(usage: &SessionUsage, width: u16) -> String {
     rows.join("\n")
 }
 
-fn accounts(frame: &mut Frame<'_>, app: &App<'_>, index: usize) {
-    let compact = frame.area().width < 64;
-    let items = account_rows(&app.options)
-        .into_iter()
-        .map(|(account, model)| {
-            let row = &app.options.accounts[account];
-            let model = row
-                .models
-                .get(model)
-                .map_or("No configured model", String::as_str);
-            let status = if app.keys[account].is_some() {
-                "Session key"
-            } else {
-                match row.access {
-                    AccountAccess::NoKeyRequired => "Built in",
-                    AccountAccess::Environment => "Environment",
-                    AccountAccess::Configured => "Env file",
-                    AccountAccess::MissingKey => "Add key",
-                }
-            };
-            let active = app.active == account
-                && app
-                    .client
-                    .as_ref()
-                    .is_some_and(|client| client.model == model);
-            let label = format!("{:<12}", row.name);
-            let model = model.split_once('/').map_or(model, |(_, id)| id);
-            let marker = if active { "  ✓" } else { "" };
-            let contents = if compact {
-                vec![
-                    Span::raw(label),
-                    Span::styled(status, surface::quiet()),
-                    Span::raw(marker),
-                    Span::raw(format!("  {}", safe_text(model))),
-                ]
-            } else {
-                vec![
-                    Span::raw(label),
-                    Span::raw(format!("{:<34}", surface::fit(&safe_text(model), 34))),
-                    Span::styled(status, surface::quiet()),
-                    Span::raw(marker),
-                ]
-            };
-            ListItem::new(Line::from(contents))
-        })
-        .collect();
-    menu(
-        frame,
-        "Accounts and models",
-        items,
-        index,
-        "↑↓ Move · Enter Use · k Enter key · Esc Close",
-    );
-}
-
-fn panel_at_bottom(screen: Rect, height: u16) -> Rect {
+pub(super) fn panel_at_bottom(screen: Rect, height: u16) -> Rect {
     let end = screen.bottom().saturating_sub(2);
     let height = height.min(end.saturating_sub(screen.top()));
     Rect::new(screen.x, end - height, screen.width, height)
 }
 
-fn dialog(frame: &mut Frame<'_>, area: Rect, title: &str, footer: &str) -> Rect {
-    frame.render_widget(Clear, area);
+pub(super) fn dialog(frame: &mut Frame<'_>, area: Rect, title: &str, footer: &str) -> Rect {
+    clear_themed(frame, area);
     let [title_area, inner, hint_area] = Layout::vertical([
         Constraint::Length(2),
         Constraint::Min(0),
@@ -982,7 +1030,7 @@ fn dialog(frame: &mut Frame<'_>, area: Rect, title: &str, footer: &str) -> Rect 
     ])
     .areas(area);
     frame.render_widget(
-        Paragraph::new(format!("  {title}")).style(Style::new().add_modifier(Modifier::BOLD)),
+        Paragraph::new(format!("  {title}")).style(surface::secondary().bold()),
         title_area,
     );
     let hint = format!("  {footer}");
@@ -990,31 +1038,31 @@ fn dialog(frame: &mut Frame<'_>, area: Rect, title: &str, footer: &str) -> Rect 
     inner
 }
 
-fn render_hint(frame: &mut Frame<'_>, area: Rect, candidates: &[&str]) {
+fn clear_themed(frame: &mut Frame<'_>, area: Rect) {
+    frame.render_widget(Clear, area);
+    frame.buffer_mut().set_style(area, surface::screen_style());
+}
+
+pub(super) fn render_hint(frame: &mut Frame<'_>, area: Rect, candidates: &[&str]) {
     let lines = candidates
         .iter()
         .map(|hint| Line::styled((*hint).to_owned(), surface::quiet()));
     frame.render_widget(Paragraph::new(first_fitting_line(lines, area.width)), area);
 }
 
-fn list(frame: &mut Frame<'_>, area: Rect, items: Vec<ListItem<'_>>, index: usize) {
-    let mut state = ListState::default().with_selected(Some(index));
-    frame.render_stateful_widget(
-        List::new(items)
-            .highlight_symbol("› ")
-            .highlight_style(surface::selected()),
-        area,
-        &mut state,
-    );
-}
-
-fn menu(frame: &mut Frame<'_>, title: &str, items: Vec<ListItem<'_>>, index: usize, footer: &str) {
+pub(super) fn menu(
+    frame: &mut Frame<'_>,
+    title: &str,
+    items: Vec<ListItem<'_>>,
+    index: usize,
+    footer: &str,
+) -> ListRows {
     let area = panel_at_bottom(frame.area(), items.len().clamp(1, 18) as u16 + 3);
     let inner = dialog(frame, area, title, footer);
-    list(frame, inner, items, index);
+    list(frame, inner, items, index)
 }
 
-fn message(frame: &mut Frame<'_>, title: &str, text: &str, footer: &str, height: u16) {
+pub(super) fn message(frame: &mut Frame<'_>, title: &str, text: &str, footer: &str, height: u16) {
     let area = panel_at_bottom(frame.area(), height);
     let inner = dialog(frame, area, title, footer);
     frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);

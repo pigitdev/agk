@@ -19,6 +19,7 @@ use crate::surface;
 use crate::text::safe_text;
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(32);
+const DOT_INTERVAL: Duration = Duration::from_millis(500);
 const SUMMARY_LIMIT: usize = 4096;
 
 #[derive(Default)]
@@ -55,8 +56,13 @@ pub(crate) fn frame_interval() -> Duration {
     if surface::color_enabled() {
         FRAME_INTERVAL
     } else {
-        Duration::from_secs(1)
+        DOT_INTERVAL
     }
+}
+
+pub(super) fn activity_dot(elapsed: Duration) -> Span<'static> {
+    let visible = (elapsed.as_millis() / DOT_INTERVAL.as_millis()).is_multiple_of(2);
+    Span::styled(if visible { "● " } else { "  " }, surface::accent())
 }
 
 // Match the desktop app's thinking and reasoning header timings.
@@ -123,6 +129,16 @@ fn rgb_color((r, g, b): (u8, u8, u8)) -> ratatui::style::Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_dot_blinks_without_moving_the_label() {
+        let visible = activity_dot(Duration::ZERO);
+        let hidden = activity_dot(DOT_INTERVAL);
+        assert_eq!(visible.content, "● ");
+        assert_eq!(hidden.content, "  ");
+        assert_eq!(visible.width(), hidden.width());
+        assert_eq!(visible, activity_dot(DOT_INTERVAL * 2));
+    }
 
     #[test]
     fn working_sweep_moves_without_modifying_the_text() {

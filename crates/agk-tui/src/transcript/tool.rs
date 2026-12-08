@@ -4,7 +4,7 @@ use ratatui::{
 };
 use serde_json::Value;
 
-use super::wrap_rows;
+use super::{shell, wrap_rows};
 use crate::surface;
 use crate::text::{lines::prefix_lines, safe_text};
 
@@ -12,13 +12,47 @@ pub(super) struct Activity<'a> {
     pub tool: &'a str,
     pub status: &'a str,
     pub arguments: Option<&'a Value>,
+    pub command: &'a [Line<'static>],
     pub text: Option<&'a str>,
-    pub changed_files: usize,
+    pub result: &'a ResultDetails,
+}
+
+#[derive(Default)]
+pub(super) struct ResultDetails {
+    duration: Option<Duration>,
+    exit_code: Option<i64>,
+    failure_tail: Option<String>,
+}
+
+impl ResultDetails {
+    pub fn from_acp(meta: &Value) -> Self {
+        Self {
+            duration: meta["durationMs"].as_u64().map(Duration::from_millis),
+            exit_code: meta["exitCode"].as_i64(),
+            failure_tail: meta["failureTail"].as_str().map(safe_text),
+        }
+    }
+
+    pub fn finish(&mut self, started: &mut Option<Instant>) {
+        let measured = started.take().map(|start| start.elapsed());
+        self.duration = self.duration.or(measured);
+    }
+
+    pub fn merge(&mut self, update: Self) {
+        self.duration = update.duration.or(self.duration);
+        self.exit_code = update.exit_code.or(self.exit_code);
+        if update.failure_tail.is_some() {
+            self.failure_tail = update.failure_tail;
+        }
+    }
 }
 
 impl Activity<'_> {
     pub fn rows(&self, width: usize, focused: bool, open: bool) -> Vec<Line<'static>> {
-        let (icon, status, tone) = status(self.status);
+        let (mut icon, status, tone) = status(self.status);
+        if self.tool == "process.run" && self.status == "completed" {
+            icon = "•";
+        }
         let (verb, subject, parameters) = self.invocation();
         let label = if focused {
             surface::selected()
@@ -30,33 +64,54 @@ impl Activity<'_> {
             Span::styled(verb.to_owned(), label),
         ];
         let mut suffix = Vec::new();
-        const STATUS_LANE: usize = 21;
-        let wide = width >= 64;
-        if !status.is_empty() {
+        if let Some(code) = self.result.exit_code.filter(|code| *code != 0) {
+            suffix.push(Span::raw("  "));
+            suffix.push(Span::styled(
+                format!(" Exit {code} "),
+                surface::selected().patch(tone).bold(),
+            ));
+        } else if !status.is_empty() {
             suffix.push(Span::styled(format!("  {status}"), tone));
         }
-        if wide {
-            let pad = STATUS_LANE.saturating_sub(suffix.iter().map(Span::width).sum());
-            suffix.push(Span::raw(" ".repeat(pad)));
-        }
-        if self.changed_files > 0 {
-            let caret = if open { '▾' } else { '▸' };
-            suffix.push(Span::styled(
-                format!("  {caret} {} changed", self.changed_files),
-                surface::quiet(),
-            ));
-        } else if self.arguments.is_some() || self.text.is_some() {
-            suffix.push(Span::styled(
-                if open { "  ▾" } else { "  ▸" },
-                surface::quiet(),
-            ));
+        if self.tool == "process.run"
+            && let Some(duration) = self.result.duration
+        {
+            let elapsed = if duration < Duration::from_secs(1) {
+                format!("{}ms", duration.as_millis())
+            } else {
+                crate::app::status::fmt_elapsed_compact(duration.as_secs())
+            };
+            suffix.push(Span::styled(format!("  {elapsed}"), surface::quiet()));
         }
         let mut remaining =
             width.saturating_sub(header.iter().chain(&suffix).map(Span::width).sum());
-        if !subject.is_empty() && remaining > 2 {
+        let command_clipped = self.command.first().is_some_and(|first| {
+            self.command.len() > 1 || first.width() > remaining.saturating_sub(2)
+        });
+        if !self.command.is_empty() && remaining > 2 {
+            let spans = shell::preview(self.command, remaining - 2);
+            remaining -= 2 + spans.iter().map(Span::width).sum::<usize>();
+            header.push(Span::raw("  "));
+            header.extend(spans);
+        } else if !subject.is_empty() && remaining > 2 {
+            let style = if matches!(
+                self.tool,
+                "fs.read"
+                    | "fs.write"
+                    | "fs.edit"
+                    | "fs.append"
+                    | "fs.stat"
+                    | "fs.exists"
+                    | "fs.list"
+                    | "skill.read"
+            ) {
+                surface::accent().underlined()
+            } else {
+                surface::accent()
+            };
             let span = Span::styled(
                 format!("  {}", surface::fit(&subject, remaining - 2)),
-                surface::accent(),
+                style,
             );
             remaining = remaining.saturating_sub(span.width());
             header.push(span);
@@ -67,13 +122,16 @@ impl Activity<'_> {
                 surface::quiet(),
             ));
         }
-        if wide {
-            let used = header.iter().chain(&suffix).map(Span::width).sum::<usize>();
-            header.push(Span::raw(" ".repeat(width.saturating_sub(used))));
-        }
         header.extend(suffix);
         let mut rows = vec![Line::from(header)];
         if open {
+            if command_clipped {
+                rows.extend(prefix_lines(
+                    wrap_rows(self.command, width.saturating_sub(4).max(1)),
+                    Span::styled("  └ ", surface::quiet()),
+                    Span::raw("    "),
+                ));
+            }
             if verb != self.tool {
                 rows.push(Line::styled(format!("    {}", self.tool), surface::quiet()));
             }
@@ -106,25 +164,59 @@ impl Activity<'_> {
                 };
                 rows.extend(detail(&format!("{name}: {text}"), width, surface::quiet()));
             }
-        } else if !(self.status == "completed"
-            && matches!(
-                self.tool,
-                "fs.search" | "fs.read" | "fs.list" | "process.run"
-            ))
-            && let Some(text) = self
-                .text
-                .and_then(|text| text.lines().find(|line| !line.trim().is_empty()))
+            if let Some(tail) = self.result.failure_tail.as_deref()
+                && self.text.is_none_or(|text| !text.contains(tail))
+            {
+                rows.extend(detail(
+                    &format!("Final output\n{tail}"),
+                    width,
+                    surface::quiet(),
+                ));
+            }
+        } else if let Some(text) = self.result.failure_tail.as_deref().or(self.text)
+            && (self.status != "completed" || !is_exploration(self.tool))
         {
             let style = if self.status == "failed" {
                 tone
             } else {
                 surface::quiet()
             };
-            rows.push(Line::from(vec![
-                Span::styled("  └ ", surface::quiet()),
-                Span::styled(surface::fit(text, width.saturating_sub(4)), style),
-            ]));
+            let mut lines: Vec<_> = text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .collect();
+            let start = if self.tool == "process.run" && self.status == "failed" {
+                lines.retain(|line| line.trim() != "…(truncated)…");
+                lines.len().saturating_sub(3)
+            } else {
+                usize::from(self.status == "completed" && text.starts_with("Exit status 0"))
+            };
+            rows.extend(
+                lines
+                    .into_iter()
+                    .skip(start)
+                    .take(3)
+                    .enumerate()
+                    .map(|(index, text)| {
+                        Line::from(vec![
+                            Span::styled(
+                                if index == 0 { "  └ " } else { "    " },
+                                surface::quiet(),
+                            ),
+                            Span::styled(surface::fit(text, width.saturating_sub(4)), style),
+                        ])
+                    }),
+            );
         }
+        rows
+    }
+
+    pub fn exploration_preview(&self, width: usize) -> Vec<Line<'static>> {
+        let mut rows = self.rows(width.saturating_add(2), false, false);
+        if let Some(summary) = rows.first_mut() {
+            summary.spans.remove(0);
+        }
+        rows.truncate(2);
         rows
     }
 
@@ -138,12 +230,15 @@ impl Activity<'_> {
         let (label, subject, extra) = match self.tool {
             "code.run" => ("Code Mode", "JavaScript".to_owned(), String::new()),
             "fs.read" => ("Read", path(), String::new()),
+            "fs.stat" => ("Inspect", path(), String::new()),
+            "fs.exists" => ("Check", path(), String::new()),
             "fs.list" => (
                 "List",
                 input("path").unwrap_or_else(|| ".".to_owned()),
                 String::new(),
             ),
             "fs.write" => ("Write", path(), String::new()),
+            "fs.append" => ("Append", path(), String::new()),
             "fs.edit" => ("Edit", path(), String::new()),
             "fs.search" => (
                 "Search",
@@ -151,22 +246,12 @@ impl Activity<'_> {
                 input("glob").map_or_else(String::new, |glob| format!("in {glob}")),
             ),
             "process.run" => {
-                let command = self
-                    .arguments
-                    .and_then(|args| args["command"].as_array())
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(|argument| {
-                        if argument.contains(char::is_whitespace) {
-                            one_line(&Value::from(argument).to_string())
-                        } else {
-                            one_line(argument)
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                ("Run", command, input("cwd").unwrap_or_default())
+                let verb = if matches!(self.status, "completed" | "failed") {
+                    "Ran"
+                } else {
+                    "Run"
+                };
+                (verb, String::new(), input("cwd").unwrap_or_default())
             }
             "skill.use" => (
                 "Use skill",
@@ -208,6 +293,13 @@ impl Activity<'_> {
         };
         (label, subject, extra)
     }
+}
+
+pub(super) fn is_exploration(tool: &str) -> bool {
+    matches!(
+        tool,
+        "fs.read" | "fs.list" | "fs.search" | "fs.exists" | "fs.stat"
+    )
 }
 
 fn compact_arguments(arguments: Option<&Value>) -> String {
@@ -267,3 +359,4 @@ fn detail(text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
         Span::raw("    "),
     )
 }
+use std::time::{Duration, Instant};

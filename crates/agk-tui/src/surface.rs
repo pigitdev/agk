@@ -6,7 +6,10 @@ use ratatui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::text::width::display_width;
+use crate::{
+    text::width::display_width,
+    theme::{self, Theme},
+};
 
 /// Codex shades submitted prompts separately from the editable composer.
 pub(crate) fn prompt_style(history: bool) -> Style {
@@ -37,15 +40,46 @@ pub(crate) fn centered(area: Rect, width: u16, height: u16) -> Rect {
 }
 
 pub(crate) fn quiet() -> Style {
-    Style::new().add_modifier(Modifier::DIM)
+    if color_enabled() {
+        Style::new().fg(rgb(resolved_theme().palette().muted))
+    } else {
+        Style::new().add_modifier(Modifier::DIM)
+    }
 }
 
 pub(crate) fn accent() -> Style {
-    accent_ink().add_modifier(Modifier::BOLD)
+    palette_ink(resolved_theme().palette().accent).add_modifier(Modifier::BOLD)
 }
 
-fn accent_ink() -> Style {
-    ink(Color::Rgb(36, 91, 157), Color::Rgb(132, 177, 247))
+pub(crate) fn secondary() -> Style {
+    palette_ink(resolved_theme().palette().secondary)
+}
+
+pub(crate) fn usage() -> Style {
+    palette_ink(resolved_theme().palette().usage)
+}
+
+pub(crate) fn status_line() -> Style {
+    let palette = resolved_theme().palette();
+    if color_enabled() {
+        Style::new()
+            .fg(rgb(palette.foreground))
+            .bg(rgb(palette.status_background))
+    } else {
+        Style::default()
+    }
+}
+
+fn palette_ink(color: Rgb) -> Style {
+    if color_enabled() {
+        Style::new().fg(rgb(color))
+    } else {
+        Style::default()
+    }
+}
+
+fn rgb((red, green, blue): Rgb) -> Color {
+    Color::Rgb(red, green, blue)
 }
 
 pub(crate) fn color_enabled() -> bool {
@@ -54,19 +88,28 @@ pub(crate) fn color_enabled() -> bool {
 }
 
 pub(crate) fn light_background() -> bool {
+    resolved_theme().light()
+}
+
+pub(crate) fn resolved_theme() -> Theme {
     static LIGHT: OnceLock<bool> = OnceLock::new();
-    *LIGHT.get_or_init(|| {
+    theme::active().resolved(*LIGHT.get_or_init(|| {
         std::env::var("COLORFGBG")
             .is_ok_and(|value| matches!(value.rsplit(';').next(), Some("7" | "15")))
-    })
+    }))
 }
 
 pub(crate) fn terminal_colors() -> (Rgb, Rgb) {
-    if light_background() {
-        ((30, 33, 38), (245, 246, 248))
-    } else {
-        ((220, 225, 235), (17, 20, 28))
+    let palette = resolved_theme().palette();
+    (palette.foreground, palette.background)
+}
+
+pub(crate) fn screen_style() -> Style {
+    if !color_enabled() || theme::active() == Theme::Auto {
+        return Style::default();
     }
+    let (foreground, background) = terminal_colors();
+    Style::new().fg(rgb(foreground)).bg(rgb(background))
 }
 
 pub(crate) fn ink(light: Color, dark: Color) -> Style {
@@ -85,22 +128,18 @@ pub(crate) fn activity_hover() -> Style {
     if !color_enabled() {
         return Style::new().add_modifier(Modifier::UNDERLINED);
     }
-    Style::new().bg(if light_background() {
-        Color::Rgb(229, 236, 247)
-    } else {
-        Color::Rgb(39, 49, 66)
-    })
+    let (foreground, background) = terminal_colors();
+    let (r, g, b) = blend(foreground, background, 0.16);
+    Style::new().bg(Color::Rgb(r, g, b))
 }
 
 pub(crate) fn raised() -> Style {
     if !color_enabled() {
         return Style::default();
     }
-    Style::new().bg(if light_background() {
-        Color::Rgb(231, 236, 243)
-    } else {
-        Color::Rgb(29, 34, 45)
-    })
+    let (foreground, background) = terminal_colors();
+    let (r, g, b) = blend(foreground, background, 0.09);
+    Style::new().bg(Color::Rgb(r, g, b))
 }
 
 pub(crate) fn warning() -> Style {

@@ -45,7 +45,8 @@ pub(super) fn choose(force: bool) -> Result<Option<Command>> {
         interactive(),
         "agk launcher requires an interactive terminal"
     );
-    let preference = preferences::config_directory().map(|root| root.join("launch-mode"));
+    let config = preferences::config_directory();
+    let preference = config.as_ref().map(|root| root.join("launch-mode"));
 
     let previous = preference.as_deref().map(load).transpose()?.flatten();
     if !force && let Some(mode) = previous {
@@ -71,8 +72,13 @@ pub(super) fn choose(force: bool) -> Result<Option<Command>> {
         },
     ];
     let saved = previous.and_then(|mode| MODES.iter().position(|candidate| *candidate == mode));
-    let Some((selected, remember)) =
-        agk_tui::choose_interface(&choices, saved, preference.is_some())?
+    let theme = config.map(|root| root.join("theme.json"));
+    let Some((selected, remember)) = agk_tui::choose_interface_with_theme(
+        &choices,
+        saved,
+        preference.is_some(),
+        preferences::load_theme(theme.as_deref()),
+    )?
     else {
         return Ok(None);
     };

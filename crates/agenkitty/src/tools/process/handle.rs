@@ -273,6 +273,7 @@ impl ProcessSpawnTool {
             &self.limits,
             &self.sandbox,
             self.egress_proxy,
+            None,
         )?;
 
         let mut cmd = tokio::process::Command::from(std_cmd);

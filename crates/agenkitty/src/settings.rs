@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use agenkitty_core::{
     PolicyDecision, PolicyEvaluator, SessionConfiguration, SessionIdentity, ToolMode, ToolProfile,
@@ -27,10 +30,18 @@ pub(crate) struct ConfigChange {
 pub(crate) struct SessionSettings {
     pub workspace: PathBuf,
     pub models: Vec<String>,
+    pub model_listing: BTreeMap<String, ModelListing>,
     pub default_effort: Option<ThinkingLevel>,
     pub thought_summaries: bool,
     pub default_profile: ToolProfile,
     pub overrides: ConfigChange,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ModelListing {
+    pub context: Option<u64>,
+    pub images: Option<bool>,
+    pub reasoning: Option<bool>,
 }
 
 impl SessionSettings {
@@ -122,8 +133,23 @@ impl SessionSettings {
         let models: Vec<_> = self
             .models
             .iter()
-            .map(|model| json!({"value":model,"name":model,
-                "_meta":{"io.github.pigitdev.agk/imageInput":crate::attachments::model_accepts_images(model)}}))
+            .map(|model| {
+                let id = ModelRef::new(model.as_str());
+                let catalog = agk::server::catalog::lookup(&id).or_else(|| {
+                    (id.provider() == Some("openrouter"))
+                        .then(|| agk::server::catalog::lookup(&ModelRef::new(id.model())))
+                        .flatten()
+                });
+                let listed = self.model_listing.get(model).cloned().unwrap_or_default();
+                let context = listed.context.or_else(|| catalog.map(|entry| u64::from(entry.context_window)));
+                let images = listed.images.or_else(|| catalog.map(|entry| entry.vision));
+                let reasoning = listed.reasoning.or_else(|| catalog.map(|entry| entry.reasoning))
+                    .or_else(|| (effort_levels(model).len() > 1).then_some(true));
+                json!({"value":model,"name":model, "_meta":{
+                    "io.github.pigitdev.agk/imageInput":crate::attachments::model_accepts_images(model),
+                    (agk_core::stream::MODEL_DETAILS_META):{"contextWindow":context,"images":images,"reasoning":reasoning}
+                }})
+            })
             .collect();
         let mut controls = vec![json!({
             "id":"model","name":"Model","type":"select","category":"model",
@@ -140,7 +166,7 @@ impl SessionSettings {
             "id":"tools", "name":"Permission mode", "type":"select", "category":"mode",
             "currentValue":config.tool_profile,
             "options":[
-                {"value":ToolProfile::Auto,"name":"Auto","description":"Apply ordinary workspace edits and ask for other restricted actions."},
+                {"value":ToolProfile::Auto,"name":"Auto","description":"Allow ordinary workspace edits and known read-only commands. Ask about higher-risk actions."},
                 {"value":ToolProfile::Configured,"name":"Manual","description":"Review actions that require approval under workspace rules."},
                 {"value":ToolProfile::ReadOnly,"name":"Read only","description":"Inspect the workspace with read-only tools."},
                 {"value":ToolProfile::None,"name":"No tools"}
@@ -185,9 +211,17 @@ pub(crate) fn session_tool_decision(
         && policy
             .spec(&call.tool_id)
             .is_some_and(|spec| policy.explicit_mode(spec).is_none())
-        && workspace.is_some_and(|workspace| crate::tools::fs::is_auto_edit(workspace, call))
+        && let Some(workspace) = workspace
     {
-        return PolicyDecision::Allow;
+        if crate::tools::fs::is_auto_edit(workspace, call)
+            || crate::tools::patch::is_auto_patch(workspace, call)
+        {
+            return PolicyDecision::Allow;
+        }
+        #[cfg(unix)]
+        if let Some(args) = crate::tools::process::auto_read_args(workspace, call) {
+            return PolicyDecision::Rewrite { args };
+        }
     }
     decision
 }
@@ -262,6 +296,15 @@ mod tests {
             evaluate(&defaults, ToolProfile::Auto, &write),
             PolicyDecision::Allow
         );
+        let patch = call(
+            "patch.apply",
+            json!({"patch":
+            "*** Begin Patch\n*** Add File: src/new.rs\n+fn fixture() {}\n*** End Patch"}),
+        );
+        assert_eq!(
+            evaluate(&defaults, ToolProfile::Auto, &patch),
+            PolicyDecision::Allow
+        );
         assert!(matches!(
             evaluate(&defaults, ToolProfile::Configured, &write),
             PolicyDecision::Ask { .. }
@@ -274,6 +317,17 @@ mod tests {
             call(
                 "fs.write",
                 json!({"path":".agenkitty/config.toml","content":"fixture"}),
+            ),
+            call("fs.write", json!({"path":".mcp.json","content":"{}"})),
+            call(
+                "patch.apply",
+                json!({"patch":
+                "*** Begin Patch\n*** Add File: .cargo/config.toml\n+[build]\n*** End Patch"}),
+            ),
+            call(
+                "patch.apply",
+                json!({"patch":
+                "*** Begin Patch\n*** Delete File: file.txt\n*** End Patch"}),
             ),
             call("fs.remove", json!({"path":"file.txt"})),
         ] {
@@ -294,6 +348,40 @@ mod tests {
                 evaluate(&policy, ToolProfile::Auto, &write),
                 policy.evaluate_call(&write)
             );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auto_read_commands_respect_explicit_command_policy() {
+        use crate::tools::process::auto_read_args;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let call = ToolCall::new("fixture-read", "process.run", json!({"command":["pwd"]}));
+        if auto_read_args(root, &call).is_none() {
+            return;
+        }
+        for (mode, profile, expected) in [
+            (None, ToolProfile::Auto, "read-only"),
+            (None, ToolProfile::Configured, "ask"),
+            (Some(ToolMode::Ask), ToolProfile::Auto, "ask"),
+            (Some(ToolMode::Deny), ToolProfile::Auto, "deny"),
+        ] {
+            let policy = PolicyEvaluator::new(
+                PolicyConfigSection {
+                    command_mode: mode,
+                    ..Default::default()
+                },
+                crate::tools::builtin_tool_specs(),
+            );
+            let actual = match session_tool_decision(&policy, Some(profile), Some(root), &call) {
+                PolicyDecision::Rewrite { .. } => "read-only",
+                PolicyDecision::Ask { .. } => "ask",
+                PolicyDecision::Deny { .. } => "deny",
+                PolicyDecision::Allow => "allow",
+            };
+            assert_eq!(actual, expected);
         }
     }
 }

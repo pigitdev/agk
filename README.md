@@ -13,15 +13,21 @@ cargo run --locked -p agenkitty --bin agk
 
 The summary example uses a mock model and needs no API key. See the [Agenkit guide](docs/guides/agenkit/README.md) for runtime setup and the [Qwen example](examples/agenkitty-qwen/README.md) for running the `agk` CLI with a provider.
 
-In a terminal, `agk` opens the launcher on first use. Use ↑/↓ to choose TUI, MCP, ACP, or command help, Space to remember the choice, and Enter to open it. Use `agk launcher` to choose again. The TUI opens directly with `agk tui`. Type `/` for commands or press Ctrl+P to search them. Use `/model` to choose a model for the active session. `/accounts` shows configured providers and their key status. Use `/skills` and `/mcp` to browse the active session’s available skills and MCP tools and add a selection to the draft. Use `/attach` to manage workspace images for a model that accepts them.
+In a terminal, `agk` opens the launcher on first use. Use ↑/↓ to choose TUI, MCP, ACP, or command help, Space to remember the choice, and Enter to open it. Use `agk launcher` to choose again. The TUI opens directly with `agk tui`. Type `/` for commands or press Ctrl+P to search them, including during a turn. `/accounts` shows configured providers and their key status. Use `/skills` and `/mcp` to browse the active session’s available skills and MCP tools and add a selection to the draft. Use `/attach` to manage workspace images for a model that accepts them.
+
+`/model` focuses your most-used available model based on completed TUI turns and lists up to six recent models. Use **Show older models** to browse the rest, or type to search every model the session offers. Model history is shared across workspaces and survives a restart.
 
 Scroll with the mouse wheel or PgUp/PgDn. The transcript stays anchored while you read older output. Use Ctrl+Home for the first row and Ctrl+End or **Jump to latest** to follow the live turn again. Click a tool row to inspect it, or use F4, ↑/↓, and Enter. Press Ctrl+T for the detailed transcript, `/` to find text in it, and Ctrl+Shift+C to copy a mouse selection through a terminal that supports clipboard writes. Use `/diff` to review captured file changes.
+
+From the composer, press Ctrl+C once to interrupt any running turn and see the quit hint. Press it again within one second to quit, or use `/quit` directly.
 
 The TUI shows displayable thought summaries from supported Gemini models as a temporary inline status. Running tools animate on their own transcript rows. ACP clients can request displayable summaries by starting `agk acp --provider gemini --thought-summaries`.
 
 `/mcp` groups available tools by server. Type to filter by server, tool, or description. The transcript displays shortened tool invocations, MCP result previews, and tool errors. Inline and display LaTeX math in assistant Markdown use Unicode terminal notation.
 
 The TUI remembers model, reasoning effort, and permission selections as defaults for new sessions in the same workspace. Explicit CLI settings take precedence. Use `/resume` to reopen an existing conversation with its saved session settings.
+
+In `/accounts`, select a provider and press **k** to add or replace its API key. AGK remembers keys in the OS keyring for TUI, ACP, and headless runs. Use `agk auth status` to check saved keys and `agk auth remove <provider>` to remove one. See [provider credentials](docs/guides/agenkit/session-interfaces.md#provider-credentials) for endpoint scoping and headless setup.
 
 New sessions start in Auto permission mode. Ordinary edits inside the workspace can proceed under the workspace policy. Commands, sensitive edits, and other restricted actions use the existing approval rules. When a tool asks for approval, use arrows and Enter or click a decision in the review panel. Use Shift+Tab to cycle Auto, Manual, and Read only, or open `/permissions` for all modes. The reasoning picker displays the levels advertised for the current model in the provider capability catalogue.
 

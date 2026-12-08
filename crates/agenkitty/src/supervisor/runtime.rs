@@ -51,6 +51,7 @@ pub struct AgentRunOptions {
     pub system: String,
     pub prompt: String,
     pub thread_id: Option<String>,
+    /// Model steps allowed per turn. Zero means unlimited.
     pub max_steps_per_turn: u32,
     pub tool_ids: Vec<String>,
 }
@@ -546,6 +547,12 @@ impl FrameworkRunner {
         }
     }
 
+    pub(crate) fn session_workspace(&self) -> Option<&std::path::Path> {
+        self.settings
+            .as_ref()
+            .map(|settings| settings.workspace.as_path())
+    }
+
     pub(crate) fn with_session_settings(mut self, settings: SessionSettings) -> Self {
         self.settings = Some(settings);
         self
@@ -646,8 +653,12 @@ impl FrameworkRunner {
                     .as_ref()
                     .map(|config| config.effort)
                     .unwrap_or_default(),
-            )
-            .max_steps_per_turn(options.max_steps_per_turn);
+            );
+        config = if options.max_steps_per_turn == 0 {
+            config.without_step_limit()
+        } else {
+            config.max_steps_per_turn(options.max_steps_per_turn)
+        };
         if thought_summaries {
             config = config.provider_option(
                 "extra_body",
@@ -700,13 +711,13 @@ impl FrameworkRunner {
                     // The central policy gate (F1) runs first: a denied call
                     // never reaches context injection or a runtime. `Ask`
                     // resolves through the host approver (M1d) and fails
-                    // closed without one — the same semantics the secret
-                    // runtime uses. The dispatch evaluator only ever returns
-                    // Allow / Ask / Deny (argument rewriting is the
-                    // context-injection layer's job below, not the policy
-                    // decision's), so `Rewrite` is not produced here.
+                    // closed without one. Auto may attach a tighter process
+                    // sandbox to a recognized read-only command.
                     match session_tool_decision(&policy, tool_profile, workspace.as_deref(), call) {
                         PolicyDecision::Deny { reason } => return ToolDecision::Block { reason },
+                        PolicyDecision::Rewrite { args } => {
+                            return ToolDecision::ReplaceArgs { args };
+                        }
                         PolicyDecision::Ask { reason } => {
                             let Some(approver) = approver else {
                                 return ToolDecision::Block {
@@ -723,7 +734,7 @@ impl FrameworkRunner {
                                 }
                             }
                         }
-                        _ => {}
+                        PolicyDecision::Allow => {}
                     }
                     let args = &call.args;
                     // Session and memory tools each need their own
@@ -806,8 +817,12 @@ impl FrameworkRunner {
             .as_ref()
             .zip(configuration.as_ref())
             .map(|(settings, configuration)| settings.config_options(configuration));
+        let prompt = content
+            .as_ref()
+            .map_or_else(|| options.prompt.clone(), Content::as_text);
+        let preview = super::session_title::preview(&prompt);
         let identity = self
-            .persist_identity(&thread_id, &options, configuration)
+            .persist_identity(&thread_id, &options, configuration, preview)
             .await?;
         if let Some(config_options) = config_options
             && let Some(sender) = live.as_mut().and_then(|live| live.configuration_tx.take())
@@ -982,7 +997,8 @@ impl FrameworkRunner {
             .open(None)
             .await?;
         let id = session.id().as_str().to_owned();
-        self.persist_identity(&id, options, configuration).await?;
+        self.persist_identity(&id, options, configuration, None)
+            .await?;
         Ok(id)
     }
 
@@ -1102,6 +1118,8 @@ impl FrameworkRunner {
                         SessionEventKind::ToolFailed,
                         SessionEventKind::ToolBlocked,
                         SessionEventKind::SessionUsage,
+                        SessionEventKind::Stopped,
+                        SessionEventKind::Failed,
                     ],
                     ..SessionEventFilter::default()
                 },
@@ -1117,7 +1135,7 @@ impl FrameworkRunner {
         Ok(())
     }
 
-    async fn owned_session_identity(&self, id: &str) -> Result<SessionIdentity> {
+    pub(crate) async fn owned_session_identity(&self, id: &str) -> Result<SessionIdentity> {
         Ok(self.owned_session_configuration(id).await?.0)
     }
 
@@ -1144,6 +1162,7 @@ impl FrameworkRunner {
         thread_id: &str,
         options: &AgentRunOptions,
         configuration: Option<SessionConfiguration>,
+        preview: Option<String>,
     ) -> Result<SessionIdentity> {
         let now = current_time_ms();
         let existing_identity = self.session_runtime.store().identity(thread_id).await?;
@@ -1158,6 +1177,15 @@ impl FrameworkRunner {
             .or_else(|| self.project_id.clone());
         let identity = SessionIdentity {
             thread_id: thread_id.to_owned(),
+            deleted_at_ms: existing_identity
+                .as_ref()
+                .and_then(|identity| identity.deleted_at_ms),
+            title: existing_identity
+                .as_ref()
+                .and_then(|identity| identity.title.clone()),
+            preview: existing_identity
+                .and_then(|identity| identity.preview)
+                .or(preview),
             agent_id: options.agent_id.clone(),
             model: configuration
                 .as_ref()
@@ -1182,6 +1210,134 @@ impl FrameworkRunner {
             Some(config) => Ok(store.upsert_configured_identity(identity, config).await?),
             None => Ok(store.upsert_identity(identity).await?),
         }
+    }
+
+    pub(crate) async fn rename_session(
+        &self,
+        id: &str,
+        title: &str,
+        only_if_untitled: bool,
+    ) -> Result<Option<String>> {
+        let Some(title) = super::session_title::normalize(title) else {
+            bail!("Enter a session title");
+        };
+        let _lock = self.lock_turn(id)?;
+        let (mut identity, _) = self.owned_session_configuration(id).await?;
+        if only_if_untitled && identity.title.is_some() {
+            return Ok(None);
+        }
+        identity.title = Some(title.clone());
+        self.session_runtime
+            .store()
+            .upsert_identity(identity)
+            .await?;
+        Ok(Some(title))
+    }
+
+    pub(crate) async fn set_session_deleted(&self, id: &str, deleted: bool) -> Result<()> {
+        let _lock = self.lock_turn(id)?;
+        let store = self.session_runtime.store();
+        let (mut identity, _) = SessionHost::new(store.clone())
+            .local_configured_record(id, self.project_id.as_deref())
+            .await?
+            .context("session not found in this workspace")?;
+        identity.deleted_at_ms = deleted.then(current_time_ms);
+        store.upsert_identity(identity).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn generate_session_title(&self, id: &str, prompt: &str) -> Option<String> {
+        let identity = self.owned_session_identity(id).await.ok()?;
+        if identity.title.is_some()
+            || identity.preview != super::session_title::preview(prompt)
+            || ModelRef::new(&identity.model).provider() == Some("local")
+        {
+            return None;
+        }
+        let title = super::session_title::generate(&self.agenkit, &identity.model, prompt).await?;
+        self.rename_session(id, &title, true).await.ok().flatten()
+    }
+
+    pub(crate) async fn fork_session(&self, id: &str, name: Option<&str>) -> Result<String> {
+        let _lock = self.lock_turn(id)?;
+        let (identity, configuration) = self.owned_session_configuration(id).await?;
+        let source = self.open_existing_session(id).await?;
+        let store = self.session_runtime.store();
+        let host = SessionHost::new(store.clone());
+        let mut fork = host
+            .fork_live_session(&source, &identity)
+            .await?
+            .context("Session storage doesn’t support forking")?;
+        if let Some(name) = name {
+            fork.title = super::session_title::normalize(name);
+        }
+        let thread = fork.thread_id.clone();
+        if let Some(configuration) = configuration {
+            store
+                .upsert_configured_identity(fork, configuration)
+                .await?;
+        } else {
+            store.upsert_identity(fork).await?;
+        }
+        Ok(thread)
+    }
+
+    pub(crate) async fn export_session_markdown(&self, id: &str, path: &str) -> Result<()> {
+        use crate::tools::fs::common::{checked_target_path, is_protected_path};
+        use std::io::Write;
+        let _lock = self.lock_turn(id)?;
+        let identity = self.owned_session_identity(id).await?;
+        let settings = self.settings.as_ref().context("No workspace is open")?;
+        let workspace = settings.workspace.canonicalize()?;
+        let target = checked_target_path(&workspace, path, "session export")?;
+        let parent = target
+            .parent()
+            .context("Choose a filename in the workspace")?
+            .canonicalize()?;
+        let canonical_target = parent.join(target.file_name().context("Choose a filename")?);
+        anyhow::ensure!(
+            !is_protected_path(std::path::Path::new(path))
+                && canonical_target
+                    .strip_prefix(&workspace)
+                    .is_ok_and(|relative| !is_protected_path(relative)),
+            "Choose an export location in the workspace"
+        );
+        let session = self.open_existing_session(id).await?;
+        let history = session.history().await?;
+        let mut output = tempfile::NamedTempFile::new_in(&parent)?;
+        writeln!(
+            output,
+            "# {}\n",
+            identity.display_title().unwrap_or("AGK session")
+        )?;
+        for message in history {
+            let role = match message.role {
+                agk_core::Role::User => "User",
+                agk_core::Role::Assistant => "Assistant",
+                _ => continue,
+            };
+            let text = redact_text_to_limit(&message.text(), usize::MAX);
+            if !text.trim().is_empty() {
+                writeln!(output, "## {role}\n\n{text}\n")?;
+            }
+        }
+        output
+            .persist_noclobber(canonical_target)
+            .map_err(|err| err.error)?;
+        Ok(())
+    }
+
+    pub(crate) async fn compact_session(&self, id: &str) -> Result<(bool, agk_core::SessionUsage)> {
+        let _lock = self.lock_turn(id)?;
+        let (identity, options) = self.owned_session_configuration(id).await?;
+        let model = options.map_or(identity.model, |options| options.model);
+        let session = AgentSession::builder(&self.agenkit)
+            .principal(local_principal())
+            .config(AgentConfig::new().model(ModelRef::new(model)))
+            .open_existing(AgentThreadId::new(id))
+            .await?;
+        let compacted = session.compact_context().await?;
+        Ok((compacted, session.usage_snapshot().await?))
     }
 
     fn lock_turn(&self, thread_id: &str) -> Result<Option<TurnLock>> {
@@ -1611,6 +1767,7 @@ mod tests {
         .unwrap()
         .with_approver(Arc::new(crate::policy::StaticApprover(true)))
         .with_session_settings(SessionSettings {
+            model_listing: Default::default(),
             workspace: root.clone(),
             models: vec!["local/default".into()],
             default_effort: None,
@@ -1724,6 +1881,7 @@ mod tests {
         )
         .unwrap()
         .with_session_settings(SessionSettings {
+            model_listing: Default::default(),
             workspace: root.to_path_buf(),
             models: vec![default_model.into(), chosen_model.into()],
             default_effort: None,

@@ -15,6 +15,7 @@ pub(super) const STEER_NOTIFICATION: &str = "_io.github.pigitdev.agk/session/ste
 
 pub(super) struct Turn {
     pub session_id: String,
+    pub title_prompt: Option<String>,
     pub close_requests: Vec<Value>,
     run: LiveRun,
     approvals: mpsc::Receiver<Approval>,
@@ -25,12 +26,14 @@ pub(super) struct Turn {
     cancelled: bool,
     terminal: Option<WireStopReason>,
     failure: Option<ProviderFailure>,
+    failure_detail: Option<String>,
     sent_text_delta: bool,
     redactor: AgentEventRedactor,
     calls: HashSet<String>,
     steer_sequence: u64,
     pending_steers: VecDeque<u64>,
     usage_extension: bool,
+    turn_details: bool,
 }
 
 pub(super) enum Update {
@@ -48,9 +51,11 @@ impl Turn {
         run: LiveRun,
         approvals: mpsc::Receiver<Approval>,
         usage_extension: bool,
+        turn_details: bool,
     ) -> Self {
         Self {
             session_id,
+            title_prompt: None,
             close_requests: Vec::new(),
             run,
             approvals,
@@ -61,14 +66,18 @@ impl Turn {
             cancelled: false,
             terminal: None,
             failure: None,
+            failure_detail: None,
             sent_text_delta: false,
             redactor: AgentEventRedactor::new(
-                Redactor::new().secret_classifier(agenkitty_core::looks_like_secret),
+                Redactor::new()
+                    .text_limit(rpc::TEXT_PREVIEW_BYTES)
+                    .secret_classifier(agenkitty_core::looks_like_secret),
             ),
             calls: HashSet::new(),
             steer_sequence: 0,
             pending_steers: VecDeque::new(),
             usage_extension,
+            turn_details,
         }
     }
 
@@ -133,7 +142,13 @@ impl Turn {
         if self.cancelled && !matches!(event, AgentEvent::SessionUsage { .. }) {
             return None;
         }
-        let update = match self.redactor.redact(&event)? {
+        let assistant_preview = match &event {
+            AgentEvent::AssistantDelta { text } | AgentEvent::AssistantText { text } => {
+                text.len() > rpc::TEXT_PREVIEW_BYTES
+            }
+            _ => false,
+        };
+        let mut update = match self.redactor.redact(&event)? {
             AgentWireEvent::AssistantDelta { text } => {
                 self.sent_text_delta = true;
                 rpc::message_chunk("agent_message_chunk", &text)
@@ -189,12 +204,22 @@ impl Turn {
                 self.terminal = Some(reason);
                 return None;
             }
-            AgentWireEvent::Failed { failure, .. } => {
+            AgentWireEvent::Failed { error, failure } => {
                 self.failure = failure;
+                if self.turn_details {
+                    self.failure_detail = Some(error);
+                }
                 return None;
             }
             _ => return None,
         };
+        if assistant_preview
+            && update["content"]["text"]
+                .as_str()
+                .is_some_and(|preview| preview.ends_with('…'))
+        {
+            update["_meta"][agk_core::stream::TEXT_TRUNCATED_META] = json!(true);
+        }
         Some(rpc::update(&self.session_id, update))
     }
 
@@ -227,13 +252,18 @@ impl Turn {
                 }
             },
             _ => {
-                if let Some(failure) = self.failure {
-                    return json!({"jsonrpc":"2.0", "id":self.request_id, "error": {
+                let mut frame = if let Some(failure) = self.failure {
+                    json!({"jsonrpc":"2.0", "id":self.request_id, "error": {
                         "code":-32603, "message":failure.message(),
                         "data":{"kind":failure, "retryable":failure.retryable() && self.calls.is_empty()}
-                    }});
+                    }})
+                } else {
+                    rpc::error(self.request_id, -32603, "AGK turn failed")
+                };
+                if let Some(detail) = self.failure_detail {
+                    frame["error"]["data"]["detail"] = json!(detail);
                 }
-                return rpc::error(self.request_id, -32603, "AGK turn failed");
+                return frame;
             }
         };
         rpc::success(self.request_id, json!({"stopReason": stop}))

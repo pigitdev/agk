@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use agk_core::stream::{SESSION_TITLE_EVENT, SESSION_TITLE_META};
 use agk_core::{SessionContextUsage, SessionUsage};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -14,6 +15,9 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const USAGE_CAPABILITY: &str = "io.github.pigitdev.agk/usage";
 const USAGE_NOTIFICATION: &str = "_io.github.pigitdev.agk/session/usage";
 const CATALOG_REQUEST: &str = "_io.github.pigitdev.agk/session/catalog";
+const STEER_CAPABILITY: &str = "io.github.pigitdev.agk/steering";
+const STEER_REQUEST: &str = "_io.github.pigitdev.agk/session/steer";
+pub(crate) const STEER_NOTIFICATION: &str = "_io.github.pigitdev.agk/session/steered";
 
 pub(crate) struct Client {
     reader: BufReader<ReadHalf<DuplexStream>>,
@@ -21,8 +25,10 @@ pub(crate) struct Client {
     frame: Vec<u8>,
     next_id: u64,
     pub session: String,
+    pub title: Option<String>,
     pub model: String,
     pub usage: Option<SessionUsage>,
+    pub supports_steering: bool,
     config: Vec<Value>,
 }
 
@@ -41,8 +47,10 @@ impl Client {
                 frame: Vec::new(),
                 next_id: 1,
                 session: String::new(),
+                title: None,
                 model: String::new(),
                 usage: None,
+                supports_steering: false,
                 config: Vec::new(),
             };
             let initialize = client
@@ -51,12 +59,13 @@ impl Client {
                     json!({
                         "protocolVersion": 1,
                         "clientInfo": {"name": "agk-tui"},
-                        "clientCapabilities": {"_meta": {(USAGE_CAPABILITY): true}}
+                        "clientCapabilities": {"_meta": {(USAGE_CAPABILITY): true, (STEER_CAPABILITY): true, (SESSION_TITLE_META): true, (agk_core::stream::TURN_REPLAY_META): true}}
                     }),
                 )
                 .await?;
             let init = client.result(initialize, |_| {}).await?;
             ensure!(init["protocolVersion"] == 1, "AGK ACP v1 is required");
+            client.supports_steering = init["agentCapabilities"]["_meta"][STEER_CAPABILITY] == true;
 
             let workspace = workspace
                 .to_str()
@@ -64,6 +73,7 @@ impl Client {
             let mut params = json!({"cwd": workspace, "mcpServers": []});
             let method = if let Some(thread) = thread {
                 params["sessionId"] = json!(thread);
+                params["_meta"][agk_core::stream::TURN_REPLAY_META] = json!(true);
                 "session/load"
             } else {
                 "session/new"
@@ -75,6 +85,7 @@ impl Client {
                 .context("AGK did not return a session ID")?
                 .to_owned();
             client.update_config(&result);
+            client.title = result["_meta"][SESSION_TITLE_META].as_str().map(str::to_owned);
             Ok(client)
         })
         .await
@@ -111,17 +122,29 @@ impl Client {
 
     pub async fn prompt(
         &mut self,
-        text: &str,
-        images: &[crate::app::attachments::Image],
+        parts: &[crate::app::attachments::PromptPart<'_>],
+        files: &[crate::app::attachments::FileMention],
     ) -> Result<u64> {
-        let mut blocks = Vec::with_capacity(images.len() + 1);
-        if !text.is_empty() {
-            blocks.push(json!({"type":"text","text":text}));
-        }
-        blocks.extend(images.iter().map(crate::app::attachments::Image::block));
+        let blocks: Vec<_> = parts
+            .iter()
+            .map(crate::app::attachments::PromptPart::block)
+            .chain(
+                files
+                    .iter()
+                    .map(crate::app::attachments::FileMention::block),
+            )
+            .collect();
         self.request(
             "session/prompt",
             json!({"sessionId": self.session, "prompt":blocks}),
+        )
+        .await
+    }
+
+    pub async fn steer(&mut self, text: &str) -> Result<u64> {
+        self.request(
+            STEER_REQUEST,
+            json!({"sessionId": self.session, "text": text}),
         )
         .await
     }
@@ -199,6 +222,35 @@ impl Client {
                 update(&frame["params"]["update"]);
             }
             self.update_usage(&frame);
+            self.update_title(&frame);
+        }
+    }
+
+    pub async fn session_action(
+        &mut self,
+        action: &str,
+        argument: Option<(&str, &str)>,
+    ) -> Result<Value> {
+        let mut params = json!({"sessionId":self.session});
+        if let Some((key, value)) = argument {
+            params[key] = json!(value);
+        }
+        tokio::time::timeout(OPEN_TIMEOUT, async {
+            let id = self
+                .request(&format!("_io.github.pigitdev.agk/session/{action}"), params)
+                .await?;
+            self.result(id, |_| {}).await
+        })
+        .await
+        .context("AGK session command timed out")?
+    }
+
+    pub fn update_title(&mut self, frame: &Value) {
+        if frame["method"] == SESSION_TITLE_EVENT
+            && frame["params"]["sessionId"] == self.session
+            && let Some(title) = frame["params"]["title"].as_str()
+        {
+            self.title = Some(title.to_owned());
         }
     }
 
@@ -244,6 +296,15 @@ impl Client {
             .iter()
             .find(|choice| choice.get("value") == Some(value))?["description"]
             .as_str()
+    }
+
+    pub fn model_details(&self, model: &str) -> Option<&Value> {
+        self.config_option("model")?["options"]
+            .as_array()?
+            .iter()
+            .find(|choice| choice["value"] == model)?
+            .get("_meta")?
+            .get(agk_core::stream::MODEL_DETAILS_META)
     }
 
     pub fn choices(&self, key: &str) -> Vec<(Value, String)> {

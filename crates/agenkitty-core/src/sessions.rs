@@ -26,6 +26,12 @@ pub enum ToolProfile {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionIdentity {
     pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at_ms: Option<u64>,
     pub agent_id: String,
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -36,6 +42,7 @@ pub struct SessionIdentity {
     pub principal_key: Option<String>,
     #[serde(default)]
     pub tool_ids: Vec<String>,
+    /// A value of zero means this session runs without a step limit.
     pub max_steps_per_turn: u32,
     pub capture_policy: String,
     pub transcript_store: SessionStoreKind,
@@ -44,6 +51,12 @@ pub struct SessionIdentity {
     pub last_active_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+}
+
+impl SessionIdentity {
+    pub fn display_title(&self) -> Option<&str> {
+        self.title.as_deref().or(self.preview.as_deref())
+    }
 }
 
 /// Storage durability class visible to the model and CLI.

@@ -27,6 +27,7 @@ use crate::tools::{
     LocalJsonlSessionMetadataStore, builtin_tool_specs, resolve_tool_ids_with_extra,
 };
 
+mod auth;
 mod launcher;
 mod mcp;
 mod model_catalogue;
@@ -59,6 +60,8 @@ enum Command {
     Decide(DecisionArgs),
     /// Serve native AGK sessions over ACP v1 on stdin and stdout.
     Acp(SessionOptions),
+    /// Manage provider API keys in the operating system credential store.
+    Auth(auth::AuthArgs),
     /// Inspect durable sessions in a workspace as JSON.
     Session(SessionArgs),
     /// List models configured for the selected provider as JSON.
@@ -211,6 +214,10 @@ struct ProviderOptions {
     allow_model: Vec<String>,
     #[arg(skip)]
     api_key: Option<SecretString>,
+    #[arg(skip)]
+    env_snapshot: Option<ProviderEnvFile>,
+    #[arg(skip)]
+    model_listing: std::collections::BTreeMap<String, crate::settings::ModelListing>,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -311,6 +318,16 @@ impl ProviderArg {
                     .filter(|url| !url.trim().is_empty())
             })
     }
+
+    fn default_base_url(self) -> Option<&'static str> {
+        match self {
+            Self::Mock | Self::Qwen => None,
+            Self::Anthropic => Some(agk_anthropic::DEFAULT_BASE_URL),
+            Self::Gemini => Some(agk_oai::GEMINI_BASE_URL),
+            Self::OpenAi => Some(agk_oai::DEFAULT_BASE_URL),
+            Self::OpenRouter => Some(model_catalogue::OPENROUTER_BASE_URL),
+        }
+    }
 }
 
 impl ProviderOptions {
@@ -321,7 +338,10 @@ impl ProviderOptions {
     fn read_env_file(&self) -> Result<ProviderEnvFile> {
         match self.provider().env_prefix() {
             Some(prefix) => {
-                let mut env = read_provider_env_file(self.env_file.as_deref(), prefix)?;
+                let mut env = match &self.env_snapshot {
+                    Some(env) => env.clone(),
+                    None => read_provider_env_file(self.env_file.as_deref(), prefix)?,
+                };
                 if let Some(key) = &self.api_key {
                     env.api_key = Some(key.clone());
                 }
@@ -398,6 +418,7 @@ pub async fn run() -> Result<()> {
         Command::Run(args) => run_prompt(args).await,
         Command::Decide(args) => decide(args).await,
         Command::Acp(options) => crate::acp::run(options.with_host_mcp()?).await,
+        Command::Auth(args) => auth::run(args).await,
         Command::Session(args) => inspect_session(args).await,
         Command::Models(options) => list_models(options),
         Command::Tools(args) => list_tools(args),
@@ -450,10 +471,30 @@ async fn decide(args: DecisionArgs) -> Result<()> {
         _ => bail!("decision model provider must be gemini, openai, openrouter, or vercel"),
     };
     let key_name = format!("{prefix}API_KEY");
-    let api_key = read_provider_env_file(args.env_file.as_deref(), prefix)?
-        .api_key
-        .or_else(|| std::env::var(&key_name).ok().map(SecretString::new))
-        .with_context(|| format!("{key_name} is not set"))?;
+    let file = read_provider_env_file(args.env_file.as_deref(), prefix)?;
+    let provided = file.file_key().cloned().or_else(|| {
+        std::env::var(&key_name)
+            .ok()
+            .and_then(|key| nonblank_key(SecretString::new(key)))
+    });
+    let saved_scope = || {
+        let selection = ProviderArg::value_variants()
+            .iter()
+            .copied()
+            .find(|provider| provider.model_namespace() == alias)?;
+        auth::Scope::new(selection, selection.default_base_url()?)
+    };
+    let api_key = match provided {
+        Some(key) => Some(key),
+        None if args.endpoint.is_none() => saved_scope()
+            .map(|scope| scope.load())
+            .transpose()?
+            .flatten(),
+        None => None,
+    }
+    .with_context(|| {
+        format!("{key_name} is not set and no key is available for this decision endpoint")
+    })?;
     let mut provider = if format == DecisionFormat::Gemini {
         OpenAiProvider::gemini(api_key.expose())
     } else {
@@ -734,6 +775,7 @@ impl SessionOptions {
         let runner = runner.with_session_settings(SessionSettings {
             workspace: project.root,
             models,
+            model_listing: self.provider.model_listing.clone(),
             default_effort: self.effort,
             thought_summaries: self.thought_summaries && selection == ProviderArg::Gemini,
             default_profile: self.tool_options.tool_profile.unwrap_or_default(),
@@ -747,7 +789,7 @@ impl SessionOptions {
                 system: base_system,
                 prompt: String::new(),
                 thread_id: None,
-                max_steps_per_turn: 8,
+                max_steps_per_turn: 0,
                 tool_ids,
             },
         ))
@@ -918,7 +960,7 @@ fn compatible_provider(
         .default_model(ModelRef::new(model)))
 }
 
-// CLI configuration already resolved dotenv and ambient credentials in order.
+// The CLI resolved provider credentials before constructing the adapter.
 struct UseConfiguredCredential;
 
 impl ProviderCredentials for UseConfiguredCredential {
@@ -939,11 +981,17 @@ fn namespaced_model(provider: &str, model: String) -> String {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ProviderEnvFile {
     api_key: Option<SecretString>,
     base_url: Option<String>,
     model: Option<String>,
+}
+
+impl std::fmt::Debug for ProviderEnvFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderEnvFile").finish_non_exhaustive()
+    }
 }
 
 impl ProviderEnvFile {
@@ -954,12 +1002,20 @@ impl ProviderEnvFile {
     }
 
     fn key(&self, provider: ProviderArg) -> Result<SecretString> {
-        self.file_key()
+        if let Some(key) = self
+            .file_key()
             .cloned()
             .or_else(|| provider.environment_key())
+        {
+            return Ok(key);
+        }
+        auth::Scope::configured(provider, self)
+            .map(|scope| scope.load())
+            .transpose()?
+            .flatten()
             .with_context(|| {
                 format!(
-                    "{} is not set",
+                    "{} is not set and no key is saved for this provider endpoint",
                     provider.key_variable().as_deref().unwrap_or("API key")
                 )
             })
@@ -1039,11 +1095,13 @@ mod tests {
     fn qwen_model_ref_prefers_explicit_then_env_file_model() {
         let env = parse_provider_env_file("QWEN_MODEL=qwen-max", "QWEN_").unwrap();
         let mut provider = ProviderOptions {
+            model_listing: Default::default(),
             provider: Some(ProviderArg::Qwen),
             model: None,
             env_file: None,
             allow_model: Vec::new(),
             api_key: None,
+            env_snapshot: None,
         };
         assert_eq!(provider.models(&env).unwrap(), ["qwen/qwen-max"]);
         provider.model = Some("qwen-turbo".to_owned());

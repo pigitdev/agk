@@ -144,27 +144,15 @@ pub(crate) fn is_auto_edit(root: &Path, call: &agk_core::ToolCall) -> bool {
     let Ok(target) = checked else {
         return false;
     };
-    let protected = |path: &Path| {
-        path.components().any(|component| {
-            component.as_os_str().to_str().is_some_and(|name| {
-                [
-                    ".git",
-                    ".agenkitty",
-                    ".agents",
-                    ".codex",
-                    ".github",
-                    "AGENTS.md",
-                ]
-                .iter()
-                .any(|protected| name.eq_ignore_ascii_case(protected))
-            })
-        })
-    };
-    if protected(Path::new(path)) {
+    is_ordinary_edit_target(root, Path::new(path), &target)
+}
+
+pub(crate) fn is_ordinary_edit_target(root: &Path, relative: &Path, target: &Path) -> bool {
+    if is_protected_path(relative) {
         return false;
     }
     #[cfg(unix)]
-    if std::fs::metadata(&target).is_ok_and(|metadata| {
+    if std::fs::metadata(target).is_ok_and(|metadata| {
         use std::os::unix::fs::MetadataExt;
         metadata.is_file() && metadata.nlink() > 1
     }) {
@@ -173,8 +161,56 @@ pub(crate) fn is_auto_edit(root: &Path, call: &agk_core::ToolCall) -> bool {
     target
         .ancestors()
         .find_map(|path| path.canonicalize().ok())
-        .and_then(|path| path.strip_prefix(root).ok().map(|path| !protected(path)))
+        .and_then(|path| {
+            path.strip_prefix(root)
+                .ok()
+                .map(|path| !is_protected_path(path))
+        })
         .unwrap_or(false)
+}
+
+pub(crate) fn is_protected_path(path: &Path) -> bool {
+    is_secret_path(path)
+        || path.components().any(|component| {
+            let name = component.as_os_str().to_string_lossy().to_ascii_lowercase();
+            matches!(
+                name.as_str(),
+                ".git"
+                    | ".gitconfig"
+                    | ".gitmodules"
+                    | ".github"
+                    | ".gitlab-ci.yml"
+                    | ".agenkitty"
+                    | ".agents"
+                    | ".codex"
+                    | ".claude"
+                    | ".mcp.json"
+                    | ".cargo"
+                    | ".config"
+                    | ".devcontainer"
+                    | ".vscode"
+                    | ".idea"
+                    | ".husky"
+                    | ".circleci"
+                    | ".buildkite"
+                    | ".githooks"
+                    | ".ssh"
+                    | ".aws"
+                    | ".azure"
+                    | "agents.md"
+                    | "claude.md"
+                    | ".bashrc"
+                    | ".bash_profile"
+                    | ".bash_login"
+                    | ".profile"
+                    | ".zshenv"
+                    | ".zshrc"
+                    | ".zprofile"
+                    | ".zlogin"
+                    | "config.fish"
+                    | ".git-credentials"
+            )
+        })
 }
 
 pub(crate) fn checked_descendant_target_path(

@@ -570,6 +570,107 @@ async fn invalid_stream_batches_reach_acp_with_typed_errors_and_no_tool_calls() 
 }
 
 #[tokio::test]
+async fn native_turn_continues_through_tools_until_the_model_answers() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    const TOOL_ROUNDS: usize = 20;
+    const REPLY: &str = "Finished reviewing the fixture.";
+
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().canonicalize().unwrap();
+    std::fs::write(cwd.join("fixture.txt"), "workspace fixture").unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(|request: &Request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            assert!(body["tools"].is_array());
+            let results = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "tool")
+                .count();
+            let (delta, finish) = if results < TOOL_ROUNDS {
+                let call = json!({"index":0,"id":format!("fixture-{results}"),"type":"function",
+                    "function":{"name":"fs_read","arguments":"{\"path\":\"fixture.txt\"}"}});
+                (json!({"tool_calls":[call]}), "tool_calls")
+            } else {
+                assert_eq!(results, TOOL_ROUNDS);
+                (json!({"content":REPLY}), "stop")
+            };
+            let event = json!({"choices":[{"delta":delta,"finish_reason":finish}]});
+            ResponseTemplate::new(200).set_body_raw(
+                format!("data: {event}\n\ndata: [DONE]\n\n"),
+                "text/event-stream",
+            )
+        })
+        .mount(&server)
+        .await;
+    let env = cwd.join("openrouter.env");
+    std::fs::write(
+        &env,
+        format!(
+            "OPENROUTER_API_KEY=fixture-key\nOPENROUTER_BASE_URL={}/api/v1\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let args = [
+        "--provider",
+        "openrouter",
+        "--model",
+        "google/gemini-4-neon",
+        "--env-file",
+        env.to_str().unwrap(),
+        "--tools",
+        "fs.read",
+        "--no-code-mode",
+    ];
+    let mut client = Client::launch_with_args(&cwd, None, &args, TIMEOUT).await;
+    let id = client.open(&cwd).await;
+    client
+        .send(
+            json!(2),
+            "session/prompt",
+            json!({
+                "sessionId":id, "prompt":[{"type":"text","text":"Review the fixture"}]
+            }),
+        )
+        .await;
+    let (live, terminal) = client.collect_until(2).await;
+    assert_eq!(terminal["result"]["stopReason"], "end_turn");
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        TOOL_ROUNDS + 1
+    );
+    client.shutdown().await;
+
+    let mut client = Client::launch_with_args(&cwd, None, &args, TIMEOUT).await;
+    client
+        .send(json!(3), "session/load", json!({"sessionId":id,"cwd":cwd}))
+        .await;
+    let (replay, _) = client.collect_until(3).await;
+    for frames in [live, replay] {
+        let updates: Vec<_> = frames
+            .iter()
+            .map(|frame| &frame["params"]["update"])
+            .collect();
+        assert_eq!(
+            updates
+                .iter()
+                .filter(|update| update["status"] == "completed")
+                .count(),
+            TOOL_ROUNDS
+        );
+        assert!(updates.iter().any(|update| {
+            update["sessionUpdate"] == "agent_message_chunk" && update["content"]["text"] == REPLY
+        }));
+    }
+    client.shutdown().await;
+}
+
+#[tokio::test]
 async fn gemini_effort_and_displayable_thought_summaries_follow_the_active_model() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -829,7 +930,7 @@ async fn native_acp_and_headless_cli_share_a_durable_thread() {
     restarted.send(json!(8), "session/list", json!({})).await;
     assert_eq!(
         restarted.read().await["result"]["sessions"],
-        json!([{"sessionId":id,"cwd":cwd}])
+        json!([{"sessionId":id,"cwd":cwd,"title":"first ACP turn"}])
     );
     restarted
         .send(

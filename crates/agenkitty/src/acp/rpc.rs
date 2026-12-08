@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const FRAME_LIMIT: usize = 1024 * 1024;
+pub(super) const TEXT_PREVIEW_BYTES: usize = 4096;
 
 #[derive(Deserialize)]
 pub(super) struct Request {
@@ -60,7 +61,7 @@ pub(super) fn success(id: Value, result: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
 
-pub(super) fn error(id: Value, code: i32, message: &'static str) -> Value {
+pub(super) fn error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
@@ -176,6 +177,11 @@ pub(super) fn with_tool_result(mut update: Value, tool: &str, output: &Value) ->
         return with_tool_text(update, &format!("{count} {unit}{tail}"));
     }
     if tool == "process.run" {
+        update["_meta"][agk_core::stream::PROCESS_RESULT_META] = json!({
+            "exitCode": output["exit_code"],
+            "durationMs": output["duration_ms"],
+            "failureTail": output["failure_tail"],
+        });
         let status = if output["timed_out"] == true {
             Some(("Command timed out".to_owned(), true))
         } else if let Some(signal) = output["signal"].as_i64() {
@@ -231,7 +237,10 @@ pub(super) fn with_tool_parent(mut update: Value, parent: Option<&str>) -> Value
 }
 
 pub(super) fn with_tool_text(mut update: Value, text: &str) -> Value {
-    let text = crate::tools::session::redact_text_to_limit(text, 4096);
-    update["content"] = json!([{"type":"content","content":{"type":"text","text":text}}]);
+    let preview = crate::tools::session::redact_text_to_limit(text, TEXT_PREVIEW_BYTES);
+    if text.len() > TEXT_PREVIEW_BYTES && preview.ends_with('…') {
+        update["_meta"][agk_core::stream::TEXT_TRUNCATED_META] = json!(true);
+    }
+    update["content"] = json!([{"type":"content","content":{"type":"text","text":preview}}]);
     update
 }

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
+use agk_core::stream::{SESSION_COMPACT_REQUEST, SESSION_TITLE_EVENT, SESSION_TITLE_META};
 use anyhow::Result;
 use futures::StreamExt;
 use futures::future::BoxFuture;
@@ -18,7 +19,7 @@ use crate::sessions::SessionListFilter;
 use crate::settings::{ConfigChange, parse_choice};
 use crate::supervisor::{AgentRunOptions, FrameworkRunner};
 
-use super::approvals::ClientApprover;
+use super::approvals::{ClientApprover, RememberedApprovals};
 use super::replay;
 use super::rpc::{self, Request, error, success, update, write_frame};
 use super::turn::{Turn, Update};
@@ -34,6 +35,8 @@ struct Workspace {
     cwd: PathBuf,
     #[serde(default)]
     mcp_servers: Vec<Value>,
+    #[serde(default, rename = "_meta")]
+    meta: Value,
 }
 
 #[derive(Deserialize)]
@@ -224,6 +227,8 @@ struct Session {
     runner: FrameworkRunner,
     options: AgentRunOptions,
     configuration: Option<Value>,
+    approvals: Arc<RememberedApprovals>,
+    title_attempted: bool,
 }
 
 struct Agent {
@@ -235,6 +240,8 @@ struct Agent {
     turn_sequence: u64,
     steering: bool,
     usage_extension: bool,
+    turn_details: bool,
+    automatic_titles: bool,
 }
 
 pub(crate) async fn run(options: SessionOptions) -> Result<()> {
@@ -263,6 +270,8 @@ pub(crate) async fn run_stream(
             turn_sequence: 0,
             steering: false,
             usage_extension: false,
+            turn_details: false,
+            automatic_titles: false,
         },
     )
     .await
@@ -275,11 +284,16 @@ async fn serve(
 ) -> Result<()> {
     let mut frame = Vec::new();
     let mut opens = OpeningSessions::new();
+    let mut titles: FuturesUnordered<BoxFuture<'static, (String, Option<String>)>> =
+        FuturesUnordered::new();
+    let mut compactions: FuturesUnordered<BoxFuture<'static, (String, Value)>> =
+        FuturesUnordered::new();
     loop {
         tokio::select! {
             ready = rpc::read_frame(&mut input, &mut frame) => {
                 if !ready? {
                     opens.clear();
+                    compactions.clear();
                     for turn in &mut agent.active {
                         turn.cancel();
                     }
@@ -300,7 +314,14 @@ async fn serve(
                     }
                     Ok(value) => match serde_json::from_value::<Request>(value) {
                         Ok(mut request) if request.valid() => {
-                            if agent.initialized
+                            if agent.initialized && request.method == SESSION_COMPACT_REQUEST
+                                && let Some(id) = request.id.take()
+                            {
+                                match agent.prepare_compaction(id, &request.params) {
+                                    Ok(job) => { compactions.push(job); }
+                                    Err(response) => write_frame(&mut output, &response).await?,
+                                }
+                            } else if agent.initialized
                                 && let Some(mode) = OpenMode::for_method(&request.method)
                                 && let Some(id) = request.id.take()
                             {
@@ -328,6 +349,18 @@ async fn serve(
                     agent.opening.remove(session_id);
                 }
                 let response = agent.finish_open(open, result, &mut output).await?;
+                write_frame(&mut output, &response).await?;
+            }
+            Some((session, title)) = titles.next(), if !titles.is_empty() => {
+                if let Some(title) = title {
+                    write_frame(&mut output, &json!({
+                        "jsonrpc":"2.0","method":SESSION_TITLE_EVENT,
+                        "params":{"sessionId":session,"title":title}
+                    })).await?;
+                }
+            }
+            Some((session, response)) = compactions.next(), if !compactions.is_empty() => {
+                agent.opening.remove(&session);
                 write_frame(&mut output, &response).await?;
             }
             (index, event) = std::future::poll_fn(|cx| {
@@ -365,7 +398,21 @@ async fn serve(
                     }
                     Update::Finished => {
                         let close_requests = std::mem::take(&mut turn.close_requests);
-                        write_frame(&mut output, &turn.finish().await).await?;
+                        let session_id = turn.session_id.clone();
+                        let title_prompt = turn.title_prompt.take();
+                        let response = turn.finish().await;
+                        write_frame(&mut output, &response).await?;
+                        if titles.len() < 4
+                            && response["result"]["stopReason"] == "end_turn"
+                            && let Some(prompt) = title_prompt
+                            && let Some(session) = agent.sessions.get(&session_id)
+                        {
+                            let runner = session.runner.clone();
+                            titles.push(Box::pin(async move {
+                                let title = runner.generate_session_title(&session_id, &prompt).await;
+                                (session_id, title)
+                            }));
+                        }
                         for id in close_requests {
                             write_frame(&mut output, &success(id, json!({}))).await?;
                         }
@@ -380,6 +427,38 @@ async fn serve(
 }
 
 impl Agent {
+    fn prepare_compaction(
+        &mut self,
+        id: Value,
+        params: &Value,
+    ) -> std::result::Result<BoxFuture<'static, (String, Value)>, Value> {
+        let Some(thread) = params["sessionId"].as_str() else {
+            return Err(error(id, -32602, "A session ID is required"));
+        };
+        if self.opening.contains(thread) || self.active.iter().any(|turn| turn.session_id == thread)
+        {
+            return Err(error(id, -32010, "Wait for the active session operation"));
+        }
+        let Some(session) = self.sessions.get(thread) else {
+            return Err(error(id, -32602, "Create or load the session first"));
+        };
+        let runner = session.runner.clone();
+        let thread = thread.to_owned();
+        self.opening.insert(thread.clone());
+        Ok(Box::pin(async move {
+            let result =
+                tokio::time::timeout(Duration::from_secs(60), runner.compact_session(&thread))
+                    .await;
+            let response = match result {
+                Ok(Ok((compacted, usage))) => {
+                    success(id, json!({"compacted":compacted,"usage":usage}))
+                }
+                Ok(Err(_)) => error(id, -32010, "Could not compact the session"),
+                Err(_) => error(id, -32010, "Context compaction timed out"),
+            };
+            (thread, response)
+        }))
+    }
     async fn handle(
         &mut self,
         request: Request,
@@ -411,6 +490,14 @@ impl Agent {
             "session/list" => self.list_sessions(id, params).await,
             "session/set_config_option" => self.set_config_option(id, params).await,
             CATALOG_REQUEST => self.session_catalog(id, &params).await,
+            "_io.github.pigitdev.agk/session/rename" => {
+                self.session_action(id, &params, false).await
+            }
+            "_io.github.pigitdev.agk/session/manageSaved" => {
+                self.manage_saved_session(id, &params).await
+            }
+            "_io.github.pigitdev.agk/session/fork" => self.session_action(id, &params, true).await,
+            "_io.github.pigitdev.agk/session/export" => self.export_session(id, &params).await,
             STEER_REQUEST if self.steering => self.steer_session(id, &params),
             "session/close" => {
                 let Some(response) = self.close_session(id, &params).await else {
@@ -436,6 +523,9 @@ impl Agent {
         self.initialized = true;
         self.steering = params["clientCapabilities"]["_meta"][STEER_CAPABILITY] == true;
         self.usage_extension = params["clientCapabilities"]["_meta"][rpc::USAGE_CAPABILITY] == true;
+        self.turn_details =
+            params["clientCapabilities"]["_meta"][agk_core::stream::TURN_REPLAY_META] == true;
+        self.automatic_titles = params["clientCapabilities"]["_meta"][SESSION_TITLE_META] == true;
         success(
             id,
             json!({
@@ -446,7 +536,7 @@ impl Agent {
                     "promptCapabilities": {"embeddedContext":true, "image":self.options.accepts_image_prompts()},
                     "mcpCapabilities": {"http": self.options.supports_mcp_http()},
                     "sessionCapabilities": {"list": {}, "resume": {}, "close": {}},
-                    "_meta": {(STEER_CAPABILITY): true, (rpc::USAGE_CAPABILITY):true, "io.github.pigitdev.agk/catalog":true}
+                    "_meta": {(STEER_CAPABILITY): true, (rpc::USAGE_CAPABILITY):true, (SESSION_TITLE_META):true, "io.github.pigitdev.agk/catalog":true}
                 },
                 "authMethods": []
             }),
@@ -527,7 +617,7 @@ impl Agent {
             id,
             existing_id,
             mode,
-            ..
+            workspace,
         } = open;
         let (runner, mut options) = match options {
             Ok(runner) => runner,
@@ -553,8 +643,15 @@ impl Agent {
             let Ok((history, events)) = runner.session_replay(&session_id).await else {
                 return Ok(error(id, -32602, "Session unavailable in this workspace"));
             };
-            replay::write_replay(output, &session_id, &history, &events, self.usage_extension)
-                .await?;
+            replay::write_replay(
+                output,
+                &session_id,
+                &history,
+                &events,
+                self.usage_extension,
+                workspace.meta[agk_core::stream::TURN_REPLAY_META] == true,
+            )
+            .await?;
         } else if matches!(mode, OpenMode::Resume)
             && runner.resume_session(&session_id).await.is_err()
         {
@@ -567,18 +664,134 @@ impl Agent {
         if let Some(config) = &config_options {
             result["configOptions"] = config.clone();
         }
+        let identity = runner.owned_session_identity(&session_id).await.ok();
+        let title = identity
+            .as_ref()
+            .and_then(agenkitty_core::SessionIdentity::display_title);
+        if let Some(title) = title {
+            result["_meta"][SESSION_TITLE_META] = json!(title);
+        }
         let previous = self.sessions.insert(
             session_id.clone(),
             Session {
                 runner,
                 options,
                 configuration: config_options,
+                approvals: Arc::default(),
+                title_attempted: title.is_some(),
             },
         );
         if let Some(previous) = previous {
             previous.runner.close_tools().await;
         }
         Ok(success(id, result))
+    }
+
+    async fn session_action(&self, id: Value, params: &Value, fork: bool) -> Value {
+        let Some(session_id) = params["sessionId"].as_str() else {
+            return error(id, -32602, "A session ID is required");
+        };
+        let Some(session) = self.sessions.get(session_id) else {
+            return error(id, -32602, "Create or load the session first");
+        };
+        if self.active.iter().any(|turn| turn.session_id == session_id) {
+            return error(id, -32010, "Wait for the current turn to finish");
+        }
+        if fork {
+            return match session
+                .runner
+                .fork_session(session_id, params["title"].as_str())
+                .await
+            {
+                Ok(thread) => success(id, json!({"sessionId":thread})),
+                Err(_) => error(id, -32010, "Could not fork the session"),
+            };
+        }
+        let Some(title) = params["title"].as_str() else {
+            return error(id, -32602, "A title is required");
+        };
+        match session
+            .runner
+            .rename_session(session_id, title, false)
+            .await
+        {
+            Ok(Some(title)) => success(id, json!({"title":title})),
+            _ => error(id, -32010, "Could not rename the session"),
+        }
+    }
+
+    async fn manage_saved_session(&self, id: Value, params: &Value) -> Value {
+        let Some(session) = params["sessionId"]
+            .as_str()
+            .and_then(|id| self.sessions.get(id))
+        else {
+            return error(id, -32602, "Open a session in the workspace first");
+        };
+        let Some(target) = params["targetSessionId"]
+            .as_str()
+            .filter(|target| !target.is_empty())
+        else {
+            return error(id, -32602, "A target session ID is required");
+        };
+        match params["action"].as_str() {
+            Some("rename") => {
+                let Some(title) = params["title"].as_str() else {
+                    return error(id, -32602, "A title is required");
+                };
+                match session.runner.rename_session(target, title, false).await {
+                    Ok(Some(title)) => success(id, json!({"sessionId":target,"title":title})),
+                    _ => error(id, -32010, "Could not rename the saved session"),
+                }
+            }
+            Some(action @ ("delete" | "restore")) => {
+                if self.sessions.contains_key(target)
+                    || self.opening.contains(target)
+                    || self.active.iter().any(|turn| turn.session_id == target)
+                {
+                    return error(
+                        id,
+                        -32010,
+                        "Switch away from that session before deleting it",
+                    );
+                }
+                match session
+                    .runner
+                    .set_session_deleted(target, action == "delete")
+                    .await
+                {
+                    Ok(()) => success(id, json!({"sessionId":target})),
+                    Err(_) => error(id, -32010, "Could not update the saved session"),
+                }
+            }
+            _ => error(id, -32602, "Unknown saved session action"),
+        }
+    }
+
+    async fn export_session(&self, id: Value, params: &Value) -> Value {
+        let Some(session) = params["sessionId"]
+            .as_str()
+            .and_then(|key| self.sessions.get(key))
+        else {
+            return error(id, -32602, "Create or load the session first");
+        };
+        let (Some(thread), Some(path)) = (
+            session.options.thread_id.as_deref(),
+            params["path"].as_str(),
+        ) else {
+            return error(
+                id,
+                -32602,
+                "A workspace-relative export filename is required",
+            );
+        };
+        match session.runner.export_session_markdown(thread, path).await {
+            Ok(()) => success(id, json!({"path":path})),
+            Err(err) => error(
+                id,
+                -32010,
+                &crate::tools::session::redact_text_to_limit(&err.to_string(), 512),
+            ),
+        }
     }
 
     async fn session_catalog(&self, id: Value, params: &Value) -> Value {
@@ -645,6 +858,9 @@ impl Agent {
         {
             Ok(Some(config_options)) => {
                 session.configuration = Some(config_options.clone());
+                if change.profile.is_some() {
+                    session.approvals = Arc::default();
+                }
                 success(id, json!({"configOptions":config_options}))
             }
             _ => error(
@@ -729,9 +945,14 @@ impl Agent {
             .iter()
             .map(|entry| {
                 let mut info = json!({"sessionId":entry.thread_id,"cwd":cwd});
+                if let Some(title) = entry.display_title() {
+                    info["title"] = json!(title);
+                }
                 if recent {
-                    info["_meta"][RECENT] =
-                        json!({"model":entry.model,"lastActiveAtMs":entry.last_active_at_ms});
+                    info["_meta"][RECENT] = json!({
+                        "model":entry.model,"lastActiveAtMs":entry.last_active_at_ms,
+                        "preview":entry.preview.as_deref().map(|text| crate::tools::session::redact_text_to_limit(text, 256))
+                    });
                 }
                 info
             })
@@ -770,7 +991,7 @@ impl Agent {
         if self.opening.contains(&prompt.session_id) {
             return Some(error(id, -32010, "Session is being opened"));
         }
-        let Some(session) = self.sessions.get(&prompt.session_id) else {
+        let Some(session) = self.sessions.get_mut(&prompt.session_id) else {
             return Some(error(
                 id,
                 -32602,
@@ -812,15 +1033,29 @@ impl Agent {
         let runner = session
             .runner
             .clone()
-            .with_approver(Arc::new(ClientApprover(approver)));
-        self.active.push_back(Turn::new(
+            .with_approver(Arc::new(ClientApprover(
+                approver,
+                session.approvals.clone(),
+                session
+                    .runner
+                    .session_workspace()
+                    .map(std::path::Path::to_path_buf),
+            )));
+        let title_prompt = content.as_text();
+        let mut turn = Turn::new(
             prompt.session_id,
             id,
             self.turn_sequence,
             runner.start_prompt_content(options, content),
             approvals,
             self.usage_extension,
-        ));
+            self.turn_details,
+        );
+        if self.automatic_titles && !session.title_attempted && !title_prompt.trim().is_empty() {
+            session.title_attempted = true;
+            turn.title_prompt = Some(title_prompt);
+        }
+        self.active.push_back(turn);
         None
     }
 }

@@ -1,17 +1,29 @@
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::time::Instant;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
+
+use crate::bindings::Action;
 
 use self::paste_burst::{CharDecision, FlushResult, PasteBurst};
 use self::rows::VisualRows;
 
+pub(crate) mod external;
 pub(crate) mod paste_burst;
 mod rows;
 mod wrapping;
 
-const DRAFT_LIMIT: usize = 64 * 1024;
+pub(crate) const DRAFT_LIMIT: usize = 64 * 1024;
+const UNDO_LIMIT: usize = 100;
+
+struct Edit {
+    start: usize,
+    inserted: usize,
+    removed: String,
+    cursor: usize,
+}
 
 #[derive(Default)]
 pub(crate) struct Composer {
@@ -24,11 +36,28 @@ pub(crate) struct Composer {
     recall: Option<usize>,
     before_recall: String,
     paste: PasteBurst,
+    undo: VecDeque<Edit>,
+    killed: String,
 }
 
 impl Composer {
     pub fn text(&self) -> &str {
         &self.draft
+    }
+
+    pub fn file_mention(&self) -> Option<(Range<usize>, &str)> {
+        let before = &self.draft[..self.cursor];
+        let start = before.rfind(char::is_whitespace).map_or(0, |pos| {
+            pos + before[pos..].chars().next().map_or(0, char::len_utf8)
+        });
+        let query = before[start..].strip_prefix('@')?;
+        let after = &self.draft[self.cursor..];
+        let end = self.cursor + after.find(char::is_whitespace).unwrap_or(after.len());
+        Some((start..end, query))
+    }
+
+    pub fn remove_file_mention(&mut self, range: Range<usize>) {
+        self.delete(range.start, range.end);
     }
 
     pub fn replace(&mut self, text: &str) {
@@ -38,6 +67,17 @@ impl Composer {
         self.recall = None;
         self.before_recall.clear();
         self.insert(text);
+        self.undo.clear();
+    }
+
+    pub fn take_text(&mut self) -> String {
+        self.paste.clear_after_explicit_paste();
+        self.cursor = 0;
+        self.recall = None;
+        self.before_recall.clear();
+        self.scroll = 0;
+        self.undo.clear();
+        std::mem::take(&mut self.draft)
     }
 
     pub fn active(&self) -> bool {
@@ -56,6 +96,17 @@ impl Composer {
         self.flush();
         self.paste.clear_after_explicit_paste();
         self.insert(text);
+    }
+
+    pub fn finish_paste(&mut self) {
+        self.flush();
+        self.paste.clear_after_explicit_paste();
+    }
+
+    pub fn edit_draft(&mut self, text: &str) {
+        if text != self.draft {
+            self.edit(0, self.draft.len(), text);
+        }
     }
 
     fn flush(&mut self) {
@@ -77,9 +128,7 @@ impl Composer {
             }
             retained.push(ch);
         }
-        self.draft.insert_str(self.cursor, &retained);
-        self.cursor += retained.len();
-        self.after_edit();
+        self.edit(self.cursor, self.cursor, &retained);
     }
 
     fn insert_char(&mut self, ch: char, now: Instant) {
@@ -102,10 +151,7 @@ impl Composer {
                     &self.draft[..self.cursor],
                     usize::from(retro_chars),
                 ) {
-                    self.draft
-                        .drain(grab.start_byte..grab.start_byte + grab.grabbed.len());
-                    self.cursor = grab.start_byte;
-                    self.after_edit();
+                    self.edit(grab.start_byte, grab.start_byte + grab.grabbed.len(), "");
                     self.paste.append_char_to_buffer(ch, now);
                 } else {
                     self.insert(ch.encode_utf8(&mut [0; 4]));
@@ -125,10 +171,7 @@ impl Composer {
             self.insert_char(ch, now);
             return None;
         }
-        if key.code == KeyCode::Enter
-            && key.modifiers == KeyModifiers::NONE
-            && self.paste.append_control_char_if_active('\n', now)
-        {
+        if Action::Send.matches(key) && self.paste.append_control_char_if_active('\n', now) {
             return None;
         }
         let burst = self.paste.newline_should_insert_instead_of_submit(now);
@@ -140,20 +183,16 @@ impl Composer {
         }
 
         match key.code {
-            KeyCode::Enter
-                if burst
-                    || key
-                        .modifiers
-                        .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
-            {
+            KeyCode::Enter if burst || Action::Newline.matches(key) => {
                 self.insert("\n");
             }
-            KeyCode::Enter if allow_submit && !self.draft.trim().is_empty() => {
-                self.cursor = 0;
-                self.recall = None;
-                self.before_recall.clear();
-                self.scroll = 0;
-                return Some(std::mem::take(&mut self.draft));
+            KeyCode::Enter
+                if Action::Send.matches(key)
+                    && allow_submit
+                    && key.kind == KeyEventKind::Press
+                    && !self.draft.trim().is_empty() =>
+            {
+                return Some(self.take_text());
             }
             KeyCode::Left
                 if key
@@ -173,14 +212,39 @@ impl Composer {
             }
             KeyCode::Left => self.cursor = self.previous_boundary(),
             KeyCode::Right => self.cursor = self.next_boundary(),
+            _ if Action::WordBack.matches(key) => {
+                self.cursor = self.previous_word();
+                self.align_caret();
+            }
+            _ if Action::WordForward.matches(key) => {
+                self.cursor = self.next_word();
+                self.align_caret();
+            }
             KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => self.line_edge(true),
             KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => self.line_edge(false),
             KeyCode::Home => self.line_edge(true),
             KeyCode::End => self.line_edge(false),
             KeyCode::Backspace => self.delete(self.previous_boundary(), self.cursor),
             KeyCode::Delete => self.delete(self.cursor, self.next_boundary()),
+            _ if Action::KillStart.matches(key) => {
+                let start = self.draft[..self.cursor]
+                    .rfind('\n')
+                    .map_or(0, |index| index + 1);
+                self.kill(start, self.cursor);
+            }
+            _ if Action::KillEnd.matches(key) => {
+                let end = self.draft[self.cursor..]
+                    .find('\n')
+                    .map_or(self.draft.len(), |index| self.cursor + index);
+                self.kill(self.cursor, end);
+            }
+            _ if Action::Yank.matches(key) => {
+                let killed = self.killed.clone();
+                self.insert(&killed);
+            }
+            _ if Action::Undo.matches(key) => self.undo(),
             KeyCode::Char('w') if key.modifiers == KeyModifiers::CONTROL => {
-                self.delete(self.previous_word(), self.cursor);
+                self.kill(self.previous_word(), self.cursor);
             }
             KeyCode::Up => self.move_vertical(true),
             KeyCode::Down => self.move_vertical(false),
@@ -213,6 +277,14 @@ impl Composer {
         }
     }
 
+    pub fn load_history(&mut self, history: Vec<String>) {
+        for prompt in history {
+            if !prompt.is_empty() && prompt.len() <= DRAFT_LIMIT {
+                self.remember(&prompt);
+            }
+        }
+    }
+
     fn move_history(&mut self, older: bool) {
         let next = match (older, self.recall) {
             (true, Some(index)) => Some(index.saturating_sub(1)),
@@ -227,6 +299,7 @@ impl Composer {
             (false, None) => return,
         };
         self.recall = next;
+        self.undo.clear();
         self.draft = match next {
             Some(index) => self.history[index].clone(),
             None => std::mem::take(&mut self.before_recall),
@@ -248,6 +321,15 @@ impl Composer {
             rows.display(&self.draft, self.scroll, visible),
             (row - self.scroll, column),
         )
+    }
+
+    pub fn click(&mut self, visible_row: usize, column: usize) {
+        self.flush();
+        self.paste.clear_window_after_non_char();
+        let rows = self.visual_rows();
+        let row = (self.scroll + visible_row).min(rows.len() - 1);
+        self.cursor = rows.offset(&self.draft, row, column);
+        self.preferred_column = None;
     }
 
     fn visual_rows(&self) -> VisualRows {
@@ -300,9 +382,41 @@ impl Composer {
     }
 
     fn delete(&mut self, start: usize, end: usize) {
-        self.draft.drain(start..end);
-        self.cursor = start;
+        self.edit(start, end, "");
+    }
+
+    fn kill(&mut self, start: usize, end: usize) {
+        if start != end {
+            self.killed = self.draft[start..end].to_owned();
+            self.delete(start, end);
+        }
+    }
+
+    fn edit(&mut self, start: usize, end: usize, replacement: &str) {
+        if start == end && replacement.is_empty() {
+            return;
+        }
+        if self.undo.len() == UNDO_LIMIT {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(Edit {
+            start,
+            inserted: replacement.len(),
+            removed: self.draft[start..end].to_owned(),
+            cursor: self.cursor,
+        });
+        self.draft.replace_range(start..end, replacement);
+        self.cursor = start + replacement.len();
         self.after_edit();
+    }
+
+    fn undo(&mut self) {
+        if let Some(edit) = self.undo.pop_back() {
+            self.draft
+                .replace_range(edit.start..edit.start + edit.inserted, &edit.removed);
+            self.cursor = edit.cursor;
+            self.after_edit();
+        }
     }
 
     fn after_edit(&mut self) {
@@ -361,5 +475,23 @@ mod tests {
         assert_eq!(editor.cursor, editor.draft.len());
         editor.key(KeyCode::Backspace.into(), false);
         assert!(editor.text().is_empty());
+    }
+
+    #[test]
+    fn readline_kills_yanks_and_undoes_edits_within_the_logical_line() {
+        let mut editor = Composer::default();
+        editor.replace("other line\nhello world");
+        editor.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT), false);
+        let control = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+        editor.key(control('k'), false);
+        assert_eq!(editor.text(), "other line\nhello ");
+        editor.key(control('y'), false);
+        assert_eq!(editor.text(), "other line\nhello world");
+        editor.key(control('u'), false);
+        assert_eq!(editor.text(), "other line\n");
+        editor.key(control('_'), false);
+        assert_eq!(editor.text(), "other line\nhello world");
+        editor.key(control('_'), false);
+        assert_eq!(editor.text(), "other line\nhello ");
     }
 }

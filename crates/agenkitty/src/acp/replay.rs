@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use agenkitty_core::{SessionEvent, SessionEventKind, SessionSourceRef};
+use agk_core::stream::{TURN_REPLAY_META, USER_MESSAGE_START_META};
 use agk_core::{ContentPart, Message, Role, SessionUsage, ToolFileChange};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -21,6 +22,7 @@ pub(super) async fn write_replay(
     history: &[Message],
     events: &[SessionEvent],
     usage_extension: bool,
+    turn_display: bool,
 ) -> Result<()> {
     let turns: Vec<_> = events
         .iter()
@@ -50,7 +52,15 @@ pub(super) async fn write_replay(
         let mut messages = history[start..end].iter();
         // Only the start record with a history offset consumes the initial user message.
         write_through(output, session_id, &mut messages, Role::User).await?;
-        for event in &events[event_at + 1..until_event] {
+        if turn_display {
+            write_frame(
+                output,
+                &turn_replay_frame(session_id, json!({"phase":"start"})),
+            )
+            .await?;
+        }
+        let turn_events = &events[event_at + 1..until_event];
+        for event in turn_events {
             match event.kind {
                 SessionEventKind::Steered => {
                     write_through(output, session_id, &mut messages, Role::User).await?;
@@ -68,6 +78,40 @@ pub(super) async fn write_replay(
         for message in messages {
             write_text(output, session_id, message).await?;
         }
+        if turn_display
+            && let Some(terminal) = turn_events.iter().find(|event| {
+                matches!(
+                    event.kind,
+                    SessionEventKind::Failed | SessionEventKind::Stopped
+                )
+            })
+        {
+            let tokens = turn_events.iter().rev().find_map(|event| {
+                if event.kind != SessionEventKind::SessionUsage {
+                    return None;
+                }
+                let usage: SessionUsage =
+                    serde_json::from_value(event.payload.as_ref()?.get("usage")?.clone()).ok()?;
+                let turn = usage.last_turn?;
+                Some(turn.generation.merge(turn.compaction).total())
+            });
+            let error = if terminal.kind == SessionEventKind::Failed {
+                Some(
+                    terminal
+                        .message
+                        .as_deref()
+                        .map(|text| redact_text_to_limit(text, 4096))
+                        .unwrap_or_else(|| "The turn failed".to_owned()),
+                )
+            } else {
+                None
+            };
+            let details = json!({
+                "phase":"end", "elapsedSecs":terminal.timestamp_ms.saturating_sub(events[event_at].timestamp_ms) / 1000,
+                "tokens":tokens, "error":error,
+            });
+            write_frame(output, &turn_replay_frame(session_id, details)).await?;
+        }
         consumed = end;
     }
     let latest = events
@@ -84,6 +128,12 @@ pub(super) async fn write_replay(
         write_frame(output, &frame).await?;
     }
     Ok(())
+}
+
+fn turn_replay_frame(session_id: &str, details: Value) -> Value {
+    let mut chunk = message_chunk("agent_message_chunk", "");
+    chunk["_meta"][TURN_REPLAY_META] = details;
+    update(session_id, chunk)
 }
 
 async fn write_through(
@@ -113,7 +163,7 @@ async fn write_text(
     if message.role == Role::User && has_images(&message.content) {
         let mut shown = false;
         for part in &message.content.parts {
-            let chunk = match part {
+            let mut chunk = match part {
                 ContentPart::Text { text } if !text.is_empty() => {
                     message_chunk(kind, &redact_text_to_limit(text, 256 * 1024))
                 }
@@ -134,6 +184,9 @@ async fn write_text(
                 }
                 _ => continue,
             };
+            if !shown {
+                chunk["_meta"][USER_MESSAGE_START_META] = json!(true);
+            }
             write_frame(output, &update(session_id, chunk)).await?;
             shown = true;
         }
@@ -143,7 +196,11 @@ async fn write_text(
     if text.is_empty() {
         return Ok(false);
     }
-    write_frame(output, &update(session_id, message_chunk(kind, &text))).await?;
+    let mut chunk = message_chunk(kind, &text);
+    if message.role == Role::User {
+        chunk["_meta"][USER_MESSAGE_START_META] = json!(true);
+    }
+    write_frame(output, &update(session_id, chunk)).await?;
     Ok(true)
 }
 

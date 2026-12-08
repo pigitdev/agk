@@ -17,10 +17,15 @@ pub(crate) struct FileDiff {
     before: String,
     after: String,
     rendered: Option<(usize, Vec<Line<'static>>)>,
+    counts: Option<(usize, usize)>,
 }
 
 impl FileDiff {
-    pub fn from_acp(part: &Value) -> Option<Self> {
+    pub(super) fn invalidate_render(&mut self) {
+        self.rendered = None;
+    }
+
+    pub fn from_acp(part: &Value, workspace: &Path) -> Option<Self> {
         if part["type"] != "diff" {
             return None;
         }
@@ -31,6 +36,12 @@ impl FileDiff {
             )
         };
         let path = part["path"].as_str()?;
+        let path = Path::new(path)
+            .strip_prefix(workspace)
+            .ok()
+            .and_then(Path::to_str)
+            .filter(|relative| !relative.is_empty())
+            .unwrap_or(path);
         let path = safe_text(&path[..path.floor_char_boundary(path.len().min(4096))])
             .replace(['\n', '\t'], " ");
         Some(Self {
@@ -38,6 +49,21 @@ impl FileDiff {
             before: snapshot(&part["oldText"]),
             after: snapshot(&part["newText"]),
             rendered: None,
+            counts: None,
+        })
+    }
+
+    pub(super) fn counts(&mut self) -> (usize, usize) {
+        *self.counts.get_or_insert_with(|| {
+            TextDiff::configure()
+                .timeout(Duration::from_millis(40))
+                .diff_lines(&self.before, &self.after)
+                .iter_all_changes()
+                .fold((0, 0), |(added, removed), change| match change.tag() {
+                    ChangeTag::Insert => (added + 1, removed),
+                    ChangeTag::Delete => (added, removed + 1),
+                    ChangeTag::Equal => (added, removed),
+                })
         })
     }
 
@@ -55,7 +81,7 @@ impl FileDiff {
     fn render(&self, width: usize) -> Vec<Line<'static>> {
         let mut rows = vec![Line::styled(
             surface::fit(&self.path, width),
-            surface::accent(),
+            surface::accent().underlined(),
         )];
         let diff = TextDiff::configure()
             .timeout(Duration::from_millis(40))

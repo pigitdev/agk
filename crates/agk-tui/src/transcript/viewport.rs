@@ -1,6 +1,7 @@
 use std::{ops::Range, sync::Arc};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
+use crate::bindings::Action;
+use crossterm::event::{KeyEvent, MouseEventKind};
 
 pub(crate) const WHEEL_ROWS: isize = 3;
 
@@ -25,6 +26,7 @@ struct Anchor {
 pub(crate) struct Viewport {
     anchor: Option<Anchor>,
     blocks: Arc<[RowBlock]>,
+    tail: Option<RowBlock>,
     top: usize,
     bottom: usize,
     height: usize,
@@ -38,24 +40,43 @@ impl Viewport {
         height: usize,
         focused: Option<usize>,
     ) -> Range<usize> {
+        self.show_with_tail(blocks, None, total, height, focused)
+    }
+
+    pub(super) fn show_with_tail(
+        &mut self,
+        blocks: Arc<[RowBlock]>,
+        tail: Option<RowBlock>,
+        total: usize,
+        height: usize,
+        focused: Option<usize>,
+    ) -> Range<usize> {
         self.blocks = blocks;
+        self.tail = tail;
         self.height = height;
         self.bottom = total.saturating_sub(height);
         self.top = self.anchor.map_or(self.bottom, |anchor| {
-            if self.blocks.is_empty() {
+            if self.blocks.is_empty() && self.tail.is_none() {
                 return anchor.offset.min(self.bottom);
             }
             let index = self
                 .blocks
                 .partition_point(|block| block.entry < anchor.entry);
-            self.blocks.get(index).map_or(self.bottom, |block| {
-                let row = if block.entry == anchor.entry {
-                    (block.start + anchor.offset).min(block.end.saturating_sub(1))
-                } else {
-                    block.start
-                };
-                row.min(self.bottom)
-            })
+            self.blocks
+                .get(index)
+                .or_else(|| {
+                    self.tail
+                        .as_ref()
+                        .filter(|block| block.entry >= anchor.entry)
+                })
+                .map_or(self.bottom, |block| {
+                    let row = if block.entry == anchor.entry {
+                        (block.start + anchor.offset).min(block.end.saturating_sub(1))
+                    } else {
+                        block.start
+                    };
+                    row.min(self.bottom)
+                })
         });
         if let Some(focused) = focused {
             let end = self.top.saturating_add(height);
@@ -92,7 +113,7 @@ impl Viewport {
 
     pub fn pin(&mut self) {
         let index = self.blocks.partition_point(|block| block.end <= self.top);
-        self.anchor = Some(self.blocks.get(index).map_or(
+        self.anchor = Some(self.blocks.get(index).or(self.tail.as_ref()).map_or(
             Anchor {
                 entry: 0,
                 offset: self.top,
@@ -131,12 +152,16 @@ impl Viewport {
 
     pub fn key(&mut self, key: KeyEvent) -> bool {
         let page = self.height.saturating_sub(1).max(1) as isize;
-        match (key.code, key.modifiers) {
-            (KeyCode::PageUp, KeyModifiers::NONE) => self.scroll(-page),
-            (KeyCode::PageDown, KeyModifiers::NONE) => self.scroll(page),
-            (KeyCode::Home, KeyModifiers::CONTROL) => self.first(),
-            (KeyCode::End, KeyModifiers::CONTROL) => self.latest(),
-            _ => return false,
+        if Action::PageUp.matches(key) {
+            self.scroll(-page);
+        } else if Action::PageDown.matches(key) {
+            self.scroll(page);
+        } else if Action::First.matches(key) {
+            self.first();
+        } else if Action::Latest.matches(key) {
+            self.latest();
+        } else {
+            return false;
         }
         true
     }

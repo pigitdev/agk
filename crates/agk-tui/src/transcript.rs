@@ -1,26 +1,37 @@
 use std::time::Instant;
-use std::{collections::VecDeque, ops::Range, sync::Arc};
+use std::{
+    collections::{HashSet, VecDeque},
+    ops::Range,
+    path::PathBuf,
+    sync::Arc,
+};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::text::{Line, Span};
+use ratatui::{
+    style::Style,
+    text::{Line, Span},
+};
 use serde_json::Value;
 
+use crate::bindings::Action;
 use crate::surface;
 use crate::text::{
     lines::{line_to_static, prefix_lines},
     safe_text,
     wrapping::{RtOptions, adaptive_wrap_line, word_wrap_line},
 };
+use crate::theme::Theme;
 
 use self::diff::FileDiff;
 use self::markdown::MarkdownStreamCollector;
 use self::viewport::{RowBlock, Viewport};
 
-mod diff;
-mod highlight;
+pub(crate) mod diff;
+pub(crate) mod highlight;
 mod markdown;
 pub(crate) mod pager;
 mod pager_text;
+mod shell;
 mod tool;
 pub(crate) mod viewport;
 
@@ -31,13 +42,44 @@ const MAX_ENTRY_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
 pub(crate) struct Transcript {
+    workspace: PathBuf,
+    theme: Theme,
     entries: VecDeque<Entry>,
     first_entry: usize,
     live: MarkdownStreamCollector,
     live_bytes: usize,
+    live_dirty: bool,
+    live_truncated: bool,
     focused: Option<String>,
     reveal: Option<String>,
     rendered: Option<TranscriptRows>,
+    dirty_entry: Option<usize>,
+    turn: Option<TurnActivity>,
+}
+
+#[derive(Default)]
+struct TurnActivity {
+    first_entry: usize,
+    calls: usize,
+    files: HashSet<String>,
+    added: usize,
+    removed: usize,
+}
+
+impl TurnActivity {
+    fn record(&mut self, entry: &mut Entry) {
+        if let Entry::Tool { files, .. } = entry {
+            self.calls += 1;
+            for file in files {
+                let (added, removed) = file.counts();
+                if added + removed > 0 {
+                    self.files.insert(file.path.clone());
+                    self.added += added;
+                    self.removed += removed;
+                }
+            }
+        }
+    }
 }
 
 pub(crate) struct TranscriptRows {
@@ -47,12 +89,16 @@ pub(crate) struct TranscriptRows {
     pub focused_row: Option<usize>,
     pub tools: Vec<ToolRow>,
     blocks: Arc<[RowBlock]>,
+    live_block: Option<RowBlock>,
+    settled_rows: usize,
+    settled_end_entry: usize,
 }
 
 impl TranscriptRows {
     pub fn window(&self, viewport: &mut Viewport, height: usize) -> Range<usize> {
-        viewport.show(
+        viewport.show_with_tail(
             self.blocks.clone(),
+            self.live_block,
             self.lines.len(),
             height,
             self.focused_row,
@@ -70,15 +116,25 @@ impl TranscriptRows {
 
 pub(crate) struct ToolRow {
     pub row: usize,
+    pub disclosure: Option<usize>,
     end: usize,
     pub started: Option<Instant>,
     pub expandable: Option<String>,
 }
 
 enum Entry {
-    User(String),
+    User(CappedText),
+    Summary(String),
+    Notice {
+        id: String,
+        summary: String,
+        detail: String,
+        warning: bool,
+        expanded: bool,
+    },
     Assistant {
         source: String,
+        truncated: bool,
         rendered: Option<(usize, Vec<Line<'static>>)>,
     },
     Tool {
@@ -87,67 +143,223 @@ enum Entry {
         title: String,
         status: String,
         started: Option<Instant>,
-        arguments: Option<Value>,
-        text: Option<String>,
+        result: tool::ResultDetails,
+        arguments: Option<Box<Value>>,
+        command: Option<Vec<Line<'static>>>,
+        text: Option<CappedText>,
         files: Vec<FileDiff>,
         expanded: bool,
     },
 }
 
+impl Entry {
+    fn disclosure(&mut self) -> Option<(&str, &mut bool)> {
+        match self {
+            Self::Tool { id, expanded, .. } | Self::Notice { id, expanded, .. } => {
+                Some((id, expanded))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl Transcript {
+    pub fn in_workspace(workspace: PathBuf) -> Self {
+        Self {
+            workspace,
+            ..Self::default()
+        }
+    }
+
+    pub fn set_theme(&mut self, theme: Theme) {
+        if self.theme == theme {
+            return;
+        }
+        self.theme = theme;
+        self.rendered = None;
+        for entry in &mut self.entries {
+            match entry {
+                Entry::Assistant { rendered, .. } => *rendered = None,
+                Entry::Tool { files, command, .. } => {
+                    *command = None;
+                    files.iter_mut().for_each(FileDiff::invalidate_render);
+                }
+                Entry::User(_) | Entry::Notice { .. } | Entry::Summary(_) => {}
+            }
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty() && self.live_bytes == 0
     }
 
+    pub fn link_paths(&self) -> Vec<String> {
+        let mut paths = HashSet::new();
+        for entry in &self.entries {
+            if let Entry::Tool {
+                title,
+                arguments,
+                files,
+                ..
+            } = entry
+            {
+                if matches!(
+                    title.as_str(),
+                    "fs.read"
+                        | "fs.write"
+                        | "fs.edit"
+                        | "fs.append"
+                        | "fs.stat"
+                        | "fs.exists"
+                        | "fs.list"
+                        | "skill.read"
+                ) && let Some(path) = arguments.as_ref().and_then(|args| args["path"].as_str())
+                    && path.len() <= 4096
+                    && !path.is_empty()
+                    && !path.chars().any(char::is_control)
+                {
+                    paths.insert(path.to_owned());
+                }
+                paths.extend(files.iter().map(|file| file.path.clone()));
+            }
+        }
+        paths.into_iter().collect()
+    }
+
     pub fn submit(&mut self, text: &str) {
         self.finish();
-        self.rendered = None;
-        self.push(Entry::User(bounded(safe_text(text))));
+        self.push(Entry::User(CappedText::new(safe_text(text))));
+    }
+
+    pub fn begin_turn(&mut self) {
+        self.turn = Some(TurnActivity {
+            first_entry: self.first_entry + self.entries.len(),
+            ..TurnActivity::default()
+        });
+    }
+
+    pub fn summarize_turn(&mut self, elapsed: &str, tokens: Option<&str>) {
+        let Some(mut turn) = self.turn.take() else {
+            return;
+        };
+        for entry in self
+            .entries
+            .iter_mut()
+            .skip(turn.first_entry.saturating_sub(self.first_entry))
+        {
+            turn.record(entry);
+        }
+        let mut summary = format!(
+            "Worked {elapsed} · {} tool {}",
+            turn.calls,
+            if turn.calls == 1 { "call" } else { "calls" }
+        );
+        if !turn.files.is_empty() {
+            let noun = if turn.files.len() == 1 {
+                "file"
+            } else {
+                "files"
+            };
+            summary.push_str(&format!(
+                " · {} {noun} +{} −{}",
+                turn.files.len(),
+                turn.added,
+                turn.removed
+            ));
+        }
+        if let Some(tokens) = tokens {
+            summary.push_str(&format!(" · {tokens} tokens"));
+        }
+        self.push(Entry::Summary(summary));
+    }
+
+    pub fn has_completed_turn(&self) -> bool {
+        let earlier = self.turn.as_ref().map_or(self.entries.len(), |turn| {
+            turn.first_entry.saturating_sub(self.first_entry)
+        });
+        self.entries
+            .iter()
+            .take(earlier)
+            .any(|entry| matches!(entry, Entry::Summary(_) | Entry::Assistant { .. }))
+    }
+
+    pub fn notice(&mut self, summary: &str, detail: &str, warning: bool) {
+        self.finish();
+        self.push(Entry::Notice {
+            id: format!("notice-{}", self.first_entry + self.entries.len()),
+            summary: safe_text(summary),
+            detail: safe_text(detail),
+            warning,
+            expanded: false,
+        });
     }
 
     pub fn remove_unsent(&mut self) {
         if self.live_bytes == 0 && matches!(self.entries.back(), Some(Entry::User(_))) {
             self.entries.pop_back();
-            self.rendered = None;
+            self.invalidate(self.entries.len());
         }
     }
 
     fn user(&mut self, text: &str) {
         self.finish();
-        self.rendered = None;
         let text = safe_text(text);
         if let Some(Entry::User(previous)) = self.entries.back_mut() {
-            append_bounded(previous, &text);
+            previous.append(&text);
+            self.invalidate(self.entries.len() - 1);
         } else {
-            self.push(Entry::User(bounded(text)));
+            self.push(Entry::User(CappedText::new(text)));
         }
     }
 
     fn push(&mut self, entry: Entry) {
         if self.entries.len() >= MAX_ENTRIES {
-            self.entries.pop_front();
+            if let Some(mut evicted) = self.entries.pop_front()
+                && let Some(turn) = &mut self.turn
+                && self.first_entry >= turn.first_entry
+            {
+                turn.record(&mut evicted);
+            }
             self.first_entry += 1;
+            self.rendered = None;
         }
+        let mut index = self.entries.len();
+        if let Some(parent) = exploration_parent(&entry)
+            && self.entries.back().and_then(exploration_parent) == Some(parent)
+        {
+            index -= 1;
+        }
+        self.invalidate(index);
         self.entries.push_back(entry);
+    }
+
+    fn invalidate(&mut self, index: usize) {
+        let entry = self.first_entry + index;
+        self.dirty_entry = Some(self.dirty_entry.map_or(entry, |earlier| earlier.min(entry)));
     }
 
     pub fn finish(&mut self) {
         let source = self.live.finalize_and_take_source();
         if !source.is_empty() {
-            self.rendered = None;
             self.push(Entry::Assistant {
                 source,
+                truncated: self.live_truncated,
                 rendered: None,
             });
         }
         self.live_bytes = 0;
+        self.live_truncated = false;
     }
 
     pub fn end_turn(&mut self, cancelled: bool) {
         self.finish();
-        for entry in &mut self.entries {
+        let mut first_changed = None;
+        for (index, entry) in self.entries.iter_mut().enumerate() {
             if let Entry::Tool {
-                status, started, ..
+                status,
+                started,
+                result,
+                ..
             } = entry
                 && matches!(status.as_str(), "in_progress" | "pending")
             {
@@ -157,9 +369,12 @@ impl Transcript {
                     "interrupted"
                 }
                 .to_owned();
-                *started = None;
-                self.rendered = None;
+                result.finish(started);
+                first_changed.get_or_insert(index);
             }
+        }
+        if let Some(index) = first_changed {
+            self.invalidate(index);
         }
     }
 
@@ -167,31 +382,94 @@ impl Transcript {
         self.live_bytes != 0
     }
 
+    pub fn latest_response(&self) -> Option<&str> {
+        self.entries.iter().rev().find_map(|entry| match entry {
+            Entry::Assistant { source, .. } if !source.trim().is_empty() => Some(source.as_str()),
+            _ => None,
+        })
+    }
+
+    pub fn has_reply(&self) -> bool {
+        self.entries
+            .iter()
+            .rev()
+            .take_while(|entry| !matches!(entry, Entry::User(_)))
+            .any(|entry| matches!(entry, Entry::Assistant { source, .. } if !source.trim().is_empty()))
+    }
+
     pub fn activity_focused(&self) -> bool {
         self.focused.is_some()
     }
 
     pub fn update(&mut self, update: &Value) {
+        let replay = &update["_meta"][agk_core::stream::TURN_REPLAY_META];
+        match replay["phase"].as_str() {
+            Some("start") => {
+                self.begin_turn();
+                return;
+            }
+            Some("end") => {
+                self.end_turn(false);
+                if let Some(error) = replay["error"].as_str() {
+                    self.notice(
+                        error.lines().next().unwrap_or("The turn failed"),
+                        error,
+                        false,
+                    );
+                }
+                let elapsed = crate::app::status::fmt_elapsed_compact(
+                    replay["elapsedSecs"].as_u64().unwrap_or_default(),
+                );
+                let tokens = replay["tokens"]
+                    .as_u64()
+                    .filter(|tokens| *tokens > 0)
+                    .map(crate::app::view::compact_count);
+                self.summarize_turn(&elapsed, tokens.as_deref());
+                return;
+            }
+            _ => {}
+        }
         match update["sessionUpdate"].as_str() {
             Some("user_message_chunk") => {
+                let start = update["_meta"][agk_core::stream::USER_MESSAGE_START_META] == true;
                 if let Some(text) = update["content"]["text"].as_str() {
-                    self.user(text);
+                    if start {
+                        self.submit(text);
+                    } else {
+                        self.user(text);
+                    }
                 } else if update["content"]["type"] == "image" {
                     let name = update["_meta"][crate::app::attachments::NAME_META]
                         .as_str()
                         .unwrap_or("attachment");
-                    self.user(&format!("\n[Image: {name}]"));
+                    let preceding = match self.entries.back() {
+                        Some(Entry::User(text)) if !start => &text.value,
+                        _ => "",
+                    };
+                    let label = crate::app::attachments::image_label(name, preceding);
+                    if start {
+                        self.submit(&label);
+                    } else {
+                        self.user(&label);
+                    }
                 }
             }
             Some("agent_message_chunk") => {
                 if let Some(text) = update["content"]["text"].as_str() {
                     let text = safe_text(text);
                     let remaining = MAX_ENTRY_BYTES - self.live_bytes;
-                    let text = &text[..text.floor_char_boundary(remaining.min(text.len()))];
-                    if !text.is_empty() {
-                        self.rendered = None;
-                        self.live_bytes += text.len();
-                        self.live.push_delta(text);
+                    let end = text.floor_char_boundary(remaining.min(text.len()));
+                    if (end < text.len()
+                        || update["_meta"][agk_core::stream::TEXT_TRUNCATED_META] == true)
+                        && !self.live_truncated
+                    {
+                        self.live_truncated = true;
+                        self.live_dirty = true;
+                    }
+                    if end > 0 {
+                        self.live_dirty = true;
+                        self.live_bytes += end;
+                        self.live.push_delta(&text[..end]);
                     }
                 }
             }
@@ -204,10 +482,11 @@ impl Transcript {
         let Some(id) = update["toolCallId"].as_str() else {
             return;
         };
-        self.rendered = None;
         let status = update["status"].as_str().map(safe_text);
         let parent = update["_meta"][agk_core::stream::TOOL_PARENT_META].as_str();
         let title = update["title"].as_str().map(safe_text);
+        let mut result =
+            tool::ResultDetails::from_acp(&update["_meta"][agk_core::stream::PROCESS_RESULT_META]);
         let arguments = update.get("rawInput").filter(|value| {
             !value.is_null() && !value.as_object().is_some_and(serde_json::Map::is_empty)
         });
@@ -218,29 +497,48 @@ impl Transcript {
             .filter(|block| block["type"] == "content" && block["content"]["type"] == "text")
             .filter_map(|block| block["content"]["text"].as_str())
             .next()
-            .map(|text| bounded(safe_text(text)));
+            .map(|text| {
+                let mut text = CappedText::new(safe_text(text));
+                text.truncated |= update["_meta"][agk_core::stream::TEXT_TRUNCATED_META] == true;
+                text
+            });
         let files: Vec<_> = update["content"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(FileDiff::from_acp)
+            .filter_map(|part| FileDiff::from_acp(part, &self.workspace))
             .take(agk_core::ToolFileChange::MAX_FILES)
             .collect();
-        if let Some(Entry::Tool {
-            title: previous_title,
-            parent: previous_parent,
-            status: previous_status,
-            started,
-            arguments: previous_arguments,
-            text: previous_text,
-            files: previous_files,
-            ..
-        }) = self
+        let index = self
             .entries
-            .iter_mut()
+            .iter()
+            .enumerate()
             .rev()
-            .find(|entry| matches!(entry, Entry::Tool { id: existing, .. } if existing == id))
+            .take_while(|(index, _)| {
+                self.turn
+                    .as_ref()
+                    .is_none_or(|turn| self.first_entry + index >= turn.first_entry)
+            })
+            .find_map(|(index, entry)| {
+                matches!(entry, Entry::Tool { id: existing, .. } if existing == id).then_some(index)
+            });
+        if let Some(index) = index
+            && let Entry::Tool {
+                title: previous_title,
+                parent: previous_parent,
+                status: previous_status,
+                started,
+                result: previous_result,
+                arguments: previous_arguments,
+                command: previous_command,
+                text: previous_text,
+                files: previous_files,
+                ..
+            } = &mut self.entries[index]
         {
+            let grouping_changed = title.as_ref().is_some_and(|title| title != previous_title)
+                || parent.is_some_and(|parent| previous_parent.as_deref() != Some(parent))
+                || (!files.is_empty() && previous_files.is_empty());
             if let Some(title) = title {
                 *previous_title = title;
             }
@@ -252,15 +550,19 @@ impl Transcript {
                     && matches!(previous_status.as_str(), "cancelled" | "denied");
                 if status == "in_progress" {
                     started.get_or_insert_with(Instant::now);
-                } else {
-                    *started = None;
+                } else if status != "pending" {
+                    result.finish(started);
                 }
                 if !keep_decision {
                     *previous_status = status;
                 }
             }
-            if let Some(arguments) = arguments {
-                *previous_arguments = Some(arguments.clone());
+            previous_result.merge(result);
+            if let Some(arguments) = arguments
+                && previous_arguments.as_deref() != Some(arguments)
+            {
+                *previous_arguments = Some(Box::new(arguments.clone()));
+                *previous_command = None;
             }
             if let Some(text) = text {
                 *previous_text = Some(text);
@@ -277,6 +579,11 @@ impl Transcript {
                     }
                 }
             }
+            self.invalidate(if grouping_changed {
+                index.saturating_sub(1)
+            } else {
+                index
+            });
         } else {
             self.finish();
             self.push(Entry::Tool {
@@ -284,8 +591,10 @@ impl Transcript {
                 parent: parent.map(str::to_owned),
                 title: title.unwrap_or_else(|| "Tool".to_owned()),
                 started: (status.as_deref() == Some("in_progress")).then(Instant::now),
+                result,
                 status: status.unwrap_or_default(),
-                arguments: arguments.cloned(),
+                arguments: arguments.cloned().map(Box::new),
+                command: None,
                 text,
                 files,
                 expanded: false,
@@ -301,84 +610,289 @@ impl Transcript {
         {
             self.rendered = None;
         }
-        if let Some(ref rows) = self.rendered {
-            return rows;
+        let previous = self.rendered.take();
+        let dirty = self.dirty_entry.take();
+        if dirty.is_none()
+            && let Some(mut rows) = previous
+        {
+            if self.live_dirty {
+                self.render_live(&mut rows, false);
+            }
+            return self.rendered.insert(rows);
         }
-        let rows = self.render_lines(width, detailed);
+        let rows = self.render_lines(width, detailed, previous.zip(dirty));
         self.rendered.insert(rows)
     }
 
-    fn render_lines(&mut self, width: u16, detailed: bool) -> TranscriptRows {
-        let mut out = Vec::new();
-        let mut focused_row = None;
-        let mut tools = Vec::new();
-        let mut blocks = Vec::with_capacity(self.entries.len() + 1);
+    fn render_live(&mut self, rows: &mut TranscriptRows, rebuild: bool) {
+        self.live_dirty = false;
+        if self.live_bytes == 0 {
+            return;
+        }
+        let start = rows.settled_rows;
+        if start != 0 && rows.lines.len() == start {
+            rows.lines.push(Line::default());
+        }
+        let content_start = start + usize::from(start != 0);
+        let width = usize::from(rows.width)
+            .saturating_sub(MESSAGE_INDENT + 1)
+            .max(1);
+        self.live
+            .update_rows(&mut rows.lines, content_start, width, rebuild);
+        if self.live_truncated {
+            rows.lines.push(truncated_row(usize::from(rows.width)));
+        }
+        let block = RowBlock {
+            entry: self.first_entry + self.entries.len(),
+            start,
+            end: rows.lines.len(),
+        };
+        rows.live_block = (start < block.end).then_some(block);
+    }
+
+    fn render_lines(
+        &mut self,
+        width: u16,
+        detailed: bool,
+        previous: Option<(TranscriptRows, usize)>,
+    ) -> TranscriptRows {
+        let (mut out, mut focused_row, mut tools, mut blocks, mut index) =
+            if let Some((mut rows, dirty)) = previous {
+                let settled = &rows.blocks;
+                let (keep, next, row) = if dirty >= rows.settled_end_entry {
+                    (settled.len(), rows.settled_end_entry, rows.settled_rows)
+                } else {
+                    let first = settled
+                        .partition_point(|block| block.entry <= dirty)
+                        .saturating_sub(1);
+                    settled
+                        .get(first)
+                        .map_or((0, self.first_entry, 0), |block| {
+                            (first, block.entry, block.start)
+                        })
+                };
+                rows.lines.truncate(row);
+                rows.tools
+                    .truncate(rows.tools.partition_point(|tool| tool.row < row));
+                (
+                    rows.lines,
+                    rows.focused_row.filter(|&focused| focused < row),
+                    rows.tools,
+                    settled[..keep].to_vec(),
+                    next - self.first_entry,
+                )
+            } else {
+                (
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                    Vec::with_capacity(self.entries.len() + 1),
+                    0,
+                )
+            };
         let viewport_width = width;
         let width = usize::from(width);
         let content_width = width.saturating_sub(MESSAGE_INDENT + 1).max(1);
-        let mut previous_was_tool = false;
-        for (index, entry) in self.entries.iter_mut().enumerate() {
-            let start = out.len();
-            let is_tool = matches!(entry, Entry::Tool { .. });
-            if !(out.is_empty() || previous_was_tool && is_tool) {
+        if out.is_empty() && self.first_entry > 0 {
+            let count = self.first_entry;
+            let noun = if count == 1 { "entry" } else { "entries" };
+            out.push(Line::styled(
+                surface::fit(
+                    &format!("  … {count} earlier {noun} hidden · /export for conversation"),
+                    width,
+                ),
+                surface::quiet(),
+            ));
+        }
+        let entries = self.entries.make_contiguous();
+        while index < entries.len() {
+            let end = if detailed {
+                index + 1
+            } else {
+                activity_end(entries, index)
+            };
+            let start = if index == 0 { 0 } else { out.len() };
+            if !out.is_empty() {
                 out.push(Line::default());
             }
-            previous_was_tool = is_tool;
-            match entry {
-                Entry::User(text) => out.extend(user_rows(text, width, content_width)),
-                Entry::Assistant { source, rendered } => {
-                    let (cached_width, rows) = rendered.get_or_insert_with(|| {
-                        (content_width, assistant_rows(source, content_width, false))
-                    });
-                    if *cached_width != content_width {
-                        *rows = assistant_rows(source, content_width, false);
-                        *cached_width = content_width;
-                    }
-                    out.extend(rows.iter().cloned());
-                }
-                Entry::Tool {
-                    id,
-                    parent,
-                    title,
-                    status,
-                    started,
-                    arguments,
-                    text,
-                    files,
-                    expanded,
-                } => {
-                    let focused = !detailed && self.focused.as_ref() == Some(id);
+            if !detailed && exploration_parent(&entries[index]).is_some() {
+                let row = out.len();
+                let group = &entries[index..end];
+                if let Entry::Tool { id, expanded, .. } = &group[0] {
+                    let focused = self.focused.as_ref() == Some(id);
                     if focused {
-                        focused_row = Some(out.len());
+                        focused_row = Some(row);
                     }
-                    let open = detailed || *expanded;
-                    let expandable = arguments.is_some() || text.is_some() || !files.is_empty();
-                    let row = out.len();
-                    let activity = tool::Activity {
-                        tool: title,
-                        status,
-                        arguments: arguments.as_ref(),
-                        text: text.as_deref(),
-                        changed_files: files.len(),
-                    };
-                    if parent.is_some() {
-                        out.extend(prefix_lines(
-                            activity.rows(width.saturating_sub(4), focused, open),
-                            Span::styled("  ↳ ", surface::quiet()),
-                            Span::raw("    "),
-                        ));
-                    } else {
-                        out.extend(activity.rows(width, focused, open));
-                    }
-                    if open {
-                        out.extend(file_rows(files, content_width));
-                    }
+                    let started = group
+                        .iter()
+                        .filter_map(|entry| match entry {
+                            Entry::Tool { started, .. } => *started,
+                            _ => None,
+                        })
+                        .min();
+                    out.extend(exploration_rows(group, width, *expanded, focused));
+                    let disclosure = out.len() - 1;
                     tools.push(ToolRow {
                         row,
                         end: out.len(),
-                        started: *started,
-                        expandable: expandable.then(|| id.clone()),
+                        started,
+                        expandable: Some(id.clone()),
+                        disclosure: Some(disclosure),
                     });
+                }
+            } else {
+                match &mut entries[index] {
+                    Entry::Summary(text) => out.push(Line::styled(
+                        surface::fit(&format!("  {text}"), width),
+                        surface::secondary(),
+                    )),
+                    Entry::Notice {
+                        id,
+                        summary,
+                        detail,
+                        warning,
+                        expanded,
+                    } => {
+                        let row = out.len();
+                        let focused = !detailed && self.focused.as_ref() == Some(id);
+                        if focused {
+                            focused_row = Some(row);
+                        }
+                        let open = detailed || *expanded;
+                        let tone = if *warning {
+                            surface::warning()
+                        } else {
+                            surface::ink(
+                                ratatui::style::Color::Red,
+                                ratatui::style::Color::LightRed,
+                            )
+                        };
+                        let marker = if *warning { "! " } else { "× " };
+                        out.push(Line::from(vec![
+                            Span::styled(marker, tone),
+                            Span::styled(
+                                surface::fit(summary, width.saturating_sub(2)),
+                                if focused { surface::selected() } else { tone },
+                            ),
+                        ]));
+                        if open {
+                            let details = detail
+                                .lines()
+                                .map(|line| Line::raw(line.to_owned()))
+                                .collect::<Vec<_>>();
+                            out.extend(prefix_lines(
+                                wrap_rows(&details, content_width),
+                                Span::raw("  "),
+                                Span::raw("  "),
+                            ));
+                        }
+                        let disclosure = (!detailed).then(|| {
+                            let row = out.len();
+                            out.push(details_label(open));
+                            row
+                        });
+                        tools.push(ToolRow {
+                            row,
+                            end: out.len(),
+                            started: None,
+                            expandable: Some(id.clone()),
+                            disclosure,
+                        });
+                    }
+                    Entry::User(text) => {
+                        out.extend(user_rows(&text.value, width, content_width));
+                        if text.truncated {
+                            out.push(truncated_row(width));
+                        }
+                    }
+                    Entry::Assistant {
+                        source,
+                        truncated,
+                        rendered,
+                    } => {
+                        let (cached_width, rows) = rendered.get_or_insert_with(|| {
+                            (content_width, assistant_rows(source, content_width, false))
+                        });
+                        if *cached_width != content_width {
+                            *rows = assistant_rows(source, content_width, false);
+                            *cached_width = content_width;
+                        }
+                        out.extend(rows.iter().cloned());
+                        if *truncated {
+                            out.push(truncated_row(width));
+                        }
+                    }
+                    Entry::Tool {
+                        id,
+                        parent,
+                        title,
+                        status,
+                        started,
+                        result,
+                        arguments,
+                        command,
+                        text,
+                        files,
+                        expanded,
+                    } => {
+                        let focused = !detailed && self.focused.as_ref() == Some(id);
+                        if focused {
+                            focused_row = Some(out.len());
+                        }
+                        let open = detailed || *expanded;
+                        let expandable = arguments.is_some() || text.is_some() || !files.is_empty();
+                        let row = out.len();
+                        let command: &[Line<'static>] = if title == "process.run" {
+                            command.get_or_insert_with(|| {
+                                arguments
+                                    .as_deref()
+                                    .and_then(shell::lines)
+                                    .unwrap_or_default()
+                            })
+                        } else {
+                            &[][..]
+                        };
+                        let activity = tool::Activity {
+                            tool: title,
+                            status,
+                            arguments: arguments.as_deref(),
+                            command,
+                            text: text.as_ref().map(|text| text.value.as_str()),
+                            result,
+                        };
+                        if !detailed && !files.is_empty() {
+                            out.extend(edit_rows(&activity, files, width, focused, open));
+                        } else if parent.is_some() {
+                            out.extend(prefix_lines(
+                                activity.rows(width.saturating_sub(4), focused, open),
+                                Span::styled("  ↳ ", surface::quiet()),
+                                Span::raw("    "),
+                            ));
+                        } else {
+                            out.extend(activity.rows(width, focused, open));
+                        }
+                        if open && (files.is_empty() || detailed) {
+                            out.extend(file_rows(files, content_width));
+                        }
+                        if text.as_ref().is_some_and(|text| text.truncated) {
+                            out.push(Line::styled(
+                                surface::fit("  … Tool output truncated", width),
+                                surface::quiet(),
+                            ));
+                        }
+                        let disclosure = (!detailed && expandable).then(|| {
+                            let row = out.len();
+                            out.push(details_label(open));
+                            row
+                        });
+                        tools.push(ToolRow {
+                            row,
+                            end: out.len(),
+                            started: *started,
+                            expandable: expandable.then(|| id.clone()),
+                            disclosure,
+                        });
+                    }
                 }
             }
             if start < out.len() {
@@ -388,29 +902,21 @@ impl Transcript {
                     end: out.len(),
                 });
             }
+            index = end;
         }
-        if self.live_bytes > 0 {
-            let start = out.len();
-            if !out.is_empty() {
-                out.push(Line::default());
-            }
-            out.extend(assistant_rows(self.live.source(), content_width, true));
-            if start < out.len() {
-                blocks.push(RowBlock {
-                    entry: self.first_entry + self.entries.len(),
-                    start,
-                    end: out.len(),
-                });
-            }
-        }
-        TranscriptRows {
+        let mut rows = TranscriptRows {
             width: viewport_width,
             detailed,
+            settled_rows: out.len(),
+            live_block: None,
+            settled_end_entry: self.first_entry + self.entries.len(),
             lines: out,
             focused_row,
             tools,
             blocks: blocks.into(),
-        }
+        };
+        self.render_live(&mut rows, true);
+        rows
     }
 
     pub fn clear_activity_focus(&mut self) {
@@ -420,10 +926,11 @@ impl Transcript {
     }
 
     pub fn toggle_tool(&mut self, tool: &str) {
-        if let Some(Entry::Tool { expanded, .. }) = self
+        if let Some((_, expanded)) = self
             .entries
             .iter_mut()
-            .find(|entry| matches!(entry, Entry::Tool { id, .. } if id == tool))
+            .filter_map(Entry::disclosure)
+            .find(|(id, _)| *id == tool)
         {
             *expanded = !*expanded;
             if *expanded {
@@ -458,31 +965,36 @@ impl Transcript {
 
     pub fn activity_key(&mut self, key: KeyEvent) -> bool {
         if key.modifiers != KeyModifiers::NONE
-            || (self.focused.is_none() && key.code != KeyCode::F(4))
+            || (self.focused.is_none() && !Action::Calls.matches(key))
         {
             return false;
         }
-        let activities: Vec<_> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| match entry {
-                Entry::Tool {
-                    id,
-                    arguments,
-                    text,
-                    files,
-                    ..
-                } if arguments.is_some() || text.is_some() || !files.is_empty() => {
-                    Some((index, id.clone()))
-                }
-                _ => None,
-            })
-            .collect();
+        let entries = self.entries.make_contiguous();
+        let mut activities = Vec::new();
+        let mut index = 0;
+        while index < entries.len() {
+            if let Entry::Tool {
+                id,
+                arguments,
+                text,
+                files,
+                ..
+            } = &entries[index]
+                && (exploration_parent(&entries[index]).is_some()
+                    || arguments.is_some()
+                    || text.is_some()
+                    || !files.is_empty())
+            {
+                activities.push((index, id.clone()));
+            } else if let Entry::Notice { id, .. } = &entries[index] {
+                activities.push((index, id.clone()));
+            }
+            index = activity_end(entries, index);
+        }
         let focused = activities
             .iter()
             .position(|(_, id)| Some(id) == self.focused.as_ref());
-        if key.code == KeyCode::F(4) {
+        if Action::Calls.matches(key) {
             self.rendered = None;
             self.focused = if focused.is_some() {
                 None
@@ -509,14 +1021,14 @@ impl Transcript {
                 self.focused = Some(activities[index].1.clone());
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Enter => {
-                if let Entry::Tool { id, expanded, .. } = &mut self.entries[activities[focused].0] {
+                if let Some((id, expanded)) = self.entries[activities[focused].0].disclosure() {
                     *expanded = match key.code {
                         KeyCode::Left => false,
                         KeyCode::Right => true,
                         _ => !*expanded,
                     };
                     if *expanded {
-                        self.reveal = Some(id.clone());
+                        self.reveal = Some(id.to_owned());
                     }
                 }
             }
@@ -527,6 +1039,186 @@ impl Transcript {
         }
         true
     }
+}
+
+fn exploration_parent(entry: &Entry) -> Option<Option<&str>> {
+    match entry {
+        Entry::Tool {
+            title,
+            parent,
+            files,
+            ..
+        } if files.is_empty() && tool::is_exploration(title) => Some(parent.as_deref()),
+        _ => None,
+    }
+}
+
+fn activity_end(entries: &[Entry], index: usize) -> usize {
+    let Some(parent) = exploration_parent(&entries[index]) else {
+        return index + 1;
+    };
+    index
+        + 1
+        + entries[index + 1..]
+            .iter()
+            .take_while(|entry| exploration_parent(entry) == Some(parent))
+            .count()
+}
+
+fn details_label(open: bool) -> Line<'static> {
+    Line::styled(
+        if open {
+            "  − Hide details"
+        } else {
+            "  + Show details"
+        },
+        surface::quiet(),
+    )
+}
+
+fn activity_heading(text: &str, focused: bool) -> Line<'static> {
+    let style = if focused {
+        surface::selected()
+    } else {
+        Style::new().bold()
+    };
+    Line::from(vec![
+        Span::styled("• ", surface::quiet()),
+        Span::styled(text.to_owned(), style),
+    ])
+}
+
+fn exploration_rows(
+    group: &[Entry],
+    width: usize,
+    open: bool,
+    focused: bool,
+) -> Vec<Line<'static>> {
+    let running = group.iter().any(|entry| matches!(entry, Entry::Tool { status, .. } if matches!(status.as_str(), "in_progress" | "pending")));
+    let failed = group.iter().filter(|entry| matches!(entry, Entry::Tool { status, .. } if matches!(status.as_str(), "failed" | "denied" | "cancelled" | "interrupted"))).count();
+    let verb = if running { "Exploring" } else { "Explored" };
+    let heading = if failed > 0 {
+        format!("{verb} · {failed} unsuccessful")
+    } else {
+        verb.to_owned()
+    };
+    let mut rows = vec![activity_heading(&heading, focused)];
+    for (index, entry) in group
+        .iter()
+        .enumerate()
+        .take(if open { group.len() } else { 3 })
+    {
+        if let Entry::Tool {
+            title,
+            status,
+            arguments,
+            text,
+            result,
+            ..
+        } = entry
+        {
+            let activity = tool::Activity {
+                tool: title,
+                status,
+                arguments: arguments.as_deref(),
+                command: &[],
+                text: text.as_ref().map(|text| text.value.as_str()),
+                result,
+            };
+            rows.extend(prefix_lines(
+                if open {
+                    activity.rows(width.saturating_sub(4), false, true)
+                } else {
+                    activity.exploration_preview(width.saturating_sub(4))
+                },
+                Span::styled(if index == 0 { "  └ " } else { "    " }, surface::quiet()),
+                Span::raw("    "),
+            ));
+        }
+    }
+    if !open && group.len() > 3 {
+        let extra = group.len() - 3;
+        let unit = if extra == 1 { "call" } else { "calls" };
+        rows.push(Line::styled(
+            format!("    … {extra} more {unit}"),
+            surface::quiet(),
+        ));
+    }
+    rows.push(details_label(open));
+    rows
+}
+
+fn edit_rows(
+    activity: &tool::Activity<'_>,
+    files: &mut [FileDiff],
+    width: usize,
+    focused: bool,
+    open: bool,
+) -> Vec<Line<'static>> {
+    let (added, removed) = files
+        .iter_mut()
+        .map(FileDiff::counts)
+        .fold((0, 0), |(a, d), (add, remove)| (a + add, d + remove));
+    let count = files.len();
+    let unit = if count == 1 { "file" } else { "files" };
+    let mut heading = activity_heading(&format!("Edited {count} {unit}"), focused);
+    heading.spans.extend(diff_count(added, removed));
+    let mut rows = vec![heading];
+    if open {
+        rows.extend(activity.rows(width, false, true).into_iter().skip(1));
+        rows.extend(file_rows(files, width.saturating_sub(2)));
+        return rows;
+    }
+    for file in files.iter_mut().take(3) {
+        let (added, removed) = file.counts();
+        let mut label = vec![
+            Span::styled("  └ ", surface::quiet()),
+            Span::styled(
+                surface::fit(&file.path, width.saturating_sub(19)),
+                surface::accent().underlined(),
+            ),
+        ];
+        label.extend(diff_count(added, removed));
+        rows.push(Line::from(label));
+        let mut changes = file.lines(width.saturating_sub(2)).iter().filter(|line| {
+            line.spans
+                .get(1)
+                .is_some_and(|span| matches!(span.content.as_ref(), "+" | "-"))
+        });
+        for line in changes.by_ref().take(3) {
+            let mut line = line.clone();
+            line.spans.insert(0, Span::raw("  "));
+            rows.push(line);
+        }
+        if changes.next().is_some() {
+            rows.push(Line::styled("     ⋮", surface::quiet()));
+        }
+    }
+    if count > 3 {
+        let extra = count - 3;
+        let unit = if extra == 1 { "file" } else { "files" };
+        rows.push(Line::styled(
+            format!("    … {extra} more {unit}"),
+            surface::quiet(),
+        ));
+    }
+    rows
+}
+
+fn diff_count(added: usize, removed: usize) -> [Span<'static>; 4] {
+    use ratatui::style::Color;
+    [
+        Span::raw(" ("),
+        Span::styled(
+            format!("+{added}"),
+            surface::ink(Color::Green, Color::LightGreen),
+        ),
+        Span::styled(
+            format!(" -{removed}"),
+            surface::ink(Color::Red, Color::LightRed),
+        ),
+        Span::raw(")"),
+    ]
 }
 
 fn file_rows(files: &mut [FileDiff], width: usize) -> Vec<Line<'static>> {
@@ -590,20 +1282,129 @@ fn assistant_rows(source: &str, width: usize, streaming: bool) -> Vec<Line<'stat
     prefix_lines(rows, Span::styled("• ", surface::quiet()), Span::raw("  "))
 }
 
-fn bounded(mut text: String) -> String {
-    text.truncate(text.floor_char_boundary(MAX_ENTRY_BYTES.min(text.len())));
-    text
+fn truncated_row(width: usize) -> Line<'static> {
+    Line::styled(
+        surface::fit("  … Text truncated · /export for full text", width),
+        surface::quiet(),
+    )
 }
 
-fn append_bounded(destination: &mut String, text: &str) {
-    let remaining = MAX_ENTRY_BYTES - destination.len();
-    destination.push_str(&text[..text.floor_char_boundary(remaining.min(text.len()))]);
+struct CappedText {
+    value: String,
+    truncated: bool,
+}
+
+impl CappedText {
+    fn new(mut value: String) -> Self {
+        let limit = value.floor_char_boundary(value.len().min(MAX_ENTRY_BYTES));
+        let truncated = limit < value.len();
+        value.truncate(limit);
+        Self { value, truncated }
+    }
+
+    fn append(&mut self, text: &str) {
+        let remaining = MAX_ENTRY_BYTES - self.value.len();
+        let end = text.floor_char_boundary(remaining.min(text.len()));
+        self.truncated |= end < text.len();
+        self.value.push_str(&text[..end]);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn live_updates_keep_settled_line_storage_and_mark_truncated_text() {
+        let mut transcript = Transcript::default();
+        transcript.submit("Retain this prompt");
+        let prompt_ptr = |rows: &TranscriptRows| {
+            rows.lines
+                .iter()
+                .flat_map(|row| &row.spans)
+                .find(|span| span.content == "Retain this prompt")
+                .unwrap()
+                .content
+                .as_ptr()
+        };
+        let settled = prompt_ptr(transcript.viewport(80, false));
+        let chunk = |text: &str| json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}});
+        transcript.update(&chunk("Start.\n\nNext paragraph."));
+        assert_eq!(prompt_ptr(transcript.viewport(80, false)), settled);
+        transcript.update(&chunk(&"Mixed text.\n\n".repeat(MAX_ENTRY_BYTES / 10)));
+        let live = transcript.viewport(80, false);
+        assert_eq!(prompt_ptr(live), settled);
+        assert!(
+            live.lines
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("Text truncated · /export")
+        );
+        transcript.finish();
+        assert!(
+            transcript
+                .viewport(80, false)
+                .lines
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("Text truncated · /export")
+        );
+    }
+
+    #[test]
+    fn transcript_marks_eviction_at_the_beginning_of_the_retained_history() {
+        let mut transcript = Transcript::default();
+        for index in 0..MAX_ENTRIES + 2 {
+            transcript.submit(&format!("Prompt {index}"));
+        }
+        let rows = transcript.viewport(100, false);
+        assert!(
+            rows.lines[0]
+                .to_string()
+                .contains("2 earlier entries hidden")
+        );
+        let mut viewport = Viewport::default();
+        rows.window(&mut viewport, 8);
+        viewport.first();
+        assert_eq!(rows.window(&mut viewport, 8).start, 0);
+    }
+
+    #[test]
+    fn replay_keeps_adjacent_user_messages_separate_but_combines_attachment_chunks() {
+        use agk_core::stream::USER_MESSAGE_START_META;
+
+        let mut transcript = Transcript::default();
+        for text in ["original request", "steering instruction"] {
+            transcript.update(&json!({
+                "sessionUpdate":"user_message_chunk",
+                "_meta":{(USER_MESSAGE_START_META):true},
+                "content":{"type":"text","text":text}
+            }));
+        }
+        transcript.update(&json!({
+            "sessionUpdate":"user_message_chunk",
+            "_meta":{(crate::app::attachments::NAME_META):"fixture.png"},
+            "content":{"type":"image"}
+        }));
+        let rows: Vec<_> = transcript
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::User(text) => Some(text.value.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "original request",
+                "steering instruction [Image: fixture.png]"
+            ]
+        );
+    }
 
     #[test]
     fn failed_tool_retains_arguments_in_the_preview_and_expanded_transcript() {
@@ -616,12 +1417,13 @@ mod tests {
             "sessionUpdate":"tool_call_update","toolCallId":"search","status":"failed",
             "content":[{"type":"content","content":{"type":"text","text":"Search pattern is invalid"}}]
         }));
-        let row = transcript.viewport(80, false).lines[0].to_string();
+        let collapsed = &transcript.viewport(80, false).lines;
+        let row = collapsed[1].to_string();
         assert!(row.contains("Search  “kitty”"));
         assert!(row.contains("in src/**/*.rs"));
         assert!(row.contains("Failed"));
         assert!(
-            transcript.viewport(80, false).lines[1]
+            collapsed[2]
                 .to_string()
                 .contains("Search pattern is invalid")
         );
@@ -638,11 +1440,13 @@ mod tests {
 
     #[test]
     fn late_diffs_expand_on_the_original_activity_and_appear_in_the_pager() {
-        let mut transcript = Transcript::default();
+        let workspace = std::env::temp_dir().join("agk-diff-fixture");
+        let path = workspace.join("src/main.rs");
+        let mut transcript = Transcript::in_workspace(workspace);
         transcript.update(&json!({"sessionUpdate":"tool_call","toolCallId":"edit","title":"Edit"}));
         transcript.update(&json!({
             "sessionUpdate":"tool_call_update", "toolCallId":"edit", "status":"completed",
-            "content": [{"type":"diff","path":"src/main.rs","oldText":"fn before() {}","newText":"fn after() {}"}]
+            "content": [{"type":"diff","path":path,"oldText":"fn before() {}","newText":"fn after() {}"}]
         }));
         let display = |lines: Vec<Line<'_>>| {
             lines
@@ -652,17 +1456,67 @@ mod tests {
                 .join("\n")
         };
         let compact = display(transcript.viewport(80, false).lines.clone());
-        assert!(compact.contains("▸ 1 changed"));
-        assert!(!compact.contains("fn after()"));
+        assert!(compact.contains("Edited 1 file (+1 -1)"));
+        assert!(compact.contains("src/main.rs (+1 -1)"));
+        assert!(compact.contains("fn after()"));
+        assert!(compact.contains("Show details"));
         assert!(transcript.activity_key(KeyCode::F(4).into()));
         assert!(transcript.activity_key(KeyCode::Enter.into()));
         let expanded = display(transcript.viewport(80, false).lines.clone());
         assert!(expanded.contains("1 -fn before()"));
         assert!(expanded.contains("1 +fn after()"));
         assert!(transcript.activity_key(KeyCode::Left.into()));
-        assert!(!display(transcript.viewport(80, false).lines.clone()).contains("fn after()"));
+        assert!(display(transcript.viewport(80, false).lines.clone()).contains("Show details"));
         assert!(display(transcript.viewport(80, true).lines.clone()).contains("fn after()"));
         assert!(display(transcript.diff_lines(80)).contains("src/main.rs"));
+    }
+
+    #[test]
+    fn adjacent_workspace_reads_share_one_disclosure_and_keep_command_boundaries() {
+        let mut transcript = Transcript::default();
+        for (id, tool) in [
+            ("a", "fs.search"),
+            ("b", "fs.read"),
+            ("c", "fs.list"),
+            ("d", "fs.stat"),
+            ("e", "process.run"),
+            ("f", "fs.read"),
+        ] {
+            transcript.update(&json!({
+                "sessionUpdate":"tool_call","toolCallId":id,"title":tool,"status":"completed",
+                "rawInput":{"path":"fixture.rs","query":"fixture","command":["pwd"]}
+            }));
+        }
+        let collapsed = transcript.viewport(100, false);
+        assert_eq!(collapsed.tools.len(), 3);
+        assert!(
+            collapsed
+                .lines
+                .iter()
+                .any(|line| line.to_string() == "• Explored")
+        );
+        assert!(
+            collapsed
+                .lines
+                .iter()
+                .any(|line| line.to_string().contains("1 more call"))
+        );
+        assert_eq!(collapsed.tools[0].expandable.as_deref(), Some("a"));
+        transcript.toggle_tool("a");
+        let expanded = transcript.viewport(100, false);
+        assert_eq!(expanded.tools.len(), 3);
+        assert!(
+            expanded
+                .lines
+                .iter()
+                .any(|line| line.to_string().contains("fs.stat"))
+        );
+        assert!(
+            expanded
+                .lines
+                .iter()
+                .any(|line| line.to_string().contains("Hide details"))
+        );
     }
 
     #[test]

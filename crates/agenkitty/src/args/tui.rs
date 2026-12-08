@@ -14,7 +14,8 @@ use tokio::io::{BufReader, duplex, split};
 use tokio::task::JoinSet;
 
 use super::{
-    ProviderArg, ProviderOptions, SessionOptions, canonical_workspace, model_catalogue, preferences,
+    ProviderArg, ProviderEnvFile, ProviderOptions, SessionOptions, auth, canonical_workspace,
+    model_catalogue, preferences,
 };
 use crate::settings::effort_levels;
 
@@ -26,16 +27,52 @@ pub(super) struct TuiArgs {
     /// Open and replay a durable session.
     #[arg(long)]
     thread_id: Option<String>,
+    /// Leave mouse input and text selection to the terminal emulator.
+    #[arg(long)]
+    no_mouse: bool,
+    /// Ring the terminal bell for approvals and completed turns when unfocused.
+    #[arg(long)]
+    notify: bool,
     #[command(flatten)]
     options: SessionOptions,
 }
 
 pub(super) async fn run(args: TuiArgs) -> Result<()> {
     let workspace = canonical_workspace(&args.path)?;
-    let preference_file = preferences::config_directory().map(|root| {
+    let config_root = preferences::config_directory();
+    let theme_file = config_root.as_ref().map(|root| root.join("theme.json"));
+    let theme = preferences::load_theme(theme_file.as_deref());
+    let save_theme = |theme: agk_tui::Theme| {
+        if let Some(path) = &theme_file {
+            preferences::save(path, &serde_json::to_vec(&theme)?)?;
+        }
+        Ok(())
+    };
+    let status_line_file = config_root
+        .as_ref()
+        .map(|root| root.join("status-line.json"));
+    let save_status_line = |fields: &[agk_tui::StatusField]| {
+        if let Some(path) = &status_line_file {
+            preferences::save(path, &serde_json::to_vec(fields)?)?;
+        }
+        Ok(())
+    };
+    let model_history_file = config_root
+        .as_ref()
+        .map(|root| root.join("model-history.json"));
+    let preference_file = config_root.as_ref().map(|root| {
         let key = sha256_hex(workspace.as_os_str().as_encoded_bytes());
         root.join("workspaces").join(format!("{key}.json"))
     });
+    let prompt_history_file = preference_file
+        .as_ref()
+        .map(|path| path.with_extension("prompts.json"));
+    let record_prompt = |prompt: &str| {
+        if let Some(path) = &prompt_history_file {
+            preferences::record_prompt(path, prompt)?;
+        }
+        Ok(())
+    };
     let saved = || {
         preference_file
             .as_ref()
@@ -77,11 +114,16 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
     let providers = providers
         .iter()
         .copied()
-        .map(|provider| provider_options(&template, provider))
-        .collect::<Vec<_>>();
+        .map(|provider| {
+            let mut options = provider_options(&template, provider);
+            // Use the endpoint selected on launch for both requests and keyring operations.
+            options.env_snapshot = Some(options.read_env_file()?);
+            Ok(options)
+        })
+        .collect::<Result<Vec<_>>>()?;
     let accounts = providers.iter().map(account).collect::<Result<_>>()?;
     let tasks = RefCell::new(JoinSet::new());
-    let ui = agk_tui::run_with_config_observer(
+    let ui = agk_tui::run_with_appearance(
         agk_tui::Options {
             workspace,
             thread: args.thread_id,
@@ -128,6 +170,39 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
                     .context("Could not remember terminal settings")?;
             }
             Ok(())
+        },
+        |index, key| {
+            let options = &providers[index];
+            auth::Scope::configured(options.provider(), &options.read_env_file()?)
+                .context("This provider endpoint cannot use the system keyring")?
+                .save(key)
+        },
+        model_history_file
+            .as_deref()
+            .map(preferences::load_model_history)
+            .unwrap_or_default(),
+        |model, activity| {
+            model_history_file
+                .as_deref()
+                .map(|path| preferences::record_model(path, model, activity))
+                .transpose()
+        },
+        agk_tui::AppearancePreferences {
+            status_line: agk_tui::StatusLinePreferences {
+                fields: status_line_file
+                    .as_ref()
+                    .and_then(|path| std::fs::read(path).ok())
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
+                save: Some(&save_status_line),
+            },
+            theme,
+            save_theme: Some(&save_theme),
+            no_mouse: args.no_mouse,
+            notify_when_unfocused: args.notify,
+            prompt_history: agk_tui::PromptHistory {
+                entries: preferences::load_prompt_history(prompt_history_file.as_deref()),
+                record: Some(&record_prompt),
+            },
         },
     )
     .await;
@@ -176,7 +251,7 @@ fn available_provider(
             return Ok(provider);
         }
         let env = provider_options(template, provider).read_env_file()?;
-        if (env.file_key().is_some() || provider.environment_key().is_some())
+        if credential_access(provider, &env) != AccountAccess::MissingKey
             && (provider != ProviderArg::Qwen || provider.configured_base_url(&env).is_some())
         {
             return Ok(provider);
@@ -244,12 +319,7 @@ fn account(options: &ProviderOptions) -> Result<Account> {
     };
     let provider = options.provider();
     let key_variable = provider.key_variable();
-    let access = match &key_variable {
-        None => AccountAccess::NoKeyRequired,
-        Some(_) if env.file_key().is_some() => AccountAccess::Configured,
-        Some(_) if provider.environment_key().is_some() => AccountAccess::Environment,
-        Some(_) => AccountAccess::MissingKey,
-    };
+    let access = credential_access(provider, &env);
     let name = match provider {
         ProviderArg::Mock => "Mock",
         ProviderArg::Qwen => "Qwen",
@@ -264,6 +334,23 @@ fn account(options: &ProviderOptions) -> Result<Account> {
         key_variable,
         models,
     })
+}
+
+fn credential_access(provider: ProviderArg, env: &ProviderEnvFile) -> AccountAccess {
+    if provider == ProviderArg::Mock {
+        AccountAccess::NoKeyRequired
+    } else if env.file_key().is_some() {
+        AccountAccess::Configured
+    } else if provider.environment_key().is_some() {
+        AccountAccess::Environment
+    } else if auth::Scope::configured(provider, env)
+        .and_then(|scope| scope.load().ok().flatten())
+        .is_some()
+    {
+        AccountAccess::Keyring
+    } else {
+        AccountAccess::MissingKey
+    }
 }
 
 #[cfg(test)]

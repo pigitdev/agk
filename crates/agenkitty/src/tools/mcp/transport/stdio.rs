@@ -178,6 +178,7 @@ pub(crate) fn spawn_stdio_server(
         &limits,
         &sandbox,
         /* egress_proxy */ None,
+        /* read_roots */ None,
     )?;
 
     let mut cmd = tokio::process::Command::from(std_cmd);

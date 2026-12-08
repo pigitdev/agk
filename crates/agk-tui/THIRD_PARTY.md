@@ -27,6 +27,10 @@ includes the compact history, detailed pager, and disclosure of ACP file
 changes. AGK computes the display hunks from the before-and-after snapshots
 already delivered by ACP.
 
+The grouping and preview behavior follows Codex's
+[activity groups](https://github.com/openai/codex/blob/main/codex-rs/tui/src/history_cell/activity_group.rs)
+and [activity previews](https://github.com/openai/codex/blob/main/codex-rs/tui/src/history_cell/activity_preview.rs).
+
 See [CODEX-LICENSE](CODEX-LICENSE) and [CODEX-NOTICE](CODEX-NOTICE).
 
 ## Kitty

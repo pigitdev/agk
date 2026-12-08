@@ -762,7 +762,10 @@ mod tests {
 
     fn identity(thread_id: &str) -> SessionIdentity {
         SessionIdentity {
+            deleted_at_ms: None,
             thread_id: thread_id.to_string(),
+            title: None,
+            preview: None,
             agent_id: "agent".to_string(),
             model: "local/default".to_string(),
             run_id: None,

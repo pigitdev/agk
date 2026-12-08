@@ -38,6 +38,7 @@ hickory-resolver = "0.26"
 fast_html2md = "0.0"
 # Network tool (SSRF guard): CIDR deny-list matching + WHATWG URL parsing.
 ipnet = "2"
+keyring = "4.2"
 # Unguessable process-handle ids (cross-session isolation).
 rand = "0.8"
 agk = { workspace = true }
@@ -71,6 +72,7 @@ toml = "0.8"
 tempfile = "3"
 tracing = { workspace = true }
 url = "2"
+zeroize = "1"
 
 # Unix-only process control: signals (group kill), resource limits, and
 # `waitpid` (the off-runtime reaper fallback for a dropped mcp stdio child).

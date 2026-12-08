@@ -42,9 +42,11 @@ impl SessionListFilter {
     }
 
     fn matches(&self, identity: &SessionIdentity) -> bool {
-        self.principal_key
-            .as_ref()
-            .is_none_or(|principal| identity.principal_key.as_ref() == Some(principal))
+        identity.deleted_at_ms.is_none()
+            && self
+                .principal_key
+                .as_ref()
+                .is_none_or(|principal| identity.principal_key.as_ref() == Some(principal))
             && self
                 .project_id
                 .as_ref()
@@ -134,6 +136,17 @@ impl SessionHost {
     }
 
     pub(crate) async fn open_local_configured(
+        &self,
+        thread_id: &str,
+        project_id: Option<&str>,
+    ) -> AgenkitResult<Option<(SessionIdentity, Option<SessionConfiguration>)>> {
+        Ok(self
+            .local_configured_record(thread_id, project_id)
+            .await?
+            .filter(|(identity, _)| identity.deleted_at_ms.is_none()))
+    }
+
+    pub(crate) async fn local_configured_record(
         &self,
         thread_id: &str,
         project_id: Option<&str>,
@@ -336,7 +349,10 @@ mod tests {
 
     fn identity(thread_id: &str, principal_key: &str, project_id: Option<&str>) -> SessionIdentity {
         SessionIdentity {
+            deleted_at_ms: None,
             thread_id: thread_id.to_string(),
+            title: None,
+            preview: None,
             agent_id: "agent".to_string(),
             model: "local/default".to_string(),
             run_id: None,

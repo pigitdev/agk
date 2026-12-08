@@ -9,6 +9,8 @@ pub enum AccountAccess {
     NoKeyRequired,
     Environment,
     Configured,
+    Keyring,
+    Session,
     MissingKey,
 }
 

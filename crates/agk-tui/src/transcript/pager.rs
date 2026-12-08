@@ -13,6 +13,7 @@ use ratatui::{
 
 use super::{TranscriptRows, pager_text, viewport::Viewport};
 use crate::{
+    bindings::Action,
     surface,
     text::{safe_text, width::display_width},
 };
@@ -91,6 +92,18 @@ impl PagerView {
         self.render(frame, "Session changes", lines, None);
     }
 
+    pub fn visible<'a>(&self, lines: &'a [Line<'static>]) -> (Rect, &'a [Line<'static>]) {
+        let start = self.first_visible.min(lines.len());
+        let end = (start + usize::from(self.content.height)).min(lines.len());
+        (self.content, &lines[start..end])
+    }
+
+    pub fn render_help(&mut self, frame: &mut Frame<'_>) {
+        let template = crate::bindings::help_lines();
+        let lines = super::wrap_rows(&template, usize::from(frame.area().width));
+        self.render(frame, "Keyboard shortcuts", &lines, None);
+    }
+
     fn render(
         &mut self,
         frame: &mut Frame<'_>,
@@ -107,6 +120,7 @@ impl PagerView {
         ])
         .areas(area);
         frame.render_widget(Clear, area);
+        frame.buffer_mut().set_style(area, surface::screen_style());
         Self::render_header(frame, title, header);
         let height = usize::from(content.height);
         let mut window = match rows {
@@ -279,8 +293,7 @@ impl PagerView {
     }
 
     pub fn copy(&mut self, key: KeyEvent) -> Option<String> {
-        let shortcut = matches!(key.code, KeyCode::Char('c' | 'C'))
-            && key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+        let shortcut = Action::CopySelection.matches(key);
         let plain = (key.code, key.modifiers) == (KeyCode::Char('y'), KeyModifiers::NONE)
             && self.find.is_none();
         if (shortcut || plain)

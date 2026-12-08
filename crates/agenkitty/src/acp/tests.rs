@@ -24,6 +24,12 @@ async fn tool_agent(dir: &Path) -> (Agent, String) {
                     "fs.write",
                     json!({"path": "fixture.txt", "content": "approved fixture"}),
                 )
+                .on_prompt_tool("inspect cwd", "process.run", json!({"command":["pwd"]}))
+                .on_prompt_tool(
+                    "discard changes",
+                    "process.run",
+                    json!({"command":["git","reset","--hard","HEAD"]}),
+                )
                 .default_text("Fixture turn finished."),
         )
         .default_model(ModelRef::new("local/default"));
@@ -31,6 +37,7 @@ async fn tool_agent(dir: &Path) -> (Agent, String) {
         FrameworkRunner::from_builder_with_repo_tools_and_session_root(builder, dir, &transcript)
             .unwrap()
             .with_session_settings(SessionSettings {
+                model_listing: Default::default(),
                 workspace: dir.to_path_buf(),
                 models: vec!["local/default".into()],
                 default_effort: None,
@@ -45,7 +52,11 @@ async fn tool_agent(dir: &Path) -> (Agent, String) {
         prompt: "write a fixture".into(),
         thread_id: None,
         max_steps_per_turn: 1,
-        tool_ids: vec!["fs.write".into()],
+        tool_ids: if cfg!(unix) {
+            vec!["fs.write".into(), "process.run".into()]
+        } else {
+            vec!["fs.write".into()]
+        },
     };
     let id = runner.create_session(&options).await.unwrap();
     options.thread_id = Some(id.clone());
@@ -58,12 +69,16 @@ async fn tool_agent(dir: &Path) -> (Agent, String) {
                 runner,
                 options,
                 configuration: None,
+                approvals: Arc::default(),
+                title_attempted: false,
             },
         )]),
         active: VecDeque::new(),
         opening: HashSet::new(),
         steering: false,
         usage_extension: false,
+        turn_details: false,
+        automatic_titles: false,
         turn_sequence: 0,
     };
     (agent, id)
@@ -118,10 +133,52 @@ async fn finish_with_updates(mut turn: Turn) -> (Vec<Value>, Value) {
     .unwrap()
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn auto_mode_runs_safe_commands_and_asks_before_destructive_git_over_acp() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let probe = agk_core::ToolCall::new("probe", "process.run", json!({"command":["pwd"]}));
+    if crate::tools::process::auto_read_args(&root, &probe).is_none() {
+        return;
+    }
+    let (mut agent, id) = tool_agent(&root).await;
+    let change = agent
+        .set_config_option(
+            json!(1),
+            json!({"sessionId":id,"configId":"tools","value":"auto"}),
+        )
+        .await;
+    assert!(change["result"]["configOptions"].is_array(), "{change}");
+    let prompt = |text| json!({"sessionId":id,"prompt":[{"type":"text","text":text}]});
+    assert!(agent.prompt(json!(2), prompt("inspect cwd")).is_none());
+    let (updates, _) = finish_with_updates(agent.active.pop_front().unwrap()).await;
+    assert!(
+        updates
+            .iter()
+            .any(|update| update["params"]["update"]["status"] == "completed"),
+        "{updates:?}"
+    );
+
+    assert!(agent.prompt(json!(3), prompt("discard changes")).is_none());
+    let turn = agent.active.front_mut().unwrap();
+    let (_, request) = next_permission(turn).await;
+    assert_eq!(
+        request["params"]["toolCall"]["rawInput"]["command"],
+        json!(["git", "reset", "--hard", "HEAD"])
+    );
+    assert!(turn.permission_result(
+        request["id"].as_str().unwrap(),
+        &json!({"result":{"outcome":{"outcome":"cancelled"}}}),
+    ));
+    finish_turn(agent.active.pop_front().unwrap()).await;
+}
+
 #[tokio::test]
 async fn allow_once_runs_the_correlated_tool() {
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path().canonicalize().unwrap();
+    std::fs::write(root.join("fixture.txt"), "original fixture\n").unwrap();
     let (mut agent, id) = tool_turn(&root).await;
     let turn = agent.active.front_mut().unwrap();
     let (_, request) = next_permission(turn).await;
@@ -131,7 +188,14 @@ async fn allow_once_runs_the_correlated_tool() {
         request["params"]["toolCall"]["rawInput"]["path"],
         "fixture.txt"
     );
-    assert!(!root.join("fixture.txt").exists());
+    let preview = &request["params"]["toolCall"]["content"][0];
+    assert_eq!(preview["type"], "diff");
+    assert_eq!(preview["oldText"], "original fixture\n");
+    assert_eq!(preview["newText"], "approved fixture");
+    assert_eq!(
+        std::fs::read_to_string(root.join("fixture.txt")).unwrap(),
+        "original fixture\n"
+    );
     turn.permission_result(
         request["id"].as_str().unwrap(),
         &json!({
@@ -144,6 +208,151 @@ async fn allow_once_runs_the_correlated_tool() {
         std::fs::read_to_string(root.join("fixture.txt")).unwrap(),
         "approved fixture"
     );
+}
+
+#[tokio::test]
+async fn session_name_branch_and_export_survive_a_reopen() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let (mut agent, thread) = tool_agent(&root).await;
+    assert!(agent.prompt(json!(1), json!({
+        "sessionId":thread,"prompt":[{"type":"text","text":"Verify the session lifecycle"}]
+    })).is_none());
+    finish_turn(agent.active.pop_front().unwrap()).await;
+    let runner = agent.sessions[&thread].runner.clone();
+    let identity = runner.owned_session_identity(&thread).await.unwrap();
+    assert_eq!(
+        identity.display_title(),
+        Some("Verify the session lifecycle")
+    );
+
+    let params = json!({"sessionId":thread,"title":"Named by the user"});
+    let rename = agent.session_action(json!(2), &params, false).await;
+    assert_eq!(rename["result"]["title"], "Named by the user");
+    assert_eq!(
+        runner
+            .rename_session(&thread, "Late suggestion", true)
+            .await
+            .unwrap(),
+        None
+    );
+    let list = agent.list_sessions(json!(3), json!({"cwd":root})).await;
+    assert_eq!(list["result"]["sessions"][0]["title"], "Named by the user");
+    let fork = agent
+        .session_action(
+            json!(4),
+            &json!({"sessionId":thread,"title":"Alternative"}),
+            true,
+        )
+        .await;
+    let fork_id = fork["result"]["sessionId"].as_str().expect("fork succeeds");
+    assert_ne!(fork_id, thread);
+    assert_eq!(
+        runner
+            .owned_session_identity(fork_id)
+            .await
+            .unwrap()
+            .display_title(),
+        Some("Alternative")
+    );
+    assert_eq!(
+        runner.session_replay(fork_id).await.unwrap().0[0].text(),
+        "Verify the session lifecycle"
+    );
+
+    let request = json!({"sessionId":thread,"path":"conversation.md"});
+    let export = agent.export_session(json!(5), &request).await;
+    assert_eq!(export["result"]["path"], "conversation.md");
+    let path = root.join("conversation.md");
+    let markdown = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        markdown.contains("# Named by the user")
+            && markdown.contains("Verify the session lifecycle")
+    );
+    assert!(agent.export_session(json!(6), &request).await["error"].is_object());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), markdown);
+
+    let managed = |action, target, title| {
+        json!({
+            "sessionId":thread, "targetSessionId":target, "action":action, "title":title
+        })
+    };
+    let renamed = agent
+        .manage_saved_session(json!(7), &managed("rename", fork_id, "Saved branch"))
+        .await;
+    assert_eq!(renamed["result"]["title"], "Saved branch");
+    let still_open = agent
+        .manage_saved_session(json!(8), &managed("delete", &thread, ""))
+        .await;
+    assert!(still_open["error"].is_object());
+    let deleted = agent
+        .manage_saved_session(json!(9), &managed("delete", fork_id, ""))
+        .await;
+    assert_eq!(deleted["result"]["sessionId"], fork_id);
+    assert!(runner.session_replay(fork_id).await.is_err());
+    let list = agent.list_sessions(json!(10), json!({"cwd":root})).await;
+    assert_eq!(list["result"]["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        agent
+            .manage_saved_session(json!(11), &managed("restore", fork_id, ""))
+            .await["result"]["sessionId"],
+        fork_id
+    );
+    assert_eq!(
+        runner
+            .owned_session_identity(fork_id)
+            .await
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Saved branch")
+    );
+}
+
+#[tokio::test]
+async fn acp_remembers_an_exact_decision_across_turns_and_clears_it_on_mode_selection() {
+    for (choice, written) in [("allow-always", true), ("reject-always", false)] {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let file = root.join("fixture.txt");
+        let (mut agent, session_id) = tool_turn(&root).await;
+        let turn = agent.active.front_mut().unwrap();
+        let (_, request) = next_permission(turn).await;
+        let options = request["params"]["options"].as_array().unwrap();
+        assert_eq!(options.len(), 4);
+        assert!(options.iter().any(|option| option["optionId"] == choice));
+        assert!(turn.permission_result(
+            request["id"].as_str().unwrap(),
+            &json!({"result":{"outcome":{"outcome":"selected","optionId":choice}}}),
+        ));
+        finish_turn(agent.active.pop_front().unwrap()).await;
+        assert_eq!(file.exists(), written);
+        if written {
+            std::fs::remove_file(&file).unwrap();
+        }
+
+        let prompt = json!({
+            "sessionId":session_id,"prompt":[{"type":"text","text":"write a fixture"}]
+        });
+        assert!(agent.prompt(json!(13), prompt.clone()).is_none());
+        finish_turn(agent.active.pop_front().unwrap()).await;
+        assert_eq!(file.exists(), written);
+        let reset = agent
+            .set_config_option(
+                json!(14),
+                json!({"sessionId":session_id,"configId":"tools","value":"configured"}),
+            )
+            .await;
+        assert!(reset["result"]["configOptions"].is_array(), "{reset}");
+        assert!(agent.prompt(json!(15), prompt).is_none());
+        let turn = agent.active.front_mut().unwrap();
+        let (_, request) = next_permission(turn).await;
+        assert!(turn.permission_result(
+            request["id"].as_str().unwrap(),
+            &json!({"result":{"outcome":{"outcome":"cancelled"}}}),
+        ));
+        finish_turn(agent.active.pop_front().unwrap()).await;
+    }
 }
 
 #[tokio::test]
@@ -274,6 +483,7 @@ async fn usage_updates_include_turn_and_session_totals_and_replay_the_latest_sna
     )
     .unwrap()
     .with_session_settings(SessionSettings {
+        model_listing: Default::default(),
         workspace: root.clone(),
         models: vec![model.to_owned()],
         default_effort: None,
@@ -302,6 +512,8 @@ async fn usage_updates_include_turn_and_session_totals_and_replay_the_latest_sna
                 runner,
                 options,
                 configuration: None,
+                approvals: Arc::default(),
+                title_attempted: false,
             },
         )]),
         active: VecDeque::new(),
@@ -309,6 +521,8 @@ async fn usage_updates_include_turn_and_session_totals_and_replay_the_latest_sna
         turn_sequence: 0,
         steering: false,
         usage_extension: false,
+        turn_details: false,
+        automatic_titles: false,
     };
     let mut latest = None;
     for turn in 1..=2 {
@@ -420,6 +634,7 @@ async fn image_prompts_reach_vision_models_and_survive_a_switch_to_text() {
     )
     .unwrap()
     .with_session_settings(SessionSettings {
+        model_listing: Default::default(),
         workspace: root.clone(),
         models: vec![vision.into(), text_model.into()],
         default_effort: None,
@@ -456,6 +671,8 @@ async fn image_prompts_reach_vision_models_and_survive_a_switch_to_text() {
                 runner,
                 options,
                 configuration: None,
+                approvals: Arc::default(),
+                title_attempted: false,
             },
         )]),
         active: VecDeque::new(),
@@ -463,6 +680,8 @@ async fn image_prompts_reach_vision_models_and_survive_a_switch_to_text() {
         turn_sequence: 0,
         steering: false,
         usage_extension: false,
+        turn_details: false,
+        automatic_titles: false,
     };
     let initialization = agent.initialize(json!(0), &json!({"protocolVersion":1}));
     assert_eq!(
@@ -671,6 +890,8 @@ async fn a_waiting_approval_does_not_block_other_sessions_and_steering_is_confir
             runner,
             options,
             configuration: None,
+            approvals: Arc::default(),
+            title_attempted: false,
         },
     );
 

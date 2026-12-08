@@ -7,7 +7,11 @@ use ratatui::{
     widgets::{List, ListItem, ListState, Paragraph},
 };
 
-use crate::{surface, terminal::Screen};
+use crate::{
+    surface,
+    terminal::Screen,
+    theme::{self, Theme},
+};
 
 /// A launcher's label and short description.
 pub struct Interface<'a> {
@@ -22,13 +26,25 @@ pub fn choose_interface(
     saved: Option<usize>,
     can_remember: bool,
 ) -> Result<Option<(usize, bool)>> {
+    choose_interface_with_theme(interfaces, saved, can_remember, Theme::Auto)
+}
+
+/// Show the interface picker using the saved terminal theme.
+pub fn choose_interface_with_theme(
+    interfaces: &[Interface<'_>],
+    saved: Option<usize>,
+    can_remember: bool,
+    theme: Theme,
+) -> Result<Option<(usize, bool)>> {
     ensure!(!interfaces.is_empty(), "No launch interfaces are available");
     let mut screen = Screen::open(false)?;
     let mut selected = saved.filter(|&row| row < interfaces.len()).unwrap_or(0);
     let mut remember = false;
     loop {
-        screen.terminal.draw(|frame| {
-            draw(frame, interfaces, selected, saved, can_remember, remember);
+        screen.draw(|frame| {
+            theme::with_theme(theme, || {
+                draw(frame, interfaces, selected, saved, can_remember, remember)
+            });
         })?;
         let Event::Key(key) = event::read()? else {
             continue;
@@ -63,6 +79,9 @@ fn draw(
     remember: bool,
 ) {
     let screen = frame.area();
+    frame
+        .buffer_mut()
+        .set_style(screen, surface::screen_style());
     let area = surface::centered(screen, screen.width, interfaces.len() as u16 + 7);
     let [title, items, choice, shortcuts] = Layout::vertical([
         Constraint::Length(2),

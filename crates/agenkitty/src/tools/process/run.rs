@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -11,6 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 
+use super::auto::ReadOnlyCommand;
 use super::cgroup::CgroupGuard;
 use super::common::{
     CapturedStream, ResourceLimits, check_allowed_prefixes, exit_fields, prepare_command, redact,
@@ -27,6 +28,7 @@ const DEFAULT_MAX_STDOUT_BYTES: usize = 64_000;
 const DEFAULT_MAX_STDERR_BYTES: usize = 32_000;
 const DEFAULT_MAX_LINES: usize = 400;
 const CAPTURE_HARD_CAP_BYTES: usize = 1_048_576;
+const FAILURE_TAIL_BYTES: usize = 8192;
 const KILL_GRACE: Duration = Duration::from_secs(2);
 
 /// Run a command to completion under explicit cwd, environment, timeout, and
@@ -126,7 +128,7 @@ impl ProcessRunTool {
 
     async fn run_until_cancelled(
         &self,
-        input: ProcessRunInput,
+        mut input: ProcessRunInput,
         caller: &Principal,
         cancelled: impl Future<Output = ()> + Send,
     ) -> AgenkitResult<ProcessRunOutput> {
@@ -135,6 +137,7 @@ impl ProcessRunTool {
         if !shell {
             check_allowed_prefixes(&self.allowed_prefixes, &input.command)?;
         }
+        let read_only = ReadOnlyCommand::from_input(&self.root, &mut input)?;
 
         let mut limits = self.limits;
         if let Some(mb) = input.memory_mb {
@@ -145,24 +148,40 @@ impl ProcessRunTool {
         // the host doesn't delegate a writable subtree. Held until the child is
         // reaped, then removed on drop.
         let cgroup = CgroupGuard::create(limits.memory_bytes, limits.max_processes);
-        let secrets = tokio::select! {
-            biased;
-            () = &mut cancelled => return Err(AgenkitError::Cancelled),
-            result = self.resolve_secret_env(&input.secret_env, caller) => result?,
+        let secrets = if read_only.is_some() {
+            BTreeMap::new()
+        } else {
+            tokio::select! {
+                biased;
+                () = &mut cancelled => return Err(AgenkitError::Cancelled),
+                result = self.resolve_secret_env(&input.secret_env, caller) => result?,
+            }
+        };
+
+        let (command, env, egress_proxy) = match &read_only {
+            Some(command) => (command.argv.as_slice(), Some(&command.env), None),
+            None => (
+                input.command.as_slice(),
+                input.env.as_ref(),
+                self.egress_proxy,
+            ),
         };
 
         let (std_cmd, resolved_cwd) = prepare_command(
             &self.root,
-            &input.command,
+            command,
             shell,
             self.allow_shell,
             input.cwd.as_deref(),
-            input.env.as_ref(),
+            env,
             &secrets,
             &self.default_path,
             &limits,
             &self.sandbox,
-            self.egress_proxy,
+            egress_proxy,
+            read_only
+                .as_ref()
+                .map(|command| command.read_roots.as_slice()),
         )?;
 
         let mut cmd = tokio::process::Command::from(std_cmd);
@@ -232,8 +251,8 @@ impl ProcessRunTool {
             ),
         };
 
-        let (out_bytes, out_over) = take_capped(stdout_buf);
-        let (err_bytes, err_over) = take_capped(stderr_buf);
+        let out = take_capped(stdout_buf);
+        let err = take_capped(stderr_buf);
         let (exit_code, signal) = match status.as_ref() {
             Some(status) => exit_fields(status),
             None => (None, None),
@@ -259,15 +278,23 @@ impl ProcessRunTool {
             "process.run finished"
         );
 
+        let failure_tail =
+            (timed_out || signal.is_some() || exit_code.is_some_and(|code| code != 0))
+                .then(|| {
+                    err.failure_tail(&secrets)
+                        .or_else(|| out.failure_tail(&secrets))
+                })
+                .flatten();
         Ok(ProcessRunOutput {
             command: input.command,
             cwd: relative_cwd(&self.root, &resolved_cwd),
             exit_code,
             signal,
             timed_out,
-            stdout: finish_stream(&out_bytes, out_over, DEFAULT_MAX_STDOUT_BYTES, &secrets),
-            stderr: finish_stream(&err_bytes, err_over, DEFAULT_MAX_STDERR_BYTES, &secrets),
+            stdout: finish_stream(&out.buf, out.overflow, DEFAULT_MAX_STDOUT_BYTES, &secrets),
+            stderr: finish_stream(&err.buf, err.overflow, DEFAULT_MAX_STDERR_BYTES, &secrets),
             duration_ms,
+            failure_tail,
         })
     }
 
@@ -318,8 +345,11 @@ fn finish_stream(
 }
 
 /// A buffer that keeps the first `cap` bytes (head) and flags any overflow.
+#[derive(Clone)]
 struct CappedBuf {
     buf: Vec<u8>,
+    tail: VecDeque<u8>,
+    tail_overflow: bool,
     cap: usize,
     overflow: bool,
 }
@@ -328,12 +358,22 @@ impl CappedBuf {
     fn new(cap: usize) -> Self {
         Self {
             buf: Vec::new(),
+            tail: VecDeque::new(),
+            tail_overflow: false,
             cap,
             overflow: false,
         }
     }
 
     fn append(&mut self, data: &[u8]) {
+        let start = data.len().saturating_sub(FAILURE_TAIL_BYTES);
+        let data_tail = &data[start..];
+        let discard = (self.tail.len() + data_tail.len()).saturating_sub(FAILURE_TAIL_BYTES);
+        if start > 0 || discard > 0 {
+            self.tail_overflow = true;
+            self.tail.drain(..discard);
+        }
+        self.tail.extend(data_tail);
         if self.buf.len() < self.cap {
             let take = (self.cap - self.buf.len()).min(data.len());
             self.buf.extend_from_slice(&data[..take]);
@@ -343,6 +383,26 @@ impl CappedBuf {
         } else {
             self.overflow = true;
         }
+    }
+
+    fn failure_tail(&self, secrets: &BTreeMap<String, SecretString>) -> Option<String> {
+        let bytes: Vec<_> = self.tail.iter().copied().collect();
+        let text = redact(&String::from_utf8_lossy(&bytes), secrets);
+        let text = if self.tail_overflow {
+            // The first retained line may begin in the middle of a secret.
+            text.split_once('\n')?.1
+        } else {
+            &text
+        };
+        let mut lines: Vec<_> = text
+            .lines()
+            .rev()
+            .filter(|line| !line.trim().is_empty())
+            .take(3)
+            .map(|line| crate::tools::session::redact_text_to_limit(line, 480))
+            .collect();
+        lines.reverse();
+        (!lines.is_empty()).then(|| lines.join("\n"))
     }
 }
 
@@ -371,16 +431,10 @@ where
 }
 
 /// Take the captured bytes out of a (now reader-idle) shared buffer.
-fn take_capped(buf: Arc<Mutex<CappedBuf>>) -> (Vec<u8>, bool) {
+fn take_capped(buf: Arc<Mutex<CappedBuf>>) -> CappedBuf {
     match Arc::try_unwrap(buf) {
-        Ok(mutex) => {
-            let buf = mutex.into_inner().unwrap_or_else(|err| err.into_inner());
-            (buf.buf, buf.overflow)
-        }
-        Err(arc) => {
-            let buf = arc.lock().unwrap_or_else(|err| err.into_inner());
-            (buf.buf.clone(), buf.overflow)
-        }
+        Ok(mutex) => mutex.into_inner().unwrap_or_else(|err| err.into_inner()),
+        Err(arc) => arc.lock().unwrap_or_else(|err| err.into_inner()).clone(),
     }
 }
 
@@ -419,6 +473,8 @@ pub struct ProcessRunOutput {
     pub stdout: CapturedStream,
     pub stderr: CapturedStream,
     pub duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_tail: Option<String>,
 }
 
 impl AiTool for ProcessRunTool {
@@ -699,6 +755,22 @@ mod tests {
         assert_eq!(out.exit_code, Some(0));
         assert!(out.stdout.truncated);
         assert!(out.stdout.omitted_lines > 0);
+    }
+
+    #[test]
+    fn failed_output_retains_the_tail_beyond_the_capture_head() {
+        let mut captured = CappedBuf::new(32);
+        captured.append(b"First output\n");
+        for _ in 0..1200 {
+            captured.append(b"An intermediate line\n");
+        }
+        captured.append(b"First error\nSecond error\nLast error: temporary-secret\n");
+        let secrets = BTreeMap::from([("VALUE".to_owned(), SecretString::new("temporary-secret"))]);
+        let tail = captured.failure_tail(&secrets).unwrap();
+        assert_eq!(tail.lines().count(), 3);
+        assert!(tail.contains("Last error:"));
+        assert!(!tail.contains("temporary-secret"));
+        assert!(!tail.contains("First output"));
     }
 
     #[tokio::test]

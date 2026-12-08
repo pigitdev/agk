@@ -129,6 +129,7 @@ pub(crate) fn prepare_command(
     limits: &ResourceLimits,
     sandbox: &SandboxPolicy,
     egress_proxy: Option<SocketAddr>,
+    read_roots: Option<&[PathBuf]>,
 ) -> AgenkitResult<(std::process::Command, PathBuf)> {
     if command.is_empty() || command[0].trim().is_empty() {
         return Err(AgenkitError::validation(
@@ -260,9 +261,18 @@ pub(crate) fn prepare_command(
     // *only* the seccomp filter (ptrace/io_uring + INET-when-off) — it rides the
     // wrapper's exec into the child, and none of its denied syscalls are used by
     // bwrap's namespace setup.
-    let mut sandbox = match sandbox.backend {
-        SandboxBackend::InProcess => Some(SandboxInstaller::build(sandbox)?),
-        SandboxBackend::Bubblewrap => Some(SandboxInstaller::seccomp_only(sandbox)?),
+    let mut sandbox = match (sandbox.backend, read_roots) {
+        #[cfg(target_os = "linux")]
+        (SandboxBackend::InProcess, Some(roots)) => {
+            Some(SandboxInstaller::read_only(Path::new(&command[0]), roots)?)
+        }
+        (_, Some(_)) => {
+            return Err(AgenkitError::config(
+                "read-only command sandbox is unavailable",
+            ));
+        }
+        (SandboxBackend::InProcess, None) => Some(SandboxInstaller::build(sandbox)?),
+        (SandboxBackend::Bubblewrap, None) => Some(SandboxInstaller::seccomp_only(sandbox)?),
     };
     #[allow(
         unsafe_code,
@@ -527,6 +537,7 @@ mod tests {
             &ResourceLimits::default(),
             &sandbox,
             Some(addr),
+            None,
         )
         .unwrap();
         let want = OsStr::new("http://127.0.0.1:9999");
@@ -553,6 +564,7 @@ mod tests {
             "/usr/bin:/bin",
             &ResourceLimits::default(),
             &sandbox,
+            None,
             None,
         )
         .unwrap();
@@ -592,6 +604,7 @@ mod tests {
             "/usr/bin:/bin",
             &ResourceLimits::default(),
             &sandbox,
+            None,
             None,
         )
         .unwrap();

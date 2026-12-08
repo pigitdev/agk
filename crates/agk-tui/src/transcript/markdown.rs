@@ -35,23 +35,47 @@ mod task_lists;
 mod text_merge;
 use list_spacing::{ListSpacing, UniformList};
 
-pub(crate) fn render(input: &str, width: usize, streaming: bool) -> Vec<Line<'static>> {
-    let options = Options::ENABLE_STRIKETHROUGH
+fn options() -> Options {
+    Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TABLES
         | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_MATH;
-    let normalized = math::normalize_delimiters(input, options);
+        | Options::ENABLE_MATH
+}
+
+pub(crate) fn render(input: &str, width: usize, streaming: bool) -> Vec<Line<'static>> {
+    render_segment(input, width, streaming, BlockSpacing::default()).0
+}
+
+#[derive(Clone, Copy, Default)]
+struct BlockSpacing {
+    needs_newline: bool,
+    has_prior_rows: bool,
+}
+
+fn render_segment(
+    input: &str,
+    width: usize,
+    streaming: bool,
+    spacing: BlockSpacing,
+) -> (Vec<Line<'static>>, BlockSpacing) {
+    let normalized = math::normalize_delimiters(input, options());
     let input = normalized.as_ref();
     let mut writer = Writer::new(input, Some(width));
+    writer.needs_newline = spacing.needs_newline;
+    writer.has_prior_rows = spacing.has_prior_rows;
     writer.list_spacing = if streaming {
         ListSpacing::Compact
     } else {
         ListSpacing::Uniform
     };
     writer.run(&mut DecodedTextMerge::new(
-        Parser::new_ext(input, options).into_offset_iter(),
+        Parser::new_ext(input, options()).into_offset_iter(),
     ));
-    writer.text
+    let spacing = BlockSpacing {
+        needs_newline: writer.needs_newline,
+        has_prior_rows: writer.has_prior_rows || !writer.text.is_empty(),
+    };
+    (writer.text, spacing)
 }
 
 fn ink() -> Style {
@@ -282,6 +306,7 @@ struct Writer<'a> {
     uniform_lists: Vec<UniformList>,
     link: Option<(String, bool)>,
     needs_newline: bool,
+    has_prior_rows: bool,
     pending_marker_line: bool,
     last_task_marker_end: usize,
     in_code_block: bool,
@@ -311,6 +336,7 @@ impl<'a> Writer<'a> {
             uniform_lists: Vec::new(),
             link: None,
             needs_newline: false,
+            has_prior_rows: false,
             pending_marker_line: false,
             last_task_marker_end: 0,
             in_code_block: false,
@@ -364,7 +390,7 @@ impl<'a> Writer<'a> {
             Event::HardBreak => self.hard_break(),
             Event::Rule => {
                 self.flush_current_line();
-                if !self.text.is_empty() {
+                if self.has_prior_rows || !self.text.is_empty() {
                     self.push_blank_line();
                 }
                 self.push_line(Line::from("———"));
@@ -779,7 +805,7 @@ impl<'a> Writer<'a> {
                 .indent_stack
                 .last()
                 .is_some_and(|context| context.is_list);
-        if !self.text.is_empty()
+        if (self.has_prior_rows || !self.text.is_empty())
             && (self.list_spacing == ListSpacing::AfterMultiline || !first_item_block)
         {
             self.push_blank_line();

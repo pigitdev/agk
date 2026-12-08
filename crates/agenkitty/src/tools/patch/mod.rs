@@ -8,6 +8,7 @@ mod registry;
 mod tests;
 
 pub use apply::{PATCH_APPLY_TOOL_ID, PatchApplyTool};
+pub(crate) use operation::is_auto_patch;
 pub use operation::{
     PatchDiff, PatchFileSummary, PatchHunkSummary, PatchInput, PatchOperation, PatchOutput,
 };

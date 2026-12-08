@@ -98,6 +98,7 @@ pub struct SessionInfoOutput {
     pub turn_id: Option<String>,
     pub owner: String,
     pub tool_ids: Vec<String>,
+    /// A value of zero means this session runs without a step limit.
     pub max_steps_per_turn: u32,
     pub capture_policy: String,
     pub transcript_store: String,
@@ -117,7 +118,10 @@ mod tests {
 
     fn identity() -> SessionIdentity {
         SessionIdentity {
+            deleted_at_ms: None,
             thread_id: "thread-1".to_string(),
+            title: None,
+            preview: None,
             agent_id: "agent".to_string(),
             model: "local/default".to_string(),
             run_id: Some("run-1".to_string()),

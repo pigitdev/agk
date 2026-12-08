@@ -2,6 +2,8 @@
 
 The `agk` executable runs native Agenkit sessions through the TUI, headless CLI, or ACP v1 on stdio. All three use the same workspace configuration, tool policy, and durable thread store. The default session root is `.agenkitty/sessions` under the workspace. Set `--session-root` to use a different location.
 
+Native turns have no model-step limit. A turn can keep using tools until the model replies, you cancel, or the runtime reaches a context limit or encounters an error.
+
 ## Launcher and terminal UI
 
 Run `agk` from a terminal to choose TUI, MCP, ACP, or command help. Use ↑/↓ to move and Enter to open the selected interface. Toggle the remember checkbox with Space. Run `agk launcher` to change it. On Linux and macOS, the preference is in `$XDG_CONFIG_HOME/agk/launch-mode` or `~/.config/agk/launch-mode`. Set `AGK_CONFIG_DIR` to override the configuration directory. Launch MCP, ACP, and headless automation using their explicit subcommands.
@@ -25,17 +27,57 @@ OpenAI defaults to `gpt-5-mini`. OpenRouter defaults to `openai/gpt-5-mini` and 
 
 Type `/` for command completion or press Ctrl+P to search commands from the prompt. Use ↑/↓ and Enter to execute a command. Tab completes the selected slash command into the draft. `/permissions` opens the session's tool profiles and Shift+Tab cycles them. The tool approval panel shows the command, patch, or other request details above its choices. Use arrows and Enter or click a choice. `y` allows once, `n` denies, and Esc cancels the request. PgUp/PgDn scroll long approval details.
 
+Open `/help` for a scrollable shortcut guide. In the composer, Alt+Enter or Shift+Enter inserts a newline. Ctrl+U and Ctrl+K cut to the start or end of the current line, Ctrl+Y inserts the cut text, Alt+B and Alt+F move by word, and Ctrl+_ undoes the previous edit. Ctrl+G opens the draft in `$VISUAL` or `$EDITOR`. Use ↑ to recall recent prompts from this workspace after restart.
+
+On Unix, Ctrl+Z suspends AGK and `fg` resumes the TUI. Start `agk tui --no-mouse` to leave text selection and mouse events to the terminal. Keyboard scrolling and tool disclosure are available in either mode.
+
+The terminal tab title follows the session name and indicates active turns and pending approvals. Start `agk tui --notify` to ring the terminal bell when a turn ends or an approval arrives while the terminal is unfocused. This uses terminal focus reporting.
+
 Open `/model` and type to filter the active provider’s models. On connect, the TUI asks the provider for its model list using the selected account. It uses the configured model and any bundled chat entries for that provider if discovery is unavailable. Use `--allow-model` to limit the picker to the default and explicitly listed alternatives. Use `/accounts` to connect a different provider. [OpenAI models](https://developers.openai.com/api/reference/resources/models/methods/list) · [Claude models](https://platform.claude.com/docs/en/api/models/list) · [Gemini model listing](https://aistudio.google.com/docs/openai#list-models) · [OpenRouter model listing](https://openrouter.ai/docs/client-sdks/typescript/api-reference/models/models#listforuser)
 
 Use `/effort` to see the reasoning levels available for the current model. `/usage` shows cumulative and last-turn token counts, including cache use, context, and estimated cost when available. The status line shows the active model, effort, permission profile, and usage. Use `/resume` to browse recent sessions in the workspace or `/resume THREAD_ID` to open by ID. Use `/help` for keyboard shortcuts.
 
-The mouse wheel and PgUp/PgDn scroll the transcript without moving the draft. Ctrl+Home goes to the first row. Ctrl+End or **Jump to latest** follows new events again. Click a tool row to expand or collapse it, or press F4 and use ↑/↓ and Enter. Ctrl+T opens the detailed transcript. Press `/` in that view to search rendered text, Enter or Shift+Enter to move between matches, and Esc to clear the search. Drag to select text and use Ctrl+Shift+C to send it to the terminal clipboard via OSC 52.
+Use `/clear` to clear the terminal, discard the current draft and its attachments, and start a fresh session. The previous session remains available in `/resume`. Run `/clear` after the current turn finishes.
 
-Use `/attach` to add or remove a workspace image. `/attach path/to/image.png` adds a path directly. Tab opens the attachment manager when the draft contains an image. AGK validates the file, workspace policy, and model capability at submission. When AGK reports that a failed turn can be retried, use Ctrl+R from an empty composer.
+While AGK is working, press **Enter** to steer the current turn with text. AGK adds the instruction to the transcript once the runtime reads it at a model step boundary. Press **Tab** to queue prompts or images for later turns. Tab completes a partial slash command first and queues it once it is complete. If a turn finishes before a steer is read, AGK puts that message at the head of the queue.
+
+Open `/queue` to see pending follow-ups in order. Use ↑/↓ to select, Shift+↑/↓ to reorder, Enter to edit in the composer, Delete to remove, and **P** to pause or resume. Queues belong to their sessions and are kept while the TUI is open. A cancelled or failed turn pauses pending follow-ups.
+
+The TUI uses a short preview of the first prompt until the configured provider returns an automatic title in the background. A manual title takes precedence. Use `/rename` to edit it, `/new NAME` or `/clear NAME` to name a fresh session, and `/fork [NAME]` to branch the current history. Titles appear in `/resume` and persist across launches.
+
+The welcome screen offers recent workspace sessions. Press Enter to resume the highlighted session or ↓ to select another. At the first row, ↑ recalls your last prompt into the composer. In `/resume`, the selected session shows its first prompt preview. F2 renames it, and Delete asks for confirmation before removing it from history. Deletion is recoverable through the local ACP `_io.github.pigitdev.agk/session/manageSaved` extension with `action: "restore"`, the active `sessionId`, and the deleted `targetSessionId`.
+
+`/status` shows the active workspace, model, permissions, and usage. Use `/statusline` to toggle or reorder footer fields, or enter an ordered list such as `/statusline model permissions usage`. AGK saves the selection for the next launch. `/pwd` shows the workspace path.
+
+Use `/theme` to preview Auto, Dark, Light, Solarized Dark, or Solarized Light. Enter saves the selection across workspaces and restarts. Esc restores the saved theme. You can also select a theme directly with `/theme solarized-dark`. Auto follows the terminal background when it is reported in `COLORFGBG`. Themes style the status line, effort, usage, and secondary details independently. Set `NO_COLOR=1` for monochrome output.
+
+`/copy` copies the latest response or one of its code blocks. Ctrl+O copies the latest response directly. `/export PATH` saves the conversation as Markdown to a new file in the workspace, including conversation text shortened or hidden in the visible transcript. Type `@` followed by part of a path to search workspace files. Choose a result with ↑/↓ and Tab or Enter. `/mention PATH` accepts a path directly, and `/mention --clear` removes pending file mentions. `/compact` summarizes older context for supported models and keeps the original conversation available in the transcript.
+
+The mouse wheel and PgUp/PgDn scroll the transcript without moving the draft. Ctrl+Home goes to the first row. Ctrl+End or **Jump to latest** follows new events again. Adjacent workspace reads and searches share an **Explored** summary. Commands use shell syntax highlighting and show a short output preview. Edits show changed files and colored diff excerpts. Click a summary or **Show details** to toggle arguments and available results. The same controls are available with F4, ↑/↓, and Enter. Ctrl+T opens the detailed transcript. Press `/` in that view to search rendered text, Enter or Shift+Enter to move between matches, and Esc to clear the search. Drag to select text and use Ctrl+Shift+C to send it to the terminal clipboard via OSC 52.
+
+Completed commands show elapsed time, and failed commands show their exit code and final captured output. Expand transcript error rows to read the available diagnostic. After a turn ends, the transcript shows elapsed time, tool calls, and available change and token totals. When measured context reaches 80%, the footer suggests `/compact`. File write and append approvals show a diff when the host can capture a safe text preview. PgUp and PgDn scroll that preview.
+
+Markdown URLs and displayed workspace paths in tool rows and diffs use OSC 8 links. The terminal may require its link-opening modifier when AGK captures the mouse. [Kitty hyperlink actions](https://sw.kovidgoyal.net/kitty/open_actions/#hyperlinks)
+
+Use `/attach` to add or remove a workspace image. `/attach path/to/image.png` adds a path directly. Tab opens the attachment manager when the draft contains an image. Put `[image]` in the prompt to place the next attached image there. AGK appends any remaining images after the text. To add an attachment without replacing the draft, find `/attach` with Ctrl+P. AGK validates the file, workspace policy, and model capability at submission. When the failure notice offers **Ctrl+R Retry**, use it from an empty composer.
+
+### Provider credentials
+
+In `/accounts`, choose a provider and press **k** for masked key entry. AGK saves entered keys in Linux Secret Service, macOS Keychain, or Windows Credential Manager. Keys are scoped to the provider and the configured API base URL across workspaces. A different base URL needs its own saved key. Saving a key for a custom endpoint requires HTTPS or HTTP to a loopback IP address. Qwen also needs its configured `QWEN_BASE_URL`.
+
+Use `agk auth status [provider]` to check saved credentials and `agk auth remove <provider>` to remove one. For headless setup, pipe a secret manager's output to `agk auth set <provider>` or redirect standard input from a private key file. When the endpoint comes from an explicit env file, pass the same `--env-file` to the auth command.
+
+The native TUI, `agk run`, and `agk acp` use the same saved credentials. On a fresh launch, an explicit `--env-file` key takes priority, followed by the provider's environment variable and then the system keyring. AGK keeps a newly entered TUI key in memory for that process if the keyring is unavailable. For unattended environments without an unlocked keyring, supply the key through the provider's environment variable or an explicit env file.
 
 Ask for a web search with sources to use `web.search` on Gemini, Anthropic, OpenAI, OpenRouter, or Qwen. Gemini sessions can also start Deep Research in the background and retrieve the report on a later turn in the same open session. The tools are included in the default TUI, ACP, and headless tool lists for the relevant provider. When using an explicit `--tools` list, include `web.search` or the Gemini pair `research.start,research.status`. Workspace network policy controls approval. Each approved tool call sends its query as a separate provider request. [Google Search grounding](https://aistudio.google.com/docs/google-search) · [Gemini Deep Research](https://aistudio.google.com/docs/deep-research)
 
 The TUI uses Codex's full-width transcript layout, bottom composer, and command overlay. The empty transcript shows a text adaptation of the original Agenkitty loaf pose. [Source provenance](../../../crates/agk-tui/THIRD_PARTY.md)
+
+## Auto permissions
+
+Auto is the default for native sessions. It applies ordinary workspace edits and structured patches that add or update files. On supported Linux hosts it also runs recognized read-only commands, including `git status`, `git log --oneline`, Git diff summaries, and basic file inspection. These commands run with a read-only filesystem view, no sockets, and no execution of external helpers.
+
+Auto asks about file deletions and moves, protected project settings, commands that may execute project code, shell scripts, Git mutations and pushes, and outbound requests that require approval. Credentials and explicit workspace `ask` or `deny` rules keep their existing policy gates. The same Auto policy applies in the TUI, ACP, and headless sessions. AGK uses local checks for these decisions. [Claude Code permission modes](https://code.claude.com/docs/en/permission-modes#how-auto-mode-evaluates-actions)
 
 ## MCP discovery mode
 
@@ -107,9 +149,11 @@ Launch `agk acp` as a custom stdio agent. Pass the same provider and storage opt
 
 The agent negotiates ACP v1 and streams assistant chunks and tool status. `session/list` returns paginated results for the supplied `cwd` and defaults to the agent process's working directory. `session/load` attaches a durable session and replays user and assistant text. `session/resume` attaches it without replay. `session/close` detaches the session and cancels its active turn if needed while preserving its durable history. Each session accepts one active prompt. Turns in different sessions can run on the same connection. `session/cancel` interrupts provider work and pending approvals, reaps processes owned by the target session, and returns `cancelled` on the original prompt. An advisory lock protects each durable thread from concurrent CLI and ACP writers. [ACP session list](https://agentclientprotocol.com/protocol/v1/session-list), [ACP prompt lifecycle](https://agentclientprotocol.com/protocol/v1/prompt-turn), [ACP session setup](https://agentclientprotocol.com/protocol/v1/session-setup)
 
+AGK marks display text shortened by its ACP preview limit with `_meta["io.github.pigitdev.agk/textTruncated"] = true`. Markdown export reads the retained conversation history.
+
 Clients that support AGK steering can set `clientCapabilities._meta["io.github.pigitdev.agk/steering"]` to `true` at initialization and check the corresponding agent capability. Send `_io.github.pigitdev.agk/session/steer` with `sessionId` and `text` during an active turn. The response includes a `steerId`. The `_io.github.pigitdev.agk/session/steered` notification includes that ID once the runtime reads the queued instruction. [ACP extensions](https://agentclientprotocol.com/protocol/v1/extensibility)
 
-Project tool policy also applies over ACP. AGK sends `session/request_permission` for `Ask` decisions with redacted details and allow-once or deny choices. Cancellation, missing replies, and invalid choices deny the request. The default tools cover repository reads, session inspection, and skill reads. Select additional registered tools explicitly with `--tools`.
+Project tool policy also applies over ACP. AGK sends `session/request_permission` for `Ask` decisions with redacted details. Choose **Allow once**, **Deny once**, or cancel the request. For a reviewable tool invocation, **Always allow** and **Always deny** remember the exact action and arguments in the open session. Changing the permission mode or reopening the session clears these choices. Process isolation and project tool policy still apply. The default tools cover repository reads, session inspection, and skill reads. Select additional registered tools explicitly with `--tools`.
 
 ACP prompts accept text, workspace `file:` references, and embedded UTF-8 resources such as unsaved buffers. `agk run --file PATH` adds a workspace file to a headless prompt and can be repeated. File attachments require an allowing workspace read policy. Limits are 16 attachments, 64 KiB per attachment, and 256 KiB total. The text becomes part of the durable turn and appears on session load. [ACP content blocks](https://agentclientprotocol.com/protocol/v1/content)
 

@@ -8,7 +8,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::tools::fs::common::{
-    canonical_existing_path, normalize_slashes, reject_secret_path, validate_relative_path,
+    canonical_existing_path, is_ordinary_edit_target, normalize_slashes, reject_secret_path,
+    validate_relative_path,
 };
 
 const BEGIN_MARKER: &str = "*** Begin Patch";
@@ -121,6 +122,35 @@ enum PatchLine {
     Context(String),
     Add(String),
     Remove(String),
+}
+
+pub(crate) fn is_auto_patch(root: &Path, call: &agk_core::ToolCall) -> bool {
+    use super::PATCH_APPLY_TOOL_ID;
+
+    if call.tool_id != PATCH_APPLY_TOOL_ID {
+        return false;
+    }
+    call.args["patch"]
+        .as_str()
+        .and_then(|patch| parse_patch(patch, PATCH_APPLY_TOOL_ID).ok())
+        .is_some_and(|operations| {
+            operations.iter().all(|operation| {
+                let path = match operation {
+                    ParsedOperation::Add { path, .. }
+                    | ParsedOperation::Update {
+                        path,
+                        move_to: None,
+                        ..
+                    } => path,
+                    ParsedOperation::Delete { .. }
+                    | ParsedOperation::Update {
+                        move_to: Some(_), ..
+                    } => return false,
+                };
+                checked_patch_target_path(root, path, PATCH_APPLY_TOOL_ID)
+                    .is_ok_and(|target| is_ordinary_edit_target(root, Path::new(path), &target))
+            })
+        })
 }
 
 pub(crate) fn prepare_patch(

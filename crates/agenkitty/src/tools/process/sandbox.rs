@@ -371,15 +371,25 @@ pub use linux::SandboxInstaller;
 #[cfg(not(target_os = "linux"))]
 pub use other::SandboxInstaller;
 
+pub(super) fn supports_read_only_commands() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux::supports_read_only_commands()
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
 
     use agk_core::{AgenkitError, AgenkitResult};
     use landlock::{
-        ABI, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
-        RulesetCreated, RulesetCreatedAttr,
+        ABI, Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
+        RulesetCreated, RulesetCreatedAttr, RulesetStatus,
     };
     use seccompiler::{
         BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
@@ -393,10 +403,23 @@ mod linux {
     // IoctlDev so device ioctls (e.g. on /dev/null stdio) keep working.
     const LANDLOCK_ABI: ABI = ABI::V3;
 
+    pub(super) fn supports_read_only_commands() -> bool {
+        static SUPPORTED: OnceLock<bool> = OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            target_arch().is_some()
+                && Ruleset::default()
+                    .set_compatibility(CompatLevel::HardRequirement)
+                    .handle_access(AccessFs::from_all(LANDLOCK_ABI))
+                    .and_then(|ruleset| ruleset.create())
+                    .is_ok()
+        })
+    }
+
     /// Sandbox rules pre-built in the parent, ready to enforce on the child.
     pub struct SandboxInstaller {
         landlock: Option<RulesetCreated>,
         seccomp: Option<BpfProgram>,
+        require_landlock: bool,
     }
 
     impl SandboxInstaller {
@@ -412,11 +435,15 @@ mod linux {
             // denies INET sockets when network is off. A fully unconfined policy
             // installs no filter.
             let seccomp = if policy.confine_filesystem || policy.deny_inet() {
-                build_seccomp(policy.deny_inet())?
+                build_seccomp(policy.deny_inet(), false)?
             } else {
                 None
             };
-            Ok(Self { landlock, seccomp })
+            Ok(Self {
+                landlock,
+                seccomp,
+                require_landlock: false,
+            })
         }
 
         /// Just the seccomp filter (no Landlock) — for bubblewrap mode, where the
@@ -427,7 +454,68 @@ mod linux {
         pub fn seccomp_only(policy: &SandboxPolicy) -> AgenkitResult<Self> {
             Ok(Self {
                 landlock: None,
-                seccomp: build_seccomp(policy.deny_inet())?,
+                seccomp: build_seccomp(policy.deny_inet(), false)?,
+                require_landlock: false,
+            })
+        }
+
+        pub(crate) fn read_only(executable: &Path, read_roots: &[PathBuf]) -> AgenkitResult<Self> {
+            let mut ruleset = Ruleset::default()
+                .set_compatibility(CompatLevel::HardRequirement)
+                .handle_access(AccessFs::from_all(LANDLOCK_ABI))
+                .map_err(map_landlock)?
+                .create()
+                .map_err(map_landlock)?
+                .add_rule(PathBeneath::new(
+                    PathFd::new(executable).map_err(|err| AgenkitError::config(err.to_string()))?,
+                    AccessFs::Execute | AccessFs::ReadFile,
+                ))
+                .map_err(map_landlock)?;
+            // Linux also checks execute access on the program interpreter.
+            // No subprocess can launch it directly: seccomp blocks creation
+            // of child processes for this sandbox.
+            for loader in [
+                "/lib64/ld-linux-x86-64.so.2",
+                "/lib/ld-linux-aarch64.so.1",
+                "/lib/ld-linux-riscv64-lp64d.so.1",
+                "/lib/ld-musl-x86_64.so.1",
+                "/lib/ld-musl-aarch64.so.1",
+                "/lib/ld-musl-riscv64.so.1",
+            ] {
+                if let Ok(fd) = PathFd::new(loader) {
+                    ruleset = ruleset
+                        .add_rule(PathBeneath::new(fd, AccessFs::Execute | AccessFs::ReadFile))
+                        .map_err(map_landlock)?;
+                }
+            }
+            for path in [
+                "/lib",
+                "/lib64",
+                "/usr/lib",
+                "/usr/lib64",
+                "/etc/ld.so.cache",
+            ]
+            .into_iter()
+            .map(Path::new)
+            .chain(read_roots.iter().map(PathBuf::as_path))
+            {
+                if let Ok(fd) = PathFd::new(path) {
+                    let stat = rustix::fs::fstat(&fd)
+                        .map_err(|err| AgenkitError::config(err.to_string()))?;
+                    let read = match rustix::fs::FileType::from_raw_mode(stat.st_mode) {
+                        rustix::fs::FileType::Directory => AccessFs::ReadDir | AccessFs::ReadFile,
+                        rustix::fs::FileType::RegularFile => AccessFs::ReadFile.into(),
+                        _ => continue,
+                    };
+                    ruleset = ruleset
+                        .add_rule(PathBeneath::new(fd, read))
+                        .map_err(map_landlock)?;
+                }
+            }
+            Ok(Self {
+                landlock: Some(allow_null_device(ruleset)?),
+                seccomp: build_seccomp(true, true)?,
+                require_landlock: true,
             })
         }
 
@@ -440,9 +528,12 @@ mod linux {
         /// themselves be filtered).
         pub fn apply(&mut self) -> std::io::Result<()> {
             if let Some(ruleset) = self.landlock.take() {
-                ruleset
+                let status = ruleset
                     .restrict_self()
                     .map_err(|_| std::io::Error::from_raw_os_error(libc::EACCES))?;
+                if self.require_landlock && status.ruleset != RulesetStatus::FullyEnforced {
+                    return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+                }
             }
             if let Some(program) = &self.seccomp {
                 seccompiler::apply_filter(program)
@@ -477,11 +568,36 @@ mod linux {
             }
         }
 
-        Ok(Some(ruleset))
+        Ok(Some(allow_null_device(ruleset)?))
     }
 
-    fn build_seccomp(deny_inet: bool) -> AgenkitResult<Option<BpfProgram>> {
+    fn allow_null_device(ruleset: RulesetCreated) -> AgenkitResult<RulesetCreated> {
+        // Git opens /dev/null read-write. Check the opened inode before
+        // granting write access to the null device only.
+        let Ok(fd) = PathFd::new("/dev/null") else {
+            return Ok(ruleset);
+        };
+        let stat = rustix::fs::fstat(&fd).map_err(|err| AgenkitError::config(err.to_string()))?;
+        if rustix::fs::FileType::from_raw_mode(stat.st_mode)
+            != rustix::fs::FileType::CharacterDevice
+            || rustix::fs::major(stat.st_rdev) != 1
+            || rustix::fs::minor(stat.st_rdev) != 3
+        {
+            return Ok(ruleset);
+        }
+        ruleset
+            .add_rule(PathBeneath::new(
+                fd,
+                AccessFs::ReadFile | AccessFs::WriteFile,
+            ))
+            .map_err(map_landlock)
+    }
+
+    fn build_seccomp(deny_inet: bool, read_only: bool) -> AgenkitResult<Option<BpfProgram>> {
         let Some(arch) = target_arch() else {
+            if read_only {
+                return Err(AgenkitError::config("read-only commands require seccomp"));
+            }
             return Ok(None);
         };
         let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
@@ -499,7 +615,34 @@ mod linux {
 
         // When network is off, also deny `socket(AF_INET, …)`/`socket(AF_INET6, …)`;
         // AF_UNIX / AF_NETLINK fall through to the Allow default.
-        if deny_inet {
+        if read_only {
+            rules.insert(libc::SYS_socket, vec![]);
+            rules.insert(libc::SYS_socketpair, vec![]);
+            // Git can use worker threads, but its external helpers need a
+            // child process. Deny clone3 (whose flags live behind a pointer)
+            // with ENOSYS so libc falls back to the filterable clone syscall.
+            rules.insert(
+                libc::SYS_clone,
+                vec![
+                    SeccompRule::new(vec![
+                        SeccompCondition::new(
+                            0,
+                            SeccompCmpArgLen::Qword,
+                            SeccompCmpOp::MaskedEq(libc::CLONE_THREAD as u64),
+                            0,
+                        )
+                        .map_err(map_seccomp)?,
+                    ])
+                    .map_err(map_seccomp)?,
+                ],
+            );
+            rules.insert(libc::SYS_clone3, vec![]);
+            #[cfg(target_arch = "x86_64")]
+            {
+                rules.insert(libc::SYS_fork, vec![]);
+                rules.insert(libc::SYS_vfork, vec![]);
+            }
+        } else if deny_inet {
             rules.insert(
                 libc::SYS_socket,
                 vec![
@@ -514,7 +657,7 @@ mod linux {
         let filter = SeccompFilter::new(
             rules,
             SeccompAction::Allow,
-            SeccompAction::Errno(libc::EPERM as u32),
+            SeccompAction::Errno(if read_only { libc::ENOSYS } else { libc::EPERM } as u32),
             arch,
         )
         .map_err(map_seccomp)?;

@@ -232,16 +232,14 @@ pub struct AgentConfig {
     pub(crate) tool_ids: Vec<String>,
     pub(crate) code_mode_tools: Option<Vec<String>>,
     pub(crate) max_tokens: Option<u32>,
-    pub(crate) max_steps_per_turn: u32,
+    max_steps_per_turn: Option<u32>,
     pub(crate) thinking: ThinkingLevel,
     pub(crate) provider_options: serde_json::Map<String, serde_json::Value>,
     pub(crate) compaction_provider_options: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for AgentConfig {
-    /// No model/system/tools, an 8-step per-turn budget. Hand-written (not
-    /// derived) so the step budget defaults to 8, not 0 — a derived `0` would
-    /// make a loop run zero model calls and silently "succeed".
+    /// No model, system prompt, or tools, with an eight-step per-turn budget.
     fn default() -> Self {
         Self {
             model: None,
@@ -249,7 +247,7 @@ impl Default for AgentConfig {
             tool_ids: Vec::new(),
             code_mode_tools: None,
             max_tokens: None,
-            max_steps_per_turn: 8,
+            max_steps_per_turn: Some(8),
             thinking: ThinkingLevel::Off,
             provider_options: serde_json::Map::new(),
             compaction_provider_options: serde_json::Map::new(),
@@ -301,7 +299,13 @@ impl AgentConfig {
     /// Bound the model↔tool steps *within one turn* (default 8). A turn ends
     /// early when the model stops calling tools; this is the runaway guard.
     pub fn max_steps_per_turn(mut self, steps: u32) -> Self {
-        self.max_steps_per_turn = steps.max(1);
+        self.max_steps_per_turn = Some(steps.max(1));
+        self
+    }
+
+    /// Let the turn continue without a model-step budget.
+    pub fn without_step_limit(mut self) -> Self {
+        self.max_steps_per_turn = None;
         self
     }
 
@@ -1024,12 +1028,16 @@ impl AgentLoop {
             // Whether the last step ran a tool batch, so steers queued meanwhile
             // are read before the next model call.
             let mut after_tools = false;
-            for _ in 0..self.config.max_steps_per_turn.max(1) {
+            let mut remaining_steps = self.config.max_steps_per_turn;
+            while remaining_steps != Some(0) {
                 // Check cancellation before starting another step.
                 // A dropped event receiver is treated the same: the consumer left,
                 // so stop rather than make paid model/tool calls nobody reads.
                 if controls.aborted() || events.is_closed() {
                     return Ok(StopReason::Aborted);
+                }
+                if let Some(remaining) = &mut remaining_steps {
+                    *remaining -= 1;
                 }
                 // Steering mid-run: whatever the host said while the tools ran
                 // follows their results, so the model reads it before it plans
@@ -1109,9 +1117,8 @@ impl AgentLoop {
                 }
 
                 // Run the tool batch via the shared dispatcher; a tool failure is
-                // fed back to the model (a long conversation shouldn't die on one
-                // bad call — bounded by `max_steps_per_turn`), and the
-                // `before_tool_call` hook can block / replace each call.
+                // fed back to the model, and the `before_tool_call` hook can
+                // block or replace each call.
                 messages.extend(
                     dispatch_tool_calls(
                         &self.inner,
@@ -1352,6 +1359,14 @@ pub struct AgentSession {
     capture: CapturePolicy,
 }
 
+struct CompactionGuard<'a>(&'a AtomicBool);
+
+impl Drop for CompactionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 impl AgentSession {
     /// Begin building a session over `agenkit`'s runtime.
     pub fn builder(agenkit: &Agenkit) -> AgentSessionBuilder {
@@ -1392,6 +1407,31 @@ impl AgentSession {
     /// The full stored conversation (every turn, pre-compaction view).
     pub async fn history(&self) -> AgenkitResult<Vec<Message>> {
         self.thread.history().await
+    }
+
+    /// Fold older context into a checkpoint without adding a user turn.
+    pub async fn compact_context(&self) -> AgenkitResult<bool> {
+        self.busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| AgenkitError::config("a turn is already running on this session"))?;
+        let _guard = CompactionGuard(&self.busy);
+        self.controls.abort.0.send_replace(false);
+        let model = self
+            .config
+            .model
+            .as_ref()
+            .or(self.inner.default_model.as_ref())
+            .ok_or_else(|| AgenkitError::config("agent runtime has no model"))?;
+        let provider = self.inner.providers.resolve(model)?;
+        let credential = self
+            .inner
+            .credentials
+            .resolve(provider.id(), &self.principal)
+            .await?;
+        let context = ProviderContext::for_request(credential);
+        let (events, _receive) = unbounded_channel();
+        self.compact(model, &provider, &context, true, &events)
+            .await
     }
 
     /// Merge `patch` into this thread's attributes (e.g. a title, so a sidebar
@@ -4048,8 +4088,8 @@ mod tests {
     #[test]
     fn agent_config_default_has_a_nonzero_step_budget() {
         // Regression: the derived Default gave max_steps_per_turn = 0 (a no-op turn).
-        assert_eq!(AgentConfig::default().max_steps_per_turn, 8);
-        assert_eq!(AgentConfig::new().max_steps_per_turn, 8);
+        assert_eq!(AgentConfig::default().max_steps_per_turn, Some(8));
+        assert_eq!(AgentConfig::new().max_steps_per_turn, Some(8));
     }
 
     #[tokio::test]

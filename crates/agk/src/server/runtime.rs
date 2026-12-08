@@ -1904,8 +1904,15 @@ impl AgentSessionBuilder {
         self
     }
 
-    /// Open the session: resume the thread `id` if it exists **and** is owned by
-    /// the principal, otherwise create a fresh thread.
+    /// Open the session. `None` creates a new thread (a child of
+    /// [`parent`](AgentSessionBuilder::parent) when one is set). `Some(id)`
+    /// resumes that thread and is the same as
+    /// [`open_existing`](AgentSessionBuilder::open_existing).
+    ///
+    /// An `id` that is unknown, or owned by another principal, is a
+    /// `not_found` error. `open` never swaps in a new thread for an id the
+    /// caller asked for: a host that keeps thread ids would otherwise resume a
+    /// different, empty conversation and never find out.
     ///
     /// Persistence is the configured store's: the runtime's **default**
     /// `thread_store` is in-memory (process-local — resume works within the
@@ -1914,41 +1921,35 @@ impl AgentSessionBuilder {
     /// `Agenkit::builder().thread_store(SessionThreadStore::new(Arc::new(
     /// JsonlSessionStore::new(path))))`.
     pub async fn open(self, id: Option<AgentThreadId>) -> AgenkitResult<AgentSession> {
+        if let Some(id) = id {
+            return self.open_existing(id).await;
+        }
         let store = self.inner.thread_store.clone();
         let owner = ThreadOwner::from_principal(&self.principal);
         let owner_key = owner.key().map(str::to_string);
-
-        let thread_id = match id {
-            Some(id) if store.load(&id, owner).await?.is_some() => {
-                if self.parent.is_some() {
-                    return Err(AgenkitError::config(
-                        "AgentSessionBuilder::parent cannot be combined with resuming an \
-                         existing thread — the resumed thread's lineage is already recorded",
-                    ));
-                }
-                id
+        let thread_id = match &self.parent {
+            Some(parent) => {
+                store
+                    .create_child(&self.agent_id, owner, ThreadRetention::Durable, parent)
+                    .await?
             }
-            _ => match &self.parent {
-                Some(parent) => {
-                    store
-                        .create_child(&self.agent_id, owner, ThreadRetention::Durable, parent)
-                        .await?
-                }
-                None => {
-                    store
-                        .create(&self.agent_id, owner, ThreadRetention::Durable)
-                        .await?
-                }
-            },
+            None => {
+                store
+                    .create(&self.agent_id, owner, ThreadRetention::Durable)
+                    .await?
+            }
         };
         Ok(self.attach_thread(thread_id, owner_key))
     }
 
-    /// Open an existing owned thread. An unknown ID is an error.
+    /// Open an existing owned thread. An ID that is unknown, or owned by
+    /// another principal, is a `not_found` error; the two answer the same, so
+    /// the error doesn't reveal whether someone else's thread exists.
     pub async fn open_existing(self, id: AgentThreadId) -> AgenkitResult<AgentSession> {
         if self.parent.is_some() {
             return Err(AgenkitError::config(
-                "an existing thread cannot change its parent",
+                "AgentSessionBuilder::parent cannot be combined with resuming an \
+                 existing thread — the resumed thread's lineage is already recorded",
             ));
         }
         let owner = ThreadOwner::from_principal(&self.principal);
@@ -3905,6 +3906,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resumed.id(), existing.id());
+    }
+
+    #[tokio::test]
+    async fn open_with_an_unknown_id_is_not_found_and_creates_no_thread() {
+        let agenkit = chat("hi");
+        let store = agenkit.inner.thread_store.clone();
+        let before = store.list(ThreadOwner::anonymous()).await.unwrap().len();
+
+        // A host that kept a thread id must not be handed a different, empty
+        // conversation when that id is gone.
+        let opened = AgentSession::builder(&agenkit)
+            .open(Some(AgentThreadId::new("th-missing")))
+            .await;
+        let err = opened.err().expect("an unknown id must not open a thread");
+        assert_eq!(err.kind(), "not_found");
+
+        let after = store.list(ThreadOwner::anonymous()).await.unwrap().len();
+        assert_eq!(after, before, "no thread may be created for a missing id");
+    }
+
+    #[tokio::test]
+    async fn open_with_another_principals_id_is_not_found() {
+        use crate::server::AuthUser;
+        let agenkit = chat("hi");
+        let alice = AgentSession::builder(&agenkit)
+            .principal(Principal::from_user(AuthUser::new("alice")))
+            .open(None)
+            .await
+            .unwrap();
+
+        let opened = AgentSession::builder(&agenkit)
+            .principal(Principal::from_user(AuthUser::new("bob")))
+            .open(Some(alice.id().clone()))
+            .await;
+        let err = opened.err().expect("bob must not open alice's thread");
+        assert_eq!(err.kind(), "not_found");
     }
 
     #[tokio::test]

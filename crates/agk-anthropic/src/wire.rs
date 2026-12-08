@@ -4,9 +4,10 @@
 //! The Messages API differs from OpenAI Chat Completions in three ways this
 //! module bridges: the system prompt is a **top-level field** (not a message
 //! role), tool use/results are **content blocks** inside user/assistant
-//! messages (there is no `tool` role), and there is **no `response_format`** —
-//! structured output is obtained by forcing a single tool whose `input_schema`
-//! is the desired shape.
+//! messages (there is no `tool` role), and there is **no `response_format`**.
+//! Structured output uses JSON outputs (`output_config.format`) on the models
+//! that accept them, and otherwise forces a single tool whose `input_schema` is
+//! the desired shape, or asks for the shape in the system prompt.
 //!
 //! [`MessagesRequest::with_cache`] adds prompt-cache breakpoints (Anthropic
 //! caches by prefix, in the order tools, system, messages): one on the last
@@ -22,6 +23,10 @@ use agk_core::{
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::PromptCaching;
+
+mod json_output;
+
+use json_output::json_output_schema;
 
 /// Name of the synthetic tool used to coax schema-shaped structured output.
 /// Conforms to Anthropic's `^[a-zA-Z0-9_-]{1,64}$` tool-name rule.
@@ -71,6 +76,41 @@ enum ThinkingStyle {
 /// `claude-opus-4-5@20251101`, `anthropic.claude-haiku-4-5-v1:0`). `None` for
 /// a model that does not reason, or an id this does not recognise.
 fn thinking_style(model: &ModelRef) -> Option<ThinkingStyle> {
+    let (family, at) = claude_version(model)?;
+    let adaptive = |by_default, summarize| {
+        Some(ThinkingStyle::Adaptive {
+            by_default,
+            summarize,
+        })
+    };
+    match family {
+        "fable" | "mythos" => adaptive(true, true),
+        "opus" | "sonnet" | "haiku" if at >= (5, 0) => adaptive(true, true),
+        "opus" | "sonnet" if at >= (4, 7) => adaptive(false, true),
+        "opus" | "sonnet" if at >= (4, 6) => adaptive(false, false),
+        "opus" | "sonnet" if at >= (4, 0) => Some(ThinkingStyle::Budget),
+        "sonnet" if at >= (3, 7) => Some(ThinkingStyle::Budget),
+        "haiku" if at >= (4, 5) => Some(ThinkingStyle::Budget),
+        _ => None,
+    }
+}
+
+/// Whether a Claude model accepts JSON outputs (`output_config.format`), read
+/// from its id like [`thinking_style`]. An id this does not recognise answers
+/// `false` and keeps the forced-tool or system-prompt path.
+fn supports_json_outputs(model: &ModelRef) -> bool {
+    match claude_version(model) {
+        Some(("fable" | "mythos", _)) => true,
+        Some(("opus" | "haiku", at)) => at >= (4, 5),
+        Some(("sonnet", at)) => at >= (4, 6),
+        _ => false,
+    }
+}
+
+/// A Claude model's family (`opus`, `sonnet`, `haiku`, `fable`, `mythos`) and
+/// `(major, minor)` version from its id, in any of the forms providers write
+/// it (see [`thinking_style`]). `None` for an id that names no Claude family.
+fn claude_version(model: &ModelRef) -> Option<(&str, (u32, u32))> {
     let id = model.model();
     let rest = &id[id.find("claude-")? + "claude-".len()..];
     let mut family = None;
@@ -93,22 +133,7 @@ fn thinking_style(model: &ModelRef) -> Option<ThinkingStyle> {
         version.first().copied().unwrap_or(0),
         version.get(1).copied().unwrap_or(0),
     );
-    let adaptive = |by_default, summarize| {
-        Some(ThinkingStyle::Adaptive {
-            by_default,
-            summarize,
-        })
-    };
-    match family? {
-        "fable" | "mythos" => adaptive(true, true),
-        "opus" | "sonnet" | "haiku" if at >= (5, 0) => adaptive(true, true),
-        "opus" | "sonnet" if at >= (4, 7) => adaptive(false, true),
-        "opus" | "sonnet" if at >= (4, 6) => adaptive(false, false),
-        "opus" | "sonnet" if at >= (4, 0) => Some(ThinkingStyle::Budget),
-        "sonnet" if at >= (3, 7) => Some(ThinkingStyle::Budget),
-        "haiku" if at >= (4, 5) => Some(ThinkingStyle::Budget),
-        _ => None,
-    }
+    Some((family?, at))
 }
 
 /// `output_config.effort` for a [`ThinkingLevel`] on an adaptive model.
@@ -160,8 +185,9 @@ pub(crate) struct MessagesRequest {
     /// reasons.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) thinking: Option<ThinkingConfig>,
-    /// `{"effort": ..}` with adaptive thinking; omitted otherwise, and when the
-    /// caller's `provider_options` carry their own `output_config`.
+    /// `effort` with adaptive thinking and `format` for JSON outputs; omitted
+    /// when neither applies, and when the caller's `provider_options` carry
+    /// their own `output_config`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) output_config: Option<OutputConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -188,10 +214,22 @@ pub(crate) struct ThinkingConfig {
     pub(crate) display: Option<&'static str>,
 }
 
-/// `output_config`: how much the model reasons on an adaptive model.
+/// `output_config`: how much the model reasons on an adaptive model, and the
+/// JSON Schema its answer must match.
 #[derive(Serialize)]
 pub(crate) struct OutputConfig {
-    pub(crate) effort: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) effort: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) format: Option<OutputFormat>,
+}
+
+/// `output_config.format`: `{"type":"json_schema","schema":{..}}`.
+#[derive(Serialize)]
+pub(crate) struct OutputFormat {
+    #[serde(rename = "type")]
+    pub(crate) kind: &'static str,
+    pub(crate) schema: serde_json::Value,
 }
 
 impl MessagesRequest {
@@ -282,18 +320,28 @@ impl MessagesRequest {
             );
 
         // Structured output: Anthropic has no `response_format`.
+        let callers_output_config = request.provider_options.contains_key("output_config");
         let mut tool_choice = None;
+        let mut format = None;
         if let Some(schema) = &request.json_schema {
-            // A forced `tool_choice` is incompatible with extended thinking
-            // (Anthropic rejects forcing a specific tool while the model
-            // reasons), so when it reasons, asked to or by default, fall back
-            // to the system-prompt approach even with no user tools. Likewise
-            // for a model the catalog positively marks toolless — the trick
-            // rides tool calling.
-            if !has_user_tools && !reasons && !model_denies_tools(&request.model) {
+            // JSON outputs hold the answer to the schema, with or without user
+            // tools and while the model reasons. A caller that sends its own
+            // `output_config` owns that object, so it keeps the older paths.
+            let json_output = (!callers_output_config && supports_json_outputs(&request.model))
+                .then(|| json_output_schema(schema))
+                .flatten();
+            if let Some(schema) = json_output {
+                format = Some(OutputFormat {
+                    kind: "json_schema",
+                    schema,
+                });
+            } else if !has_user_tools && !reasons && !model_denies_tools(&request.model) {
                 // With no user tools, force a single tool whose `input_schema` is
                 // the requested shape — the model must "call" it, yielding
-                // schema-constrained JSON.
+                // schema-constrained JSON. A forced `tool_choice` is refused
+                // while the model reasons, asked to or by default, and the
+                // trick rides tool calling, so a reasoning model or one the
+                // catalog positively marks toolless takes the prompt path below.
                 tools.push(WireTool {
                     name: STRUCTURED_TOOL_NAME.to_string(),
                     description: "Return the final answer as a structured JSON object.".to_string(),
@@ -325,9 +373,8 @@ impl MessagesRequest {
             .max_tokens
             .unwrap_or(default_max_tokens)
             .saturating_add(thinking_room);
-        let output_config = effort
-            .filter(|_| !request.provider_options.contains_key("output_config"))
-            .map(|effort| OutputConfig { effort });
+        let output_config = (!callers_output_config && (effort.is_some() || format.is_some()))
+            .then_some(OutputConfig { effort, format });
 
         Ok(Self {
             model: request.model.model().to_string(),
@@ -1049,8 +1096,9 @@ mod tests {
 
     #[test]
     fn forces_a_tool_for_structured_output_without_user_tools() {
+        // A model without JSON outputs that reasons only when asked.
         let request = GenerateRequest {
-            model: models::anthropic::CLAUDE_OPUS_4_8,
+            model: models::anthropic::CLAUDE_OPUS_4_1,
             messages: vec![Message::new(Role::User, "summarize")],
             json_schema: Some(serde_json::json!({"type": "object", "properties": {}})),
             ..GenerateRequest::default()
@@ -1064,15 +1112,98 @@ mod tests {
     #[test]
     fn does_not_force_a_tool_when_user_tools_are_present() {
         let request = GenerateRequest {
-            model: models::anthropic::CLAUDE_OPUS_4_8,
+            model: models::anthropic::CLAUDE_OPUS_4_1,
             messages: vec![Message::new(Role::User, "summarize")],
             tools: vec![ToolDescriptor::new("search", "Search")],
             json_schema: Some(serde_json::json!({"type": "object"})),
             ..GenerateRequest::default()
         };
-        let value = to_value(&MessagesRequest::from_agenkit(&request, false, 4096).unwrap());
+        let wire = MessagesRequest::from_agenkit(&request, false, 4096).unwrap();
+        let value = to_value(&wire);
         assert!(value.get("tool_choice").is_none() || value["tool_choice"].is_null());
         assert_eq!(value["tools"][0]["name"], "search");
+        assert!(wire.system.as_ref().unwrap().text.contains("JSON Schema"));
+    }
+
+    #[test]
+    fn json_outputs_carry_the_schema_beside_the_effort() {
+        let mut request = thinking_request("anthropic/claude-opus-5-5", ThinkingLevel::High);
+        request.json_schema = Some(serde_json::json!({
+            "type": "object",
+            "properties": {"rank": {"type": "integer", "format": "uint32", "minimum": 0.0}}
+        }));
+        let wire = MessagesRequest::from_agenkit(&request, false, 4096).unwrap();
+        let value = to_value(&wire);
+        assert_eq!(value["output_config"]["effort"], "high");
+        assert_eq!(
+            value["output_config"]["format"],
+            serde_json::json!({
+                "type": "json_schema",
+                "schema": {
+                    "type": "object",
+                    "properties": {"rank": {"type": "integer"}},
+                    "additionalProperties": false
+                }
+            })
+        );
+        // Neither older path rides along.
+        assert!(value.get("tool_choice").is_none());
+        assert!(value.get("tools").is_none());
+        assert!(wire.system.is_none());
+    }
+
+    #[test]
+    fn json_outputs_keep_the_user_tools() {
+        let request = GenerateRequest {
+            model: models::anthropic::CLAUDE_OPUS_4_8,
+            messages: vec![Message::new(Role::User, "find buyers")],
+            tools: vec![ToolDescriptor::new("search", "Search")],
+            json_schema: Some(serde_json::json!({"type": "object", "properties": {}})),
+            ..GenerateRequest::default()
+        };
+        let wire = MessagesRequest::from_agenkit(&request, false, 4096).unwrap();
+        let value = to_value(&wire);
+        assert_eq!(value["tools"][0]["name"], "search");
+        assert_eq!(value["tools"].as_array().unwrap().len(), 1);
+        assert!(value.get("tool_choice").is_none());
+        assert_eq!(value["output_config"]["format"]["type"], "json_schema");
+        assert!(value["output_config"].get("effort").is_none());
+        assert!(wire.system.is_none());
+    }
+
+    #[test]
+    fn a_callers_output_config_keeps_the_older_structured_path() {
+        let mut request = thinking_request("anthropic/claude-opus-4-8", ThinkingLevel::Off);
+        request.json_schema = Some(serde_json::json!({"type": "object"}));
+        request.provider_options.insert(
+            "output_config".to_string(),
+            serde_json::json!({"effort": "low"}),
+        );
+        let wire = MessagesRequest::from_agenkit(&request, false, 4096).unwrap();
+        let body = serde_json::to_string(&wire).unwrap();
+        assert_eq!(body.matches("\"output_config\"").count(), 1);
+        let value = to_value(&wire);
+        assert_eq!(value["output_config"], serde_json::json!({"effort": "low"}));
+        assert_eq!(value["tool_choice"]["name"], STRUCTURED_TOOL_NAME);
+    }
+
+    #[test]
+    fn json_outputs_are_read_from_the_model_id() {
+        for (id, expected) in [
+            ("anthropic/claude-opus-5-5", true),
+            ("anthropic/claude-fable-5-2", true),
+            ("anthropic/claude-mythos-preview", true),
+            ("anthropic/claude-sonnet-5-5", true),
+            ("anthropic/claude-sonnet-4-6", true),
+            ("anthropic/claude-opus-4-5@20251101", true),
+            ("bedrock/anthropic.claude-haiku-4-5-v1:0", true),
+            ("anthropic/claude-sonnet-4-5", false),
+            ("anthropic/claude-opus-4-1", false),
+            ("anthropic/claude-3-7-sonnet-20250219", false),
+            ("openai/gpt-5", false),
+        ] {
+            assert_eq!(supports_json_outputs(&ModelRef::new(id)), expected, "{id}");
+        }
     }
 
     #[test]
@@ -1280,20 +1411,32 @@ mod tests {
     #[test]
     fn a_model_that_always_reasons_gets_room_and_no_forced_tool() {
         // Off cannot turn its reasoning off: nothing is sent for it, the answer
-        // gets room beside it, and structured output takes the prompt path,
-        // since a forced tool is refused while the model reasons.
+        // gets room beside it, and structured output uses JSON outputs.
         let mut request = thinking_request("anthropic/claude-opus-5", ThinkingLevel::Off);
         request.json_schema = Some(serde_json::json!({"type": "object"}));
         let wire = MessagesRequest::from_agenkit(&request, false, 4096).unwrap();
         let value = to_value(&wire);
         assert!(value.get("thinking").is_none());
-        assert!(value.get("output_config").is_none());
+        assert!(value["output_config"].get("effort").is_none());
+        assert_eq!(value["output_config"]["format"]["type"], "json_schema");
         assert_eq!(value["max_tokens"], 4096 + 8_192);
+        assert!(value.get("tool_choice").is_none());
+
+        // A schema JSON outputs can't express (a map) takes the prompt path,
+        // since a forced tool is refused while the model reasons.
+        request.json_schema = Some(serde_json::json!({
+            "type": "object",
+            "additionalProperties": {"type": "string"}
+        }));
+        let wire = MessagesRequest::from_agenkit(&request, false, 4096).unwrap();
+        let value = to_value(&wire);
+        assert!(value.get("output_config").is_none());
         assert!(value.get("tool_choice").is_none());
         assert!(wire.system.as_ref().unwrap().text.contains("JSON Schema"));
 
-        // A model that reasons only when asked keeps the forced tool.
-        let mut request = thinking_request("anthropic/claude-opus-4-8", ThinkingLevel::Off);
+        // A model without JSON outputs that reasons only when asked keeps the
+        // forced tool.
+        let mut request = thinking_request("anthropic/claude-opus-4-1", ThinkingLevel::Off);
         request.json_schema = Some(serde_json::json!({"type": "object"}));
         let value = to_value(&MessagesRequest::from_agenkit(&request, false, 4096).unwrap());
         assert_eq!(value["tool_choice"]["name"], STRUCTURED_TOOL_NAME);

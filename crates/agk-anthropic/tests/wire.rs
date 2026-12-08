@@ -144,7 +144,9 @@ async fn forces_a_tool_for_structured_output() {
         .mount(&server)
         .await;
 
+    // A model without JSON outputs (see `json_outputs_constrain_the_answer`).
     let request = GenerateRequest {
+        model: models::anthropic::CLAUDE_OPUS_4_1,
         json_schema: Some(json!({"type": "object", "properties": {"title": {"type": "string"}}})),
         ..text_request("summarize")
     };
@@ -201,11 +203,59 @@ async fn structured_with_user_tools_injects_prompt_not_forced_tool() {
         .await;
 
     let request = GenerateRequest {
+        model: models::anthropic::CLAUDE_OPUS_4_1,
         tools: vec![ToolDescriptor::new("weather.lookup", "Look up weather")],
         json_schema: Some(json!({"type": "object", "properties": {"title": {"type": "string"}}})),
         ..text_request("summarize")
     };
     // The model emits the JSON as text; the runtime parses it downstream.
+    let response = provider(&server)
+        .generate(request, &ProviderContext::default())
+        .await
+        .unwrap();
+    assert_eq!(response.text_output(), "{\"title\":\"Uploads\"}");
+}
+
+#[tokio::test]
+async fn json_outputs_constrain_the_answer() {
+    // A model with JSON outputs gets the schema in `output_config.format`,
+    // keeps its user tools, and answers in text the runtime parses.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(|req: &Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(
+                body["output_config"]["format"],
+                json!({
+                    "type": "json_schema",
+                    "schema": {
+                        "type": "object",
+                        "properties": {"title": {"type": "string"}},
+                        "additionalProperties": false
+                    }
+                })
+            );
+            assert!(body.get("tool_choice").is_none());
+            assert_eq!(body["tools"][0]["name"], "weather_lookup");
+            assert!(
+                !system_text(&body).contains("JSON Schema"),
+                "no prompt instruction beside JSON outputs"
+            );
+            ResponseTemplate::new(200).set_body_json(json!({
+                "content": [{"type": "text", "text": "{\"title\":\"Uploads\"}"}],
+                "stop_reason": "end_turn"
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    let request = GenerateRequest {
+        system: Some("be brief".to_string()),
+        tools: vec![ToolDescriptor::new("weather.lookup", "Look up weather")],
+        json_schema: Some(json!({"type": "object", "properties": {"title": {"type": "string"}}})),
+        ..text_request("summarize")
+    };
     let response = provider(&server)
         .generate(request, &ProviderContext::default())
         .await

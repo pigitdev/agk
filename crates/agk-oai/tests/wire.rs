@@ -2,10 +2,15 @@
 //! Integration tests for the OpenAI-compatible provider, driven against a
 //! `wiremock` server (no real API calls / credentials).
 
+use std::time::Duration;
+
 use agk::server::{
     Agenkit, AiFlowContext, Flow, GenerateRequest, Provider, ProviderContext, StreamChunk, models,
 };
-use agk_core::{AgenkitResult, FlowStreamEvent, Message, ModelRef, ThinkingLevel, ToolDescriptor};
+use agk_core::{
+    AgenkitResult, FlowStreamEvent, Message, ModelRef, ProviderFailure, ThinkingLevel,
+    ToolDescriptor,
+};
 use agk_oai::{MaxTokensParam, OpenAiProvider};
 use futures::StreamExt;
 use serde::Deserialize;
@@ -424,12 +429,54 @@ async fn gives_up_after_max_retries_without_leaking_body() {
         .await
         .unwrap_err();
     assert_eq!(error.kind(), "provider");
+    assert_eq!(error.failure(), Some(ProviderFailure::Unavailable));
     let rendered = error.to_string();
     assert!(rendered.contains("500"));
     assert!(
         !rendered.contains("sk-proj-LEAK"),
         "leaked body: {rendered}"
     );
+}
+
+#[tokio::test]
+async fn a_stream_that_does_not_open_reports_a_timeout_instead_of_an_outage() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(250))
+                .set_body_raw("data: [DONE]\n\n", "text/event-stream"),
+        )
+        .mount(&server)
+        .await;
+    let provider = OpenAiProvider::gemini("fixture-key")
+        .with_base_url(format!("{}/v1", server.uri()))
+        .with_request_timeout(Duration::from_millis(40));
+    let request = GenerateRequest {
+        model: ModelRef::new("gemini/gemini-4-neon"),
+        ..text_request("Reply with OK.")
+    };
+    let context = ProviderContext::default();
+    let mut stream = provider.generate_stream(request, &context);
+    let error = stream.next().await.unwrap().unwrap_err();
+    assert_eq!(error.failure(), Some(ProviderFailure::RequestTimedOut));
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn a_refused_connection_is_not_a_provider_service_error() {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    drop(listener);
+
+    let error = OpenAiProvider::gemini("fixture-key")
+        .with_base_url(endpoint)
+        .with_max_retries(0)
+        .generate(text_request("Reply with OK."), &ProviderContext::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.failure(), Some(ProviderFailure::ConnectionFailed));
 }
 
 #[tokio::test]

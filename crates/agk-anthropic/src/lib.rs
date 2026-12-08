@@ -133,6 +133,7 @@ impl AnthropicProvider {
             // stream is never cut. Use `with_http_client` for finer control.
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_default(),
         }
@@ -259,16 +260,20 @@ impl AnthropicProvider {
                     ));
                 }
                 Err(err) => {
-                    if attempt < self.max_retries {
+                    let failure = if err.is_builder() {
+                        ProviderFailure::RequestRejected
+                    } else if err.is_timeout() {
+                        ProviderFailure::RequestTimedOut
+                    } else {
+                        ProviderFailure::ConnectionFailed
+                    };
+                    if failure.retryable() && attempt < self.max_retries {
                         let delay = retry_delay(attempt, &reqwest::header::HeaderMap::new());
                         attempt += 1;
                         tokio::time::sleep(delay).await;
                         continue;
                     }
-                    return Err(AgenkitError::classified_provider(
-                        ProviderFailure::Unavailable,
-                        format!("request failed: {err}"),
-                    ));
+                    return Err(AgenkitError::provider_failure(failure));
                 }
             }
         }

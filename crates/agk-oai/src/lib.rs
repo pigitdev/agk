@@ -152,11 +152,12 @@ impl OpenAiProvider {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_retries: DEFAULT_MAX_RETRIES,
             // A connect timeout only on the shared client: an unreachable
-            // endpoint fails fast. The total-request timeout is applied
-            // per-call (non-streaming only) so a long-lived SSE stream is never
-            // cut. Use `with_http_client` for finer control.
+            // endpoint fails fast. The request timeout covers the response
+            // headers for SSE and the whole request for non-streaming calls.
+            // Use `with_http_client` for finer transport control.
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_default(),
         }
@@ -225,7 +226,8 @@ impl OpenAiProvider {
         self
     }
 
-    /// Total timeout for a non-streaming request (streaming is never capped).
+    /// Timeout for a non-streaming request or for opening a stream. Once a
+    /// stream starts, this timeout does not limit its total duration.
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
         self
@@ -342,16 +344,20 @@ impl OpenAiProvider {
                     ));
                 }
                 Err(err) => {
-                    if attempt < self.max_retries {
+                    let failure = if err.is_builder() {
+                        ProviderFailure::RequestRejected
+                    } else if err.is_timeout() {
+                        ProviderFailure::RequestTimedOut
+                    } else {
+                        ProviderFailure::ConnectionFailed
+                    };
+                    if failure.retryable() && attempt < self.max_retries {
                         let delay = retry_delay(attempt, &reqwest::header::HeaderMap::new());
                         attempt += 1;
                         tokio::time::sleep(delay).await;
                         continue;
                     }
-                    return Err(AgenkitError::classified_provider(
-                        ProviderFailure::Unavailable,
-                        format!("request failed: {err}"),
-                    ));
+                    return Err(AgenkitError::provider_failure(failure));
                 }
             }
         }
@@ -396,8 +402,12 @@ impl OpenAiProvider {
             self.thinking_param,
             scope.as_deref(),
         )?;
-        // No total timeout on a stream; retry only the connect/status handshake.
-        let response = self.send_with_retry(&wire, None).await?;
+        // Bound the time before the response opens without cutting off an
+        // active stream. Expiry can mean the request reached the provider.
+        let response =
+            tokio::time::timeout(self.request_timeout, self.send_with_retry(&wire, None))
+                .await
+                .map_err(|_| AgenkitError::provider_failure(ProviderFailure::RequestTimedOut))??;
         let thought_summaries = self.gemini_compatibility()
             && wire
                 .extra

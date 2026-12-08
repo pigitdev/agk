@@ -16,6 +16,8 @@ pub type AgenkitResult<T> = Result<T, AgenkitError>;
 #[serde(rename_all = "snake_case")]
 pub enum ProviderFailure {
     Unavailable,
+    ConnectionFailed,
+    RequestTimedOut,
     RateLimited,
     RequestRejected,
     StreamInterrupted,
@@ -28,6 +30,7 @@ pub enum ProviderFailure {
 impl ProviderFailure {
     pub fn from_http_status(status: u16) -> Self {
         match status {
+            408 | 504 => Self::RequestTimedOut,
             429 => Self::RateLimited,
             500..=599 => Self::Unavailable,
             _ => Self::RequestRejected,
@@ -37,9 +40,13 @@ impl ProviderFailure {
     pub fn from_stream_error(kind: &str) -> Self {
         match kind {
             "rate_limit_error" | "rate_limit_exceeded" => Self::RateLimited,
-            "overloaded_error" | "api_error" | "server_error" | "internal_server_error" => {
-                Self::Unavailable
-            }
+            "deadline_exceeded" | "timeout_error" => Self::RequestTimedOut,
+            "overloaded_error"
+            | "api_error"
+            | "server_error"
+            | "internal_server_error"
+            | "unavailable"
+            | "service_unavailable" => Self::Unavailable,
             "invalid_request_error" | "authentication_error" | "permission_error" => {
                 Self::RequestRejected
             }
@@ -49,9 +56,11 @@ impl ProviderFailure {
 
     pub fn message(self) -> &'static str {
         match self {
-            Self::Unavailable => "The model provider is temporarily unavailable",
+            Self::Unavailable => "The provider returned a temporary service error for this request",
+            Self::ConnectionFailed => "Could not connect to the model provider",
+            Self::RequestTimedOut => "The model request timed out",
             Self::RateLimited => "The model provider rate limit was reached",
-            Self::RequestRejected => "The model provider rejected the request",
+            Self::RequestRejected => "The model request was rejected",
             Self::StreamInterrupted => "The model provider interrupted the response stream",
             Self::InvalidResponse => "The model provider returned an invalid response",
             Self::InvalidToolArguments => "The model provider returned malformed tool arguments",
@@ -65,7 +74,11 @@ impl ProviderFailure {
     pub fn retryable(self) -> bool {
         matches!(
             self,
-            Self::Unavailable | Self::RateLimited | Self::StreamInterrupted
+            Self::Unavailable
+                | Self::ConnectionFailed
+                | Self::RequestTimedOut
+                | Self::RateLimited
+                | Self::StreamInterrupted
         )
     }
 }

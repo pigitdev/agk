@@ -131,7 +131,8 @@ impl QwenProvider {
         self
     }
 
-    /// Total timeout for a non-streaming request (streaming is never capped).
+    /// Timeout for a non-streaming request or for opening a stream. Once a
+    /// stream starts, this timeout does not limit its total duration.
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.inner = self.inner.with_request_timeout(timeout);
         self

@@ -1,1 +1,4 @@
 /target/
+
+# Local Agenkitty session logs (conversations, memory, artifacts)
+.agenkitty/sessions/

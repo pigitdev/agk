@@ -217,6 +217,25 @@ pub trait SessionStore: Send + Sync {
         data: serde_json::Value,
     ) -> SessionFuture<'a, Record>;
 
+    /// Append `records` to a thread in order, as one unit; returns the stored
+    /// records. A session saves each step of a turn this way (a tool call with
+    /// all its results), so a store that can write them all-or-none should:
+    /// a crash between them would leave a call with no answer in the log. The
+    /// default appends them one at a time.
+    fn append_all<'a>(
+        &'a self,
+        id: &'a ThreadId,
+        records: Vec<(RecordKind, serde_json::Value)>,
+    ) -> SessionFuture<'a, Vec<Record>> {
+        Box::pin(async move {
+            let mut stored = Vec::with_capacity(records.len());
+            for (kind, data) in records {
+                stored.push(self.append(id, kind, data).await?);
+            }
+            Ok(stored)
+        })
+    }
+
     /// This thread's *local* records (not its ancestors').
     fn records<'a>(&'a self, id: &'a ThreadId) -> SessionFuture<'a, Vec<Record>>;
 
@@ -389,6 +408,72 @@ mod tests {
 
     fn mem() -> Arc<dyn SessionStore> {
         Arc::new(MemorySessionStore::new())
+    }
+
+    /// `append_all` continues the log after a single `append`, in order, and
+    /// answers for a missing thread like `append` does.
+    async fn append_all_continues_the_log(store: Arc<dyn SessionStore>) {
+        let id = store
+            .create_thread(None, serde_json::Value::Null)
+            .await
+            .unwrap()
+            .id;
+        store
+            .append(&id, RecordKind::Message, serde_json::json!({ "n": 0 }))
+            .await
+            .unwrap();
+        let written = store
+            .append_all(
+                &id,
+                vec![
+                    (RecordKind::Message, serde_json::json!({ "n": 1 })),
+                    (RecordKind::StateChange, serde_json::json!({ "n": 2 })),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(written.iter().map(|r| r.seq).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(written[1].kind, RecordKind::StateChange);
+        let records = store.records(&id).await.unwrap();
+        assert_eq!(
+            records
+                .iter()
+                .map(|r| (r.seq, r.data["n"].clone()))
+                .collect::<Vec<_>>(),
+            [
+                (0, serde_json::json!(0)),
+                (1, serde_json::json!(1)),
+                (2, serde_json::json!(2))
+            ]
+        );
+        assert!(matches!(
+            store
+                .append_all(
+                    &ThreadId::new("missing"),
+                    vec![(RecordKind::Message, serde_json::json!({}))]
+                )
+                .await,
+            Err(SessionError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn append_all_continues_the_log_in_every_store() {
+        use super::super::{ExternalizingSessionStore, JsonlSessionStore, MemoryBlobStore};
+        append_all_continues_the_log(mem()).await;
+        let dir = tempfile::tempdir().unwrap();
+        append_all_continues_the_log(Arc::new(JsonlSessionStore::new(dir.path()))).await;
+        // A threshold of 0 sends every payload to the blob store.
+        append_all_continues_the_log(Arc::new(
+            ExternalizingSessionStore::new(mem(), Arc::new(MemoryBlobStore::new()))
+                .with_threshold(0),
+        ))
+        .await;
+        #[cfg(feature = "sqlite-session")]
+        append_all_continues_the_log(Arc::new(
+            super::super::SqliteSessionStore::open_in_memory().unwrap(),
+        ))
+        .await;
     }
 
     #[tokio::test]

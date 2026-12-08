@@ -633,6 +633,53 @@ fn redact_tool_payloads(messages: Vec<Message>) -> Vec<Message> {
         .collect()
 }
 
+/// The session thread a turn saves its steps to as each completes, so a turn
+/// cut short (an error, an abort, a crash, a dropped task) keeps the work it
+/// finished, and the history shows a turn's steps while it is still running.
+#[derive(Clone)]
+pub(crate) struct StepLog {
+    thread: AgentThreadHandle,
+    capture: CapturePolicy,
+}
+
+impl StepLog {
+    /// Save `produced`, the messages after the last save: assistant tool-call
+    /// turns, tool results (with their `tool_call_id` linkage), steered
+    /// prompts, and answers (reasoning + signature intact), so resume replays
+    /// the exact `Vec<Message>` the model saw, not a lossy Q&A.
+    ///
+    /// `produced` is always well-formed — `run_turn` pushes a tool call
+    /// together with all its results — and is stored as one unit where the
+    /// store can ([`SessionStore::append_all`](super::session::SessionStore::append_all)),
+    /// so resume never sees a half-open tool call.
+    async fn save(&self, produced: &[Message]) -> AgenkitResult<()> {
+        // Drop any truly-empty message (no content parts, no tool calls, no
+        // result linkage) — e.g. an empty completion — so resume doesn't replay a
+        // contentless turn that some providers reject. A thinking-only or
+        // tool-call turn has parts/tool_calls and is kept.
+        let to_persist: Vec<Message> = produced
+            .iter()
+            .filter(|m| {
+                !m.content.is_empty() || !m.tool_calls.is_empty() || m.tool_call_id.is_some()
+            })
+            .cloned()
+            .collect();
+        // §D10 capture policy: optionally redact tool payloads before they hit disk
+        // (the linkage is kept, so resume stays coherent — see `CapturePolicy`).
+        let to_persist = match self.capture {
+            CapturePolicy::Full => to_persist,
+            CapturePolicy::RedactToolPayloads => redact_tool_payloads(to_persist),
+        };
+        if !to_persist.is_empty() {
+            self.thread
+                .store
+                .append(&self.thread.id, self.thread.owner(), to_persist)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
 /// A per-turn usage/cost provenance entry — a typed [`RecordKind::StateChange`]
 /// payload. Typed (not hand-built JSON) so the write site and the `usage()`/`cost()`
 /// readers share one schema: a renamed/missing field is a compile error, not a
@@ -809,6 +856,9 @@ pub struct AgentLoop {
     /// The session thread this loop runs inside, if any — capture provenance
     /// for artifacts (RFC-122 §1). A bare loop has none.
     thread: Option<AgentThreadId>,
+    /// Where each step is saved as it completes, when the loop runs inside a
+    /// session. A bare loop keeps the turn in memory only.
+    steps: Option<StepLog>,
 }
 
 impl AgentLoop {
@@ -818,6 +868,7 @@ impl AgentLoop {
             principal,
             config,
             thread: None,
+            steps: None,
         }
     }
 
@@ -825,6 +876,24 @@ impl AgentLoop {
     pub(crate) fn with_thread(mut self, thread: AgentThreadId) -> Self {
         self.thread = Some(thread);
         self
+    }
+
+    /// Save each step of a turn to `steps` as it completes.
+    pub(crate) fn saving_steps(mut self, steps: StepLog) -> Self {
+        self.steps = Some(steps);
+        self
+    }
+
+    /// Save the messages after `saved` and move `saved` past them. The
+    /// transcript is well-formed after every push `run_turn` makes (a steered
+    /// prompt, an answer, a whole tool batch: the call and all its results), so
+    /// whatever has been pushed can be saved and replays.
+    async fn save_steps(&self, messages: &[Message], saved: &mut usize) -> AgenkitResult<()> {
+        if let Some(steps) = &self.steps {
+            steps.save(&messages[*saved..]).await?;
+        }
+        *saved = messages.len();
+        Ok(())
     }
 
     /// The resolved model for this loop (config override, else runtime default).
@@ -847,7 +916,9 @@ impl AgentLoop {
     /// stops before the next call with [`StopReason::ContextFull`], so the
     /// session can compact and go on. Appends every produced message
     /// (assistant text, tool-call turns, tool results) to `messages`, emits
-    /// events, and returns the [`StopReason`].
+    /// events, and returns the [`StopReason`]. With a [`StepLog`] each step is
+    /// saved as it completes, and what the turn finished is kept however it
+    /// ends: the messages before the call (the prompt) must already be stored.
     /// Returns the stop reason, the resolved [`ProviderContext`] it used (so the
     /// caller can reuse the credential for compaction instead of resolving it a
     /// second time), and the turn's aggregate token [`Usage`] (summed across its
@@ -945,6 +1016,8 @@ impl AgentLoop {
         let fixed = super::overflow::estimate_fixed_tokens(self.config.system.as_deref(), &tools);
         let reserve = self.config.max_tokens.unwrap_or(DEFAULT_OUTPUT_RESERVE);
 
+        // What is stored of the turn: the messages before this index.
+        let mut saved = messages.len();
         // The model↔tool steps, with the agent step closed afterwards so the trace
         // run is balanced on every exit (idle / steered / max-steps / error).
         let outcome: AgenkitResult<StopReason> = async {
@@ -1023,6 +1096,7 @@ impl AgentLoop {
                     // flattened text, so an extended-thinking turn replays
                     // losslessly on resume (the signature must be replayed verbatim).
                     messages.push(Message::assistant(response.content.clone()));
+                    self.save_steps(messages, &mut saved).await?;
                     // Steering: a queued follow-up message continues the turn
                     // ("talk to it mid-run"); otherwise the turn ends.
                     match controls.next_steer() {
@@ -1059,12 +1133,28 @@ impl AgentLoop {
                     )
                     .await?,
                 );
+                self.save_steps(messages, &mut saved).await?;
                 after_tools = true;
             }
             Ok(StopReason::MaxSteps)
         }
         .instrument(turn_span.clone())
         .await;
+        // However the turn ended, keep what it finished: a steered prompt read
+        // just before it stopped is all that can be left unsaved.
+        let outcome = match outcome {
+            Ok(reason) => self.save_steps(messages, &mut saved).await.map(|()| reason),
+            Err(error) => {
+                if let Err(save) = self.save_steps(messages, &mut saved).await {
+                    tracing::warn!(
+                        target: "agk.log",
+                        error = %save,
+                        "failed to save the steps of a failed turn",
+                    );
+                }
+                Err(error)
+            }
+        };
         super::spans::close(&turn_span, &outcome);
 
         turn_span.in_scope(|| match &outcome {
@@ -1563,8 +1653,8 @@ impl AgentSession {
         }
     }
 
-    /// One prompt's work: load history → persist the prompt → run the turn →
-    /// persist the full turn transcript → compact. A turn that filled the
+    /// One prompt's work: load history → persist the prompt → run the turn,
+    /// saving each step as it completes → compact. A turn that filled the
     /// context window ([`StopReason::ContextFull`]) is compacted and goes on
     /// from the summary, as coding harnesses do, until it ends for another
     /// reason or nothing more can be folded.
@@ -1592,7 +1682,6 @@ impl AgentSession {
             }
             replace_history_images(&mut messages);
         }
-        let mut persist_from = messages.len();
         messages.push(Message::user(content.clone()));
 
         // Persist the prompt UP FRONT so it survives a mid-turn error (the turn
@@ -1612,7 +1701,11 @@ impl AgentSession {
             self.principal.clone(),
             self.config.clone(),
         )
-        .with_thread(self.thread.id.clone());
+        .with_thread(self.thread.id.clone())
+        .saving_steps(StepLog {
+            thread: self.thread.clone(),
+            capture: self.capture,
+        });
         // Model + provider re-resolution for compaction is a cheap registry
         // lookup (no IO); the credential (the costly part) is reused from the
         // context the turn resolved.
@@ -1626,11 +1719,11 @@ impl AgentSession {
         // fold the same conversation again, so the turn ends instead.
         let mut stalls = 0;
         loop {
+            let before = messages.len();
             let (reason, cx, usage) = agent_loop
                 .run_turn(&mut messages, events, &self.controls)
                 .await?;
-            let produced = messages.len() > persist_from + 1;
-            self.persist_turn(&messages[persist_from + 1..]).await?;
+            let produced = messages.len() > before;
             self.record_usage(UsageSource::Turn, &model, usage).await;
             if reason == StopReason::Aborted || self.controls.aborted() || events.is_closed() {
                 return Ok(StopReason::Aborted);
@@ -1655,18 +1748,14 @@ impl AgentSession {
             if omit_historical_images {
                 replace_history_images(&mut messages);
             }
-            persist_from = messages.len();
             // The kept messages end with tool results or a message of the
             // person's, which the model answers; a bare summary needs a nudge.
+            // Either way all of it is stored, so the turn saves after it.
             let continued = matches!(
                 messages.last().map(|m| m.role),
                 Some(Role::User | Role::Tool)
             ) && messages.len() > 1;
-            if continued {
-                // The turn goes on from what is there: nothing new to store,
-                // so the next save starts after it.
-                persist_from = messages.len() - 1;
-            } else {
+            if !continued {
                 let nudge = Message::user(CONTINUE_AFTER_COMPACTION);
                 self.thread
                     .store
@@ -1675,46 +1764,6 @@ impl AgentSession {
                 messages.push(nudge);
             }
         }
-    }
-
-    /// Persist what a turn produced after its already-stored first message:
-    /// the assistant tool-call turns, the tool results (with their
-    /// `tool_call_id` linkage), any steered follow-up prompts, and the final
-    /// answer (reasoning + signature intact). So resume replays the exact
-    /// `Vec<Message>` the model saw, not a lossy Q&A.
-    ///
-    /// All-or-nothing per turn: this runs only on `run_turn` success, and
-    /// `run_turn` only returns `Ok` with a well-formed transcript (every
-    /// assistant tool-call is followed by its results). On a turn error nothing
-    /// here runs (the pre-stored prompt still survives), so resume never sees a
-    /// half-open tool call. (Per-step streaming durability — surviving a crash
-    /// *mid-turn* — would need a transactional batch append; tracked as a
-    /// follow-up.)
-    async fn persist_turn(&self, produced: &[Message]) -> AgenkitResult<()> {
-        // Drop any truly-empty message (no content parts, no tool calls, no
-        // result linkage) — e.g. an empty completion — so resume doesn't replay a
-        // contentless turn that some providers reject. A thinking-only or
-        // tool-call turn has parts/tool_calls and is kept.
-        let to_persist: Vec<Message> = produced
-            .iter()
-            .filter(|m| {
-                !m.content.is_empty() || !m.tool_calls.is_empty() || m.tool_call_id.is_some()
-            })
-            .cloned()
-            .collect();
-        // §D10 capture policy: optionally redact tool payloads before they hit disk
-        // (the linkage is kept, so resume stays coherent — see `CapturePolicy`).
-        let to_persist = match self.capture {
-            CapturePolicy::Full => to_persist,
-            CapturePolicy::RedactToolPayloads => redact_tool_payloads(to_persist),
-        };
-        if !to_persist.is_empty() {
-            self.thread
-                .store
-                .append(&self.thread.id, self.thread.owner(), to_persist)
-                .await?;
-        }
-        Ok(())
     }
 
     /// Record a model spend + catalog cost as a provenance entry (P5) — a
@@ -3555,6 +3604,155 @@ mod tests {
         // The final answer.
         assert_eq!(history[3].role, Role::Assistant);
         assert_eq!(history[3].content.as_text(), "it's sunny");
+    }
+
+    /// A provider for the step-saving tests: the first call asks for `echo`,
+    /// the second runs `second`, and later calls answer "done".
+    struct ToolThen<F> {
+        calls: std::sync::atomic::AtomicUsize,
+        second: F,
+    }
+    impl<F> crate::server::Provider for ToolThen<F>
+    where
+        F: Fn() -> BoxFuture<'static, AgenkitResult<crate::server::GenerateResponse>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        fn id(&self) -> &str {
+            "local"
+        }
+        fn generate<'a>(
+            &'a self,
+            _request: crate::server::GenerateRequest,
+            _cx: &'a crate::server::ProviderContext,
+        ) -> BoxFuture<'a, AgenkitResult<crate::server::GenerateResponse>> {
+            match self.calls.fetch_add(1, Ordering::SeqCst) {
+                0 => Box::pin(async {
+                    Ok(crate::server::GenerateResponse {
+                        content: Content::default(),
+                        tool_calls: vec![agk_core::ToolCall::new(
+                            "call-1",
+                            "echo",
+                            serde_json::json!({ "text": "x" }),
+                        )],
+                        usage: None,
+                        finish_reason: crate::server::provider::FinishReason::ToolCalls,
+                    })
+                }),
+                1 => (self.second)(),
+                _ => Box::pin(async { Ok(crate::server::GenerateResponse::text("done")) }),
+            }
+        }
+    }
+
+    fn tool_then<F>(second: F) -> Agenkit
+    where
+        F: Fn() -> BoxFuture<'static, AgenkitResult<crate::server::GenerateResponse>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Agenkit::builder()
+            .provider(ToolThen {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                second,
+            })
+            .default_model(ModelRef::new("local/default"))
+            .tool(Echo)
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_turn_saves_each_step_as_it_completes() {
+        // The second model call waits, so the turn is still running while the
+        // history is read: the finished tool step is already stored.
+        let started = Arc::new(tokio::sync::Notify::new());
+        let notify = started.clone();
+        let agenkit = tool_then(move || {
+            let notify = notify.clone();
+            Box::pin(async move {
+                notify.notify_one();
+                std::future::pending().await
+            })
+        });
+        let session = AgentSession::builder(&agenkit)
+            .config(AgentConfig::new().tools(["echo"]))
+            .open(None)
+            .await
+            .unwrap();
+        let turn = session.prompt("go");
+        let watch = tokio::spawn(turn.collect::<Vec<_>>());
+        tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+
+        let history = session.history().await.unwrap();
+        assert_eq!(
+            history.iter().map(|m| m.role).collect::<Vec<_>>(),
+            [Role::User, Role::Assistant, Role::Tool],
+            "{history:?}"
+        );
+        assert_eq!(history[1].tool_calls[0].id, "call-1");
+        assert_eq!(history[2].tool_call_id.as_deref(), Some("call-1"));
+
+        // Stopped there, the thread goes on from the saved step.
+        session.abort_handle().abort();
+        let events = tokio::time::timeout(std::time::Duration::from_secs(2), watch)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                events.last(),
+                Some(AgentEvent::Stopped {
+                    reason: StopReason::Aborted
+                })
+            ),
+            "{events:?}"
+        );
+        let _ = session.prompt("continue").collect::<Vec<_>>().await;
+        let history = session.history().await.unwrap();
+        assert_eq!(history.len(), 5, "{history:?}");
+        assert_eq!(history[3].content.as_text(), "continue");
+        assert_eq!(history[4].content.as_text(), "done");
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_keeps_the_steps_it_finished() {
+        let agenkit = tool_then(|| {
+            Box::pin(async { Err(agk_core::AgenkitError::internal("provider exploded")) })
+        });
+        let session = AgentSession::builder(&agenkit)
+            .config(AgentConfig::new().tools(["echo"]))
+            .open(None)
+            .await
+            .unwrap();
+        let events: Vec<AgentEvent> = session.prompt("go").collect().await;
+        assert!(
+            matches!(events.last(), Some(AgentEvent::Failed { .. })),
+            "{events:?}"
+        );
+        // The tool ran and its result is kept, linked to its call.
+        let history = session.history().await.unwrap();
+        assert_eq!(
+            history.iter().map(|m| m.role).collect::<Vec<_>>(),
+            [Role::User, Role::Assistant, Role::Tool],
+            "{history:?}"
+        );
+        assert_eq!(history[2].content.as_text(), "{\"echoed\":\"x\"}");
+
+        // A resumed session replays it and goes on.
+        let resumed = AgentSession::builder(&agenkit)
+            .config(AgentConfig::new().tools(["echo"]))
+            .open(Some(session.id().clone()))
+            .await
+            .unwrap();
+        let _ = resumed.prompt("try again").collect::<Vec<_>>().await;
+        let history = resumed.history().await.unwrap();
+        assert_eq!(history.len(), 5, "{history:?}");
+        assert_eq!(history[4].content.as_text(), "done");
     }
 
     #[tokio::test]

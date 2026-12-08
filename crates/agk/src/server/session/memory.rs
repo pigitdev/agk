@@ -115,6 +115,33 @@ impl SessionStore for MemorySessionStore {
         })())
     }
 
+    fn append_all<'a>(
+        &'a self,
+        id: &'a ThreadId,
+        records: Vec<(RecordKind, serde_json::Value)>,
+    ) -> SessionFuture<'a, Vec<Record>> {
+        // One lock: no reader sees part of the batch.
+        ready((|| {
+            let mut threads = self.lock()?;
+            let entry = threads.get_mut(id).ok_or(SessionError::NotFound)?;
+            let timestamp_ms = now_ms();
+            let start = entry.records.len();
+            entry.records.extend(
+                records
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (kind, data))| Record {
+                        seq: (start + i) as u64,
+                        timestamp_ms,
+                        kind,
+                        data,
+                    }),
+            );
+            entry.meta.last_seq = entry.records.len() as u64;
+            Ok(entry.records[start..].to_vec())
+        })())
+    }
+
     fn records<'a>(&'a self, id: &'a ThreadId) -> SessionFuture<'a, Vec<Record>> {
         ready((|| {
             let threads = self.lock()?;

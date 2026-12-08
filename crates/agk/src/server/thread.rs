@@ -137,7 +137,9 @@ pub trait AgentThreadStore: Send + Sync + 'static {
         owner: ThreadOwner<'_>,
     ) -> BoxFuture<'_, AgenkitResult<Option<Vec<Message>>>>;
 
-    /// Append messages to a thread owned by `owner`.
+    /// Append messages to a thread owned by `owner`, as one unit where the
+    /// store can: a session saves each step of a turn (a tool call with all its
+    /// results) in one call.
     fn append(
         &self,
         id: &AgentThreadId,
@@ -489,14 +491,18 @@ impl AgentThreadStore for SessionThreadStore {
             {
                 return Err(AgenkitError::not_found("thread not found"));
             }
-            for message in messages {
-                let data = serde_json::to_value(&message)
-                    .map_err(|e| AgenkitError::internal(format!("thread message encode: {e}")))?;
-                sessions
-                    .append(&tid, RecordKind::Message, data)
-                    .await
-                    .map_err(session_err)?;
-            }
+            let records = messages
+                .iter()
+                .map(|message| {
+                    serde_json::to_value(message)
+                        .map(|data| (RecordKind::Message, data))
+                        .map_err(|e| AgenkitError::internal(format!("thread message encode: {e}")))
+                })
+                .collect::<AgenkitResult<Vec<_>>>()?;
+            sessions
+                .append_all(&tid, records)
+                .await
+                .map_err(session_err)?;
             Ok(())
         })
     }

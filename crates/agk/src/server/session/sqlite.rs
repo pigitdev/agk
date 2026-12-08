@@ -361,6 +361,47 @@ impl SessionStore for SqliteSessionStore {
         }))
     }
 
+    fn append_all<'a>(
+        &'a self,
+        id: &'a ThreadId,
+        records: Vec<(RecordKind, serde_json::Value)>,
+    ) -> SessionFuture<'a, Vec<Record>> {
+        Self::ready(self.with_conn(move |conn| {
+            // One IMMEDIATE transaction for the batch: all of it lands, or none.
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            if !thread_exists(&tx, id)? {
+                return Err(SessionError::NotFound);
+            }
+            let start: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(seq), -1) + 1 FROM records WHERE thread_id = ?1",
+                    params![id.as_str()],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            let ts_ms = now_ms();
+            let mut stored = Vec::with_capacity(records.len());
+            for (seq, (kind, data)) in (start..).zip(records) {
+                let data_json = serde_json::to_string(&data).map_err(json_err)?;
+                tx.execute(
+                    "INSERT INTO records (thread_id, seq, ts_ms, kind, data) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![id.as_str(), seq, ts_ms as i64, kind_to_str(kind), data_json],
+                )
+                .map_err(db_err)?;
+                stored.push(Record {
+                    seq: seq as u64,
+                    timestamp_ms: ts_ms,
+                    kind,
+                    data,
+                });
+            }
+            tx.commit().map_err(db_err)?;
+            Ok(stored)
+        }))
+    }
+
     fn records<'a>(&'a self, id: &'a ThreadId) -> SessionFuture<'a, Vec<Record>> {
         Self::ready(self.with_conn(|conn| {
             if !thread_exists(conn, id)? {

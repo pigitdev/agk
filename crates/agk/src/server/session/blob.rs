@@ -256,6 +256,45 @@ impl SessionStore for ExternalizingSessionStore {
         })
     }
 
+    fn append_all<'a>(
+        &'a self,
+        id: &'a ThreadId,
+        records: Vec<(RecordKind, serde_json::Value)>,
+    ) -> SessionFuture<'a, Vec<Record>> {
+        let inner = self.inner.clone();
+        let blobs = self.blobs.clone();
+        let threshold = self.threshold;
+        Box::pin(async move {
+            // Blobs first, then the whole batch of records through the inner
+            // store's own `append_all`, so the batch stays one unit there.
+            let mut stored = Vec::with_capacity(records.len());
+            for (kind, data) in &records {
+                let bytes = serde_json::to_vec(data)
+                    .map_err(|e| backend(format!("blob serialize: {e}")))?;
+                if bytes.len() <= threshold {
+                    stored.push((*kind, data.clone()));
+                    continue;
+                }
+                let digest = agk_primitives::sha256_hex(&bytes);
+                let len = bytes.len() as u64;
+                blobs.put(&digest, bytes).await?;
+                stored.push((
+                    *kind,
+                    blob_ref_value(&BlobRef {
+                        sha256: digest,
+                        len,
+                    }),
+                ));
+            }
+            let written = inner.append_all(id, stored).await?;
+            Ok(written
+                .into_iter()
+                .zip(records)
+                .map(|(record, (_, data))| Record { data, ..record })
+                .collect())
+        })
+    }
+
     fn records<'a>(&'a self, id: &'a ThreadId) -> SessionFuture<'a, Vec<Record>> {
         let inner = self.inner.clone();
         let blobs = self.blobs.clone();

@@ -217,6 +217,48 @@ impl SessionStore for JsonlSessionStore {
         })
     }
 
+    fn append_all<'a>(
+        &'a self,
+        id: &'a ThreadId,
+        records: Vec<(RecordKind, serde_json::Value)>,
+    ) -> SessionFuture<'a, Vec<Record>> {
+        Box::pin(async move {
+            let log = self.log_path(id)?;
+            if !tokio::fs::try_exists(self.meta_path(id)?)
+                .await
+                .map_err(backend)?
+            {
+                return Err(SessionError::NotFound);
+            }
+            let start = count_records(&log).await?;
+            let timestamp_ms = now_ms();
+            let records: Vec<Record> = (start..)
+                .zip(records)
+                .map(|(seq, (kind, data))| Record {
+                    seq,
+                    timestamp_ms,
+                    kind,
+                    data,
+                })
+                .collect();
+            // The batch goes out in one write rather than one per record.
+            let mut lines = String::new();
+            for record in &records {
+                lines.push_str(&serde_json::to_string(record).map_err(backend)?);
+                lines.push('\n');
+            }
+            let mut f = tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log)
+                .await
+                .map_err(backend)?;
+            f.write_all(lines.as_bytes()).await.map_err(backend)?;
+            f.flush().await.map_err(backend)?;
+            Ok(records)
+        })
+    }
+
     fn records<'a>(&'a self, id: &'a ThreadId) -> SessionFuture<'a, Vec<Record>> {
         Box::pin(async move {
             // A missing thread (no meta) is NotFound; a thread with an empty log

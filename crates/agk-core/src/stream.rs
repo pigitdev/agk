@@ -270,6 +270,8 @@ pub fn session_title_preview(prompt: &str) -> Option<String> {
 #[serde(tag = "event", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum AgentWireEvent {
+    /// An opted-in tool began generating arguments.
+    ToolInputStarted { id: String, tool: String },
     /// A prompt was accepted; the turn begins.
     Started,
     /// An incremental fragment of the assistant's answer (a live view — the

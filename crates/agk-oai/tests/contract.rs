@@ -48,6 +48,8 @@ async fn drain(provider: &OpenAiProvider) -> (String, Vec<agk_core::ToolCall>, O
             StreamChunk::Usage(u) => usage = Some(u.total()),
             StreamChunk::Thinking { .. }
             | StreamChunk::ThoughtSummary(_)
+            | StreamChunk::ToolInputStarted { .. }
+            | StreamChunk::ToolInputDelta { .. }
             | StreamChunk::Media(_) => {}
         }
     }

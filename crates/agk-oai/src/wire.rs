@@ -592,7 +592,10 @@ impl WireTool {
             function: WireFunctionDef {
                 name: names.wire(&descriptor.id),
                 description: descriptor.description.clone(),
-                parameters,
+                parameters: agk_core::schema::ToolInputSchema {
+                    schema: parameters,
+                    property_order: descriptor.input_property_order.clone(),
+                },
             },
         }
     }
@@ -602,7 +605,7 @@ impl WireTool {
 pub(crate) struct WireFunctionDef {
     pub(crate) name: String,
     pub(crate) description: String,
-    pub(crate) parameters: serde_json::Value,
+    pub(crate) parameters: agk_core::schema::ToolInputSchema,
 }
 
 #[derive(Serialize)]
@@ -1155,7 +1158,7 @@ mod tests {
         let names = ToolNameMap::from_descriptors(std::slice::from_ref(&descriptor));
         let wire = WireTool::from_descriptor(&descriptor, &names);
         assert_eq!(wire.function.name, "search_docs");
-        assert_eq!(wire.function.parameters, schema);
+        assert_eq!(wire.function.parameters.schema, schema);
     }
 
     #[test]
@@ -1165,7 +1168,7 @@ mod tests {
         let names = ToolNameMap::from_descriptors(std::slice::from_ref(&descriptor));
         let wire = WireTool::from_descriptor(&descriptor, &names);
         assert_eq!(
-            wire.function.parameters,
+            wire.function.parameters.schema,
             serde_json::json!({"type": "object"})
         );
     }

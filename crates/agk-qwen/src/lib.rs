@@ -180,9 +180,12 @@ impl Provider for QwenProvider {
 
     fn generate_stream<'a>(
         &'a self,
-        request: GenerateRequest,
+        mut request: GenerateRequest,
         cx: &'a ProviderContext,
     ) -> BoxStream<'a, AgenkitResult<StreamChunk>> {
+        for tool in &mut request.tools {
+            tool.stream_input = false;
+        }
         self.inner.generate_stream(request, cx)
     }
 }

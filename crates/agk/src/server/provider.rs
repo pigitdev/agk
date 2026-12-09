@@ -83,6 +83,10 @@ impl ProviderCapabilities {
 /// One incremental piece of a streamed generation.
 #[derive(Clone, Debug, PartialEq)]
 pub enum StreamChunk {
+    /// An opted-in tool began generating arguments.
+    ToolInputStarted { id: String, tool: String },
+    /// A raw JSON fragment for a tool call. Hosts must decode and redact it.
+    ToolInputDelta { id: String, partial_json: String },
     /// A user-visible text fragment.
     Text(String),
     /// A fully-assembled tool call (the provider accumulates any partials).

@@ -16,6 +16,12 @@ pub struct ToolDescriptor {
     /// Whether the tool may mutate state (§D5). Read-only is the default.
     #[serde(default)]
     pub side_effect: ToolSideEffectPolicy,
+    /// Forward input fragments to the host before the complete call is ready.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stream_input: bool,
+    /// Preferred order of the input object's top-level properties on the wire.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_property_order: Vec<String>,
     /// Schema of the tool's typed input.
     pub input: SchemaRef,
     /// Schema of the tool's typed output.
@@ -29,6 +35,8 @@ impl ToolDescriptor {
             id: id.into(),
             description: description.into(),
             side_effect: ToolSideEffectPolicy::ReadOnly,
+            stream_input: false,
+            input_property_order: Vec::new(),
             input: SchemaRef::default(),
             output: SchemaRef::default(),
         }

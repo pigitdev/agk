@@ -30,6 +30,59 @@ impl SchemaRef {
     }
 }
 
+/// Serializes a tool schema with an optional top-level property order. This
+/// leaves tool arguments and stored messages in their canonical JSON order.
+pub struct ToolInputSchema {
+    pub schema: serde_json::Value,
+    pub property_order: Vec<String>,
+}
+
+impl serde::Serialize for ToolInputSchema {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let Some(schema) = self
+            .schema
+            .as_object()
+            .filter(|_| !self.property_order.is_empty())
+        else {
+            return self.schema.serialize(serializer);
+        };
+        let mut map = serializer.serialize_map(Some(schema.len()))?;
+        for (key, value) in schema {
+            if key == "properties"
+                && let Some(properties) = value.as_object()
+            {
+                map.serialize_entry(key, &OrderedProperties(properties, &self.property_order))?;
+            } else {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
+}
+
+struct OrderedProperties<'a>(&'a serde_json::Map<String, serde_json::Value>, &'a [String]);
+
+impl serde::Serialize for OrderedProperties<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (index, key) in self.1.iter().enumerate() {
+            if !self.1[..index].contains(key)
+                && let Some(value) = self.0.get(key)
+            {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        for (key, value) in self.0 {
+            if !self.1.contains(key) {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

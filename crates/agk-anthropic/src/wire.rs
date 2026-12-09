@@ -375,7 +375,11 @@ impl MessagesRequest {
                 tools.push(WireTool {
                     name: STRUCTURED_TOOL_NAME.to_string(),
                     description: "Return the final answer as a structured JSON object.".to_string(),
-                    input_schema: normalize_schema(schema),
+                    input_schema: agk_core::schema::ToolInputSchema {
+                        schema: normalize_schema(schema),
+                        property_order: Vec::new(),
+                    },
+                    eager_input_streaming: None,
                     cache_control: None,
                 });
                 tool_choice = Some(ToolChoice {
@@ -763,7 +767,9 @@ pub(crate) struct ToolChoice {
 pub(crate) struct WireTool {
     pub(crate) name: String,
     pub(crate) description: String,
-    pub(crate) input_schema: serde_json::Value,
+    pub(crate) input_schema: agk_core::schema::ToolInputSchema,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) eager_input_streaming: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) cache_control: Option<CacheControl>,
 }
@@ -779,7 +785,11 @@ impl WireTool {
         Self {
             name: names.wire(&descriptor.id),
             description: descriptor.description.clone(),
-            input_schema,
+            input_schema: agk_core::schema::ToolInputSchema {
+                schema: input_schema,
+                property_order: descriptor.input_property_order.clone(),
+            },
+            eager_input_streaming: descriptor.stream_input.then_some(true),
             cache_control: None,
         }
     }

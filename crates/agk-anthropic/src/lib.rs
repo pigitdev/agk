@@ -357,7 +357,13 @@ impl AnthropicProvider {
         // applies each and holds the cross-event tool/usage state.
         let mut bytes = response.bytes_stream();
         let mut framing = SseFraming::new();
-        let mut decoder = SseDecoder::new(&names);
+        let streaming_tools = request
+            .tools
+            .iter()
+            .filter(|tool| tool.stream_input)
+            .map(|tool| names.wire(&tool.id))
+            .collect();
+        let mut decoder = SseDecoder::new(&names, streaming_tools);
 
         while let Some(chunk) = bytes.next().await {
             let chunk = chunk
@@ -439,6 +445,7 @@ struct ToolAccumulator {
     /// forwarded as text deltas (so the runtime parses partial objects) rather
     /// than surfaced as a tool call.
     structured: bool,
+    stream_input: bool,
 }
 
 /// An accumulating reasoning ("thinking") content block (W4): the text arrives
@@ -465,10 +472,11 @@ struct SseDecoder<'a> {
     refused: Option<wire::StopDetails>,
     failure: Option<ProviderFailure>,
     name_map: &'a ToolNameMap,
+    streaming_tools: std::collections::BTreeSet<String>,
 }
 
 impl<'a> SseDecoder<'a> {
-    fn new(name_map: &'a ToolNameMap) -> Self {
+    fn new(name_map: &'a ToolNameMap, streaming_tools: std::collections::BTreeSet<String>) -> Self {
         Self {
             tools: BTreeMap::new(),
             completed: BTreeMap::new(),
@@ -480,6 +488,7 @@ impl<'a> SseDecoder<'a> {
             refused: None,
             failure: None,
             name_map,
+            streaming_tools,
         }
     }
 
@@ -538,6 +547,13 @@ impl<'a> SseDecoder<'a> {
                         ));
                     }
                     let structured = name == STRUCTURED_TOOL_NAME;
+                    let stream_input = !structured && self.streaming_tools.contains(&name);
+                    if stream_input {
+                        let _ = tx.send(Ok(StreamChunk::ToolInputStarted {
+                            id: id.clone(),
+                            tool: self.name_map.resolve(&name),
+                        }));
+                    }
                     self.tools.insert(
                         index,
                         ToolAccumulator {
@@ -546,6 +562,7 @@ impl<'a> SseDecoder<'a> {
                             json: String::new(),
                             input,
                             structured,
+                            stream_input,
                         },
                     );
                 } else if kind == "thinking" {
@@ -567,6 +584,11 @@ impl<'a> SseDecoder<'a> {
                     acc.json.push_str(&partial_json);
                     if acc.structured && !partial_json.is_empty() {
                         let _ = tx.send(Ok(StreamChunk::Text(partial_json)));
+                    } else if acc.stream_input {
+                        let _ = tx.send(Ok(StreamChunk::ToolInputDelta {
+                            id: acc.id.clone(),
+                            partial_json,
+                        }));
                     }
                 }
                 // Reasoning deltas (W4) accumulate per block; the completed block

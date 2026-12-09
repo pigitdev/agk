@@ -111,6 +111,10 @@ pub(crate) trait LoopObserver {
     fn model_response(&self, _step: Option<StepId>, _model: &ModelRef, _usage: Option<Usage>) {}
     /// The conversational turn cancelled the model request.
     fn model_cancelled(&self, _step: Option<StepId>, _model: &ModelRef) {}
+    /// An opted-in tool began generating its arguments.
+    fn tool_input_started(&self, _id: String, _tool: String) {}
+    /// A raw JSON fragment of an opted-in tool's arguments.
+    fn tool_input_delta(&self, _id: String, _partial_json: String) {}
     /// A tool is about to run; returns the trace step it opened.
     fn tool_started(&self, _call: &ToolCall, _parent: Option<ToolParent<'_>>) -> Option<StepId> {
         None
@@ -230,6 +234,12 @@ pub(crate) async fn run_model_step_streamed(
                 // capture rule sinks inline bytes before persist/stream. Never a
                 // delta — model-side preview streaming is deferred (§4.2).
                 Ok(StreamChunk::Media(media)) => media_parts.push(ContentPart::Media(media)),
+                Ok(StreamChunk::ToolInputStarted { id, tool }) => {
+                    observer.tool_input_started(id, tool)
+                }
+                Ok(StreamChunk::ToolInputDelta { id, partial_json }) => {
+                    observer.tool_input_delta(id, partial_json)
+                }
                 Ok(StreamChunk::ToolCall(call)) => tool_calls.push(call),
                 Ok(StreamChunk::Usage(reported)) => usage = Some(reported),
                 // A mid-stream failure fails the step (partial text is discarded —

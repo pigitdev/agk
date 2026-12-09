@@ -1564,7 +1564,10 @@ pub(crate) fn qwen_builder(config: QwenProviderConfig) -> AgenkitBuilder {
 fn map_agent_event(event: AgentEvent) -> Option<FrameworkEvent> {
     Some(match event {
         AgentEvent::Started => FrameworkEvent::started("turn started"),
-        AgentEvent::AssistantDelta { .. } | AgentEvent::ThoughtSummary { .. } => return None,
+        AgentEvent::AssistantDelta { .. }
+        | AgentEvent::ThoughtSummary { .. }
+        | AgentEvent::ToolInputStarted { .. }
+        | AgentEvent::ToolInputDelta { .. } => return None,
         AgentEvent::AssistantText { text } => {
             FrameworkEvent::assistant_text(redact_text_to_limit(&text, 4096))
         }

@@ -339,7 +339,9 @@ async fn streams_text_deltas_and_usage() {
                 text.push_str(&fragment);
             }
             StreamChunk::Usage(reported) => usage = Some(reported),
-            StreamChunk::ToolCall(_)
+            StreamChunk::ToolInputStarted { .. }
+            | StreamChunk::ToolInputDelta { .. }
+            | StreamChunk::ToolCall(_)
             | StreamChunk::Thinking { .. }
             | StreamChunk::ThoughtSummary(_)
             | StreamChunk::Media(_) => {}
@@ -385,16 +387,35 @@ async fn streams_a_tool_call_from_input_json_deltas() {
 
     let client = provider(&server);
     let cx = ProviderContext::default();
-    let mut stream = client.generate_stream(text_request("weather?"), &cx);
-    let mut tool_call = None;
-    while let Some(chunk) = stream.next().await {
-        if let StreamChunk::ToolCall(call) = chunk.unwrap() {
-            tool_call = Some(call);
+    for stream_input in [true, false] {
+        let mut tool = ToolDescriptor::new("get_weather", "Look up weather");
+        tool.stream_input = stream_input;
+        let mut request = text_request("weather?");
+        request.tools = vec![tool];
+        let mut stream = client.generate_stream(request, &cx);
+        if stream_input {
+            assert!(matches!(stream.next().await.unwrap().unwrap(),
+                StreamChunk::ToolInputStarted { id, tool }
+                    if id == "toolu_1" && tool == "get_weather"));
+            for expected in [r#"{"city":"#, r#""Paris"}"#] {
+                assert!(matches!(stream.next().await.unwrap().unwrap(),
+                    StreamChunk::ToolInputDelta { id, partial_json }
+                        if id == "toolu_1" && partial_json == expected));
+            }
         }
+        let StreamChunk::ToolCall(call) = stream.next().await.unwrap().unwrap() else {
+            panic!("expected the complete tool call");
+        };
+        assert_eq!(call.tool_id, "get_weather");
+        assert_eq!(call.args, json!({"city":"Paris"}));
+        assert!(stream.next().await.is_none());
     }
-    let call = tool_call.expect("expected a streamed tool call");
-    assert_eq!(call.tool_id, "get_weather");
-    assert_eq!(call.args, json!({"city": "Paris"}));
+    let requests = server.received_requests().await.unwrap();
+    let opted_in: serde_json::Value = requests[0].body_json().unwrap();
+    let usual: serde_json::Value = requests[1].body_json().unwrap();
+    assert_eq!(opted_in["tools"][0]["eager_input_streaming"], true);
+    assert!(usual["tools"][0].get("eager_input_streaming").is_none());
+    assert!(!requests[0].headers.contains_key("anthropic-beta"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

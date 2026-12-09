@@ -77,6 +77,10 @@ pub enum StopReason {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum AgentEvent {
+    /// An opted-in tool began generating arguments.
+    ToolInputStarted { id: String, tool: String },
+    /// A raw argument fragment for host-side decoding. The wire redactor drops it.
+    ToolInputDelta { id: String, partial_json: String },
     /// A prompt was accepted; the loop begins.
     Started,
     /// An incremental fragment of an assistant text response, emitted as the
@@ -391,6 +395,13 @@ impl AgentEventRedactor {
         }
     }
 
+    /// Redact a host-selected, decoded tool text field. The host supplies
+    /// the assembled value so a secret split across fragments is detected.
+    /// Raw argument fragments are never forwarded by the generic wire mapper.
+    pub fn redact_tool_input_text(&self, assembled: &str, delta: &str) -> Option<String> {
+        (!self.redactor.flags_secret(assembled)).then(|| delta.to_owned())
+    }
+
     /// Map the next event of the stream. `None` = deliberately dropped (a
     /// suppressed delta after the classifier tripped) — forward everything
     /// else to the client.
@@ -425,6 +436,7 @@ impl AgentEventRedactor {
                 self.tripped = false;
                 Some(redact_agent_event(event, &self.redactor))
             }
+            AgentEvent::ToolInputDelta { .. } => None,
             other => Some(redact_agent_event(other, &self.redactor)),
         }
     }
@@ -437,6 +449,11 @@ impl AgentEventRedactor {
 fn redact_agent_event(event: &AgentEvent, redactor: &Redactor) -> AgentWireEvent {
     match event {
         AgentEvent::Started => AgentWireEvent::Started,
+        AgentEvent::ToolInputStarted { id, tool } => AgentWireEvent::ToolInputStarted {
+            id: redactor.text(id),
+            tool: redactor.text(tool),
+        },
+        AgentEvent::ToolInputDelta { .. } => AgentWireEvent::Unknown,
         AgentEvent::AssistantDelta { text } => AgentWireEvent::AssistantDelta {
             text: redactor.text(text),
         },
@@ -1226,6 +1243,16 @@ impl LoopObserver for RuntimeObserver<'_> {
             *total = total.merge(u);
         }
         self.trace.model_response(step, model, usage);
+    }
+
+    fn tool_input_started(&self, id: String, tool: String) {
+        let _ = self.events.send(AgentEvent::ToolInputStarted { id, tool });
+    }
+
+    fn tool_input_delta(&self, id: String, partial_json: String) {
+        let _ = self
+            .events
+            .send(AgentEvent::ToolInputDelta { id, partial_json });
     }
 
     fn tool_started(

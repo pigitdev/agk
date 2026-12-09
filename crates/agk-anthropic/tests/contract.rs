@@ -50,6 +50,8 @@ async fn drain(provider: &AnthropicProvider) -> (String, Vec<agk_core::ToolCall>
             StreamChunk::Usage(u) => usage = Some(u.total()),
             StreamChunk::Thinking { .. }
             | StreamChunk::ThoughtSummary(_)
+            | StreamChunk::ToolInputStarted { .. }
+            | StreamChunk::ToolInputDelta { .. }
             | StreamChunk::Media(_) => {}
         }
     }

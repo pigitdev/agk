@@ -422,6 +422,12 @@ impl OpenAiProvider {
         let mut framing = SseFraming::new();
         let mut state = StreamState {
             summaries: thought_summaries.then(thought_summary::Summary::default),
+            streaming_tools: request
+                .tools
+                .iter()
+                .filter(|tool| tool.stream_input)
+                .map(|tool| (names.wire(&tool.id), tool.id.clone()))
+                .collect(),
             ..StreamState::default()
         };
 
@@ -446,6 +452,7 @@ impl OpenAiProvider {
 #[derive(Default)]
 struct StreamState {
     tools: Vec<ToolAccumulator>,
+    streaming_tools: std::collections::BTreeMap<String, String>,
     thinking: String,
     summaries: Option<thought_summary::Summary>,
     in_thought: bool,
@@ -554,7 +561,25 @@ fn apply_event(
             }
         }
         for delta in choice.delta.tool_calls {
-            accumulate_tool_call(&mut state.tools, delta)?;
+            let call = accumulate_tool_call(&mut state.tools, delta)?;
+            if !call.id.is_empty()
+                && let Some(tool) = state.streaming_tools.get(&call.name)
+            {
+                if call.streamed.is_none() {
+                    let _ = tx.send(Ok(StreamChunk::ToolInputStarted {
+                        id: call.id.clone(),
+                        tool: tool.clone(),
+                    }));
+                }
+                let offset = call.streamed.unwrap_or_default();
+                if call.arguments.len() > offset {
+                    let _ = tx.send(Ok(StreamChunk::ToolInputDelta {
+                        id: call.id.clone(),
+                        partial_json: call.arguments[offset..].to_owned(),
+                    }));
+                }
+                call.streamed = Some(call.arguments.len());
+            }
         }
     }
     if let Some(usage) = event.usage {
@@ -632,12 +657,13 @@ struct ToolAccumulator {
     name: String,
     arguments: String,
     signature: Option<String>,
+    streamed: Option<usize>,
 }
 
 fn accumulate_tool_call(
     tools: &mut Vec<ToolAccumulator>,
     delta: wire::StreamToolCallDelta,
-) -> AgenkitResult<()> {
+) -> AgenkitResult<&mut ToolAccumulator> {
     let id = delta.id.filter(|id| !id.is_empty());
     let by_id = id
         .as_deref()
@@ -699,7 +725,7 @@ fn accumulate_tool_call(
             call.arguments.push_str(&arguments);
         }
     }
-    Ok(())
+    Ok(call)
 }
 
 fn emit_thinking(thinking: String, tx: &UnboundedSender<AgenkitResult<StreamChunk>>) {
@@ -853,6 +879,47 @@ mod tests {
             handle_event(&data, &mut state, &tx).unwrap();
         }
         assert_eq!(drain_text(&mut rx), "last");
+    }
+
+    #[test]
+    fn streams_arguments_only_for_an_opted_in_tool() {
+        let mut write = agk_core::ToolDescriptor::new("write.document", "Write a document");
+        write.stream_input = true;
+        let ordinary = agk_core::ToolDescriptor::new("lookup", "Look up a document");
+        let names = ToolNameMap::from_descriptors(&[write, ordinary]);
+        let name = names.wire("write.document");
+        let mut state = StreamState {
+            streaming_tools: [(name.clone(), "write.document".to_owned())].into(),
+            ..Default::default()
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for delta in [
+            serde_json::json!({"index":0,"function":{"arguments":r#"{"text":"#}}),
+            serde_json::json!({"index":1,"id":"ordinary","function":{"name":"lookup","arguments":"{}"}}),
+            serde_json::json!({"index":0,"id":"write","function":{"name":name,"arguments":r#""hello""#}}),
+            serde_json::json!({"index":0,"function":{"arguments":"}"}}),
+        ] {
+            let frame = serde_json::json!({"choices":[{"delta":{"tool_calls":[delta]}}]});
+            handle_event(&frame.to_string(), &mut state, &tx).unwrap();
+        }
+        assert!(matches!(rx.try_recv().unwrap().unwrap(),
+            StreamChunk::ToolInputStarted { id, tool } if id == "write" && tool == "write.document"));
+        for expected in [r#"{"text":"hello""#, "}"] {
+            assert!(matches!(rx.try_recv().unwrap().unwrap(),
+                StreamChunk::ToolInputDelta { id, partial_json } if id == "write" && partial_json == expected));
+        }
+        assert!(rx.try_recv().is_err());
+        assert!(handle_event("[DONE]", &mut state, &tx).unwrap());
+        state.finish(&tx, &names, None).unwrap();
+        assert!(
+            matches!(rx.try_recv().unwrap().unwrap(), StreamChunk::ToolCall(call)
+            if call.id == "write" && call.args == serde_json::json!({"text":"hello"}))
+        );
+        assert!(
+            matches!(rx.try_recv().unwrap().unwrap(), StreamChunk::ToolCall(call)
+            if call.id == "ordinary" && call.args == serde_json::json!({}))
+        );
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

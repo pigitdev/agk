@@ -604,6 +604,8 @@ async fn streams_text_deltas_and_usage_from_sse() {
             StreamChunk::ToolCall(_)
             | StreamChunk::Thinking { .. }
             | StreamChunk::ThoughtSummary(_)
+            | StreamChunk::ToolInputStarted { .. }
+            | StreamChunk::ToolInputDelta { .. }
             | StreamChunk::Media(_) => {}
         }
     }

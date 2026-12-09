@@ -206,12 +206,19 @@ pub(crate) struct MessagesRequest {
 /// `"display":"summarized"` where the model needs it) otherwise.
 #[derive(Serialize)]
 pub(crate) struct ThinkingConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) block_binding: Option<BlockBinding>,
     #[serde(rename = "type")]
     pub(crate) kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) budget_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) display: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct BlockBinding {
+    prefix_mismatch_behavior: crate::PrefixMismatch,
 }
 
 /// `output_config`: how much the model reasons on an adaptive model, and the
@@ -239,10 +246,20 @@ impl MessagesRequest {
     /// Errors (config) when the request carries media this wire cannot deliver
     /// — see [`GenerateRequest::ensure_media_support`] — instead of silently
     /// dropping an attachment.
+    #[cfg(test)]
     pub(crate) fn from_agenkit(
         request: &GenerateRequest,
         stream: bool,
         default_max_tokens: u32,
+    ) -> AgenkitResult<Self> {
+        Self::from_agenkit_with_binding(request, stream, default_max_tokens, None)
+    }
+
+    pub(crate) fn from_agenkit_with_binding(
+        request: &GenerateRequest,
+        stream: bool,
+        default_max_tokens: u32,
+        binding: Option<crate::PrefixMismatch>,
     ) -> AgenkitResult<Self> {
         request.ensure_media_support()?;
         request.ensure_tool_support()?;
@@ -271,12 +288,16 @@ impl MessagesRequest {
         // recognise falls back to the catalog: a reasoning model gets a budget.
         let style = thinking_style(&request.model)
             .or_else(|| model_supports_reasoning(&request.model).then_some(ThinkingStyle::Budget));
+        let block_binding = binding.map(|prefix_mismatch_behavior| BlockBinding {
+            prefix_mismatch_behavior,
+        });
         let level = request.thinking;
         // `(request block, effort, output room added for the reasoning)`.
         let (thinking, effort, thinking_room) = match style {
             Some(ThinkingStyle::Budget) => match reasoning_budget(level) {
                 Some(budget) => (
                     Some(ThinkingConfig {
+                        block_binding: None,
                         kind: "enabled",
                         budget_tokens: Some(budget),
                         display: None,
@@ -292,6 +313,7 @@ impl MessagesRequest {
             }) => match reasoning_budget(level) {
                 Some(room) => (
                     Some(ThinkingConfig {
+                        block_binding,
                         kind: "adaptive",
                         budget_tokens: None,
                         display: summarize.then_some("summarized"),
@@ -301,8 +323,16 @@ impl MessagesRequest {
                 ),
                 // Asked for none, a model that reasons anyway still does, at
                 // its default effort: leave it room so its answer is not cut.
+                // It still replays its thinking, so an explicit adaptive block
+                // carries the binding setting. A model that can turn thinking
+                // off keeps it off.
                 None if by_default => (
-                    None,
+                    block_binding.map(|binding| ThinkingConfig {
+                        kind: "adaptive",
+                        budget_tokens: None,
+                        display: None,
+                        block_binding: Some(binding),
+                    }),
                     None,
                     reasoning_budget(ThinkingLevel::Medium).unwrap_or(0),
                 ),
@@ -419,7 +449,19 @@ impl MessagesRequest {
         }
         let continuing = self.messages.iter().any(|m| m.role == "assistant");
         if continuing && !self.extra.contains_key("cache_control") {
-            mark_last_block(&mut self.messages, marker);
+            if self
+                .thinking
+                .as_ref()
+                .is_some_and(|thinking| thinking.block_binding.is_some())
+            {
+                // Keep the serialized history byte-identical between turns, so a
+                // request diff shows only real edits: the top-level marker caches
+                // the same prefix without moving a block-level marker.
+                self.extra
+                    .insert("cache_control".into(), serde_json::json!(marker));
+            } else {
+                mark_last_block(&mut self.messages, marker);
+            }
         }
         self
     }
@@ -544,9 +586,9 @@ fn text_block(content: &Content) -> Option<ContentBlock> {
 }
 
 /// User content: the single joined text block when there is no media (the
-/// common path, unchanged), else per-part text/image blocks in author order.
+/// common path, unchanged), else per-part text and media blocks in author order.
 /// `GenerateRequest::ensure_media_support` (checked at request mapping)
-/// guarantees every media part is an image with a source.
+/// guarantees every media part is an image or PDF with a source.
 fn user_blocks(content: &Content) -> Vec<ContentBlock> {
     let has_media = content
         .parts
@@ -563,15 +605,19 @@ fn user_blocks(content: &Content) -> Vec<ContentBlock> {
             }
             ContentPart::Media(media) => {
                 let source = match (&media.url, &media.data_base64) {
-                    (Some(url), _) => ImageSource::Url { url: url.clone() },
-                    (None, Some(data)) => ImageSource::Base64 {
+                    (Some(url), _) => MediaSource::Url { url: url.clone() },
+                    (None, Some(data)) => MediaSource::Base64 {
                         media_type: media.media_type.clone(),
                         data: data.clone(),
                     },
                     // Rejected upstream by `ensure_media_support`.
                     (None, None) => continue,
                 };
-                blocks.push(ContentBlock::Image { source });
+                blocks.push(if media.media_type == "application/pdf" {
+                    ContentBlock::Document { source }
+                } else {
+                    ContentBlock::Image { source }
+                });
             }
             // Parity with `Content::as_text()`: Json/Thinking parts never cross
             // the wire as user-visible content.
@@ -675,7 +721,10 @@ pub(crate) enum ContentBlock {
     /// An image attachment in a user message, referenced by URL or inlined as
     /// base64.
     Image {
-        source: ImageSource,
+        source: MediaSource,
+    },
+    Document {
+        source: MediaSource,
     },
     /// A replayed reasoning block (W4): `thinking` text + the opaque `signature`
     /// the model returned, sent back verbatim so Anthropic can verify it.
@@ -694,11 +743,11 @@ pub(crate) enum ContentBlock {
     },
 }
 
-/// An image block's source: `{"type":"url","url":..}` or
+/// A media block's source: `{"type":"url","url":..}` or
 /// `{"type":"base64","media_type":..,"data":..}`.
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub(crate) enum ImageSource {
+pub(crate) enum MediaSource {
     Base64 { media_type: String, data: String },
     Url { url: String },
 }
@@ -740,6 +789,8 @@ impl WireTool {
 
 #[derive(Deserialize)]
 pub(crate) struct MessagesResponse {
+    #[serde(default)]
+    pub(crate) input_transformations: serde_json::Value,
     #[serde(default)]
     pub(crate) content: Vec<ResponseBlock>,
     #[serde(default)]
@@ -943,6 +994,8 @@ pub(crate) struct StreamError {
 
 #[derive(Deserialize)]
 pub(crate) struct StreamMessageStart {
+    #[serde(default)]
+    pub(crate) input_transformations: serde_json::Value,
     #[serde(default)]
     pub(crate) usage: Option<WireUsage>,
 }

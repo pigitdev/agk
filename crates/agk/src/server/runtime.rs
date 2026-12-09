@@ -1546,8 +1546,8 @@ impl AgentSession {
         self.start_turn(Content::text(text), false)
     }
 
-    /// Prompt with ordered text and media parts. For models without a
-    /// catalogued vision capability, earlier images become placeholders in the request.
+    /// Prompt with ordered text and media parts. For models the catalog
+    /// explicitly marks as non-vision, earlier images become placeholders.
     /// The durable history and the new prompt retain their original parts.
     pub fn prompt_content(&self, content: Content) -> UnboundedReceiverStream<AgentEvent> {
         self.start_turn(content, true)
@@ -1709,13 +1709,13 @@ impl AgentSession {
         // verbatim — then append the new prompt.
         let mut messages: Vec<Message> = self.thread.active_history().await?;
         let omit_historical_images = adapt_history
-            && !self
+            && self
                 .config
                 .model
                 .as_ref()
                 .or(self.inner.default_model.as_ref())
                 .and_then(super::catalog::model_vision)
-                .unwrap_or(false);
+                == Some(false);
         if omit_historical_images {
             if content.parts.iter().any(|part| matches!(part, ContentPart::Media(media) if media.media_type.starts_with("image/"))) {
                 return Err(AgenkitError::config("the selected model does not accept image input"));

@@ -13,6 +13,7 @@ agk = { workspace = true }
 agk-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tracing = { workspace = true }
 # `stream` for SSE streaming (response.bytes_stream()).
 reqwest = { version = "0.12", default-features = false, features = [
     "json",
@@ -27,6 +28,8 @@ tokio-stream = "0.1"
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }
 wiremock = "0.6"
+axum = "0.8"
+tracing-subscriber = { workspace = true, features = ["fmt"] }
 # A structured-output type for the forced-tool / streaming tests.
 schemars = "0.8"
 

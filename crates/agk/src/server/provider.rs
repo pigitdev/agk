@@ -176,15 +176,15 @@ impl GenerateRequest {
     }
 
     /// Validate this request's media parts before building a provider wire
-    /// request. The wires carry image input on **user** messages; anything they
+    /// request. The wires carry image and PDF input on **user** messages; anything they
     /// cannot carry errors here instead of being silently dropped:
     ///
-    /// - a media part that is not `image/*` (no wire carries audio or documents
-    ///   yet),
-    /// - an image with neither a `url` nor inline `data_base64`,
+    /// - a media part that is neither `image/*` nor `application/pdf`,
+    /// - a media part with neither a `url` nor inline `data_base64`,
     /// - a media part with **inline bytes** outside a user message, or any
     ///   tool-message media (no wire mapping), or
-    /// - a model the catalog **positively** marks `vision: false`. An alias the
+    /// - a model the catalog **positively** marks `vision: false` for images or
+    ///   `pdf_input: false` for PDFs. An alias the
     ///   catalog doesn't index passes — the provider decides — so an unlisted
     ///   gateway model keeps working.
     ///
@@ -194,6 +194,7 @@ impl GenerateRequest {
     /// a deterministic text placeholder before any wire sees it.
     pub fn ensure_media_support(&self) -> AgenkitResult<()> {
         let mut has_images = false;
+        let mut has_pdfs = false;
         for message in &self.messages {
             for part in &message.content.parts {
                 let ContentPart::Media(media) = part else {
@@ -216,23 +217,31 @@ impl GenerateRequest {
                     // gates below don't apply to it.
                     continue;
                 }
-                if !media.media_type.starts_with("image/") {
+                let is_pdf = media.media_type == "application/pdf";
+                if !is_pdf && !media.media_type.starts_with("image/") {
                     return Err(AgenkitError::config(format!(
-                        "media type `{}` is not supported by this provider wire (images only)",
+                        "media type `{}` is not supported by this provider wire (images and PDFs only)",
                         media.media_type
                     )));
                 }
                 if media.url.is_none() && media.data_base64.is_none() {
                     return Err(AgenkitError::config(
-                        "image media part carries neither a url nor inline data_base64",
+                        "media part carries neither a url nor inline data_base64",
                     ));
                 }
-                has_images = true;
+                has_images |= !is_pdf;
+                has_pdfs |= is_pdf;
             }
         }
         if has_images && super::catalog::model_vision(&self.model) == Some(false) {
             return Err(AgenkitError::config(format!(
                 "model `{}` does not accept image input (catalog: vision = false)",
+                self.model
+            )));
+        }
+        if has_pdfs && super::catalog::lookup(&self.model).is_some_and(|model| !model.pdf_input) {
+            return Err(AgenkitError::config(format!(
+                "model `{}` does not accept PDF input (catalog: pdf_input = false)",
                 self.model
             )));
         }
@@ -919,7 +928,29 @@ mod tests {
                 .ensure_media_support()
                 .is_err()
         );
-        // Non-image media has no wire mapping yet.
+        let pdf = || media("application/pdf", Some("https://x/y.pdf"), None);
+        for model in ["anthropic/claude-opus-4-6", "anthropic/claude-opus-5-5"] {
+            assert!(
+                with_media(model, Role::User, pdf())
+                    .ensure_media_support()
+                    .is_ok()
+            );
+        }
+        assert!(
+            with_media("anthropic/claude-3-haiku-20240307", Role::User, pdf())
+                .ensure_media_support()
+                .is_err()
+        );
+        assert!(
+            with_media(
+                "anthropic/claude-opus-5-5",
+                Role::User,
+                media("application/pdf", None, None)
+            )
+            .ensure_media_support()
+            .is_err()
+        );
+        // Other media has no wire mapping yet.
         assert!(
             with_media(
                 "openai/gpt-4o",

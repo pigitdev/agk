@@ -464,10 +464,9 @@ pub(crate) struct WireImageUrl {
 
 /// Map neutral content to the wire body. Text-only content keeps the plain
 /// string shape (unchanged, maximum gateway compatibility); content carrying
-/// media becomes a parts array in author order, an image referenced by `url`
-/// or inlined as a `data:` URI. `GenerateRequest::ensure_media_support`
-/// (checked at request mapping) guarantees every media part is an image with a
-/// source, and that media only occurs in user messages.
+/// media becomes a parts array in author order. Images and PDFs use an
+/// `image_url` part, with a URL or inline data URI. Gemini's Chat Completions
+/// endpoint accepts PDF data URIs in this form.
 fn wire_content(content: &Content) -> WireContent {
     let has_media = content
         .parts
@@ -1028,10 +1027,10 @@ mod tests {
     }
 
     #[test]
-    fn user_images_become_content_parts() {
+    fn user_images_and_pdfs_become_content_parts() {
         use agk_core::MediaPart;
         let request = GenerateRequest {
-            model: ModelRef::new("openai/gpt-4o"),
+            model: ModelRef::new("gemini/gemini-2.5-pro"),
             messages: vec![Message::new(
                 Role::User,
                 Content::from_parts(vec![
@@ -1046,6 +1045,12 @@ mod tests {
                         media_type: "image/jpeg".to_string(),
                         url: None,
                         data_base64: Some("QUJD".to_string()),
+                        name: None,
+                    }),
+                    ContentPart::Media(MediaPart {
+                        media_type: "application/pdf".into(),
+                        url: None,
+                        data_base64: Some("REVG".into()),
                         name: None,
                     }),
                 ]),
@@ -1075,6 +1080,11 @@ mod tests {
         assert_eq!(
             content[2]["image_url"]["url"],
             "data:image/jpeg;base64,QUJD"
+        );
+        assert_eq!(content[3]["type"], "image_url");
+        assert_eq!(
+            content[3]["image_url"]["url"],
+            "data:application/pdf;base64,REVG"
         );
     }
 

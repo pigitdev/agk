@@ -86,6 +86,18 @@ pub enum PromptCaching {
     OneHour,
 }
 
+/// How Anthropic handles replayed thinking whose conversation prefix changed.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrefixMismatch {
+    /// Reject the request if a saved block no longer matches.
+    Error,
+    /// Drop incompatible thinking and continue generating.
+    DropBlock,
+}
+
+const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+
 /// A provider backed by the Anthropic Messages API (`/v1/messages`).
 #[derive(Clone)]
 pub struct AnthropicProvider {
@@ -97,6 +109,7 @@ pub struct AnthropicProvider {
     request_timeout: Duration,
     max_retries: u32,
     prompt_caching: PromptCaching,
+    prefix_mismatch: Option<PrefixMismatch>,
     http: reqwest::Client,
 }
 
@@ -128,6 +141,7 @@ impl AnthropicProvider {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_retries: DEFAULT_MAX_RETRIES,
             prompt_caching: PromptCaching::default(),
+            prefix_mismatch: None,
             // Connect timeout only on the shared client; the total-request
             // timeout is applied per-call (non-streaming) so a long-lived SSE
             // stream is never cut. Use `with_http_client` for finer control.
@@ -189,6 +203,13 @@ impl AnthropicProvider {
         self
     }
 
+    /// Opt adaptive-thinking requests into Anthropic's thinking binding beta.
+    /// The provider leaves binding controls unset by default.
+    pub fn with_thinking_block_binding(mut self, behavior: PrefixMismatch) -> Self {
+        self.prefix_mismatch = Some(behavior);
+        self
+    }
+
     /// Use a pre-configured `reqwest::Client` (timeouts, proxy, ...).
     pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
         self.http = http;
@@ -218,6 +239,13 @@ impl AnthropicProvider {
             .post(self.endpoint())
             .header("anthropic-version", &self.version)
             .json(wire);
+        if wire
+            .thinking
+            .as_ref()
+            .is_some_and(|thinking| thinking.block_binding.is_some())
+        {
+            builder = builder.header("anthropic-beta", THINKING_BINDING_BETA);
+        }
         // A static key authenticates via `x-api-key`; an OAuth access token
         // (W6.3) via `Authorization: Bearer` — the Messages API accepts either.
         builder = match &self.credential {
@@ -281,8 +309,13 @@ impl AnthropicProvider {
 
     async fn message(&self, request: GenerateRequest) -> AgenkitResult<GenerateResponse> {
         let names = ToolNameMap::from_descriptors(&request.tools);
-        let wire = MessagesRequest::from_agenkit(&request, false, self.default_max_tokens)?
-            .with_cache(self.prompt_caching);
+        let wire = MessagesRequest::from_agenkit_with_binding(
+            &request,
+            false,
+            self.default_max_tokens,
+            self.prefix_mismatch,
+        )?
+        .with_cache(self.prompt_caching);
         let response = self
             .send_with_retry(&wire, Some(self.request_timeout))
             .await?;
@@ -291,6 +324,7 @@ impl AnthropicProvider {
         })?;
         let parsed = serde_json::from_str::<MessagesResponse>(&body)
             .map_err(|err| AgenkitError::provider(format!("invalid response shape: {err}")))?;
+        log_input_transformations(&parsed.input_transformations);
         if parsed.stop_reason.as_deref() == Some("refusal") {
             return Err(wire::refusal(parsed.stop_details.as_ref()));
         }
@@ -309,8 +343,13 @@ impl AnthropicProvider {
         tx: UnboundedSender<AgenkitResult<StreamChunk>>,
     ) -> AgenkitResult<()> {
         let names = ToolNameMap::from_descriptors(&request.tools);
-        let wire = MessagesRequest::from_agenkit(&request, true, self.default_max_tokens)?
-            .with_cache(self.prompt_caching);
+        let wire = MessagesRequest::from_agenkit_with_binding(
+            &request,
+            true,
+            self.default_max_tokens,
+            self.prefix_mismatch,
+        )?
+        .with_cache(self.prompt_caching);
         // No total timeout on a stream; retry only the connect/status handshake.
         let response = self.send_with_retry(&wire, None).await?;
 
@@ -467,6 +506,7 @@ impl<'a> SseDecoder<'a> {
     ) -> AgenkitResult<bool> {
         match event {
             StreamEvent::MessageStart { message } => {
+                log_input_transformations(&message.input_transformations);
                 if let Some(usage) = message.usage {
                     self.input_tokens = usage.input_tokens;
                     self.cache_read_tokens = usage.cache_read_input_tokens;
@@ -698,9 +738,35 @@ fn retry_delay(attempt: u32, headers: &reqwest::header::HeaderMap) -> Duration {
     Duration::from_millis(250u64.saturating_mul(1u64 << attempt.min(5)))
 }
 
-/// Build a client-safe error string from an Anthropic error body. Surfaces only
-/// the stable status/type — never the free-form message, which can echo request
-/// content or hints (§D10).
+fn log_input_transformations(transformations: &serde_json::Value) {
+    for entry in transformations.as_array().into_iter().flatten() {
+        let kind = entry["type"].as_str().unwrap_or_default();
+        let reason = entry["reason"].as_str().unwrap_or_default();
+        if !matches!(
+            (kind, reason),
+            (
+                "thinking_dropped" | "thinking_mismatch_allowed",
+                "prefix_binding_mismatch"
+            ) | (
+                "thinking_dropped",
+                "model_binding_mismatch" | "organization_binding_mismatch"
+            )
+        ) {
+            continue;
+        }
+        // Only log structural paths. Unknown fields can contain request data.
+        let path = entry["path"].as_str().unwrap_or_default();
+        if let ["messages", message, "content", block] =
+            path.split('.').collect::<Vec<_>>().as_slice()
+            && let (Ok(message), Ok(block)) = (message.parse::<usize>(), block.parse::<usize>())
+        {
+            tracing::warn!(r#type = kind, path = %format_args!("messages.{message}.content.{block}"), reason,
+                "Anthropic transformed saved thinking");
+        }
+    }
+}
+
+/// Build a client-safe error string using known error types and fixed hints.
 fn anthropic_error_message(status: u16, body: &str) -> String {
     #[derive(Deserialize)]
     struct ErrorBody {
@@ -709,14 +775,35 @@ fn anthropic_error_message(status: u16, body: &str) -> String {
     #[derive(Deserialize)]
     struct ErrorDetail {
         #[serde(rename = "type", default)]
-        kind: Option<String>,
+        kind: String,
+        #[serde(default)]
+        message: String,
     }
 
-    match serde_json::from_str::<ErrorBody>(body) {
-        Ok(parsed) => format!(
-            "Anthropic API error {status} (type={})",
-            parsed.error.kind.as_deref().unwrap_or("unknown")
-        ),
-        Err(_) => format!("Anthropic API error {status}"),
-    }
+    let Ok(parsed) = serde_json::from_str::<ErrorBody>(body) else {
+        return format!("Anthropic API error {status}");
+    };
+    let kind = match parsed.error.kind.as_str() {
+        kind @ ("invalid_request_error"
+        | "authentication_error"
+        | "billing_error"
+        | "permission_error"
+        | "not_found_error"
+        | "request_too_large"
+        | "rate_limit_error"
+        | "api_error"
+        | "overloaded_error"
+        | "timeout_error") => kind,
+        _ => "unknown",
+    };
+    let hint = if parsed
+        .error
+        .message
+        .contains("bound to a different conversation")
+    {
+        " (a saved reasoning block no longer matches this conversation)"
+    } else {
+        ""
+    };
+    format!("Anthropic API error {status} (type={kind}){hint}")
 }

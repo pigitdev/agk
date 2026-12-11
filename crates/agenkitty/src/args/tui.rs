@@ -1,9 +1,12 @@
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agenkitty_core::ToolProfile;
-use agk_core::ThinkingLevel;
+use agk::server::ModelRegistry;
+use agk_core::{ModelRef, ThinkingLevel};
 use agk_primitives::sha256_hex;
 use agk_tui::{Account, AccountAccess};
 use anyhow::{Context, Result, ensure};
@@ -123,6 +126,27 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     let accounts = providers.iter().map(account).collect::<Result<_>>()?;
     let tasks = RefCell::new(JoinSet::new());
+    let registries: Vec<_> = providers
+        .iter()
+        .map(|_| Arc::new(Mutex::new(None)))
+        .collect();
+    let notice_file = config_root
+        .as_ref()
+        .map(|root| root.join("newer-model-notices.json"));
+    let checked_notices = RefCell::new(BTreeMap::new());
+    let model_notice = |index: usize, model: &str, choices: &[String]| {
+        let path = notice_file.as_deref()?;
+        let today = std::time::UNIX_EPOCH.elapsed().ok()?.as_secs() / 86_400;
+        let registry = Arc::clone(registries.get(index)?.lock().ok()?.as_ref()?);
+        daily_model_notice(
+            &registry,
+            path,
+            today,
+            model,
+            choices,
+            &mut checked_notices.borrow_mut(),
+        )
+    };
     let ui = agk_tui::run_with_appearance(
         agk_tui::Options {
             workspace,
@@ -151,11 +175,18 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
             let (reader, writer) = split(server);
             let mut tasks = tasks.borrow_mut();
             while tasks.try_join_next().is_some() {}
+            let registry = registries[index].clone();
+            if let Ok(mut slot) = registry.lock() {
+                *slot = None;
+            }
             tasks.spawn(async move {
                 if discover {
                     model_catalogue::discover(&mut session.provider).await;
                 } else {
                     model_catalogue::initialize(&mut session.provider).await;
+                }
+                if let Ok(mut slot) = registry.lock() {
+                    *slot = session.provider.registry.clone();
                 }
                 if let Some(settings) = settings {
                     let _ = settings.restore(&mut session, explicit_model);
@@ -201,6 +232,7 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
             save_theme: Some(&save_theme),
             no_mouse: args.no_mouse,
             notify_when_unfocused: args.notify,
+            model_notice: Some(&model_notice),
             prompt_history: agk_tui::PromptHistory {
                 entries: preferences::load_prompt_history(prompt_history_file.as_deref()),
                 record: Some(&record_prompt),
@@ -215,6 +247,45 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
     })
     .await;
     ui
+}
+
+fn daily_model_notice(
+    registry: &ModelRegistry,
+    path: &Path,
+    today: u64,
+    model: &str,
+    choices: &[String],
+    checked: &mut BTreeMap<String, u64>,
+) -> Option<String> {
+    if checked.get(model) == Some(&today) {
+        return None;
+    }
+    let newer = registry
+        .newer_than(&ModelRef::new(model))
+        .into_iter()
+        .find(|candidate| {
+            candidate.chat != Some(false)
+                && candidate.deprecated != Some(true)
+                && candidate.image_output != Some(true)
+                && candidate.audio_output != Some(true)
+                && !agenkitty_core::looks_like_secret(candidate.id.as_str())
+        })?;
+    let name = newer
+        .display_name
+        .as_deref()
+        .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
+        .unwrap_or(newer.id.as_str());
+    let show = preferences::claim_model_notice(path, model, today).ok()?;
+    checked.insert(model.to_owned(), today);
+    if !show {
+        return None;
+    }
+    let switch = if choices.iter().any(|id| id == newer.id.as_str()) {
+        " · /model to switch"
+    } else {
+        ""
+    };
+    Some(format!("{name} is available{switch}"))
 }
 
 fn provider_options(template: &ProviderOptions, provider: ProviderArg) -> ProviderOptions {
@@ -423,5 +494,52 @@ mod tests {
         preferences.restore(&mut overridden, true).unwrap();
         assert_eq!(models(&overridden), ["openai/gpt-5"]);
         assert_eq!(overridden.effort, Some(ThinkingLevel::High));
+    }
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+    use agk::server::ModelInfo;
+
+    #[test]
+    fn newer_model_notice_shows_once_per_model_per_day_across_restarts() {
+        let config = tempfile::tempdir().unwrap();
+        let path = config.path().join("newer-model-notices.json");
+        let registry = ModelRegistry::builder().build();
+        let opus = "anthropic/claude-opus-5-5";
+        let sonnet = "anthropic/claude-sonnet-5-5";
+        let newest = "anthropic/claude-opus-5-6";
+        for (id, name, created_at) in [
+            (opus, "Claude Opus 5.5", 1),
+            (sonnet, "Claude Sonnet 5.5", 1),
+            (newest, "Claude Opus 5.6", 2),
+            ("anthropic/claude-sonnet-5-6", "Claude Sonnet 5.6", 2),
+        ] {
+            registry
+                .register(ModelInfo {
+                    display_name: Some(name.to_owned()),
+                    created_at: Some(created_at),
+                    ..ModelInfo::new(id)
+                })
+                .unwrap();
+        }
+
+        let choices = [newest.to_owned()];
+        let show = |day, model| {
+            daily_model_notice(&registry, &path, day, model, &choices, &mut BTreeMap::new())
+        };
+        assert_eq!(
+            show(1, opus).as_deref(),
+            Some("Claude Opus 5.6 is available · /model to switch")
+        );
+        assert_eq!(show(1, opus), None);
+        assert_eq!(
+            show(1, sonnet).as_deref(),
+            Some("Claude Sonnet 5.6 is available")
+        );
+        assert_eq!(show(1, newest), None);
+        assert!(show(2, opus).is_some());
+        assert_eq!(show(2, opus), None);
     }
 }

@@ -80,7 +80,11 @@ pub struct AppearancePreferences<'a> {
     /// Ring the terminal bell when AGK needs attention while unfocused.
     pub notify_when_unfocused: bool,
     pub prompt_history: PromptHistory<'a>,
+    /// Optional host notice for the selected model and the models offered by the picker.
+    pub model_notice: Option<&'a ModelNotice<'a>>,
 }
+
+pub type ModelNotice<'a> = dyn Fn(usize, &str, &[String]) -> Option<String> + 'a;
 
 /// Prompt recall and storage supplied by the host for this workspace.
 #[derive(Default)]
@@ -239,6 +243,8 @@ async fn run_observed(
         app.open(app.active, thread.as_deref(), None).await;
     }
 
+    let mut model_notice_tick = tokio::time::interval(Duration::from_secs(2));
+    model_notice_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let mention = matches!(app.panel, Panel::Compose)
             .then(|| app.composer.file_mention().map(|(_, query)| query))
@@ -320,6 +326,20 @@ async fn run_observed(
                     None => pending().await,
                 }
             } => app.mentions.loaded(scanned.unwrap_or_default()),
+            _ = model_notice_tick.tick(), if appearance.model_notice.is_some() => {
+                if app.notice.is_none()
+                    && matches!(app.panel, Panel::Compose)
+                    && !app.is_turn()
+                    && let (Some(notice), Some(client)) = (appearance.model_notice, &app.client)
+                    && !client.model.is_empty()
+                {
+                    let choices: Vec<_> = ModelChoice::from_options(client.choices("model"))
+                        .into_iter().map(|choice| choice.id).collect();
+                    if let Some(message) = notice(app.active, &client.model, &choices) {
+                        app.show_notice(Notice::info(message));
+                    }
+                }
+            },
             () = tokio::time::sleep(status::frame_interval()), if working => {},
             () = tokio::time::sleep_until(welcome_deadline.into()), if app.transcript.is_empty() => {
                 app.welcome_tip = app.welcome_tip.wrapping_add(1);

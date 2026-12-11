@@ -1,7 +1,7 @@
 use std::io::Read;
 use std::path::PathBuf;
 
-use agk_core::{AgenkitError, AgenkitResult, ModelRef};
+use agk_core::{AgenkitError, AgenkitResult, ModelRef, ProviderFailure};
 use async_trait::async_trait;
 use reqwest::{Client, Url, header::HeaderValue};
 use serde::Deserialize;
@@ -73,22 +73,18 @@ impl ModelDiscoveryHttp {
         if let Some(version) = version {
             request = request.header("anthropic-version", version);
         }
-        let mut response = request.send().await.map_err(|err| {
-            error(if err.is_timeout() {
-                "request timed out"
-            } else {
-                "request failed"
-            })
-        })?;
+        let mut response = request.send().await.map_err(discovery_http_error)?;
         if !response.status().is_success() {
-            return Err(error(format!("HTTP {}", response.status().as_u16())));
+            let status = response.status().as_u16();
+            if matches!(status, 408 | 504) {
+                return Err(AgenkitError::provider_failure(
+                    ProviderFailure::RequestTimedOut,
+                ));
+            }
+            return Err(error(format!("HTTP {status}")));
         }
         let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| error("could not read response"))?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(discovery_http_error)? {
             if chunk.len() > MAX_RESPONSE_BYTES.saturating_sub(body.len()) {
                 return Err(error("response exceeds byte limit"));
             }
@@ -113,6 +109,14 @@ fn contains_secret(value: &Value, secret: &str) -> bool {
             .iter()
             .any(|(key, value)| key.contains(secret) || contains_secret(value, secret)),
         _ => false,
+    }
+}
+
+fn discovery_http_error(error: reqwest::Error) -> AgenkitError {
+    if error.is_timeout() {
+        AgenkitError::provider_failure(ProviderFailure::RequestTimedOut)
+    } else {
+        AgenkitError::provider("model discovery: request failed")
     }
 }
 
@@ -504,11 +508,49 @@ impl PriceSource for ModelsDev {
 /// Reads a host-owned JSON or TOML document on each refresh.
 pub struct FilePrices {
     path: PathBuf,
+    live_only: bool,
 }
 
 impl FilePrices {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            live_only: false,
+        }
+    }
+
+    /// Load the current file at startup and omit its contents from the registry cache.
+    pub fn live_only(mut self) -> Self {
+        self.live_only = true;
+        self
+    }
+
+    fn read(&self) -> AgenkitResult<Vec<(ModelRef, Pricing)>> {
+        let file =
+            std::fs::File::open(&self.path).map_err(|_| error("could not open price file"))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_RESPONSE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| error("could not read price file"))?;
+        if bytes.len() > MAX_RESPONSE_BYTES {
+            return Err(error("price file exceeds byte limit"));
+        }
+        let parsed: Option<PriceFile> = if self.path.extension().is_some_and(|ext| ext == "toml") {
+            std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|content| toml::from_str(content).ok())
+        } else {
+            serde_json::from_slice(&bytes).ok()
+        };
+        let parsed = parsed.ok_or_else(|| error("invalid price file"))?;
+        if parsed.models.len() > MAX_MODELS {
+            return Err(error("price file exceeds model limit"));
+        }
+        Ok(parsed
+            .models
+            .into_iter()
+            .map(|(id, price)| (ModelRef::new(id), price))
+            .collect())
     }
 }
 
@@ -519,36 +561,18 @@ struct PriceFile {
 
 #[async_trait]
 impl PriceSource for FilePrices {
+    fn initial_prices(&self) -> Option<AgenkitResult<Vec<(ModelRef, Pricing)>>> {
+        self.live_only.then(|| self.read())
+    }
+
+    fn cacheable(&self) -> bool {
+        !self.live_only
+    }
+
     async fn prices(&self) -> AgenkitResult<Vec<(ModelRef, Pricing)>> {
-        let path = self.path.clone();
-        tokio::task::spawn_blocking(move || {
-            let file =
-                std::fs::File::open(&path).map_err(|_| error("could not open price file"))?;
-            let mut bytes = Vec::new();
-            file.take(MAX_RESPONSE_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|_| error("could not read price file"))?;
-            if bytes.len() > MAX_RESPONSE_BYTES {
-                return Err(error("price file exceeds byte limit"));
-            }
-            let parsed: Option<PriceFile> = if path.extension().is_some_and(|ext| ext == "toml") {
-                std::str::from_utf8(&bytes)
-                    .ok()
-                    .and_then(|content| toml::from_str(content).ok())
-            } else {
-                serde_json::from_slice(&bytes).ok()
-            };
-            let parsed = parsed.ok_or_else(|| error("invalid price file"))?;
-            if parsed.models.len() > MAX_MODELS {
-                return Err(error("price file exceeds model limit"));
-            }
-            Ok(parsed
-                .models
-                .into_iter()
-                .map(|(id, price)| (ModelRef::new(id), price))
-                .collect())
-        })
-        .await
-        .map_err(|_| error("could not load price file"))?
+        let prices = Self::new(&self.path);
+        tokio::task::spawn_blocking(move || prices.read())
+            .await
+            .map_err(|_| error("could not load price file"))?
     }
 }

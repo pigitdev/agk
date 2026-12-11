@@ -28,6 +28,8 @@ agenkitty-core = { workspace = true }
 agenkitty-skills = { workspace = true }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+crossterm = { version = "0.29", default-features = false }
 futures = "0.3"
 grep-matcher = "0.1"
 grep-regex = "0.1"
@@ -72,6 +74,8 @@ toml = "0.8"
 tempfile = "3"
 tracing = { workspace = true }
 url = "2"
+unicode-width = "0.2"
+percent-encoding = "2"
 zeroize = "1"
 
 # Unix-only process control: signals (group kill), resource limits, and

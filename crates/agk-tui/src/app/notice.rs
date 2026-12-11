@@ -23,6 +23,10 @@ pub(super) struct Notice {
 }
 
 impl Notice {
+    pub fn info(text: String) -> Self {
+        Self::new(text, false, false)
+    }
+
     pub fn error(text: &str) -> Self {
         Self::new(text.to_owned(), false, false)
     }

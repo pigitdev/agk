@@ -63,4 +63,21 @@ cache_write_1h = 4.0
 
 `Pricing::cost_micros(&Usage)` returns the charge for one model call in integer USD micro-dollars, rounded up. `Model::estimate_cost(&Usage)` converts it to the runtime's `CostEstimate` type. Either returns `None` if a rate needed by that call is unknown. Use `Usage::cache_write_5m_tokens()` for writes whose lifetime is five minutes or unspecified. The one-hour subset is `Usage::cache_write_1h_tokens` and the aggregate remains `Usage::cache_creation_tokens`. Price each call before summing across a turn, since calls can fall into different tiers.
 
-The CLI supports `--model-prices PATH` and the opt-in `--models-dev` feed. Use `agk models` with the selected provider and credentials to inspect metadata and available reasoning controls.
+## CLI discovery and cache
+
+`agk models --provider <provider>` writes JSON to stdout. Each entry's `newer` array lists IDs returned by `ModelRegistry::newer_than`. Use `--all` to include every model in the provider's listing, with dated models newest first. `--table` shows ID, context, max output, thinking style, vision, PDF, input and output prices in USD per million tokens, and creation date. It drops columns from the right as width decreases. Slash-separated rates follow the configured tier order.
+
+`--refresh` waits up to 30 seconds for a fetch and saves successful results. It writes the model count, priced count, new IDs, and source failures to stderr. A missing key error names the provider and gives the matching `agk auth set <provider>` command.
+
+AGK stores each listing in `models/<provider>-<first 12 hex digits of SHA-256 of the base URL>.json` under the cache directory. It uses `AGK_CACHE_DIR` when set. On Unix it otherwise uses `$XDG_CACHE_HOME/agk` for an absolute XDG path, then `~/.cache/agk`. On Windows the default is `%LOCALAPPDATA%\agk\cache`. Unix cache directories and files use modes `0700` and `0600`. Cache names depend on the provider and endpoint. Credentials stay in the provider's credential store or configured credential source.
+
+A listing younger than six hours loads immediately and refreshes in the background. For an older or missing list, startup waits up to two seconds while the fetch continues. The TUI, ACP, and MCP also refresh every six hours. If a provider is offline, AGK uses the last successful list. The TUI remembers newer-model notices in `newer-model-notices.json` in the config directory and shows at most one per selected model per UTC day. The user chooses when to switch models.
+
+The CLI looks for prices in this order.
+
+1. `--model-prices PATH`
+2. `AGK_MODEL_PRICES`
+3. `prices.toml` in the AGK config directory
+4. `prices.json` in the AGK config directory
+
+The config directory is `AGK_CONFIG_DIR` when set. Otherwise it is `$XDG_CONFIG_HOME/agk` for an absolute XDG path or `~/.config/agk` on Unix, and `%APPDATA%\agk` on Windows. CLI price files are read at startup and reloaded on refresh. Enable Models.dev with `--models-dev` or `AGK_MODELS_DEV=1`.

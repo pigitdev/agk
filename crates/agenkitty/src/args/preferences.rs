@@ -98,3 +98,29 @@ pub(super) fn record_model(
     let _ = lock.unlock();
     result
 }
+
+pub(super) fn claim_model_notice(path: &Path, model: &str, day: u64) -> Result<bool> {
+    use std::collections::BTreeMap;
+
+    let parent = path
+        .parent()
+        .context("AGK model notice directory is required")?;
+    fs::create_dir_all(parent)?;
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    let mut seen: BTreeMap<String, u64> = fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    seen.retain(|_, recorded| *recorded == day);
+    if seen.contains_key(model) {
+        return Ok(false);
+    }
+    seen.insert(model.to_owned(), day);
+    save(path, &serde_json::to_vec(&seen)?)?;
+    Ok(true)
+}

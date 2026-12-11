@@ -31,6 +31,7 @@ mod auth;
 mod launcher;
 mod mcp;
 mod model_catalogue;
+mod models;
 mod preferences;
 mod tui;
 mod web_tools;
@@ -64,8 +65,11 @@ enum Command {
     Auth(auth::AuthArgs),
     /// Inspect durable sessions in a workspace as JSON.
     Session(SessionArgs),
-    /// List models configured for the selected provider as JSON.
-    Models(ProviderOptions),
+    /// Inspect configured or provider-reported models and refresh the saved catalogue.
+    Models(models::ModelsArgs),
+    /// Internal worker that can finish saving after a short-lived invocation exits.
+    #[command(name = "__refresh-model-cache", hide = true)]
+    RefreshModelCache(ProviderOptions),
     /// List available local tools and their effective workspace policy as JSON.
     Tools(ToolsArgs),
     /// Inspect, validate, and render Agent Skills (RFC-121) without a run.
@@ -218,10 +222,10 @@ struct ProviderOptions {
     env_snapshot: Option<ProviderEnvFile>,
     #[arg(skip)]
     registry: Option<Arc<agk::server::ModelRegistry>>,
-    /// Supplement provider metadata with the live Models.dev feed.
+    /// Supplement provider metadata with Models.dev (also AGK_MODELS_DEV=1).
     #[arg(long)]
     models_dev: bool,
-    /// Host-supplied JSON or TOML token price file.
+    /// Token prices. Overrides AGK_MODEL_PRICES and config prices.toml or prices.json.
     #[arg(long, value_name = "PATH")]
     model_prices: Option<PathBuf>,
 }
@@ -279,6 +283,17 @@ impl ProviderArg {
             Self::Gemini => "gemini",
             Self::OpenAi => "openai",
             Self::OpenRouter => "openrouter",
+        }
+    }
+
+    fn display_name(self) -> &'static str {
+        match self {
+            Self::Mock => "Mock",
+            Self::Qwen => "Qwen",
+            Self::Anthropic => "Anthropic",
+            Self::Gemini => "Gemini",
+            Self::OpenAi => "OpenAI",
+            Self::OpenRouter => "OpenRouter",
         }
     }
 
@@ -426,7 +441,8 @@ pub async fn run() -> Result<()> {
         Command::Acp(options) => crate::acp::run(options.with_host_mcp()?).await,
         Command::Auth(args) => auth::run(args).await,
         Command::Session(args) => inspect_session(args).await,
-        Command::Models(options) => list_models(options).await,
+        Command::Models(args) => models::run(args).await,
+        Command::RefreshModelCache(options) => model_catalogue::refresh_cache(options).await,
         Command::Tools(args) => list_tools(args),
         Command::Skills(args) => {
             // The skills CLI carries its own 0/1/2 exit-code contract
@@ -518,26 +534,15 @@ async fn decide(args: DecisionArgs) -> Result<()> {
     Ok(())
 }
 
-async fn list_models(mut options: ProviderOptions) -> Result<()> {
-    if options.allow_model.is_empty() && options.model.is_none() {
-        model_catalogue::discover(&mut options).await;
-    }
-    model_catalogue::initialize(&mut options).await;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&model_entries(&options)?)?
-    );
-    Ok(())
-}
-
 fn model_entries(options: &ProviderOptions) -> Result<Vec<serde_json::Value>> {
     let env = options.read_env_file()?;
     let registry = model_catalogue::registry(options, &env);
-    let entries: Vec<_> = options.models(&env)?.into_iter().enumerate().map(|(index, model)| {
-        let metadata = registry.lookup(&ModelRef::new(model.clone()));
-        serde_json::json!({"id":model,"default":index == 0,"effort_options":effort_options(&registry, &model),"metadata":metadata})
-    }).collect();
-    Ok(entries)
+    Ok(options
+        .models(&env)?
+        .into_iter()
+        .enumerate()
+        .map(|(index, id)| models::entry(&registry, &id, index == 0))
+        .collect())
 }
 
 fn list_tools(args: ToolsArgs) -> Result<()> {
@@ -729,7 +734,7 @@ impl SessionOptions {
         // created on disk.
         let base_system = project.system_prompt()?;
         let mut provider = self.provider.clone();
-        model_catalogue::initialize(&mut provider).await;
+        model_catalogue::initialize_short(&mut provider).await;
         let provider_env = provider.read_env_file()?;
         let registry = model_catalogue::registry(&provider, &provider_env);
         let models = self.provider.models(&provider_env)?;

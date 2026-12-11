@@ -37,6 +37,14 @@ New TUI, ACP, and headless sessions enable JavaScript Code Mode by default. The 
 
 Each script runs in a fresh, bounded interpreter. It can call the session's permitted `fs.search`, `fs.read`, and `fs.list` tools through the same permission checks as direct tool calls. The interpreter exposes no shell, network, or direct filesystem APIs. Use `--no-code-mode` when starting a session to disable it. When specifying `--tools`, include `code.run` explicitly if you want it available. Resumed sessions use their saved tool selection under the current workspace policy.
 
+## Model catalogue
+
+`agk models --provider openrouter` prints JSON with model metadata and a `newer` list for each entry. Add `--all` for the provider's full list, newest first, or `--table` for a terminal-width table. Use `--refresh` to fetch and save now, with counts, new IDs, and source failures on stderr. Add a missing provider key with `agk auth set <provider>`.
+
+AGK saves provider lists under `models/` in `AGK_CACHE_DIR`, an absolute `$XDG_CACHE_HOME/agk`, or `~/.cache/agk`. On Windows, the default is `%LOCALAPPDATA%\agk\cache`. A saved list can supply model metadata offline. The TUI can show a newer-model notice once per selected model per day.
+
+Price files are checked in order from `--model-prices PATH` to `AGK_MODEL_PRICES`, then `prices.toml` and `prices.json` in the AGK config directory. Opt into the community feed with `--models-dev` or `AGK_MODELS_DEV=1`. See the [model registry guide](docs/guides/agenkit/model-registry.md).
+
 ## Host integration
 
 The host authenticates the caller and supplies an AGK `Principal` through `.principal(...)` or `with_principal`. Public flows expose redacted events through `PublicFlowStream` and report client-safe failures through `PublicFlowError`. The host maps these types to its own transport. The [streaming guide](docs/guides/agenkit/streaming-and-secrets.md) covers visibility and reasoning controls.

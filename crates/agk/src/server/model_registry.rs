@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
-use agk_core::{AgenkitError, AgenkitResult, ModelRef};
+use agk_core::{AgenkitError, AgenkitResult, ModelRef, ProviderFailure};
+use agk_primitives::SecretString;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
@@ -38,6 +39,15 @@ pub trait PriceSource: Send + Sync {
     }
 
     async fn prices(&self) -> AgenkitResult<Vec<(ModelRef, Pricing)>>;
+
+    /// Local sources can supply their current rows at startup without saving them in the cache.
+    fn initial_prices(&self) -> Option<AgenkitResult<Vec<(ModelRef, Pricing)>>> {
+        None
+    }
+
+    fn cacheable(&self) -> bool {
+        true
+    }
 
     fn fallback(&self) -> bool {
         false
@@ -82,6 +92,9 @@ pub struct ModelRegistryBuilder {
     models: Vec<Arc<dyn ModelSource>>,
     prices: Vec<Arc<dyn PriceSource>>,
     cache_file: Option<PathBuf>,
+    exclude_cached_fallbacks: bool,
+    credential: Option<SecretString>,
+    source_timeout: Option<Duration>,
 }
 
 impl ModelRegistryBuilder {
@@ -100,12 +113,51 @@ impl ModelRegistryBuilder {
         self
     }
 
+    /// Override the total deadline for a source, including all its pages.
+    pub fn source_timeout(mut self, timeout: Duration) -> Self {
+        self.source_timeout = Some(timeout);
+        self
+    }
+
+    /// Ignore cached community rows when the host has opted out of community feeds.
+    pub fn exclude_cached_fallbacks(mut self) -> Self {
+        self.exclude_cached_fallbacks = true;
+        self
+    }
+
+    /// Reject rows that contain the discovery credential, even if a feed echoes it.
+    pub fn protect_credential(mut self, credential: SecretString) -> Self {
+        self.credential = Some(credential);
+        self
+    }
+
     pub fn build(self) -> ModelRegistry {
-        let saved = self
+        let mut saved = self
             .cache_file
             .as_deref()
             .and_then(load_cache)
             .unwrap_or_default();
+        if self.exclude_cached_fallbacks {
+            saved.models.retain(|key, _| !key.starts_with("1:"));
+            saved.prices.retain(|key, _| !key.starts_with("1:"));
+        }
+        saved.models.values_mut().for_each(|rows| {
+            rows.retain(|row| self.safe_model(row));
+        });
+        saved.prices.values_mut().for_each(|rows| {
+            rows.retain(|(id, _)| self.safe_text(id.as_str()));
+        });
+        for (index, source) in self.prices.iter().enumerate() {
+            if let Some(Ok(rows)) = source.initial_prices() {
+                let key = self.price_key(index);
+                saved.prices.insert(
+                    key,
+                    rows.into_iter()
+                        .filter(|(id, _)| valid_id(id) && self.safe_text(id.as_str()))
+                        .collect(),
+                );
+            }
+        }
         let state = State {
             saved,
             ..State::default()
@@ -117,12 +169,62 @@ impl ModelRegistryBuilder {
             ..ModelRegistry::default()
         }
     }
+
+    fn price_key(&self, index: usize) -> String {
+        let source = &self.prices[index];
+        if !source.cacheable() {
+            return format!("0-local:{index:020}");
+        }
+        let cache_index = self.prices[..index]
+            .iter()
+            .filter(|price| price.cacheable() && price.fallback() == source.fallback())
+            .count();
+        source_key(
+            source.fallback(),
+            cache_index,
+            source.provider().unwrap_or_default(),
+        )
+    }
+
+    fn model_key(&self, index: usize) -> String {
+        let source = &self.models[index];
+        let cache_index = self.models[..index]
+            .iter()
+            .filter(|model| model.fallback() == source.fallback())
+            .count();
+        source_key(source.fallback(), cache_index, source.provider())
+    }
+
+    fn safe_text(&self, value: &str) -> bool {
+        self.credential
+            .as_ref()
+            .is_none_or(|key| key.expose().is_empty() || !value.contains(key.expose()))
+    }
+
+    fn safe_model(&self, row: &ModelInfo) -> bool {
+        self.safe_text(row.id.as_str())
+            && row
+                .display_name
+                .as_deref()
+                .is_none_or(|value| self.safe_text(value))
+            && row
+                .family
+                .as_deref()
+                .is_none_or(|value| self.safe_text(value))
+            && row
+                .effort_levels
+                .iter()
+                .flatten()
+                .all(|value| self.safe_text(value))
+    }
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct Saved {
     models: BTreeMap<String, Vec<ModelInfo>>,
     prices: BTreeMap<String, Vec<(ModelRef, Pricing)>>,
+    #[serde(default)]
+    model_updates: BTreeMap<String, u64>,
 }
 
 #[derive(Default)]
@@ -278,6 +380,32 @@ impl ModelRegistry {
         snapshot.models.values().cloned().collect()
     }
 
+    /// Models reported directly by the provider, with the merged metadata and prices.
+    pub fn provider_models(&self, provider: &str) -> Vec<Arc<Model>> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let snapshot = self.snapshot.read().unwrap_or_else(PoisonError::into_inner);
+        state
+            .saved
+            .models
+            .iter()
+            .filter(|(key, _)| key.starts_with("0:"))
+            .flat_map(|(_, rows)| rows)
+            .filter(|row| row.id.provider() == Some(provider))
+            .filter_map(|row| snapshot.models.get(row.id.as_str()).cloned())
+            .collect()
+    }
+
+    /// Time since the last successful provider listing stored by this registry.
+    pub fn provider_listing_age(&self, provider: &str) -> Option<Duration> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = unix_seconds()?;
+        state
+            .saved
+            .model_updates
+            .get(provider)
+            .map(|updated| Duration::from_secs(now.saturating_sub(*updated)))
+    }
+
     fn publish(&self, snapshot: Arc<Snapshot>) {
         *self
             .snapshot
@@ -431,6 +559,7 @@ impl ModelRegistry {
 
     async fn refresh_matching(&self, provider: Option<&str>) -> RefreshReport {
         let guard = self.refresh_lock.clone().lock_owned().await;
+        let timeout = self.sources.source_timeout.unwrap_or(SOURCE_TIMEOUT);
         let models = self
             .sources
             .models
@@ -440,16 +569,13 @@ impl ModelRegistry {
                 provider.is_none_or(|p| p == source.provider() || source.fallback())
             })
             .map(|(index, source)| async move {
-                let rows = bounded(source.list(), |row| {
+                let rows = bounded(timeout, source.list(), |row| {
                     valid_id(&row.id)
+                        && self.sources.safe_model(row)
                         && (source.fallback() || row.id.provider() == Some(source.provider()))
                 })
                 .await;
-                (
-                    index,
-                    source_key(source.fallback(), index, source.provider()),
-                    rows,
-                )
+                (index, self.sources.model_key(index), rows)
             });
         let prices = self
             .sources
@@ -461,16 +587,11 @@ impl ModelRegistry {
                     .is_none_or(|provider| source.provider().is_none_or(|name| name == provider))
             })
             .map(|(index, source)| async move {
-                let rows = bounded(source.prices(), |(id, _)| valid_id(id)).await;
-                (
-                    index,
-                    source_key(
-                        source.fallback(),
-                        index,
-                        source.provider().unwrap_or_default(),
-                    ),
-                    rows,
-                )
+                let rows = bounded(timeout, source.prices(), |(id, _)| {
+                    valid_id(id) && self.sources.safe_text(id.as_str())
+                })
+                .await;
+                (index, self.sources.price_key(index), rows)
             });
         let (models, prices) = futures::join!(
             futures::future::join_all(models),
@@ -488,6 +609,12 @@ impl ModelRegistry {
             for (index, key, rows) in models {
                 match rows {
                     Ok(rows) => {
+                        if let Some((_, provider)) = key.rsplit_once(':')
+                            && key.starts_with("0:")
+                            && let Some(now) = unix_seconds()
+                        {
+                            state.saved.model_updates.insert(provider.to_owned(), now);
+                        }
                         state.saved.models.insert(key, rows);
                         changed = true;
                     }
@@ -534,7 +661,15 @@ impl ModelRegistry {
                 .cache_file
                 .as_ref()
                 .filter(|_| changed)
-                .map(|path| (path.clone(), state.saved.clone()))
+                .map(|path| {
+                    let mut saved = state.saved.clone();
+                    for (index, source) in self.sources.prices.iter().enumerate() {
+                        if !source.cacheable() {
+                            saved.prices.remove(&self.sources.price_key(index));
+                        }
+                    }
+                    (path.clone(), saved)
+                })
         };
         if let Some((path, saved)) = cache
             && !matches!(
@@ -557,6 +692,10 @@ impl ModelRegistry {
     }
 }
 
+fn unix_seconds() -> Option<u64> {
+    Some(std::time::UNIX_EPOCH.elapsed().ok()?.as_secs())
+}
+
 fn valid_id(id: &ModelRef) -> bool {
     id.provider().is_some_and(|provider| !provider.is_empty())
         && !id.model().is_empty()
@@ -572,13 +711,20 @@ fn source_key(fallback: bool, index: usize, provider: &str) -> String {
 }
 
 async fn bounded<T>(
+    timeout: Duration,
     future: impl Future<Output = AgenkitResult<Vec<T>>>,
     valid: impl Fn(&T) -> bool,
 ) -> Result<Vec<T>, RefreshFailureReason> {
-    let rows = tokio::time::timeout(SOURCE_TIMEOUT, future)
+    let rows = tokio::time::timeout(timeout, future)
         .await
         .map_err(|_| RefreshFailureReason::Timeout)?
-        .map_err(|_| RefreshFailureReason::SourceError)?;
+        .map_err(|error| {
+            if error.failure() == Some(ProviderFailure::RequestTimedOut) {
+                RefreshFailureReason::Timeout
+            } else {
+                RefreshFailureReason::SourceError
+            }
+        })?;
     if rows.len() > MAX_MODELS {
         return Err(RefreshFailureReason::TooManyEntries);
     }

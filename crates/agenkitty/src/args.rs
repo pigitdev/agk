@@ -217,7 +217,13 @@ struct ProviderOptions {
     #[arg(skip)]
     env_snapshot: Option<ProviderEnvFile>,
     #[arg(skip)]
-    model_listing: std::collections::BTreeMap<String, crate::settings::ModelListing>,
+    registry: Option<Arc<agk::server::ModelRegistry>>,
+    /// Supplement provider metadata with the live Models.dev feed.
+    #[arg(long)]
+    models_dev: bool,
+    /// Host-supplied JSON or TOML token price file.
+    #[arg(long, value_name = "PATH")]
+    model_prices: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -420,7 +426,7 @@ pub async fn run() -> Result<()> {
         Command::Acp(options) => crate::acp::run(options.with_host_mcp()?).await,
         Command::Auth(args) => auth::run(args).await,
         Command::Session(args) => inspect_session(args).await,
-        Command::Models(options) => list_models(options),
+        Command::Models(options) => list_models(options).await,
         Command::Tools(args) => list_tools(args),
         Command::Skills(args) => {
             // The skills CLI carries its own 0/1/2 exit-code contract
@@ -512,7 +518,11 @@ async fn decide(args: DecisionArgs) -> Result<()> {
     Ok(())
 }
 
-fn list_models(options: ProviderOptions) -> Result<()> {
+async fn list_models(mut options: ProviderOptions) -> Result<()> {
+    if options.allow_model.is_empty() && options.model.is_none() {
+        model_catalogue::discover(&mut options).await;
+    }
+    model_catalogue::initialize(&mut options).await;
     println!(
         "{}",
         serde_json::to_string_pretty(&model_entries(&options)?)?
@@ -522,9 +532,10 @@ fn list_models(options: ProviderOptions) -> Result<()> {
 
 fn model_entries(options: &ProviderOptions) -> Result<Vec<serde_json::Value>> {
     let env = options.read_env_file()?;
+    let registry = model_catalogue::registry(options, &env);
     let entries: Vec<_> = options.models(&env)?.into_iter().enumerate().map(|(index, model)| {
-        let metadata = agk::server::catalog::lookup(&ModelRef::new(model.clone()));
-        serde_json::json!({"id":model,"default":index == 0,"effort_options":effort_options(&model),"metadata":metadata})
+        let metadata = registry.lookup(&ModelRef::new(model.clone()));
+        serde_json::json!({"id":model,"default":index == 0,"effort_options":effort_options(&registry, &model),"metadata":metadata})
     }).collect();
     Ok(entries)
 }
@@ -663,11 +674,28 @@ impl SessionOptions {
         Ok(self)
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_model_registry(mut self, registry: Arc<agk::server::ModelRegistry>) -> Self {
+        self.provider.registry = Some(registry);
+        self
+    }
+
+    pub(crate) async fn initialize_model_registry(&mut self) {
+        model_catalogue::initialize(&mut self.provider).await;
+    }
+
     pub(crate) fn accepts_image_prompts(&self) -> bool {
         self.provider
             .read_env_file()
             .and_then(|env| self.provider.models(&env))
-            .is_ok_and(|models| models.iter().any(|model| model_accepts_images(model)))
+            .is_ok_and(|models| {
+                models.iter().any(|model| {
+                    self.provider
+                        .registry
+                        .as_ref()
+                        .is_some_and(|registry| model_accepts_images(registry, model) == Some(true))
+                })
+            })
     }
     pub(crate) fn session_host(&self, workspace: &Path) -> Result<Option<SessionHost>> {
         session_host(workspace, self.session_root.as_deref())
@@ -700,7 +728,10 @@ impl SessionOptions {
         // instructions file fails fast, before any session-root directories are
         // created on disk.
         let base_system = project.system_prompt()?;
-        let provider_env = self.provider.read_env_file()?;
+        let mut provider = self.provider.clone();
+        model_catalogue::initialize(&mut provider).await;
+        let provider_env = provider.read_env_file()?;
+        let registry = model_catalogue::registry(&provider, &provider_env);
         let models = self.provider.models(&provider_env)?;
         let model = models[0].clone();
         let session_root = resolve_session_root(&project.root, self.session_root.as_deref());
@@ -722,6 +753,7 @@ impl SessionOptions {
             };
             web.install(builder)
         };
+        let builder = builder.model_registry(registry.clone());
         let builder = if self.no_code_mode {
             builder
         } else {
@@ -775,7 +807,7 @@ impl SessionOptions {
         let runner = runner.with_session_settings(SessionSettings {
             workspace: project.root,
             models,
-            model_listing: self.provider.model_listing.clone(),
+            registry,
             default_effort: self.effort,
             thought_summaries: self.thought_summaries && selection == ProviderArg::Gemini,
             default_profile: self.tool_options.tool_profile.unwrap_or_default(),
@@ -867,7 +899,9 @@ async fn stream_prompt(
     let thread_id = match options.thread_id.take() {
         Some(id) => id,
         None => {
-            if has_images(&content) && !model_accepts_images(&options.model) {
+            if has_images(&content)
+                && model_accepts_images(runner.model_registry(), &options.model) == Some(false)
+            {
                 return Err(UnsupportedImageModel.into());
             }
             runner.create_session(&options).await?
@@ -1095,7 +1129,9 @@ mod tests {
     fn qwen_model_ref_prefers_explicit_then_env_file_model() {
         let env = parse_provider_env_file("QWEN_MODEL=qwen-max", "QWEN_").unwrap();
         let mut provider = ProviderOptions {
-            model_listing: Default::default(),
+            registry: None,
+            models_dev: false,
+            model_prices: None,
             provider: Some(ProviderArg::Qwen),
             model: None,
             env_file: None,

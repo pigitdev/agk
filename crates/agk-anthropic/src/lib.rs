@@ -5,13 +5,13 @@
 //! applications using AGK (default to the latest Claude models).
 //!
 //! ```no_run
-//! use agk::server::{Agenkit, models};
+//! use agk::server::{Agenkit};
 //! use agk_anthropic::AnthropicProvider;
 //!
 //! let agenkit = Agenkit::builder()
 //!     // Credentials are read from ANTHROPIC_API_KEY — server-only (§D10).
 //!     .provider(AnthropicProvider::from_env("anthropic").expect("ANTHROPIC_API_KEY"))
-//!     .default_model(models::anthropic::CLAUDE_OPUS_4_8)   // typed handle
+//!     .default_model("anthropic/claude-opus-4-8")
 //!     .build()
 //!     .unwrap();
 //! # let _ = agenkit;
@@ -29,6 +29,8 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+mod model_source;
+pub use model_source::AnthropicModelSource;
 mod wire;
 
 use std::collections::BTreeMap;
@@ -464,10 +466,7 @@ struct SseDecoder<'a> {
     tools: BTreeMap<u32, ToolAccumulator>,
     completed: BTreeMap<u32, ToolCall>,
     thinking: BTreeMap<u32, ThinkingAccumulator>,
-    input_tokens: u64,
-    output_tokens: u64,
-    cache_read_tokens: u64,
-    cache_creation_tokens: u64,
+    usage: Usage,
     /// Set when the message stopped on a refusal: reported after the usage.
     refused: Option<wire::StopDetails>,
     failure: Option<ProviderFailure>,
@@ -481,10 +480,7 @@ impl<'a> SseDecoder<'a> {
             tools: BTreeMap::new(),
             completed: BTreeMap::new(),
             thinking: BTreeMap::new(),
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: Usage::default(),
             refused: None,
             failure: None,
             name_map,
@@ -517,9 +513,7 @@ impl<'a> SseDecoder<'a> {
             StreamEvent::MessageStart { message } => {
                 log_input_transformations(&message.input_transformations);
                 if let Some(usage) = message.usage {
-                    self.input_tokens = usage.input_tokens;
-                    self.cache_read_tokens = usage.cache_read_input_tokens;
-                    self.cache_creation_tokens = usage.cache_creation_input_tokens;
+                    self.usage = usage.into_usage();
                 }
             }
             StreamEvent::ContentBlockStart {
@@ -626,16 +620,24 @@ impl<'a> SseDecoder<'a> {
                     // `message_delta` usage is cumulative, so the latest value
                     // wins. It may also restate `input_tokens` (e.g. when a
                     // server-side tool inflated the prompt); take it when given.
-                    self.output_tokens = usage.output_tokens;
-                    if usage.input_tokens > 0 {
-                        self.input_tokens = usage.input_tokens;
+                    let update = usage.into_usage();
+                    self.usage.output_tokens = update.output_tokens;
+                    if update.input_tokens > 0 {
+                        self.usage.input_tokens = update.input_tokens;
                     }
-                    if usage.cache_read_input_tokens > 0 {
-                        self.cache_read_tokens = usage.cache_read_input_tokens;
+                    if update.cache_read_tokens > 0 {
+                        self.usage.cache_read_tokens = update.cache_read_tokens;
                     }
-                    if usage.cache_creation_input_tokens > 0 {
-                        self.cache_creation_tokens = usage.cache_creation_input_tokens;
+                    if update.cache_creation_tokens > 0 {
+                        self.usage.cache_creation_tokens = update.cache_creation_tokens;
                     }
+                    if update.cache_write_1h_tokens > 0 {
+                        self.usage.cache_write_1h_tokens = update.cache_write_1h_tokens;
+                    }
+                    self.usage.web_search_requests = self
+                        .usage
+                        .web_search_requests
+                        .max(update.web_search_requests);
                 }
             }
             StreamEvent::MessageStop => {
@@ -677,15 +679,8 @@ impl<'a> SseDecoder<'a> {
     }
 
     fn emit_usage(&self, tx: &UnboundedSender<AgenkitResult<StreamChunk>>) {
-        if self.input_tokens > 0
-            || self.output_tokens > 0
-            || self.cache_read_tokens > 0
-            || self.cache_creation_tokens > 0
-        {
-            let _ = tx.send(Ok(StreamChunk::Usage(
-                Usage::new(self.input_tokens, self.output_tokens)
-                    .with_cache(self.cache_read_tokens, self.cache_creation_tokens),
-            )));
+        if self.usage.total() > 0 || self.usage.web_search_requests > 0 {
+            let _ = tx.send(Ok(StreamChunk::Usage(self.usage)));
         }
     }
 

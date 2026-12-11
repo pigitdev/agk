@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use agk::server::{
-    Agenkit, AiFlowContext, Flow, GenerateRequest, Provider, ProviderContext, StreamChunk, models,
+    Agenkit, AiFlowContext, Flow, GenerateRequest, Provider, ProviderContext, StreamChunk,
 };
 use agk_core::{
     AgenkitResult, FlowStreamEvent, Message, ModelRef, ProviderFailure, ThinkingLevel,
@@ -30,7 +30,7 @@ fn sse_content_chunk(content: &str) -> String {
 
 fn text_request(prompt: &str) -> GenerateRequest {
     GenerateRequest {
-        model: models::openai::GPT_4O_MINI,
+        model: "openai/gpt-4o-mini".into(),
         messages: vec![Message::user(prompt)],
         ..GenerateRequest::default()
     }
@@ -561,7 +561,7 @@ async fn integrates_as_an_agenkit_provider() {
 
     let agenkit = Agenkit::builder()
         .provider(provider(&server))
-        .default_model(models::openai::GPT_4O_MINI)
+        .default_model("openai/gpt-4o-mini")
         .build()
         .unwrap();
 
@@ -655,7 +655,7 @@ async fn streams_structured_object_deltas_across_sse_chunks() {
 
     let agenkit = Agenkit::builder()
         .provider(provider(&server))
-        .default_model(models::openai::GPT_4O_MINI)
+        .default_model("openai/gpt-4o-mini")
         .flow(Flow::new("summarize", summarize).public())
         .build()
         .unwrap();
@@ -738,7 +738,15 @@ async fn real_schema_uses_strict_json_schema_mode() {
 
 fn reasoning_request(prompt: &str) -> GenerateRequest {
     GenerateRequest {
-        model: models::openai::O4_MINI,
+        model: "openai/o4-mini".into(),
+        model_info: Some(std::sync::Arc::new(
+            agk::server::ModelInfo {
+                reasoning: Some(true),
+                effort_levels: Some(vec!["high".into()]),
+                ..agk::server::ModelInfo::new("openai/o4-mini")
+            }
+            .into(),
+        )),
         messages: vec![Message::user(prompt)],
         ..GenerateRequest::default()
     }

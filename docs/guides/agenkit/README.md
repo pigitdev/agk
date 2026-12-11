@@ -211,3 +211,5 @@ let answer: Answer = ctx.agent::<Researcher>().input(question).run().await?;
 The canonical, compiles-on-every-commit example is
 `crates/agk/examples/summarize.rs`
 (`cargo run -p agk --example summarize`).
+
+See the [model registry guide](model-registry.md) for provider discovery, model capabilities, and usage pricing.

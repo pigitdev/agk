@@ -93,7 +93,7 @@ impl Ai {
     ///
     /// Providers map the level to their own knob — Anthropic's `budget_tokens`,
     /// OpenAI's `reasoning_effort` — and only honour it for reasoning-capable
-    /// models (per the catalog); others ignore it. The default is
+    /// models (per the registry); others ignore it. The default is
     /// [`ThinkingLevel::Off`]. Any reasoning the model emits rides the response's
     /// content server-side for replay/observability but is never streamed to the
     /// client (§D10).
@@ -146,6 +146,7 @@ impl Ai {
     ) -> AgenkitResult<GenerateRequest> {
         Ok(GenerateRequest {
             model: self.resolve_model()?,
+            model_info: None,
             system: self.system.clone(),
             messages: self.messages.clone(),
             tools: Vec::new(),
@@ -181,19 +182,23 @@ impl Ai {
     async fn run(&self, json_schema: Option<serde_json::Value>) -> AgenkitResult<GenerateResponse> {
         let mut request = self.build_request(json_schema)?;
         self.inner.check_model_allowed(&request.model)?;
+        let provider = self.inner.providers.resolve(&request.model)?;
+        request.model_info = self.inner.models.resolve(&request.model).await;
         // RFC-122 §4.1: an image-output model needs a wired sink before the
         // first provider call (the loop paths capture; this one-shot returns
         // the response to the caller, but the gate keeps configs honest).
         super::provider::ensure_image_output_capturable(
             &request.model,
+            request.model_info.as_deref(),
             self.inner.artifacts.is_some(),
         )?;
-        let provider = self.inner.providers.resolve(&request.model)?;
         apply_structured_fallback(&mut request, provider.as_ref());
         let request = request.normalize_media_for_wire();
+        request.ensure_media_support()?;
+        request.ensure_tool_support()?;
         let cx = self.provider_context(provider.id()).await?;
         let model = request.model.clone();
-        let model_meta = super::catalog::lookup(&model);
+        let model_meta = request.model_info.clone();
 
         // RFC-123 §4 — `agk.ai.model`, traced run or not; the step id
         // is recorded once a tracer has minted it.
@@ -227,7 +232,7 @@ impl Ai {
         if let Some(parent) = &self.parent_step {
             started = started.with_parent(parent.clone());
         }
-        if let Some(meta) = model_meta {
+        if let Some(meta) = model_meta.as_deref() {
             started = annotate_headroom(started, meta, &request.messages, request.max_tokens);
         }
         span.in_scope(|| run.emit(started));
@@ -251,8 +256,11 @@ impl Ai {
                 if let Some(usage) = response.usage {
                     super::spans::record_usage(&span, &usage);
                     completed = completed.with_usage(usage);
-                    if let Some(meta) = model_meta {
-                        completed = completed.with_cost(meta.estimate_cost(&usage));
+                    if let Some(cost) = model_meta
+                        .as_ref()
+                        .and_then(|meta| meta.estimate_cost(&usage))
+                    {
+                        completed = completed.with_cost(cost);
                     }
                 }
                 run.emit(completed);
@@ -370,10 +378,19 @@ impl Ai {
         let mut request = self.build_request(json_schema)?;
         self.inner.check_model_allowed(&request.model)?;
         let provider = self.inner.providers.resolve(&request.model)?;
+        request.model_info = self.inner.models.resolve(&request.model).await;
+        super::provider::ensure_image_output_capturable(
+            &request.model,
+            request.model_info.as_deref(),
+            self.inner.artifacts.is_some(),
+        )?;
         apply_structured_fallback(&mut request, provider.as_ref());
+        let request = request.normalize_media_for_wire();
+        request.ensure_media_support()?;
+        request.ensure_tool_support()?;
         let cx = self.provider_context(provider.id()).await?;
         let model = request.model.clone();
-        let model_meta = super::catalog::lookup(&model);
+        let model_meta = request.model_info.clone();
         let span = super::spans::model_span(&model, provider.id(), None);
 
         let model_step = self.tracer.as_ref().map(|run| {
@@ -391,7 +408,7 @@ impl Ai {
             if let Some(parent) = &self.parent_step {
                 started = started.with_parent(parent.clone());
             }
-            if let Some(meta) = model_meta {
+            if let Some(meta) = model_meta.as_deref() {
                 started = annotate_headroom(started, meta, &request.messages, request.max_tokens);
             }
             span.in_scope(|| run.emit(started));
@@ -484,6 +501,8 @@ impl Ai {
                                 output_tokens: reported.output_tokens,
                                 cache_read_tokens: reported.cache_read_tokens,
                                 cache_creation_tokens: reported.cache_creation_tokens,
+                                cache_write_1h_tokens: reported.cache_write_1h_tokens,
+                                web_search_requests: reported.web_search_requests,
                             });
                         }
                     }
@@ -546,8 +565,11 @@ impl Ai {
                         .with_model(model);
                     if let Some(usage) = response.usage {
                         completed = completed.with_usage(usage);
-                        if let Some(meta) = model_meta {
-                            completed = completed.with_cost(meta.estimate_cost(&usage));
+                        if let Some(cost) = model_meta
+                            .as_ref()
+                            .and_then(|meta| meta.estimate_cost(&usage))
+                        {
+                            completed = completed.with_cost(cost);
                         }
                     }
                     run.emit(completed);
@@ -578,7 +600,13 @@ impl Ai {
 fn apply_structured_fallback(request: &mut GenerateRequest, provider: &dyn Provider) {
     // Check the capability before touching the schema: a provider with native
     // schema support (the common case) returns here with no clone.
-    if provider.capabilities().json_schema {
+    if provider.capabilities().json_schema
+        && request
+            .model_info
+            .as_ref()
+            .and_then(|model| model.structured_output)
+            != Some(false)
+    {
         return;
     }
     let Some(schema) = request.json_schema.clone() else {
@@ -611,11 +639,11 @@ pub(crate) fn reclassify_overflow(err: AgenkitError) -> AgenkitError {
 /// errors or truncates; W7 owns the compaction decision.
 fn annotate_headroom(
     event: TraceEvent,
-    model: &super::catalog::Model,
+    model: &super::Model,
     messages: &[Message],
     max_tokens: Option<u32>,
 ) -> TraceEvent {
-    let max_output = max_tokens.unwrap_or(model.max_output);
+    let max_output = max_tokens.or(model.max_output).unwrap_or_default();
     let headroom = super::overflow::context_headroom(model, messages, max_output);
     if headroom.over {
         event

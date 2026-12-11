@@ -16,6 +16,9 @@ mod identity;
 /// observer) used by both the single-shot typed agent loop and the long-lived
 /// runtime, so the engine lives once and both lifecycles emit the same trace.
 mod loop_core;
+mod model;
+mod model_registry;
+mod model_sources;
 pub mod oauth;
 pub mod observe;
 pub mod overflow;
@@ -47,10 +50,11 @@ pub use artifact::{
     ArtifactSinkCapabilities, Artifacts, BlobArtifactSink, MediaStream, MediaStreamMode,
     MediaStreamSpec, MemoryArtifactSink, NewArtifact, verify_artifact_sink,
 };
+pub use async_trait::async_trait;
 pub use bridge::{PublicFlowError, stream_filter};
 pub use catalog::{
-    GenerationKind, GenerationModel, ImageGenerationConfig, Model, ModelPricing,
-    VideoGenerationConfig, generation_models, lookup_generation, models,
+    GenerationKind, GenerationModel, ImageGenerationConfig, VideoGenerationConfig,
+    generation_models, lookup_generation,
 };
 pub use code_mode::{CODE_MODE_TOOL_ID, CodeModeInput, CodeModeTool};
 pub use context::{AiContext, AiToolContext, AppState, EmbedContext, RetrievalContext};
@@ -59,6 +63,14 @@ pub use embed::{AiEmbedder, DynEmbedder, EmbedderRegistry};
 pub use flow::{AiFlowContext, Flow, FlowDef, FlowHandler, FlowRegistry, RetrieveBuilder};
 pub use generate::{Ai, AiStructured};
 pub use identity::{AuthUser, AuthenticationRequired, Permission, Principal, Role};
+pub use model::{Model, ModelInfo, PriceTier, Pricing, ThinkingStyle};
+pub use model_registry::{
+    DEFAULT_MODEL_REFRESH_INTERVAL, ModelRegistry, ModelRegistryBuilder, ModelSource, PriceSource,
+    RefreshFailure, RefreshFailureReason, RefreshReport, RefreshSourceKind,
+};
+pub use model_sources::{FilePrices, ModelsDev, OpenAiModelSource, OpenRouterModelSource};
+#[doc(hidden)]
+pub use model_sources::{ModelDiscoveryHttp, model_limit, model_rows, model_time};
 pub use oauth::{
     Authorization, OAuthConfig, OAuthCredentials, OAuthError, OAuthToken, OAuthTokenStore,
     StoreFuture, begin_authorization, complete_authorization, refresh,

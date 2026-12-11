@@ -6,15 +6,15 @@
 //! pointing [`OpenAiProvider::with_base_url`] at the target.
 //!
 //! ```no_run
-//! use agk::server::{Agenkit, models};
+//! use agk::server::{Agenkit};
 //! use agk_oai::OpenAiProvider;
 //! use agk_core::ModelRef;
 //!
 //! let agenkit = Agenkit::builder()
 //!     // Credentials are read from OPENAI_API_KEY — server-only (§D10).
 //!     .provider(OpenAiProvider::from_env("openai").expect("OPENAI_API_KEY"))
-//!     .default_model(models::openai::GPT_4O_MINI)              // a typed handle for a known model
-//!     // ...or any open-weight model behind a gateway the catalog doesn't index:
+//!     .default_model("openai/gpt-4o-mini")
+//!     // ...or any open-weight model behind a gateway the registry doesn't index:
 //!     //   .default_model(ModelRef::new("openrouter/qwen/qwen3"))
 //!     .build()
 //!     .unwrap();
@@ -29,6 +29,8 @@
 #![forbid(unsafe_code)]
 
 mod decisions;
+mod model_source;
+pub use model_source::GeminiModelSource;
 mod thought_summary;
 mod wire;
 
@@ -49,7 +51,6 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use wire::{ChatRequest, ChatResponse, StreamEvent};
 
 pub use decisions::DecisionFormat;
-pub use wire::model_supports_reasoning;
 
 /// The default OpenAI API base URL.
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
@@ -80,12 +81,12 @@ pub enum MaxTokensParam {
 
 /// Which reasoning-request field a Chat Completions request sends when a
 /// [`ThinkingLevel`](agk_core::ThinkingLevel) is set for a
-/// reasoning-capable model (per the catalog).
+/// reasoning-capable model (per the registry).
 ///
 /// OpenAI and most compatible gateways take a `reasoning_effort` string;
 /// DashScope (Alibaba Cloud Model Studio / Qwen3) takes an `enable_thinking`
 /// boolean for toggle-only models. Newer models can advertise effort levels
-/// in the model catalogue. Default is
+/// in the model registry. Default is
 /// [`ThinkingParam::ReasoningEffort`]; `QwenProvider` overrides (see
 /// [`OpenAiProvider::with_thinking_param`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

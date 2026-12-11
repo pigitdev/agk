@@ -3,17 +3,16 @@
 //!
 //! Qwen's DashScope compatible-mode API follows OpenAI's
 //! `/chat/completions` wire shape, so this crate delegates protocol handling to
-//! `agk-oai` while providing Qwen defaults, credentials, and typed
-//! model handles.
+//! `agk-oai` while providing Qwen defaults, and credentials.
 //!
 //! ```no_run
 //! use agk::server::Agenkit;
-//! use agk_qwen::{QwenProvider, models};
+//! use agk_qwen::{QwenProvider};
 //!
 //! let agenkit = Agenkit::builder()
 //!     // Credentials are read from DASHSCOPE_API_KEY — server-only (§D10).
 //!     .provider(QwenProvider::from_env("qwen").expect("DASHSCOPE_API_KEY"))
-//!     .default_model(models::QWEN_PLUS)
+//!     .default_model("qwen/qwen-plus")
 //!     .build()
 //!     .unwrap();
 //! # let _ = agenkit;
@@ -42,16 +41,6 @@ pub const DEFAULT_BASE_URL: &str = "https://dashscope.aliyuncs.com/compatible-mo
 
 /// The US-region DashScope OpenAI-compatible API base URL.
 pub const US_BASE_URL: &str = "https://dashscope-us.aliyuncs.com/compatible-mode/v1";
-
-/// Generated typed handles for known Qwen model aliases.
-///
-/// These are re-exported from `agk::server::models::qwen`, whose
-/// names are produced by `gen-model-catalog` from LiteLLM's model data. The
-/// provider strips the `qwen/` namespace before sending the request, so
-/// `models::QWEN_PLUS` is sent to DashScope as `qwen-plus`.
-pub mod models {
-    pub use agk::server::models::qwen::*;
-}
 
 /// A Qwen provider backed by DashScope compatible-mode Chat Completions.
 #[derive(Clone)]

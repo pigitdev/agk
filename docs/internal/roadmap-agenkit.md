@@ -20,7 +20,7 @@ gated. The redaction boundary does not move: everything below adds richness
 
 | # | workstream | ships | gate |
 |---|---|---|---|
-| **W1** | **Model catalog** | A `Model` descriptor (context window, max output, reasoning/vision support, input/output/cache **prices**) + a curated, host-only catalog keyed by `ModelRef`; resolution in `Ai::resolve_model`. | Every built-in alias resolves to a descriptor; an unknown alias degrades to `None` with a one-time warn (never a hard error); catalog stays out of the wasm bundle. |
+| **W1** | **Model registry** | Host-only model limits and capabilities from live sources, with independent price sources. | Resolution uses the in-memory snapshot and unknown metadata degrades gracefully. |
 | **W2** | **Usage · cost · cache metering** | `Usage` gains `cache_read_tokens` / `cache_creation_tokens`; `CostEstimate` is actually computed (`cost(model, usage)` from W1 rates); the already-wired `observe.rs` cost path gets its allow-list keys; the dead `FlowStreamEvent::UsageUpdate` is emitted. | A live Anthropic + OpenAI-compat call yields populated cost **and** cache tokens in the trace; cost within ε of a hand-computed figure. |
 | **W3** | **Context-window survival** | An overflow detector — provider-error matcher **+** proactive `usage.input > context_window − headroom` (needs W1) — surfaced as a typed signal (`AgenkitError::ContextOverflow` + a pre-call estimate). | A synthetic overflow from each provider is detected and classified; the proactive trigger fires at the configured headroom; the signal is consumable by W7. |
 | **W4** | **Reasoning ("thinking") content** | `ContentPart::Thinking { text, signature }` (server-side, opaque signature passthrough); providers parse + replay it; a thinking-level control on the request. **Redaction-gated at the wire.** | A reasoning model's thinking + signature round-trips across a 2-turn server-side run; the client wire carries **zero** thinking under default `StreamMode` (redaction test green). |
@@ -34,21 +34,16 @@ gated. The redaction boundary does not move: everything below adds richness
 
 ## Workstream detail (touchpoints)
 
-### W1 — Model catalog *(keystone)*
+### W1 — Live model registry
 
-A bare `ModelRef("provider/model")` is fine to hand a provider, but a loop needs each model's **context window** (W3 + a UI meter), **price rates** (W2), and **reasoning/vision support** (W4). Everything else leans on this.
-
-- **New:** `Model` descriptor in `pocopine-agenkit-core` (sibling to `Usage`/`CostEstimate` in `src/trace.rs`, or a new `src/model.rs`): `{ alias, provider, context_window, max_output, supports_reasoning, supports_vision, price: { input, output, cache_read, cache_creation } }` (per-Mtok). Serde + JsonSchema.
-- **New:** a curated catalog (small, hand-maintained or codegen'd, **host-only**, never in the wasm bundle) + a lookup `catalog::get(&ModelRef) -> Option<&Model>`.
-- **Edit:** `crates/pocopine-agenkit/src/server/generate.rs` — `resolve_model()` (≈L100) resolves the descriptor alongside the `ModelRef`; carry it on `GenerateRequest` (`provider.rs` L79) as `model_meta: Option<Model>` so tracing/cost/streaming can reach it.
-- Capability note: per-model `supports_*` supersedes today's provider-wide `ProviderCapabilities` (`provider.rs` L32) for the degrade decision; keep the provider flags as the coarse fallback.
+The host configures the [live registry](../guides/agenkit/model-registry.md) with provider and price sources. A generation request carries the resolved model metadata. Model capability checks work alongside the provider's transport capabilities. An unknown alias has no local limits or price.
 
 ### W2 — Usage · cost · cache metering
 
 Most of the plumbing already exists and is simply unpopulated.
 
 - **Edit (core):** `pocopine-agenkit-core/src/trace.rs` — `Usage` (L15) gains `cache_read_tokens` / `cache_creation_tokens` (`#[serde(default)]` → non-breaking); add `TraceEvent::with_cost()` (the `cost: Option<CostEstimate>` field at L98 already exists).
-- **New:** `cost(model: &Model, usage: &Usage) -> CostEstimate` (uses W1 rates; bills cache reads/writes at their own rate — e.g. Anthropic 1h cache-write ≈ 2× input).
+- **New:** `Model::estimate_cost(&self, usage: &Usage) -> Option<CostEstimate>` (uses W1 rates; bills cache reads/writes at their own rate — e.g. Anthropic 1h cache-write ≈ 2× input).
 - **Edit (runtime):** `generate.rs` `run()`/`run_streamed()` (≈L148–162 / L308–335) — after the provider returns `usage`, compute cost and attach it before emitting `ai_model_response`.
 - **Edit (observe):** `server/observe.rs` `to_observed_event()` already maps cost if present (L85–89); add `cost_amount` / `cost_currency` + the cache-token keys to `PUBLIC_FIELD_KEYS` (L116).
 - **Edit (providers):** `WireUsage` in `pocopine-agenkit-anthropic/src/wire.rs` (L322) parses `cache_read_input_tokens` / `cache_creation_input_tokens` (sent today, discarded); `pocopine-agenkit-oai/src/wire.rs` (L481) parses `prompt_tokens_details.cached_tokens`.
@@ -118,7 +113,7 @@ The durable, multi-turn conversation layer the loop runs on. agenkit stays state
 - **The §D10 redaction boundary does not move.** Every capability above adds richness *server-side*. The wire only ever speaks `FlowStreamEvent`, and every variant is classified in `stream_filter` (won't compile otherwise). Default `StreamMode` hides thinking and progress. Prompts, reasoning, provider payloads, and credentials never cross to the client.
 - **agenkit stays a stateless SDK.** No conversation state in the agenkit crates; durability is W7's job. One request → one streamed result remains the core contract.
 - **Additive-first.** New `ContentPart` / `StreamChunk` / `FlowStreamEvent` variants and `#[serde(default)]` `Usage` fields are non-breaking on the wire (the stream already has an `Unknown` fallback). The only exhaustive-match breaks are internal (`generate.rs`) or the *intentional* `stream_filter` gate. The flow/tool/agent authoring surface (`#[ai_tool]`, `#[ai_flow]`, `ctx.*`) is frozen.
-- **The catalog is curated, overridable, and host-only.** Never ship a model catalog in the wasm bundle.
+- **The model registry is host-only.** Hosts can override entries and choose which sources to trust.
 - **pocopine ships a credential *trait*, not a vault.** App-runtime secret management stays out of pocopine (the deploy-time `credentials.toml` is unrelated and unchanged).
 - **Opinionated.** One canonical way per capability; no parallel mechanisms.
 

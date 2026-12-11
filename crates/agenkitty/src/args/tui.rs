@@ -154,6 +154,8 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
             tasks.spawn(async move {
                 if discover {
                     model_catalogue::discover(&mut session.provider).await;
+                } else {
+                    model_catalogue::initialize(&mut session.provider).await;
                 }
                 if let Some(settings) = settings {
                     let _ = settings.restore(&mut session, explicit_model);
@@ -300,7 +302,10 @@ impl SavedSettings {
             provider.allow_model.push(configured[0].clone());
         }
         if provider.models(&env)?.first() == Some(&self.model)
-            && effort_levels(&self.model).contains(&self.effort)
+            && provider
+                .registry
+                .as_ref()
+                .is_some_and(|registry| effort_levels(registry, &self.model).contains(&self.effort))
         {
             session.effort.get_or_insert(self.effort);
         }
@@ -378,12 +383,21 @@ mod tests {
             };
             args.options
         };
+        let registry = std::sync::Arc::new(agk::server::ModelRegistry::default());
+        registry
+            .register(agk::server::ModelInfo {
+                reasoning: Some(true),
+                effort_levels: Some(vec!["low".into(), "high".into()]),
+                ..agk::server::ModelInfo::new("openai/gpt-5")
+            })
+            .unwrap();
         let mut restored = options(&["--allow-model", "gpt-5"]);
         let preferences = SavedSettings {
             model: "openai/gpt-5".to_owned(),
             effort: ThinkingLevel::Low,
             tool_profile: ToolProfile::ReadOnly,
         };
+        restored.provider.registry = Some(registry);
         preferences.restore(&mut restored, false).unwrap();
         let models = |options: &SessionOptions| {
             let env = options.provider.read_env_file().unwrap();

@@ -93,10 +93,8 @@ string_id!(
 /// The server allowlists aliases per app/flow before resolving them to a
 /// host-side provider; clients never send raw provider ids (§D10).
 ///
-/// Holds a `Cow<'static, str>` so a known model can be a `const` — the
-/// generated `models` handles (`models::anthropic::CLAUDE_OPUS_4_8`) are
-/// borrowed-`'static`, while [`ModelRef::new`] owns an arbitrary alias (an
-/// open-weight model behind a gateway the catalog doesn't index).
+/// Holds a `Cow<'static, str>` so fixed aliases can borrow a literal and
+/// dynamic aliases can own their strings.
 #[derive(
     Clone,
     Debug,

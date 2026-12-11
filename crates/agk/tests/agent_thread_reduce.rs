@@ -6,7 +6,7 @@ mod common;
 
 use agk::server::{
     Agenkit, AiAgent, AiAgentBuilder, AiFlowContext, AiTool, AiToolContext, BoxFuture, Flow,
-    MockProvider, models,
+    MockProvider, Model, ModelRegistry,
 };
 use agk_core::{AgenkitResult, ModelRef, Role, ToolDescriptor};
 use common::{block_on, capture};
@@ -273,7 +273,12 @@ fn compaction_runtime() -> Agenkit {
     // A 40k-char answer per turn: two turns (~20k tokens) overflow gpt-3.5-turbo's
     // 16385-token window, tripping post-turn compaction.
     let huge = "x".repeat(40_000);
+    let registry = std::sync::Arc::new(ModelRegistry::default());
+    registry
+        .register(Model::new("openai/gpt-3.5-turbo", 16_385, 4_096))
+        .unwrap();
     Agenkit::builder()
+        .model_registry(registry)
         .provider(
             MockProvider::new("openai")
                 // The summarize call is the only plain-text (no-schema) request,
@@ -282,7 +287,7 @@ fn compaction_runtime() -> Agenkit {
                 .default_text("COMPACTED-SUMMARY")
                 .default_structured(serde_json::json!({ "answer": huge })),
         )
-        .default_model(models::openai::GPT_3_5_TURBO)
+        .default_model("openai/gpt-3.5-turbo")
         .flow(Flow::new("compaction", compaction_flow))
         .build()
         .unwrap()

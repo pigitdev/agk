@@ -27,6 +27,12 @@ pub struct Usage {
     /// rate; 0 for providers that don't bill cache writes, e.g. OpenAI).
     #[serde(default)]
     pub cache_creation_tokens: u64,
+    /// The one-hour subset of cache creation. Remaining writes use the five-minute rate.
+    #[serde(default)]
+    pub cache_write_1h_tokens: u64,
+    /// Number of billable web search requests.
+    #[serde(default)]
+    pub web_search_requests: u64,
 }
 
 impl Usage {
@@ -36,7 +42,7 @@ impl Usage {
             input_tokens,
             output_tokens,
             cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            ..Self::default()
         }
     }
 
@@ -45,7 +51,14 @@ impl Usage {
     pub fn with_cache(mut self, cache_read_tokens: u64, cache_creation_tokens: u64) -> Self {
         self.cache_read_tokens = cache_read_tokens;
         self.cache_creation_tokens = cache_creation_tokens;
+        self.cache_write_1h_tokens = 0;
         self
+    }
+
+    /// Cache writes with a five-minute or unspecified lifetime.
+    pub fn cache_write_5m_tokens(&self) -> u64 {
+        self.cache_creation_tokens
+            .saturating_sub(self.cache_write_1h_tokens)
     }
 
     /// Total processed tokens (input + output + cache read + cache creation).
@@ -56,7 +69,7 @@ impl Usage {
             .saturating_add(self.cache_creation_tokens)
     }
 
-    /// Sum two usage records (all four token classes).
+    /// Sum two usage records.
     pub fn merge(self, other: Self) -> Self {
         Self {
             input_tokens: self.input_tokens.saturating_add(other.input_tokens),
@@ -67,6 +80,12 @@ impl Usage {
             cache_creation_tokens: self
                 .cache_creation_tokens
                 .saturating_add(other.cache_creation_tokens),
+            cache_write_1h_tokens: self
+                .cache_write_1h_tokens
+                .saturating_add(other.cache_write_1h_tokens),
+            web_search_requests: self
+                .web_search_requests
+                .saturating_add(other.web_search_requests),
         }
     }
 }

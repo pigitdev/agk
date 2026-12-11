@@ -256,8 +256,9 @@ pub(crate) async fn run(options: SessionOptions) -> Result<()> {
 pub(crate) async fn run_stream(
     input: impl AsyncBufRead + Unpin,
     output: impl AsyncWrite + Unpin,
-    options: SessionOptions,
+    mut options: SessionOptions,
 ) -> Result<()> {
+    options.initialize_model_registry().await;
     serve(
         input,
         output,
@@ -1017,13 +1018,6 @@ impl Agent {
         }
         let content = context.finish();
         let images = has_images(&content);
-        if images && !self.options.accepts_image_prompts() {
-            return Some(error(
-                id,
-                -32602,
-                "Image prompts are unavailable under the host model configuration",
-            ));
-        }
         if !images && content.as_text().trim().is_empty() {
             return Some(error(id, -32602, "Prompt content is empty"));
         }

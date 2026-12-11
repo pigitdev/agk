@@ -553,7 +553,12 @@ impl FrameworkRunner {
             .map(|settings| settings.workspace.as_path())
     }
 
-    pub(crate) fn with_session_settings(mut self, settings: SessionSettings) -> Self {
+    pub(crate) fn model_registry(&self) -> &Arc<agk::server::ModelRegistry> {
+        self.agenkit.model_registry()
+    }
+
+    pub(crate) fn with_session_settings(mut self, mut settings: SessionSettings) -> Self {
+        settings.registry = self.model_registry().clone();
         self.settings = Some(settings);
         self
     }
@@ -636,12 +641,18 @@ impl FrameworkRunner {
         } else {
             None
         };
-        if content.as_ref().is_some_and(has_images) && !model_accepts_images(&options.model) {
+        if content.as_ref().is_some_and(has_images)
+            && model_accepts_images(self.model_registry(), &options.model) == Some(false)
+        {
             return Err(UnsupportedImageModel.into());
         }
         let model = ModelRef::new(options.model.clone());
         let thought_summaries = self.settings.as_ref().is_some_and(|settings| {
-            settings.thought_summaries && agk_oai::model_supports_reasoning(&model)
+            settings.thought_summaries
+                && self
+                    .model_registry()
+                    .lookup(&model)
+                    .is_some_and(|entry| entry.reasoning == Some(true))
         });
         let mut config = AgentConfig::new()
             .model(model)
@@ -1770,7 +1781,7 @@ mod tests {
         .unwrap()
         .with_approver(Arc::new(crate::policy::StaticApprover(true)))
         .with_session_settings(SessionSettings {
-            model_listing: Default::default(),
+            registry: Default::default(),
             workspace: root.clone(),
             models: vec!["local/default".into()],
             default_effort: None,
@@ -1874,7 +1885,16 @@ mod tests {
         let last = Arc::new(Mutex::new(None));
         let default_model = "anthropic/claude-haiku-4-5";
         let chosen_model = "anthropic/claude-sonnet-4-6";
+        let registry = Arc::new(agk::server::ModelRegistry::default());
+        registry
+            .register(agk::server::ModelInfo {
+                reasoning: Some(true),
+                effort_levels: Some(vec!["high".into()]),
+                ..agk::server::ModelInfo::new(chosen_model)
+            })
+            .unwrap();
         let builder = Agenkit::builder()
+            .model_registry(registry)
             .provider(RecordingProvider(last.clone()))
             .default_model(ModelRef::new(default_model));
         let runner = FrameworkRunner::from_builder_with_repo_tools_and_session_root(
@@ -1884,7 +1904,7 @@ mod tests {
         )
         .unwrap()
         .with_session_settings(SessionSettings {
-            model_listing: Default::default(),
+            registry: Default::default(),
             workspace: root.to_path_buf(),
             models: vec![default_model.into(), chosen_model.into()],
             default_effort: None,

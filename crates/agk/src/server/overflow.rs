@@ -9,7 +9,7 @@
 //!   [`AgenkitError::ContextOverflow`](agk_core::AgenkitError::ContextOverflow)
 //!   (callers branch on the kind to compact + retry).
 //! * **Proactive** — [`context_headroom`] estimates the input against the
-//!   model's [`Model::context_window`](super::catalog::Model) *before* the call,
+//!   model's [`Model::context_window`](super::Model) *before* the call,
 //!   so a session can compact in advance.
 //!
 //! Both are advisory: the estimate is a coarse heuristic, and this module never
@@ -22,7 +22,7 @@
 
 use agk_core::{ContentPart, Message, Role, ToolDescriptor};
 
-use super::catalog::Model;
+use super::Model;
 
 /// Tokens kept free below the context window when predicting overflow — covers
 /// estimate error + per-request framing the heuristic doesn't model.
@@ -126,7 +126,10 @@ pub(crate) fn needs_compaction(
     fixed: u64,
     max_output: u32,
 ) -> bool {
-    let room = u64::from(model.context_window)
+    let Some(window) = model.context_window else {
+        return false;
+    };
+    let room = u64::from(window)
         .saturating_sub(u64::from(max_output))
         .saturating_sub(fixed)
         .saturating_sub(MARGIN);
@@ -168,13 +171,14 @@ pub struct ContextHeadroom {
 /// never truncates or errors.
 pub fn context_headroom(model: &Model, messages: &[Message], max_output: u32) -> ContextHeadroom {
     let estimated_input_tokens = estimate_input_tokens(messages);
-    let over = estimated_input_tokens
-        .saturating_add(u64::from(max_output))
-        .saturating_add(MARGIN)
-        > u64::from(model.context_window);
+    let over = model.context_window.is_some()
+        && estimated_input_tokens
+            .saturating_add(u64::from(max_output))
+            .saturating_add(MARGIN)
+            > u64::from(model.context_window.unwrap_or_default());
     ContextHeadroom {
         estimated_input_tokens,
-        context_window: model.context_window,
+        context_window: model.context_window.unwrap_or_default(),
         max_output,
         over,
     }
@@ -182,7 +186,6 @@ pub fn context_headroom(model: &Model, messages: &[Message], max_output: u32) ->
 
 #[cfg(test)]
 mod tests {
-    use super::super::catalog;
     use super::*;
     use agk_core::Role;
 
@@ -258,13 +261,13 @@ mod tests {
 
     #[test]
     fn headroom_flags_over_and_under() {
-        let model = catalog::lookup(&"openai/gpt-4o".into()).unwrap(); // 128_000
-        let under = context_headroom(model, &[msg("hello there")], 100);
+        let model = Model::new("openai/gpt-4o", 128_000, 16_384); // 128_000
+        let under = context_headroom(&model, &[msg("hello there")], 100);
         assert!(!under.over);
-        assert_eq!(under.context_window, model.context_window);
+        assert_eq!(under.context_window, 128_000);
 
         let huge = msg(&"word ".repeat(200_000)); // ~1M chars -> ~250k tokens
-        let over = context_headroom(model, &[huge], 1000);
+        let over = context_headroom(&model, &[huge], 1000);
         assert!(over.over);
     }
 
@@ -316,9 +319,9 @@ mod tests {
     fn margin_pushes_a_window_sized_prompt_over() {
         // An input estimated at ~the whole window, with zero output budget, is
         // still flagged: input + MARGIN > window.
-        let model = catalog::lookup(&"openai/gpt-4o".into()).unwrap();
-        let chars = (model.context_window as usize) * 4; // ~ window tokens of input
-        let hr = context_headroom(model, &[msg(&"a".repeat(chars))], 0);
+        let model = Model::new("openai/gpt-4o", 128_000, 16_384);
+        let chars = 128_000 * 4; // ~ window tokens of input
+        let hr = context_headroom(&model, &[msg(&"a".repeat(chars))], 0);
         assert!(
             hr.over,
             "estimated {} vs window {}",

@@ -7,7 +7,7 @@
 //! against OpenAPI spec hash `5ce93251…` (see the `reference-anthropic-openapi-spec`
 //! memory). If Anthropic changes the wire shape, refresh these strings.
 
-use agk::server::{GenerateRequest, Provider, ProviderContext, StreamChunk, models};
+use agk::server::{GenerateRequest, Provider, ProviderContext, StreamChunk};
 use agk_anthropic::AnthropicProvider;
 use agk_core::Message;
 use futures::StreamExt;
@@ -21,7 +21,7 @@ fn provider(server: &MockServer) -> AnthropicProvider {
 
 fn text_request() -> GenerateRequest {
     GenerateRequest {
-        model: models::anthropic::CLAUDE_OPUS_4_8,
+        model: "anthropic/claude-opus-4-8".into(),
         messages: vec![Message::user("hi")],
         ..GenerateRequest::default()
     }

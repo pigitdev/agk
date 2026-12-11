@@ -1,6 +1,6 @@
 #![cfg(not(target_arch = "wasm32"))]
 //! The long-lived conversational runtime emits `agk.trace` for its turns —
-//! the same agent/model spans (with token [`Usage`] → catalog cost) the
+//! the same agent/model spans (with token [`Usage`] → registry cost) the
 //! single-shot agent loop does, now that both drive the shared loop core. This is
 //! the regression guard for "conversational turns are metered": before the loop
 //! unification the runtime emitted only its `AgentEvent` firehose and no trace.
@@ -10,16 +10,32 @@
 
 mod common;
 
-use agk::server::{Agenkit, AgentEvent, AgentSession, MockProvider};
+use agk::server::{
+    Agenkit, AgentEvent, AgentSession, MockProvider, Model, ModelRegistry, PriceTier, Pricing,
+};
 use agk_core::{ModelRef, Usage};
 use common::{block_on, capture};
 use tokio_stream::StreamExt;
 
-/// A catalog model so cost is resolvable from usage.
+/// A registry model so cost is resolvable from usage.
 const MODEL: &str = "anthropic/claude-sonnet-4-6";
 
 fn runtime() -> Agenkit {
+    let registry = std::sync::Arc::new(ModelRegistry::default());
+    let mut model = Model::new(MODEL, 200_000, 32_000);
+    model.pricing = Some(Pricing {
+        tiers: vec![PriceTier {
+            input: Some(3.0),
+            output: Some(15.0),
+            cache_read: Some(0.30),
+            cache_write_5m: Some(3.75),
+            ..PriceTier::default()
+        }],
+        web_search_per_1k: None,
+    });
+    registry.register(model).unwrap();
     Agenkit::builder()
+        .model_registry(registry)
         .provider(
             MockProvider::new("anthropic")
                 .default_text("hi there")
@@ -66,7 +82,7 @@ fn a_conversational_turn_emits_model_trace_with_cost() {
         "the turn should emit a model response: {:?}",
         cap.names()
     );
-    // ...carrying the catalog-derived cost — conversational turns are now metered.
+    // ...carrying the registry-derived cost — conversational turns are now metered.
     assert!(
         cap.costs().iter().any(|c| (c - expected).abs() < 1e-9),
         "expected a model-response cost ~{expected}, captured {:?}",

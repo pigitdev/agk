@@ -1,6 +1,6 @@
 #![cfg(not(target_arch = "wasm32"))]
 //! W2 metering: cache-aware [`Usage`] flows through the trace as a populated
-//! cost (resolved from the model catalog), and the streaming path emits the
+//! cost (resolved from the model registry), and the streaming path emits the
 //! `UsageUpdate` event carrying the token counts (incl. cache).
 //!
 //! Both assertions live in one test on purpose: the cost check reads emitted
@@ -9,11 +9,13 @@
 
 mod common;
 
-use agk::server::{Agenkit, AiFlowContext, Flow, MockProvider};
+use agk::server::{
+    Agenkit, AiFlowContext, Flow, MockProvider, Model, ModelRegistry, PriceTier, Pricing,
+};
 use agk_core::{AgenkitResult, FlowStreamEvent, ModelRef, Usage};
 use common::{block_on, capture};
 
-/// A catalog model so cost is resolvable.
+/// A registry model so cost is resolvable.
 const MODEL: &str = "anthropic/claude-sonnet-4-6";
 
 /// Explicit cache-bearing usage the mock returns: input 1000, output 500,
@@ -27,7 +29,21 @@ async fn chat(_input: (), ctx: AiFlowContext) -> AgenkitResult<String> {
 }
 
 fn runtime() -> Agenkit {
+    let registry = std::sync::Arc::new(ModelRegistry::default());
+    let mut model = Model::new(MODEL, 200_000, 32_000);
+    model.pricing = Some(Pricing {
+        tiers: vec![PriceTier {
+            input: Some(3.0),
+            output: Some(15.0),
+            cache_read: Some(0.30),
+            cache_write_5m: Some(3.75),
+            ..PriceTier::default()
+        }],
+        web_search_per_1k: None,
+    });
+    registry.register(model).unwrap();
     Agenkit::builder()
+        .model_registry(registry)
         .provider(
             MockProvider::new("anthropic")
                 .default_text("hi there")
@@ -66,6 +82,7 @@ fn metering_carries_cost_in_trace_and_usage_update_on_stream() {
             output_tokens,
             cache_read_tokens,
             cache_creation_tokens,
+            ..
         } = event
         {
             found = Some((
@@ -82,7 +99,7 @@ fn metering_carries_cost_in_trace_and_usage_update_on_stream() {
         "UsageUpdate should be emitted carrying the cache token counts"
     );
 
-    // (2) The model-response trace carries the catalog-derived cost.
+    // (2) The model-response trace carries the registry-derived cost.
     assert!(
         cap.contains("ai_model_response"),
         "no ai_model_response event: {:?}",

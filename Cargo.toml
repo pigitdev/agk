@@ -12,7 +12,6 @@ members = [
     "crates/agk-oai",
     "crates/agk-qwen",
     "crates/agk-tui",
-    "tools/gen-model-catalog",
 ]
 
 [workspace.package]

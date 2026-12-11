@@ -1,6 +1,6 @@
 use std::{
-    collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use agenkitty_core::{
@@ -30,18 +30,11 @@ pub(crate) struct ConfigChange {
 pub(crate) struct SessionSettings {
     pub workspace: PathBuf,
     pub models: Vec<String>,
-    pub model_listing: BTreeMap<String, ModelListing>,
+    pub registry: Arc<agk::server::ModelRegistry>,
     pub default_effort: Option<ThinkingLevel>,
     pub thought_summaries: bool,
     pub default_profile: ToolProfile,
     pub overrides: ConfigChange,
-}
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct ModelListing {
-    pub context: Option<u64>,
-    pub images: Option<bool>,
-    pub reasoning: Option<bool>,
 }
 
 impl SessionSettings {
@@ -84,7 +77,7 @@ impl SessionSettings {
             "session model is outside the host model list"
         );
 
-        let supported = effort_levels(&model);
+        let supported = effort_levels(&self.registry, &model);
         let effort = match change
             .effort
             .or_else(|| saved.is_none().then_some(self.default_effort).flatten())
@@ -134,19 +127,12 @@ impl SessionSettings {
             .models
             .iter()
             .map(|model| {
-                let id = ModelRef::new(model.as_str());
-                let catalog = agk::server::catalog::lookup(&id).or_else(|| {
-                    (id.provider() == Some("openrouter"))
-                        .then(|| agk::server::catalog::lookup(&ModelRef::new(id.model())))
-                        .flatten()
-                });
-                let listed = self.model_listing.get(model).cloned().unwrap_or_default();
-                let context = listed.context.or_else(|| catalog.map(|entry| u64::from(entry.context_window)));
-                let images = listed.images.or_else(|| catalog.map(|entry| entry.vision));
-                let reasoning = listed.reasoning.or_else(|| catalog.map(|entry| entry.reasoning))
-                    .or_else(|| (effort_levels(model).len() > 1).then_some(true));
+                let metadata = self.registry.lookup(&ModelRef::new(model.as_str()));
+                let context = metadata.as_ref().and_then(|entry| entry.context_window);
+                let images = metadata.as_ref().and_then(|entry| entry.vision);
+                let reasoning = metadata.as_ref().and_then(|entry| entry.reasoning);
                 json!({"value":model,"name":model, "_meta":{
-                    "io.github.pigitdev.agk/imageInput":crate::attachments::model_accepts_images(model),
+                    "io.github.pigitdev.agk/imageInput": images == Some(true),
                     (agk_core::stream::MODEL_DETAILS_META):{"contextWindow":context,"images":images,"reasoning":reasoning}
                 }})
             })
@@ -155,11 +141,11 @@ impl SessionSettings {
             "id":"model","name":"Model","type":"select","category":"model",
             "currentValue":config.model,"options":models
         })];
-        let efforts = effort_levels(&config.model);
+        let efforts = effort_levels(&self.registry, &config.model);
         if efforts.len() > 1 {
             controls.push(json!({
                 "id":"effort", "name":"Reasoning effort", "type":"select", "category":"thought_level",
-                "currentValue":config.effort, "options":effort_options(&config.model)
+                "currentValue":config.effort, "options":effort_options(&self.registry, &config.model)
             }));
         }
         controls.push(json!({
@@ -226,38 +212,49 @@ pub(crate) fn session_tool_decision(
     decision
 }
 
-pub(crate) fn effort_levels(model: &str) -> &'static [ThinkingLevel] {
+pub(crate) fn effort_levels(
+    registry: &agk::server::ModelRegistry,
+    model: &str,
+) -> Vec<ThinkingLevel> {
     use ThinkingLevel::{High, Low, Medium, Off};
-    let model = ModelRef::new(model);
-    if let Some(capabilities) = agk::server::catalog::routed_model_capabilities(&model) {
-        if !capabilities.efforts.is_empty() {
-            return &capabilities.efforts;
+    let mut levels = vec![Off];
+    if let Some(entry) = registry.lookup(&ModelRef::new(model))
+        && entry.reasoning != Some(false)
+    {
+        if let Some(advertised) = &entry.effort_levels {
+            levels.extend(
+                advertised
+                    .iter()
+                    .filter_map(|level| parse_choice::<ThinkingLevel>(level).ok())
+                    .filter(|level| *level != Off),
+            );
+            levels.sort_by_key(|level| match level {
+                Off => 0,
+                ThinkingLevel::Minimal => 1,
+                Low => 2,
+                Medium => 3,
+                High => 4,
+                ThinkingLevel::ExtraHigh => 5,
+                ThinkingLevel::Max => 6,
+            });
+            levels.dedup();
+        } else if entry.thinking_style == Some(agk::server::ThinkingStyle::Budget) {
+            levels.extend([Low, Medium, High]);
+        } else if entry.reasoning == Some(true) {
+            levels.push(Medium);
         }
-        return match model.provider() {
-            Some("qwen") if capabilities.toggle || capabilities.budget => &[Off, Medium],
-            Some("anthropic" | "gemini") if capabilities.budget => &[Off, Low, Medium, High],
-            _ => &[Off],
-        };
     }
-    &[Off]
+    levels
 }
 
-pub(crate) fn effort_options(model: &str) -> Vec<Value> {
-    let capabilities = agk::server::catalog::model_capabilities(&ModelRef::new(model));
-    effort_levels(model)
+pub(crate) fn effort_options(registry: &agk::server::ModelRegistry, model: &str) -> Vec<Value> {
+    effort_levels(registry, model)
         .iter()
         .map(|level| {
             let name = match level {
                 ThinkingLevel::Off => "Provider default",
                 ThinkingLevel::Minimal => "Minimal",
                 ThinkingLevel::Low => "Low",
-                ThinkingLevel::Medium
-                    if model.starts_with("qwen/")
-                        && capabilities
-                            .is_none_or(|capabilities| capabilities.efforts.is_empty()) =>
-                {
-                    "Thinking on"
-                }
                 ThinkingLevel::Medium => "Medium",
                 ThinkingLevel::High => "High",
                 ThinkingLevel::ExtraHigh => "Extra High",

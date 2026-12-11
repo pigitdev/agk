@@ -50,6 +50,13 @@ async fn mcp_lists_models_and_only_sessions_in_its_workspace() {
     let expected_session = open_session(workspace.path());
     open_session(other.path());
 
+    let discovery = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::path("/v1beta/models"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"models":[]})),
+        )
+        .mount(&discovery)
+        .await;
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_agk"))
         .args(["mcp", "--path"])
         .arg(workspace.path())
@@ -57,6 +64,11 @@ async fn mcp_lists_models_and_only_sessions_in_its_workspace() {
         .arg(sessions.path())
         .args(["--provider", "gemini", "--allow-model", "gemini-3.8-flash"])
         .env_remove("GEMINI_MODEL")
+        .env(
+            "GEMINI_BASE_URL",
+            format!("{}/v1beta/openai", discovery.uri()),
+        )
+        .env("GEMINI_API_KEY", "fixture-mcp-discovery")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
@@ -110,10 +122,29 @@ async fn openai_and_openrouter_use_their_own_environment_credentials_and_model_i
     ] {
         let key = format!("{provider}-fixture-key");
         let route = format!("/{provider}/chat/completions");
+        let models = if provider == "openrouter" {
+            json!({"data":[{"id":model,"supported_parameters":["reasoning","tools"]}]})
+        } else {
+            json!({"data":[{"id":model}]})
+        };
+        Mock::given(method("GET"))
+            .and(path(format!("/{provider}/models")))
+            .and(header("Authorization", format!("Bearer {key}").as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(models))
+            .mount(&server)
+            .await;
+        let (effort, expected) = if provider == "openrouter" {
+            (
+                "medium",
+                json!({"model": model, "reasoning_effort": "medium"}),
+            )
+        } else {
+            ("off", json!({"model": model}))
+        };
         Mock::given(method("POST"))
             .and(path(route))
             .and(header("Authorization", format!("Bearer {key}").as_str()))
-            .and(body_partial_json(json!({"model": model, "reasoning_effort": "high"})))
+            .and(body_partial_json(expected))
             .respond_with(ResponseTemplate::new(200).set_body_raw(
                 "data: {\"choices\":[{\"delta\":{\"content\":\"wire fixture matched\"}}]}\n\ndata: [DONE]\n\n",
                 "text/event-stream",
@@ -122,7 +153,7 @@ async fn openai_and_openrouter_use_their_own_environment_credentials_and_model_i
             .mount(&server)
             .await;
         let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_agk"))
-            .args(["run", "--provider", provider, "--effort", "high", "--path"])
+            .args(["run", "--provider", provider, "--effort", effort, "--path"])
             .arg(workspace.path())
             .args(["--format", "stream-jsonl", "Test the fixture"])
             .env_clear()
@@ -136,11 +167,11 @@ async fn openai_and_openrouter_use_their_own_environment_credentials_and_model_i
             .unwrap();
         let stdout = String::from_utf8(output.stdout).unwrap();
         let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(!stdout.contains(&key) && !stderr.contains(&key));
         assert!(
             output.status.success(),
-            "Provider {provider} fixture failed"
+            "Provider {provider} fixture failed. stdout={stdout} stderr={stderr}"
         );
         assert!(stdout.contains("wire fixture matched"));
-        assert!(!stdout.contains(&key) && !stderr.contains(&key));
     }
 }

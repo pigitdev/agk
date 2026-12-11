@@ -28,8 +28,13 @@ impl std::fmt::Display for UnsupportedImageModel {
 
 impl std::error::Error for UnsupportedImageModel {}
 
-pub(crate) fn model_accepts_images(model: &str) -> bool {
-    agk::server::catalog::model_vision(&ModelRef::new(model)) == Some(true)
+pub(crate) fn model_accepts_images(
+    registry: &agk::server::ModelRegistry,
+    model: &str,
+) -> Option<bool> {
+    registry
+        .lookup(&ModelRef::new(model))
+        .and_then(|model| model.vision)
 }
 
 pub(crate) fn has_images(content: &Content) -> bool {

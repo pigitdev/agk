@@ -108,7 +108,14 @@ pub(crate) trait LoopObserver {
     /// A provider-generated summary of the model's progress.
     fn thought_summary(&self, _summary: &str) {}
     /// The model responded (`usage` = token accounting, if the provider gave it).
-    fn model_response(&self, _step: Option<StepId>, _model: &ModelRef, _usage: Option<Usage>) {}
+    fn model_response(
+        &self,
+        _step: Option<StepId>,
+        _model: &ModelRef,
+        _usage: Option<Usage>,
+        _cost_micros: Option<u64>,
+    ) {
+    }
     /// The conversational turn cancelled the model request.
     fn model_cancelled(&self, _step: Option<StepId>, _model: &ModelRef) {}
     /// An opted-in tool began generating its arguments.
@@ -152,6 +159,9 @@ pub(crate) async fn run_model_step(
     // RFC-122 §4.1 replay: persisted assistant artifact refs become text
     // placeholders before any wire sees them.
     let request = request.normalize_media_for_wire();
+    request.ensure_media_support()?;
+    request.ensure_tool_support()?;
+    let metadata = request.model_info.clone();
     let span = super::spans::model_span(model, provider.id(), None);
     let step = span.in_scope(|| observer.model_request(model));
     if let Some(step) = &step {
@@ -176,7 +186,10 @@ pub(crate) async fn run_model_step(
     if let Some(usage) = response.usage {
         super::spans::record_usage(&span, &usage);
     }
-    span.in_scope(|| observer.model_response(step, model, response.usage));
+    let cost_micros = response
+        .usage
+        .and_then(|usage| metadata.as_ref()?.pricing.as_ref()?.cost_micros(&usage));
+    span.in_scope(|| observer.model_response(step, model, response.usage, cost_micros));
     Ok(response)
 }
 
@@ -200,6 +213,9 @@ pub(crate) async fn run_model_step_streamed(
     // RFC-122 §4.1 replay: persisted assistant artifact refs become text
     // placeholders before any wire sees them.
     let request = request.normalize_media_for_wire();
+    request.ensure_media_support()?;
+    request.ensure_tool_support()?;
+    let metadata = request.model_info.clone();
     let span = super::spans::model_span(model, provider.id(), None);
     let step = span.in_scope(|| observer.model_request(model));
     if let Some(step) = &step {
@@ -287,7 +303,10 @@ pub(crate) async fn run_model_step_streamed(
     if let Some(usage) = response.usage {
         super::spans::record_usage(&span, &usage);
     }
-    span.in_scope(|| observer.model_response(step, model, response.usage));
+    let cost_micros = response
+        .usage
+        .and_then(|usage| metadata.as_ref()?.pricing.as_ref()?.cost_micros(&usage));
+    span.in_scope(|| observer.model_response(step, model, response.usage, cost_micros));
     Ok(response)
 }
 
@@ -665,7 +684,13 @@ impl LoopObserver for TraceObserver<'_> {
         self.run.emit(cancelled);
     }
 
-    fn model_response(&self, step: Option<StepId>, model: &ModelRef, usage: Option<Usage>) {
+    fn model_response(
+        &self,
+        step: Option<StepId>,
+        model: &ModelRef,
+        usage: Option<Usage>,
+        cost_micros: Option<u64>,
+    ) {
         let mut completed = self
             .run
             .event(
@@ -680,11 +705,12 @@ impl LoopObserver for TraceObserver<'_> {
         }
         if let Some(usage) = usage {
             completed = completed.with_usage(usage);
-            // Resolve the catalog-derived cost (W2) so agent/conversational turns
-            // are *metered*, not just token-counted — parity with the `Ai` path.
-            if let Some(meta) = super::catalog::lookup(model) {
-                completed = completed.with_cost(meta.estimate_cost(&usage));
-            }
+        }
+        if let Some(micros) = cost_micros {
+            completed = completed.with_cost(agk_core::CostEstimate::new(
+                "USD",
+                micros as f64 / 1_000_000.0,
+            ));
         }
         self.run.emit(completed);
     }

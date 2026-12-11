@@ -28,7 +28,8 @@ pub(super) struct McpArgs {
     provider: ProviderOptions,
 }
 
-pub(super) async fn run(args: McpArgs) -> Result<()> {
+pub(super) async fn run(mut args: McpArgs) -> Result<()> {
+    super::model_catalogue::initialize(&mut args.provider).await;
     let root = canonical_workspace(&args.path)?;
     let server = Server {
         project_id: root.to_string_lossy().into_owned(),

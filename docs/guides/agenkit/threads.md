@@ -108,15 +108,15 @@ The summary replaces what the kept messages' reasoning blocks were produced
 after, so compaction drops that reasoning: Anthropic's newer models refuse a
 block whose earlier conversation changed.
 
-Both need the model's context window. The generated catalog sizes the models it
-lists; for any other model (a gateway's, a local one) describe it once at
-startup, and compaction and cost metering use it:
+Both use the model's context window from the host's [live registry](model-registry.md). For a gateway or local model, the host can register sizes before building the runtime.
 
 ```rust
-use agk::server::catalog::{self, Model};
+use std::sync::Arc;
+use agk::server::{Model, ModelRegistry};
 
-// Sizes only; otherwise it is treated like a model the catalog does not list.
-catalog::register(Model::new("ollama/qwen3-coder", 65_536, 8_192))?;
+let registry = Arc::new(ModelRegistry::default());
+registry.register(Model::new("ollama/qwen3-coder", 65_536, 8_192))?;
+// Pass the shared registry to Agenkit::builder().model_registry(registry).
 ```
 
 A model nobody sized is never compacted; a provider that rejects an

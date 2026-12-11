@@ -54,6 +54,7 @@ use super::tool::{AiTool, DynTool, ToolRegistry};
 /// Shared, immutable runtime state behind an [`Agenkit`] handle.
 pub(crate) struct AgenkitInner {
     pub(crate) providers: ProviderRegistry,
+    pub(crate) models: Arc<super::ModelRegistry>,
     /// Resolves the provider credential per request (W6), possibly per principal
     /// (BYOK). Defaults to [`EnvCredentials`](super::credentials::EnvCredentials).
     pub(crate) credentials: Arc<dyn super::credentials::ProviderCredentials>,
@@ -108,6 +109,11 @@ impl Agenkit {
     /// The configured default model alias, if any.
     pub fn default_model(&self) -> Option<&ModelRef> {
         self.inner.default_model.as_ref()
+    }
+
+    /// Live metadata shared by all requests on this runtime.
+    pub fn model_registry(&self) -> &Arc<super::ModelRegistry> {
+        &self.inner.models
     }
 
     /// The tool registry.
@@ -532,6 +538,7 @@ fn stream_flow_to_client(
 /// Builder for [`Agenkit`].
 #[derive(Default)]
 pub struct AgenkitBuilder {
+    models: Arc<super::ModelRegistry>,
     providers: ProviderRegistry,
     credentials: Option<Arc<dyn super::credentials::ProviderCredentials>>,
     default_model: Option<ModelRef>,
@@ -547,6 +554,12 @@ pub struct AgenkitBuilder {
 }
 
 impl AgenkitBuilder {
+    /// Use a host-owned live model registry.
+    pub fn model_registry(mut self, models: Arc<super::ModelRegistry>) -> Self {
+        self.models = models;
+        self
+    }
+
     /// Register a provider (consumed and boxed).
     pub fn provider<P: Provider>(mut self, provider: P) -> Self {
         self.providers.register(Arc::new(provider));
@@ -677,6 +690,7 @@ impl AgenkitBuilder {
         Ok(Agenkit {
             inner: Arc::new(AgenkitInner {
                 providers: self.providers,
+                models: self.models,
                 credentials: self
                     .credentials
                     .unwrap_or_else(|| Arc::new(super::credentials::EnvCredentials)),

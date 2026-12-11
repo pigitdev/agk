@@ -45,7 +45,7 @@ with `QWEN_API_KEY` as a local-development fallback.
 ```rust
 let agenkit = Agenkit::builder()
     .provider(AnthropicProvider::from_env("anthropic")?)  // ANTHROPIC_API_KEY
-    .default_model(models::anthropic::CLAUDE_OPUS_4_8)
+    .default_model("anthropic/claude-opus-4-8")
     .build()?;
 ```
 
@@ -79,7 +79,7 @@ impl ProviderCredentials for PerUserKeys {
 let agenkit = Agenkit::builder()
     .provider(AnthropicProvider::new("anthropic", "")) // no baked key — BYOK only
     .credentials(std::sync::Arc::new(PerUserKeys { /* … */ }))
-    .default_model(models::anthropic::CLAUDE_OPUS_4_8)
+    .default_model("anthropic/claude-opus-4-8")
     .build()?;
 ```
 

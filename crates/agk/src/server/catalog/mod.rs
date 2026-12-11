@@ -1,48 +1,9 @@
-//! Model catalog (roadmap W1) — per-model metadata keyed by [`ModelRef`].
-//!
-//! A [`ModelRef`](agk_core::ModelRef) is only a `"provider/model"`
-//! alias; it carries no context window, price, or capability. This module
-//! resolves an alias to a [`Model`] descriptor so the runtime can meter cost,
-//! manage the context window, and pick reasoning behaviour. It is **host-only**
-//! (the whole `server` module is gated off wasm) — never shipped to the client.
-//!
-//! Layout:
-//! - [`catalog`](self) (this file) wires the pieces together;
-//! - `catalog.rs` is the hand-written core — [`Model`]/[`ModelPricing`] and the
-//!   [`lookup`]/[`all`] accessors;
-//! - `generated.rs` is **generated** — the model descriptors (`generated()`,
-//!   each `id` referencing a [`models`] const) plus the typed [`models`] const
-//!   handles themselves.
-//!
-//! The generated descriptors and handles are derived from LiteLLM's open
-//! price/capability data. Refresh with `cargo run -p gen-model-catalog`.
-//! `gemini.rs` adds model presets sourced from Google's model documentation.
-//!
-//! Downstream consumers (cost metering, context-overflow detection) call
-//! [`lookup`]; an unknown alias resolves to `None` and those features degrade
-//! rather than error. A host that knows a model the generated data does not
-//! (a gateway's listing, a local model) describes it with [`register`].
+//! Image and video generation model shapes.
 
-// The hand-written core; the file name mirrors this `catalog` module path on
-// purpose (the generated `generated.rs` sits alongside it).
-mod capabilities;
-#[allow(clippy::module_inception)]
-mod catalog;
-mod gemini;
-mod generated;
 mod generation;
 
-pub use capabilities::{
-    ModelCapabilities, model_capabilities, model_vision, routed_model_capabilities,
-};
-pub use catalog::{Model, ModelPricing, all, lookup, register};
+pub use super::Model;
 pub use generation::{
     GenerationKind, GenerationModel, ImageGenerationConfig, VideoGenerationConfig,
     generation_models, lookup_generation,
 };
-
-/// Typed `ModelRef` const handles for the known models, grouped by provider
-/// (`models::anthropic::CLAUDE_OPUS_4_8`). Generated from the same LiteLLM data
-/// as the descriptors, so they never drift; an open-weight model the catalog
-/// doesn't index still uses `ModelRef::new("provider/model")`.
-pub use generated::models;

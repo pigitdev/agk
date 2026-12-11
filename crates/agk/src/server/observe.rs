@@ -76,6 +76,14 @@ pub fn to_observed_event(event: &TraceEvent) -> ObservedEvent {
                 "cache_creation_tokens".into(),
                 usage.cache_creation_tokens.into(),
             ),
+            (
+                "cache_write_1h_tokens".into(),
+                usage.cache_write_1h_tokens.into(),
+            ),
+            (
+                "web_search_requests".into(),
+                usage.web_search_requests.into(),
+            ),
             ("total_tokens".into(), usage.total().into()),
         ]);
     }

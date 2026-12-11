@@ -249,6 +249,14 @@ async fn gemini_unindexed_tool_calls_keep_arguments_and_private_signatures_acros
         })
         .mount(&server)
         .await;
+    Mock::given(method("GET"))
+        .and(path("/v1beta/models"))
+        .and(header("x-goog-api-key", "fixture-gemini-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "models":[{"name":"models/gemini-4-hydrogen","thinking":true}]
+        })))
+        .mount(&server)
+        .await;
     std::fs::write(cwd.join("fixture.txt"), "fixture content").unwrap();
     let env_file = cwd.join("gemini.env");
     std::fs::write(
@@ -264,7 +272,7 @@ async fn gemini_unindexed_tool_calls_keep_arguments_and_private_signatures_acros
         "--tools",
         "fs.search,fs.read",
         "--effort",
-        "low",
+        "medium",
     ];
     let mut client = Client::launch_with_args(&cwd, None, &args, TIMEOUT).await;
     let id = client.open(&cwd).await;
@@ -336,12 +344,18 @@ async fn gemini_unindexed_tool_calls_keep_arguments_and_private_signatures_acros
     let export = session_command(&cwd, None, &["export", &id]).await;
     assert!(!export.to_string().contains(signature));
 
-    let requests = server.received_requests().await.unwrap();
+    let requests: Vec<_> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.method.as_str() == "POST")
+        .collect();
     assert_eq!(requests.len(), 3);
     for request in &requests[1..] {
         let body: Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(body["model"], "gemini-4-hydrogen");
-        assert_eq!(body["reasoning_effort"], "low");
+        assert_eq!(body["reasoning_effort"], "medium");
         let messages = body["messages"].as_array().unwrap();
         let call = messages
             .iter()
@@ -469,7 +483,16 @@ async fn code_mode_is_default_and_keeps_nested_calls_visible_across_replay() {
         }
     };
     assert_group(&live);
-    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.method.as_str() == "POST")
+            .count(),
+        2
+    );
     client.shutdown().await;
 
     let mut client = Client::launch_with_args(&cwd, None, &args, TIMEOUT).await;
@@ -492,7 +515,16 @@ async fn code_mode_is_default_and_keeps_nested_calls_visible_across_replay() {
             .iter()
             .all(|frame| frame["params"]["update"]["sessionUpdate"] != "tool_call")
     );
-    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.method.as_str() == "POST")
+            .count(),
+        3
+    );
     client.shutdown().await;
 }
 
@@ -564,7 +596,16 @@ async fn invalid_stream_batches_reach_acp_with_typed_errors_and_no_tool_calls() 
                 .iter()
                 .all(|frame| frame["params"]["update"]["sessionUpdate"] != "tool_call")
         );
-        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| request.method.as_str() == "POST")
+                .count(),
+            1
+        );
         client.shutdown().await;
     }
 }
@@ -641,7 +682,13 @@ async fn native_turn_continues_through_tools_until_the_model_answers() {
     let (live, terminal) = client.collect_until(2).await;
     assert_eq!(terminal["result"]["stopReason"], "end_turn");
     assert_eq!(
-        server.received_requests().await.unwrap().len(),
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.method.as_str() == "POST")
+            .count(),
         TOOL_ROUNDS + 1
     );
     client.shutdown().await;
@@ -692,6 +739,16 @@ async fn gemini_effort_and_displayable_thought_summaries_follow_the_active_model
         ))
         .mount(&server)
         .await;
+    Mock::given(method("GET"))
+        .and(path("/v1beta/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "models": [
+                {"name":"models/gemini-4-neon", "thinking":true, "inputTokenLimit":100000},
+                {"name":"models/gemini-3.6-flash", "thinking":false}
+            ]
+        })))
+        .mount(&server)
+        .await;
     let env = cwd.join("gemini.env");
     std::fs::write(
         &env,
@@ -734,15 +791,15 @@ async fn gemini_effort_and_displayable_thought_summaries_follow_the_active_model
             .map(|option| option["value"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
-    assert_eq!(efforts(&created), ["off", "low", "medium", "high", "xhigh"]);
+    assert_eq!(efforts(&created), ["off", "medium"]);
     client
         .send(
             json!(2),
             "session/set_config_option",
-            json!({"sessionId":id,"configId":"effort","value":"xhigh"}),
+            json!({"sessionId":id,"configId":"effort","value":"medium"}),
         )
         .await;
-    assert_eq!(selected(&client.read().await, "effort"), "xhigh");
+    assert_eq!(selected(&client.read().await, "effort"), "medium");
     client
         .send(
             json!(3),
@@ -772,14 +829,20 @@ async fn gemini_effort_and_displayable_thought_summaries_follow_the_active_model
             ("agent_message_chunk", "fixture reply")
         ]
     );
-    let requests = server.received_requests().await.unwrap();
+    let requests: Vec<_> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.method.as_str() == "POST")
+        .collect();
     assert_eq!(requests.len(), 1);
     let request: Value = serde_json::from_slice(&requests[0].body).unwrap();
     assert_eq!(request["model"], "gemini-4-neon");
     assert!(request.get("reasoning_effort").is_none());
     assert_eq!(
         request["extra_body"]["google"]["thinking_config"],
-        json!({"include_thoughts":true,"thinking_level":"xhigh"})
+        json!({"include_thoughts":true,"thinking_level":"medium"})
     );
     assert!(
         request["messages"]
@@ -801,16 +864,18 @@ async fn gemini_effort_and_displayable_thought_summaries_follow_the_active_model
         )
         .await;
     let switched = client.read().await;
-    assert_eq!(
-        efforts(&switched),
-        ["off", "minimal", "low", "medium", "high"]
+    assert!(
+        !switched["result"]["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|option| option["id"] == "effort")
     );
-    assert_eq!(selected(&switched, "effort"), "off");
     client
         .send(
             json!(5),
             "session/set_config_option",
-            json!({"sessionId":id,"configId":"effort","value":"xhigh"}),
+            json!({"sessionId":id,"configId":"effort","value":"medium"}),
         )
         .await;
     assert_eq!(client.read().await["error"]["code"], -32602);
@@ -1208,6 +1273,11 @@ async fn tool_profiles_respect_current_workspace_policy_and_the_saved_ceiling() 
     let config = cwd.join(".agenkitty/config.toml");
     std::fs::write(&config, "[policy]\nwrite_mode = \"deny\"\n").unwrap();
 
+    let discovery = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::path("/v1/models"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({"data":[]})))
+        .mount(&discovery)
+        .await;
     let model_list = Command::new(AGK)
         .args([
             "models",
@@ -1218,14 +1288,16 @@ async fn tool_profiles_respect_current_workspace_policy_and_the_saved_ceiling() 
             "--allow-model",
             "qwen-plus",
         ])
-        .env_remove("QWEN_API_KEY")
+        .env("QWEN_BASE_URL", format!("{}/v1", discovery.uri()))
+        .env("QWEN_API_KEY", "fixture-absent-model-discovery")
         .output()
         .await
         .unwrap();
     assert!(model_list.status.success());
     let models: Value = serde_json::from_slice(&model_list.stdout).unwrap();
     assert_eq!(models[0]["id"], "qwen/qwen3.5-plus");
-    assert_eq!(models[0]["effort_options"][1]["value"], "medium");
+    assert_eq!(models[0]["effort_options"][0]["value"], "off");
+    assert!(models[0]["metadata"].is_null());
     assert_eq!(models[1]["id"], "qwen/qwen-plus");
 
     let tool_list = Command::new(AGK)

@@ -5,7 +5,7 @@
 //! so a drift between our wire decoding and the real contract fails CI, with no
 //! network call. Refresh these fixtures if the upstream schema changes.
 
-use agk::server::{GenerateRequest, Provider, ProviderContext, StreamChunk, models};
+use agk::server::{GenerateRequest, Provider, ProviderContext, StreamChunk};
 use agk_core::Message;
 use agk_oai::OpenAiProvider;
 use futures::StreamExt;
@@ -19,7 +19,7 @@ fn provider(server: &MockServer) -> OpenAiProvider {
 
 fn text_request() -> GenerateRequest {
     GenerateRequest {
-        model: models::openai::GPT_4O_MINI,
+        model: "openai/gpt-4o-mini".into(),
         messages: vec![Message::user("hi")],
         ..GenerateRequest::default()
     }

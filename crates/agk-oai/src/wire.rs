@@ -1,10 +1,9 @@
 //! OpenAI Chat Completions wire types and the mapping to/from Agenkit's
 //! neutral request/response.
 
-use agk::server::catalog::routed_model_capabilities;
 use agk::server::{FinishReason, GenerateRequest, GenerateResponse};
 use agk_core::{
-    AgenkitError, AgenkitResult, Content, ContentPart, Message, ModelRef, ProviderFailure, Role,
+    AgenkitError, AgenkitResult, Content, ContentPart, Message, ProviderFailure, Role,
     ThinkingLevel, ToolCall, ToolNameMap, Usage,
 };
 use serde::{Deserialize, Serialize};
@@ -38,32 +37,6 @@ pub(crate) fn parse_tool_arguments(arguments: &str) -> AgenkitResult<serde_json:
         .map_err(|_| AgenkitError::provider_failure(ProviderFailure::InvalidToolArguments))
 }
 
-/// Whether this Chat Completions model is known to accept reasoning controls.
-/// OpenRouter's model ID can name a catalogued model at its original vendor.
-pub fn model_supports_reasoning(model: &ModelRef) -> bool {
-    if routed_model_capabilities(model)
-        .is_some_and(|caps| !caps.efforts.is_empty() || caps.toggle || caps.budget)
-    {
-        return true;
-    }
-    let routed;
-    let model = if model.provider() == Some("openrouter") {
-        routed = ModelRef::new(model.model());
-        &routed
-    } else {
-        model
-    };
-    agk::server::catalog::lookup(model).is_some_and(|entry| entry.reasoning)
-}
-
-/// Whether the catalog **positively** denies native schema-constrained output
-/// for `model`. An unknown alias passes (the provider decides); a known model
-/// with `structured_output: false` degrades to the `json_object` fallback
-/// instead of sending a `json_schema` response_format the endpoint 400s on.
-fn model_denies_structured_output(model: &ModelRef) -> bool {
-    agk::server::catalog::lookup(model).is_some_and(|m| !m.structured_output)
-}
-
 /// Map a [`ThinkingLevel`] to OpenAI's `reasoning_effort`. `Off` requests none.
 fn reasoning_effort(level: ThinkingLevel) -> Option<&'static str> {
     match level {
@@ -74,6 +47,14 @@ fn reasoning_effort(level: ThinkingLevel) -> Option<&'static str> {
         ThinkingLevel::High => Some("high"),
         ThinkingLevel::ExtraHigh => Some("xhigh"),
         ThinkingLevel::Max => Some("max"),
+    }
+}
+
+fn reasoning_budget(effort: &str) -> u32 {
+    match effort {
+        "high" | "xhigh" | "max" => 24_576,
+        "medium" => 8_192,
+        _ => 1_024,
     }
 }
 
@@ -145,10 +126,12 @@ impl ChatRequest {
     ) -> AgenkitResult<Self> {
         request.ensure_media_support()?;
         request.ensure_tool_support()?;
-        // A model the catalog positively marks structured_output: false can't
+        // A model the registry positively marks structured_output: false can't
         // take native strict json_schema — demote to the json_object fallback
         // (still valid JSON; the runtime validates the shape).
-        let strict_schema = strict_schema && !model_denies_structured_output(&request.model);
+        let metadata = request.model_info.as_deref();
+        let strict_schema =
+            strict_schema && metadata.and_then(|model| model.structured_output) != Some(false);
         let has_tools = !request.tools.is_empty();
         // Collision-safe tool-name map for this request's tools, used for both
         // the tool defs and any replayed assistant tool calls in history.
@@ -201,23 +184,23 @@ impl ChatRequest {
         // Reasoning (W4): only for reasoning-capable models — `Off` and
         // unknown/non-reasoning models send nothing. The endpoint dialect and
         // capabilities decide whether to send a level or a thinking toggle.
-        let wants_reasoning =
-            model_supports_reasoning(&request.model) && request.thinking != ThinkingLevel::Off;
-        let explicit_qwen_effort = thinking_param == ThinkingParam::EnableThinking
-            && routed_model_capabilities(&request.model)
-                .is_some_and(|caps| caps.efforts.contains(&request.thinking));
+        let levels = metadata.and_then(|model| model.effort_levels.as_ref());
+        let wants_reasoning = metadata.is_some_and(|model| {
+            model.reasoning.unwrap_or_else(|| {
+                model.thinking_style.is_some() || levels.is_some_and(|levels| !levels.is_empty())
+            })
+        }) && request.thinking != ThinkingLevel::Off;
+        let effort = reasoning_effort(request.thinking).filter(|effort| {
+            wants_reasoning
+                && levels.is_none_or(|levels| levels.iter().any(|level| level == *effort))
+        });
         let (mut reasoning_effort, enable_thinking) = match thinking_param {
-            ThinkingParam::EnableThinking if explicit_qwen_effort => {
-                (reasoning_effort(request.thinking), None)
-            }
-            ThinkingParam::ReasoningEffort => (
-                wants_reasoning
-                    .then(|| reasoning_effort(request.thinking))
-                    .flatten(),
-                None,
-            ),
+            ThinkingParam::ReasoningEffort => (effort, None),
+            ThinkingParam::EnableThinking if levels.is_some() && effort.is_some() => (effort, None),
             ThinkingParam::EnableThinking => (None, wants_reasoning.then_some(true)),
         };
+        let budget_style = metadata.and_then(|model| model.thinking_style)
+            == Some(agk::server::ThinkingStyle::Budget);
         let mut extra = request.provider_options.clone();
         if tool_replay_scope.is_some()
             && let Some(config) = extra
@@ -229,17 +212,21 @@ impl ChatRequest {
             && !config.contains_key("thinking_budget")
         {
             // Gemini accepts either reasoning_effort or a custom thinking_config.
-            if routed_model_capabilities(&request.model).is_some_and(|caps| caps.budget) {
+            if budget_style {
                 // Gemini documents these Chat Completions effort equivalents.
-                let budget = match effort {
-                    "high" | "xhigh" | "max" => 24_576,
-                    "medium" => 8_192,
-                    _ => 1_024,
-                };
+                let budget = reasoning_budget(effort);
                 config.insert("thinking_budget".into(), budget.into());
             } else {
                 config.insert("thinking_level".into(), effort.into());
             }
+        }
+        if request.model.provider() == Some("openrouter")
+            && budget_style
+            && let Some(effort) = reasoning_effort.take()
+        {
+            extra
+                .entry("reasoning")
+                .or_insert_with(|| serde_json::json!({"max_tokens": reasoning_budget(effort)}));
         }
         // OpenRouter documents its advanced levels in the unified reasoning object.
         if request.model.provider() == Some("openrouter")
@@ -733,27 +720,40 @@ pub(crate) struct WireUsage {
     // `Usage.input_tokens` is the uncached count.
     #[serde(default)]
     pub(crate) prompt_tokens_details: Option<PromptTokensDetails>,
+    #[serde(default)]
+    server_tool_use: Option<ServerToolUsage>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct PromptTokensDetails {
     #[serde(default)]
     pub(crate) cached_tokens: u64,
+    #[serde(default)]
+    cache_write_tokens: u64,
+}
+
+#[derive(Deserialize)]
+struct ServerToolUsage {
+    #[serde(default)]
+    web_search_requests: u64,
 }
 
 impl WireUsage {
     pub(crate) fn into_usage(self) -> Usage {
-        let cached = self
-            .prompt_tokens_details
-            .map(|d| d.cached_tokens)
-            .unwrap_or(0);
-        // `prompt_tokens` includes `cached`; report the uncached remainder as
-        // input. OpenAI doesn't bill cache writes, so cache_creation = 0.
-        Usage::new(
-            self.prompt_tokens.saturating_sub(cached),
+        let (cached, written) = self.prompt_tokens_details.map_or((0, 0), |details| {
+            (details.cached_tokens, details.cache_write_tokens)
+        });
+        let mut usage = Usage::new(
+            self.prompt_tokens
+                .saturating_sub(cached)
+                .saturating_sub(written),
             self.completion_tokens,
         )
-        .with_cache(cached, 0)
+        .with_cache(cached, written);
+        usage.web_search_requests = self
+            .server_tool_use
+            .map_or(0, |tools| tools.web_search_requests);
+        usage
     }
 }
 
@@ -837,7 +837,27 @@ pub(crate) struct StreamFunctionDelta {
 
 #[cfg(test)]
 mod tests {
+    fn metadata(info: agk::server::ModelInfo) -> Option<std::sync::Arc<agk::server::Model>> {
+        Some(std::sync::Arc::new(info.into()))
+    }
+
     use super::*;
+    use agk_core::ModelRef;
+
+    #[test]
+    fn router_usage_preserves_paid_cache_writes_and_web_search() {
+        let wire: WireUsage = serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 150, "completion_tokens": 10,
+            "prompt_tokens_details": {"cached_tokens": 40, "cache_write_tokens": 60},
+            "server_tool_use": {"web_search_requests": 2}
+        }))
+        .unwrap();
+        let usage = wire.into_usage();
+        assert_eq!(usage.input_tokens, 50);
+        assert_eq!(usage.cache_read_tokens, 40);
+        assert_eq!(usage.cache_write_5m_tokens(), 60);
+        assert_eq!(usage.web_search_requests, 2);
+    }
 
     #[test]
     fn make_strict_locks_objects_down() {
@@ -897,13 +917,21 @@ mod tests {
 
     #[test]
     fn structured_output_denial_demotes_strict_to_json_object() {
-        // gpt-3.5-turbo is positively structured_output: false in the catalog:
+        // gpt-3.5-turbo is positively structured_output: false in the registry:
         // even with strict requested and a strict-compatible schema, the wire
         // degrades to json_object instead of a response_format the endpoint
         // rejects. An unknown alias keeps strict (the provider decides).
         let schema = serde_json::json!({"type": "object", "properties": {"x": {"type": "string"}}});
         let request = |model: &str| GenerateRequest {
             model: ModelRef::new(model),
+            model_info: if model == "openai/gpt-3.5-turbo" {
+                metadata(agk::server::ModelInfo {
+                    structured_output: Some(false),
+                    ..agk::server::ModelInfo::new(model)
+                })
+            } else {
+                None
+            },
             messages: vec![Message::new(Role::User, "hi")],
             json_schema: Some(schema.clone()),
             ..GenerateRequest::default()
@@ -940,6 +968,10 @@ mod tests {
     fn toolless_models_fail_fast_at_the_wire() {
         let request = GenerateRequest {
             model: ModelRef::new("openai/gpt-5-chat-latest"),
+            model_info: metadata(agk::server::ModelInfo {
+                tools: Some(false),
+                ..agk::server::ModelInfo::new("openai/gpt-5-chat-latest")
+            }),
             messages: vec![Message::new(Role::User, "hi")],
             tools: vec![agk_core::ToolDescriptor::new("echo", "Echo")],
             ..GenerateRequest::default()
@@ -957,9 +989,13 @@ mod tests {
 
     #[test]
     fn thinking_param_selects_the_reasoning_field() {
-        // qwen-plus is reasoning-capable per the catalog.
+        // qwen-plus is reasoning-capable per the registry.
         let request = GenerateRequest {
             model: ModelRef::new("qwen/qwen-plus"),
+            model_info: metadata(agk::server::ModelInfo {
+                reasoning: Some(true),
+                ..agk::server::ModelInfo::new("qwen/qwen-plus")
+            }),
             messages: vec![Message::new(Role::User, "hi")],
             thinking: ThinkingLevel::Medium,
             ..GenerateRequest::default()
@@ -1001,12 +1037,20 @@ mod tests {
         // `Off` on a reasoning-capable model: nothing, under either dialect.
         let off = GenerateRequest {
             model: ModelRef::new("qwen/qwen-plus"),
+            model_info: metadata(agk::server::ModelInfo {
+                reasoning: Some(true),
+                ..agk::server::ModelInfo::new("qwen/qwen-plus")
+            }),
             messages: vec![Message::new(Role::User, "hi")],
             ..GenerateRequest::default()
         };
-        // A level on a model the catalog marks non-reasoning: nothing either.
+        // A level on a model the registry marks non-reasoning: nothing either.
         let non_reasoning = GenerateRequest {
             model: ModelRef::new("openai/gpt-3.5-turbo"),
+            model_info: metadata(agk::server::ModelInfo {
+                reasoning: Some(false),
+                ..agk::server::ModelInfo::new("openai/gpt-3.5-turbo")
+            }),
             messages: vec![Message::new(Role::User, "hi")],
             thinking: ThinkingLevel::High,
             ..GenerateRequest::default()

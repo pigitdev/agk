@@ -200,6 +200,12 @@ pub enum FlowStreamEvent {
         /// Aggregate cache-creation tokens so far.
         #[serde(default)]
         cache_creation_tokens: u64,
+        /// One-hour cache writes, included in the aggregate cache-creation count.
+        #[serde(default)]
+        cache_write_1h_tokens: u64,
+        /// Billable web search requests so far.
+        #[serde(default)]
+        web_search_requests: u64,
     },
     /// A public error (kind + trace id, never provider internals).
     Error {

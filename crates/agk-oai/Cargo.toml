@@ -28,6 +28,8 @@ tokio-stream = "0.1"
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }
 wiremock = "0.6"
+axum = "0.8"
+tracing-subscriber = { workspace = true, features = ["fmt"] }
 # A structured-output type for the partial-object streaming test.
 schemars = "0.8"
 

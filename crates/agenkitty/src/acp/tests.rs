@@ -37,7 +37,7 @@ async fn tool_agent(dir: &Path) -> (Agent, String) {
         FrameworkRunner::from_builder_with_repo_tools_and_session_root(builder, dir, &transcript)
             .unwrap()
             .with_session_settings(SessionSettings {
-                model_listing: Default::default(),
+                registry: Default::default(),
                 workspace: dir.to_path_buf(),
                 models: vec!["local/default".into()],
                 default_effort: None,
@@ -462,18 +462,20 @@ async fn replay_uses_the_live_invocation_ids_and_keeps_tool_events_in_turn_order
 
 #[tokio::test]
 async fn usage_updates_include_turn_and_session_totals_and_replay_the_latest_snapshot() {
-    use agk::server::catalog::{Model, register};
+    use agk::server::{Model, ModelRegistry};
     use agk_core::Usage;
 
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path().canonicalize().unwrap();
     let model = "local/usage-fixture";
-    register(Model::new(model, 16_384, 1024)).unwrap();
+    let registry = Arc::new(ModelRegistry::default());
+    registry.register(Model::new(model, 16_384, 1_024)).unwrap();
     // The second response fills the window and triggers one compaction.
     let provider = MockProvider::new("local")
         .default_text("answer".repeat(6_666))
         .with_usage(Usage::new(10, 5).with_cache(6, 2));
     let builder = Agenkit::builder()
+        .model_registry(registry)
         .provider(provider)
         .default_model(ModelRef::new(model));
     let runner = FrameworkRunner::from_builder_with_repo_tools_and_session_root(
@@ -483,7 +485,7 @@ async fn usage_updates_include_turn_and_session_totals_and_replay_the_latest_sna
     )
     .unwrap()
     .with_session_settings(SessionSettings {
-        model_listing: Default::default(),
+        registry: Default::default(),
         workspace: root.clone(),
         models: vec![model.to_owned()],
         default_effort: None,
@@ -592,8 +594,8 @@ async fn usage_updates_include_turn_and_session_totals_and_replay_the_latest_sna
 async fn image_prompts_reach_vision_models_and_survive_a_switch_to_text() {
     use std::sync::Mutex;
 
-    use agk::server::catalog::{Model, register};
     use agk::server::{BoxFuture, GenerateRequest, GenerateResponse, Provider, ProviderContext};
+    use agk::server::{ModelInfo, ModelRegistry};
     use agk_core::{AgenkitResult, ContentPart};
 
     struct RecordingProvider(Arc<Mutex<Vec<GenerateRequest>>>);
@@ -617,14 +619,20 @@ async fn image_prompts_reach_vision_models_and_survive_a_switch_to_text() {
     let root = workspace.path().canonicalize().unwrap();
     let vision = "local/vision-fixture";
     let text_model = "local/text-fixture";
-    register(Model::new(vision, 8192, 1024)).unwrap();
-    register(Model {
-        vision: false,
-        ..Model::new(text_model, 8192, 1024)
-    })
-    .unwrap();
+    let registry = Arc::new(ModelRegistry::default());
+    for (id, supports_vision) in [(vision, true), (text_model, false)] {
+        registry
+            .register(ModelInfo {
+                vision: Some(supports_vision),
+                context_window: Some(8_192),
+                max_output: Some(1_024),
+                ..ModelInfo::new(id)
+            })
+            .unwrap();
+    }
     let requests = Arc::new(Mutex::new(Vec::new()));
     let builder = Agenkit::builder()
+        .model_registry(registry.clone())
         .provider(RecordingProvider(requests.clone()))
         .default_model(ModelRef::new(vision));
     let runner = FrameworkRunner::from_builder_with_repo_tools_and_session_root(
@@ -634,7 +642,7 @@ async fn image_prompts_reach_vision_models_and_survive_a_switch_to_text() {
     )
     .unwrap()
     .with_session_settings(SessionSettings {
-        model_listing: Default::default(),
+        registry: Default::default(),
         workspace: root.clone(),
         models: vec![vision.into(), text_model.into()],
         default_effort: None,
@@ -663,7 +671,8 @@ async fn image_prompts_reach_vision_models_and_survive_a_switch_to_text() {
             "--allow-model",
             text_model,
         ])
-        .session,
+        .session
+        .with_model_registry(registry),
         initialized: false,
         sessions: HashMap::from([(
             id.clone(),

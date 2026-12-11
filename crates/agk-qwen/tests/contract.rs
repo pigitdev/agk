@@ -5,7 +5,7 @@
 
 use agk::server::{GenerateRequest, Provider, ProviderContext, StreamChunk};
 use agk_core::Message;
-use agk_qwen::{DEFAULT_BASE_URL, QwenProvider, models};
+use agk_qwen::{DEFAULT_BASE_URL, QwenProvider};
 use futures::StreamExt;
 use serde_json::json;
 use wiremock::matchers::{header, method, path};
@@ -18,7 +18,7 @@ fn provider(server: &MockServer) -> QwenProvider {
 
 fn text_request(prompt: &str) -> GenerateRequest {
     GenerateRequest {
-        model: models::QWEN_PLUS,
+        model: "qwen/qwen-plus".into(),
         messages: vec![Message::user(prompt)],
         max_tokens: Some(32),
         ..GenerateRequest::default()
@@ -94,8 +94,8 @@ fn exposes_qwen_defaults_and_redacts_debug() {
         DEFAULT_BASE_URL,
         "https://dashscope.aliyuncs.com/compatible-mode/v1"
     );
-    assert_eq!(models::QWEN_PLUS.as_str(), "qwen/qwen-plus");
-    assert_eq!(models::QWEN_PLUS.model(), "qwen-plus");
+    let id = agk_core::ModelRef::new("qwen/qwen-plus");
+    assert_eq!(id.model(), "qwen-plus");
 
     let rendered = format!("{:?}", QwenProvider::new("qwen", "sk-SECRET"));
     assert!(rendered.contains("QwenProvider"));

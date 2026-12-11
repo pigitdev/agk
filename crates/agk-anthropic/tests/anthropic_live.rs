@@ -43,11 +43,11 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agk::server::catalog::{self, Model};
 use agk::server::{
     Agenkit, AgentConfig, AgentEvent, AgentSession, AiTool, AiToolContext, BoxFuture,
     GenerateRequest, Provider, ProviderContext, StopReason, StreamChunk,
 };
+use agk::server::{ModelInfo, ModelRegistry, ThinkingStyle};
 use agk_anthropic::{AnthropicProvider, PromptCaching};
 use agk_core::{AgenkitResult, Message, ModelRef, ThinkingLevel, ToolDescriptor};
 use futures::StreamExt;
@@ -613,7 +613,22 @@ impl AiTool for ReadPart {
 
 async fn steered_and_compacted(model: &str, level: ThinkingLevel) -> bool {
     let live = Live::start().await;
+    let registry = Arc::new(ModelRegistry::default());
+    registry
+        .register(ModelInfo {
+            context_window: Some(7_000),
+            reasoning: Some(true),
+            thinking_style: Some(if takes_budget(model) {
+                ThinkingStyle::Budget
+            } else {
+                ThinkingStyle::Adaptive
+            }),
+            thinking_can_disable: (model == HAIKU_5_5).then_some(false),
+            ..ModelInfo::new(model)
+        })
+        .unwrap();
     let agenkit = Agenkit::builder()
+        .model_registry(registry)
         .provider(live.provider(PromptCaching::FiveMinutes))
         .default_model(ModelRef::new(model))
         .tool(ReadPart)
@@ -713,24 +728,12 @@ async fn steered_and_compacted(model: &str, level: ThinkingLevel) -> bool {
         && answer.contains("CEDAR")
 }
 
-/// Sizes `model` so that the third part fills the window and the turn compacts.
-fn small_window(model: &str, base: Option<&Model>) {
-    let mut m = base
-        .cloned()
-        .unwrap_or_else(|| Model::new(ModelRef::new(model), 0, 128_000));
-    m.id = ModelRef::new(model);
-    m.context_window = 7_000;
-    m.max_output = 4_096;
-    catalog::register(m).unwrap();
-}
-
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "live network + spends tokens"]
 async fn agent_turn_steered_and_compacted() {
     println!("\n=== AGENT TURN: STEER + COMPACT ===");
     let mut cases = Vec::new();
     for model in live_models() {
-        small_window(&model, catalog::lookup(&ModelRef::new(model.as_str())));
         // Reasoning on, so the kept step's reasoning meets a compaction; and
         // Haiku 5.5 with it off, which still reasons by default.
         if takes_budget(&model) {

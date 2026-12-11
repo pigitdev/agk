@@ -4,7 +4,7 @@
 
 use agk::server::{
     Agenkit, AiFlowContext, AuthUser, BoxFuture, Flow, GenerateRequest, Principal, Provider,
-    ProviderContext, ProviderCredential, ProviderCredentials, StreamChunk, models, with_principal,
+    ProviderContext, ProviderCredential, ProviderCredentials, StreamChunk, with_principal,
 };
 use agk_anthropic::{AnthropicProvider, PromptCaching};
 use agk_core::{
@@ -22,7 +22,7 @@ fn provider(server: &MockServer) -> AnthropicProvider {
 
 fn text_request(prompt: &str) -> GenerateRequest {
     GenerateRequest {
-        model: models::anthropic::CLAUDE_OPUS_4_8,
+        model: "anthropic/claude-opus-4-8".into(),
         messages: vec![Message::user(prompt)],
         ..GenerateRequest::default()
     }
@@ -146,7 +146,7 @@ async fn forces_a_tool_for_structured_output() {
 
     // A model without JSON outputs (see `json_outputs_constrain_the_answer`).
     let request = GenerateRequest {
-        model: models::anthropic::CLAUDE_OPUS_4_1,
+        model: "anthropic/claude-opus-4-1".into(),
         json_schema: Some(json!({"type": "object", "properties": {"title": {"type": "string"}}})),
         ..text_request("summarize")
     };
@@ -203,7 +203,7 @@ async fn structured_with_user_tools_injects_prompt_not_forced_tool() {
         .await;
 
     let request = GenerateRequest {
-        model: models::anthropic::CLAUDE_OPUS_4_1,
+        model: "anthropic/claude-opus-4-1".into(),
         tools: vec![ToolDescriptor::new("weather.lookup", "Look up weather")],
         json_schema: Some(json!({"type": "object", "properties": {"title": {"type": "string"}}})),
         ..text_request("summarize")
@@ -251,6 +251,13 @@ async fn json_outputs_constrain_the_answer() {
         .await;
 
     let request = GenerateRequest {
+        model_info: Some(std::sync::Arc::new(
+            agk::server::ModelInfo {
+                structured_output: Some(true),
+                ..agk::server::ModelInfo::new("anthropic/claude-opus-4-8")
+            }
+            .into(),
+        )),
         system: Some("be brief".to_string()),
         tools: vec![ToolDescriptor::new("weather.lookup", "Look up weather")],
         json_schema: Some(json!({"type": "object", "properties": {"title": {"type": "string"}}})),
@@ -518,7 +525,7 @@ async fn streams_structured_object_deltas_via_forced_tool() {
 
     let agenkit = Agenkit::builder()
         .provider(provider(&server))
-        .default_model(models::anthropic::CLAUDE_OPUS_4_8)
+        .default_model("anthropic/claude-opus-4-8")
         .flow(Flow::new("summarize", summarize).public())
         .build()
         .unwrap();
@@ -637,7 +644,7 @@ async fn thinking_request_enables_budget_for_reasoning_model() {
         .await;
 
     let request = GenerateRequest {
-        model: models::anthropic::CLAUDE_HAIKU_4_5,
+        model: "anthropic/claude-haiku-4-5".into(),
         thinking: ThinkingLevel::High,
         ..text_request("think hard")
     };
@@ -701,7 +708,7 @@ async fn thinking_request_omitted_for_non_reasoning_model() {
         .await;
 
     let request = GenerateRequest {
-        model: models::anthropic::CLAUDE_3_HAIKU_20240307,
+        model: "anthropic/claude-3-haiku-20240307".into(),
         thinking: ThinkingLevel::High,
         ..text_request("hi")
     };
@@ -902,7 +909,7 @@ async fn streamed_thinking_text_stays_server_side_by_default() {
 
     let agenkit = Agenkit::builder()
         .provider(provider(&server))
-        .default_model(models::anthropic::CLAUDE_OPUS_4_8)
+        .default_model("anthropic/claude-opus-4-8")
         // public, default mode, NO `.expose_reasoning()`.
         .flow(Flow::new("answer", answer).public())
         .build()
@@ -928,7 +935,7 @@ async fn thinking_activity_crosses_as_a_redacted_count_at_progress() {
 
     let agenkit = Agenkit::builder()
         .provider(provider(&server))
-        .default_model(models::anthropic::CLAUDE_OPUS_4_8)
+        .default_model("anthropic/claude-opus-4-8")
         .flow(
             Flow::new("answer", answer)
                 .public()
@@ -979,7 +986,7 @@ async fn opted_in_flow_streams_the_reasoning_text_to_the_client() {
 
     let agenkit = Agenkit::builder()
         .provider(provider(&server))
-        .default_model(models::anthropic::CLAUDE_OPUS_4_8)
+        .default_model("anthropic/claude-opus-4-8")
         .flow(
             Flow::new("answer", answer)
                 .public()
@@ -1065,7 +1072,7 @@ async fn byok_resolves_a_per_principal_key_to_the_wire() {
         // per principal, so "test-key" must never reach the wire here.
         .provider(provider(&server))
         .credentials(std::sync::Arc::new(PerUserKeys))
-        .default_model(models::anthropic::CLAUDE_OPUS_4_8)
+        .default_model("anthropic/claude-opus-4-8")
         .build()
         .unwrap();
 
@@ -1114,7 +1121,7 @@ async fn no_store_match_falls_back_to_the_provider_credential() {
     let agenkit = Agenkit::builder()
         .provider(provider(&server))
         .credentials(std::sync::Arc::new(PerUserKeys))
-        .default_model(models::anthropic::CLAUDE_OPUS_4_8)
+        .default_model("anthropic/claude-opus-4-8")
         .build()
         .unwrap();
 

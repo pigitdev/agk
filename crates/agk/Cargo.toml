@@ -15,6 +15,10 @@ agk-core = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 agk-primitives = { workspace = true }
+async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+toml = "0.8"
+tempfile = "3"
 # Authoring macros (`#[ai_tool]` / `#[ai_flow]`), re-exported as
 # `agk::{ai_tool, ai_flow}` (RFC-093 §D14). Server-only: the
 # generated code references the host runtime.
@@ -46,8 +50,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["registry", "std"] }
 # Mock the OAuth token endpoint for the W6.3 flow tests (no network).
 wiremock = "0.6"
-# Temp dirs for the durable JSONL session-store tests (W7).
-tempfile = "3"
+axum = "0.8"
 
 [lints]
 workspace = true

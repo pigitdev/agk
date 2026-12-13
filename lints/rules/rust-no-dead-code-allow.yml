@@ -1,0 +1,17 @@
+id: rust-no-dead-code-allow
+language: Rust
+severity: error
+message: Production code doesn't allow dead code.
+note: Remove the unused item, or put it behind `#[cfg(test)]` if only tests use it. Test files, test modules and examples may allow it.
+ignores:
+  - '**/tests/**'
+  - '**/tests.rs'
+  - '**/examples/**'
+  - '**/benches/**'
+rule:
+  any:
+    - kind: attribute_item
+    - kind: inner_attribute_item
+  regex: '^#!?\[.*\b(?:allow|expect)\([^)]*\bdead_code\b'
+  not:
+    matches: rust-test-code

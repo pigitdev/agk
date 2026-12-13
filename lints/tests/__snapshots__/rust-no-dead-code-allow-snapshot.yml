@@ -1,0 +1,31 @@
+id: rust-no-dead-code-allow
+snapshots:
+  '#![allow(dead_code)]':
+    labels:
+    - source: '#![allow(dead_code)]'
+      style: primary
+      start: 0
+      end: 20
+  '#[allow(unused, dead_code)] fn helper() {}':
+    labels:
+    - source: '#[allow(unused, dead_code)]'
+      style: primary
+      start: 0
+      end: 27
+  '#[expect(dead_code)] struct Unused;':
+    labels:
+    - source: '#[expect(dead_code)]'
+      style: primary
+      start: 0
+      end: 20
+  ? |
+    enum View {
+        Doc,
+        #[allow(dead_code)]
+        Run,
+    }
+  : labels:
+    - source: '#[allow(dead_code)]'
+      style: primary
+      start: 25
+      end: 44

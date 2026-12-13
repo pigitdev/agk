@@ -1,0 +1,29 @@
+id: rust-no-dead-code-allow
+valid:
+  - |
+    enum View {
+        Doc,
+    }
+  - '#[allow(clippy::too_many_arguments)] fn f() {}'
+  - |
+    #[cfg(test)]
+    mod tests {
+        #[allow(dead_code)]
+        struct Probe { field: u32 }
+    }
+  - |
+    #[test]
+    fn probe() {
+        #[allow(dead_code)]
+        struct Probe;
+    }
+invalid:
+  - |
+    enum View {
+        Doc,
+        #[allow(dead_code)]
+        Run,
+    }
+  - '#![allow(dead_code)]'
+  - '#[allow(unused, dead_code)] fn helper() {}'
+  - '#[expect(dead_code)] struct Unused;'

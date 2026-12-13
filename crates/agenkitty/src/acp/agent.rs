@@ -246,6 +246,9 @@ impl PromptBlock {
 struct Session {
     runner: FrameworkRunner,
     options: AgentRunOptions,
+    /// `[agent] shutdown_wait_seconds` in its workspace: how long its turns
+    /// and tools get to close when the client goes away.
+    shutdown_wait: Option<Duration>,
     configuration: Option<Value>,
     approvals: Arc<RememberedApprovals>,
     naming: Naming,
@@ -365,10 +368,7 @@ async fn serve(
                     for turn in &mut agent.active {
                         turn.cancel();
                     }
-                    let closing = futures::future::join_all(agent.active.drain(..).map(Turn::finish));
-                    let _ = tokio::time::timeout(Duration::from_secs(5), closing).await;
-                    let closing = futures::future::join_all(agent.sessions.values().map(|session| session.runner.close_tools()));
-                    let _ = tokio::time::timeout(Duration::from_secs(5), closing).await;
+                    shut_down(agent.active.drain(..).collect(), &agent.sessions).await;
                     return Ok(());
                 }
                 let request = serde_json::from_slice::<Value>(&frame);
@@ -886,6 +886,7 @@ impl Agent {
         let previous = self.sessions.insert(
             session_id.clone(),
             Session {
+                shutdown_wait: shutdown_wait(&runner),
                 runner,
                 options,
                 configuration: config_options,
@@ -1362,6 +1363,49 @@ impl Agent {
         self.active.push_back(turn);
         None
     }
+}
+
+/// How long a session's turns and tools get to close, from its workspace's
+/// settings. A config agk couldn't read already kept the session from opening.
+fn shutdown_wait(runner: &FrameworkRunner) -> Option<Duration> {
+    let workspace = runner.session_workspace()?;
+    let config = crate::project::load_project_config(workspace).ok()?;
+    config.agent.shutdown_wait_seconds.map(Duration::from_secs)
+}
+
+/// Let each session's cancelled turns stop and its tools close, as long as
+/// its settings allow.
+async fn shut_down(turns: Vec<Turn>, sessions: &HashMap<String, Session>) {
+    let mut by_session: HashMap<String, Vec<Turn>> = HashMap::new();
+    for turn in turns {
+        by_session
+            .entry(turn.session_id.clone())
+            .or_default()
+            .push(turn);
+    }
+    let mut closing = Vec::new();
+    for (id, session) in sessions {
+        let turns = by_session.remove(id).unwrap_or_default();
+        let close = async move {
+            futures::future::join_all(turns.into_iter().map(Turn::finish)).await;
+            session.runner.close_tools().await;
+        };
+        closing.push(async move {
+            match session.shutdown_wait {
+                Some(wait) => {
+                    let _ = tokio::time::timeout(wait, close).await;
+                }
+                None => close.await,
+            }
+        });
+    }
+    // A turn whose session has gone has nothing of its own to wait for.
+    let orphans = by_session.into_values().flatten().map(Turn::finish);
+    futures::future::join(
+        futures::future::join_all(closing),
+        futures::future::join_all(orphans),
+    )
+    .await;
 }
 
 fn session_draft_settings(session: &Session) -> (String, ThinkingLevel, Vec<String>) {

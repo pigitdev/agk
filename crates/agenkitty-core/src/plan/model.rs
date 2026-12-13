@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 pub const PLANS_DIR: &str = ".agenkitty/plans";
 
 /// ACP extension method for drafting a plan through the session's agent loop.
-pub const PLAN_DRAFT_REQUEST: &str = "_io.github.pigitdev.agk/plan/draft";
+pub const PLAN_DRAFT_REQUEST: &str = "_agk/plan/draft";
 
 /// ACP extension notification for a plan draft's state: drafting, drafted or
 /// failed. A draft runs apart from the session that asked for it, so its

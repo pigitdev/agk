@@ -78,9 +78,25 @@ When `search_model` is unset, `web.search` starts with the session's model. With
 | --- | --- | --- |
 | `model` | the session's model | The model that names sessions, for example `claude-haiku-5-5`. A name without a provider uses the session's provider. |
 
+## `[goals]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `model` | the session's model | The model that checks a goal set with `/goal`, and a plan worker's "Done when" goal, each time the agent is about to stop. A name without a provider uses the session's provider. |
+
+## `[tui]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `motion` | `full` | `reduced` keeps spinners still and turns off the light that moves across working plan tasks. `NO_COLOR` does the same. |
+
 ## `[agent]`
 
-This release reads the `id`, `model`, `instructions`, `tools`, and `max_steps_per_turn` keys but does not use them. Choose the model with `--model` or in the TUI. AGK reads instructions from `AGENTS.md` and `.agenkitty/instructions.md`.
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `shutdown_wait_seconds` | no limit | When AGK's client goes away, such as when the TUI quits, how long AGK waits for a session's cancelled turns to stop and its MCP servers to close. If unset, AGK waits until they have. |
+
+This release also reads the `id`, `model`, `instructions`, `tools`, and `max_steps_per_turn` keys but does not use them. Choose the model with `--model` or in the TUI. AGK reads instructions from `AGENTS.md` and `.agenkitty/instructions.md`.
 
 ## Settings outside this file
 

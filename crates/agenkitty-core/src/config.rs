@@ -44,6 +44,10 @@ pub struct AgentConfigSection {
     pub tools: Vec<String>,
     #[serde(default = "default_max_steps")]
     pub max_steps_per_turn: u32,
+    /// When agk's client goes away, how long it waits for a session's turns
+    /// to stop and its tools to close. Unset, it waits until they have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shutdown_wait_seconds: Option<u64>,
 }
 
 impl Default for AgentConfigSection {
@@ -54,6 +58,7 @@ impl Default for AgentConfigSection {
             instructions: vec![PathBuf::from("AGENTS.md")],
             tools: Vec::new(),
             max_steps_per_turn: default_max_steps(),
+            shutdown_wait_seconds: None,
         }
     }
 }
@@ -250,6 +255,16 @@ mod tests {
         assert_eq!(section.network_mode, Some(ToolMode::Allow));
         assert_eq!(section.read_mode, None);
         assert_eq!(section.command_mode, None);
+    }
+
+    #[test]
+    fn agk_waits_on_shutdown_until_a_wait_is_set() {
+        assert_eq!(AgenkittyConfig::default().agent.shutdown_wait_seconds, None);
+        let config: AgenkittyConfig =
+            toml::from_str("[agent]\nshutdown_wait_seconds = 30\n[tui]\nmotion = \"reduced\"")
+                .unwrap();
+        assert_eq!(config.agent.shutdown_wait_seconds, Some(30));
+        assert_eq!(config.tui.motion, Some(Motion::Reduced));
     }
 
     #[test]

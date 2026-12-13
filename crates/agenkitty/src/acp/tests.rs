@@ -66,6 +66,7 @@ async fn tool_agent(dir: &Path) -> (Agent, String) {
         sessions: HashMap::from([(
             id.clone(),
             Session {
+                shutdown_wait: None,
                 runner,
                 options,
                 configuration: None,
@@ -511,6 +512,7 @@ async fn usage_updates_include_turn_and_session_totals_and_replay_the_latest_sna
         sessions: HashMap::from([(
             id.clone(),
             Session {
+                shutdown_wait: None,
                 runner,
                 options,
                 configuration: None,
@@ -687,6 +689,7 @@ async fn image_prompts_reach_vision_models_and_survive_a_switch_to_text() {
         sessions: HashMap::from([(
             id.clone(),
             Session {
+                shutdown_wait: None,
                 runner,
                 options,
                 configuration: None,
@@ -906,6 +909,7 @@ async fn a_waiting_approval_does_not_block_other_sessions_and_steering_is_confir
     agent.sessions.insert(
         second_id.clone(),
         Session {
+            shutdown_wait: None,
             runner,
             options,
             configuration: None,
@@ -1105,6 +1109,7 @@ await group("A", [task(1, "local/default", "low")])
         sessions: HashMap::from([(
             session_id.clone(),
             Session {
+                shutdown_wait: None,
                 runner,
                 options,
                 configuration: None,
@@ -1247,6 +1252,7 @@ async fn a_goal_carries_the_turn_on_until_it_holds_then_clears_and_replays() {
         sessions: HashMap::from([(
             id.clone(),
             Session {
+                shutdown_wait: None,
                 runner,
                 options,
                 configuration: None,

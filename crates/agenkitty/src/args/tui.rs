@@ -2,7 +2,6 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use agenkitty_core::ToolProfile;
 use agk::server::ModelRegistry;
@@ -396,11 +395,9 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
     )
     .await;
 
+    // The agent closes its sessions as long as their settings allow.
     let mut tasks = tasks.into_inner();
-    let _ = tokio::time::timeout(Duration::from_secs(11), async {
-        while tasks.join_next().await.is_some() {}
-    })
-    .await;
+    while tasks.join_next().await.is_some() {}
     ui
 }
 

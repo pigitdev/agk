@@ -445,7 +445,17 @@ fn build_coordinator_system(
                 .and_then(|info| info.context_window)
                 .map(|window| format!(", context {window}"))
                 .unwrap_or_default();
-            let _ = writeln!(system, "  - `{model}`{ctx}");
+            // The skill asks for a cost estimate against the plan's budget.
+            let price = meta
+                .as_ref()
+                .and_then(|info| info.pricing.as_ref())
+                .and_then(|pricing| pricing.tiers.first())
+                .and_then(|tier| tier.input.zip(tier.output))
+                .map(|(input, output)| {
+                    format!(", ${input} input and ${output} output per million tokens")
+                })
+                .unwrap_or_default();
+            let _ = writeln!(system, "  - `{model}`{ctx}{price}");
         }
     }
     if !existing_slugs.is_empty() {

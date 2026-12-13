@@ -22,6 +22,7 @@ use super::{
 };
 
 mod accounts;
+mod machines;
 
 use crate::settings::effort_levels;
 pub(super) use accounts::options_for_run as saved_account_options;
@@ -202,6 +203,19 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
         file: accounts_path,
         default_file,
     };
+    // The edge of the program: the only place machines read the environment.
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(std::path::PathBuf::from);
+    let (machine_store, saved_machines, ssh_hosts) =
+        machines::Store::load(config_root.as_deref(), home.as_deref());
+    let machines_problem = machine_store.problem.clone();
+    let ssh_env: Vec<(String, std::ffi::OsString)> = machines::ssh_env_names()
+        .iter()
+        .filter_map(|name| std::env::var_os(name).map(|value| ((*name).to_owned(), value)))
+        .collect();
+    let local_machine = machines::local_machine(&workspace);
+    let local_workspace = workspace.clone();
     let tasks = RefCell::new(JoinSet::new());
     let notice_file = config_root
         .as_ref()
@@ -231,6 +245,14 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
                 move |target, key| accounts::check(&shared, &target, key)
             })),
             providers: accounts::provider_kinds(),
+            local_machine,
+            machines: saved_machines,
+            ssh_hosts,
+            check_machine: Some(machines::system_checker(ssh_env)),
+            machines_problem,
+            refresh_local_machine: Some(Box::new(move || {
+                machines::local_machine(&local_workspace)
+            })),
         },
         |index, key| {
             let state = shared.borrow();
@@ -340,6 +362,7 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
                 record: Some(&record_prompt),
             },
             account_store: Some(&store),
+            machine_store: Some(&machine_store),
             command_history: agk_tui::CommandHistory {
                 entries: preferences::load_command_history(command_history_file.as_deref()),
                 record: Some(&record_command),

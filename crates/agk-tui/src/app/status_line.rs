@@ -8,6 +8,7 @@ use ratatui::{
     widgets::Paragraph,
 };
 
+use super::plans::{PlanCounts, plan_glyph_style};
 use super::workflows::StatusField;
 use super::{App, Panel};
 use crate::acp::Client;
@@ -76,29 +77,65 @@ fn context_tokens(client: &Client) -> Option<u64> {
 
 /// The status line: permission lamp, model, effort, and on the right the
 /// workspace and branch, the context gauge, and the session's cost.
-pub(super) fn render(frame: &mut Frame<'_>, app: &App<'_>, area: Rect) {
+pub(super) fn render(frame: &mut Frame<'_>, app: &App<'_>, area: Rect, focused: bool) {
     frame.buffer_mut().set_style(area, surface::status_line());
     let Some(client) = &app.client else {
-        let line = Line::from(vec![
+        let mut spans = vec![
             Span::raw(" "),
             Span::styled("/accounts", surface::foreground()),
             Span::styled(" to choose a provider", surface::quiet()),
-        ]);
+        ];
+        let plan_chip = plan_status_spans(app.plans.counts());
+        if !plan_chip.is_empty() {
+            spans.push(Span::raw("   "));
+            spans.extend(plan_chip);
+        }
+        let line = Line::from(spans);
         frame.render_widget(Paragraph::new(line), area);
         return;
     };
     let flashed = app.mode_flash.is_some_and(|until| Instant::now() < until);
+    let plans = app.plans.counts();
     let line = match &app.status_line.fields {
         Some(fields) => custom(app, client, fields, flashed, area.width),
         None => standard(
             client,
             account_name(app).as_deref(),
             (&app.workspace_label, app.branch.as_deref()),
+            plans,
             flashed,
+            focused,
             area.width,
         ),
     };
     frame.render_widget(Paragraph::new(line), area);
+}
+
+fn plan_status_spans(plans: PlanCounts) -> Vec<Span<'static>> {
+    if plans.total == 0 {
+        return Vec::new();
+    }
+    if plans.needs_you > 0 {
+        let text = if plans.needs_you == 1 {
+            " 1 plan needs you".to_owned()
+        } else {
+            format!(" {} plans need you", plans.needs_you)
+        };
+        vec![
+            Span::styled("▪", surface::accent_plain()),
+            Span::styled(text, surface::quiet()),
+        ]
+    } else {
+        let text = if plans.total == 1 {
+            " 1 plan".to_owned()
+        } else {
+            format!(" {} plans", plans.total)
+        };
+        vec![
+            Span::styled("◇", plan_glyph_style()),
+            Span::styled(text, surface::quiet()),
+        ]
+    }
 }
 
 /// The account in use, when the model alone does not say which: it was
@@ -192,22 +229,27 @@ fn standard(
     client: &Client,
     account: Option<&str>,
     (path, branch): (&str, Option<&str>),
+    plans: PlanCounts,
     flashed: bool,
+    focused: bool,
     cells: u16,
 ) -> Line<'static> {
     let total = usize::from(cells);
     let model = safe_text(model_alias(&client.model));
     let lamp = mode_lamp(client, flashed);
+    let plan_chip = plan_status_spans(plans);
     let place_width = display_width(path) + branch.map_or(0, |branch| display_width(branch) + 3);
     // Try the full line first, then give up pieces from the least needed.
-    for (effort, label, gauge, cost, place) in [
-        (true, true, 20, true, true),
-        (true, true, 12, true, true),
-        (true, false, 12, true, true),
-        (true, false, 12, true, false),
-        (true, false, 8, false, false),
-        (false, false, 8, false, false),
-        (false, false, 0, false, false),
+    for (effort, label, gauge, cost, place, show_plans) in [
+        (true, true, 20, true, true, true),
+        (true, true, 12, true, true, true),
+        (true, false, 12, true, true, true),
+        (true, false, 12, true, false, true),
+        (true, false, 8, false, false, true),
+        (false, false, 8, false, false, true),
+        (false, false, 0, true, false, true),
+        (false, false, 0, false, false, true),
+        (false, false, 0, false, false, false),
     ] {
         let mut left = vec![Span::raw(" ")];
         if let Some(lamp) = &lamp {
@@ -220,27 +262,41 @@ fn standard(
             right.extend(cost_spans(client));
         }
         right.push(Span::raw(" "));
-        let effort = if effort {
+        let effort = if effort && focused {
             let mut spans = vec![Span::raw("   ")];
             spans.extend(effort_spans(client, label));
             spans
         } else {
             Vec::new()
         };
-        let fixed = left_fixed + width(&effort) + width(&right) + 1;
+        let plans_spans = if show_plans && !plan_chip.is_empty() {
+            let mut spans = vec![Span::raw("   ")];
+            spans.extend(plan_chip.clone());
+            spans
+        } else {
+            Vec::new()
+        };
+        let fixed = left_fixed + width(&effort) + width(&plans_spans) + width(&right) + 1;
         let mut room = total.saturating_sub(fixed);
-        if room < display_width(&model).min(12) && gauge > 0 {
+        if room < display_width(&model).min(12) && (gauge > 0 || show_plans) {
             continue;
         }
         if let Some(account) = account {
             let label = format!("{account} · ");
             if room >= display_width(&label) + display_width(&model) {
                 room -= display_width(&label);
-                left.push(Span::styled(account.to_owned(), surface::foreground()));
+                left.push(Span::styled(
+                    account.to_owned(),
+                    if focused {
+                        surface::foreground()
+                    } else {
+                        surface::quiet()
+                    },
+                ));
                 left.push(Span::styled(" · ", surface::quiet()));
             }
         }
-        if place {
+        if place && focused {
             let spare = room.saturating_sub(display_width(&model) + 3);
             if spare < place_width.min(PLACE_CELLS) {
                 continue;
@@ -251,11 +307,14 @@ fn standard(
             spans.extend(right);
             right = spans;
         }
-        left.push(Span::styled(
-            surface::fit(&model, room),
-            surface::foreground().add_modifier(Modifier::BOLD),
-        ));
+        let model_style = if focused {
+            surface::foreground().add_modifier(Modifier::BOLD)
+        } else {
+            surface::quiet()
+        };
+        left.push(Span::styled(surface::fit(&model, room), model_style));
         left.extend(effort);
+        left.extend(plans_spans);
         pad_between(&mut left, right, cells);
         return Line::from(left);
     }
@@ -556,6 +615,17 @@ fn footer_keys(app: &App<'_>) -> (Keys, bool) {
             true,
         );
     }
+    if app.plans.open && !app.plans.focused {
+        let plan_label = if app.plans.is_drafting() {
+            "plan (drafting)"
+        } else {
+            "plan"
+        };
+        return (
+            Keys::new(&[("/", "commands"), (&palette, "palette"), ("^/", plan_label)]),
+            true,
+        );
+    }
     (
         Keys::new(&[
             ("/", "commands"),
@@ -576,7 +646,15 @@ mod tests {
         let client = Client::detached("qwen/glm-5.4");
         let place = ("~/RustProjects/agk", Some("main"));
         let line = |cells| {
-            let line = standard(&client, Some("Qwen Personal"), place, false, cells);
+            let line = standard(
+                &client,
+                Some("Qwen Personal"),
+                place,
+                PlanCounts::default(),
+                false,
+                true,
+                cells,
+            );
             assert!(line.width() <= usize::from(cells));
             line.to_string()
         };

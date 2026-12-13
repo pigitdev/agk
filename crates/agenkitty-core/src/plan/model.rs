@@ -1,0 +1,410 @@
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// Repository-relative directory holding plan documents and scripts.
+pub const PLANS_DIR: &str = ".agenkitty/plans";
+
+/// ACP extension method for drafting a plan through the session's agent loop.
+pub const PLAN_DRAFT_REQUEST: &str = "_io.github.pigitdev.agk/plan/draft";
+
+/// Return the repository-relative path of a plan's Markdown document.
+pub fn plan_markdown_rel_path(slug: &str) -> String {
+    format!("{PLANS_DIR}/{slug}.md")
+}
+
+/// Return the repository-relative path of a plan's script.
+pub fn plan_script_rel_path(slug: &str) -> String {
+    format!("{PLANS_DIR}/{slug}.js")
+}
+
+/// Derive a URL/filename-safe slug from a human title.
+pub fn slugify(title: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !slug.is_empty() && !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "plan".to_owned()
+    } else {
+        slug
+    }
+}
+
+/// Check whether `slug` is a valid plan slug: lowercase ASCII letters, digits,
+/// `-`, and `_`, starting with an alphanumeric character and containing no path
+/// separators.
+pub fn is_valid_slug(slug: &str) -> bool {
+    let mut chars = slug.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+        return false;
+    }
+    chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '-' | '_'))
+}
+
+/// Lifecycle state stored in a plan's front matter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlanState {
+    Planning,
+    Running,
+    Paused,
+    Done,
+    Stopped,
+}
+
+impl PlanState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Planning => "planning",
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::Done => "done",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "planning" => Some(Self::Planning),
+            "running" => Some(Self::Running),
+            "paused" => Some(Self::Paused),
+            "done" => Some(Self::Done),
+            "stopped" => Some(Self::Stopped),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for PlanState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Reasoning effort level for coordinator or worker tasks, ordered from lowest
+/// to highest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlanEffort {
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    #[serde(rename = "xhigh")]
+    ExtraHigh,
+    Max,
+}
+
+impl PlanEffort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::ExtraHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "off" => Some(Self::Off),
+            "minimal" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" => Some(Self::ExtraHigh),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for PlanEffort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Which questions the coordinator may answer on its own during a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AnswersPolicy {
+    All,
+    NotCritical,
+    None,
+}
+
+impl AnswersPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::NotCritical => "not-critical",
+            Self::None => "none",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::NotCritical => "not critical",
+            Self::None => "none",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "all" => Some(Self::All),
+            "not-critical" => Some(Self::NotCritical),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for AnswersPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Coordinator model and effort stored in the plan front matter.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoordinatorSpec {
+    pub model: String,
+    pub effort: PlanEffort,
+}
+
+/// Allowed worker models and maximum effort stored in the plan front matter.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkersSpec {
+    pub models: Vec<String>,
+    pub effort: PlanEffort,
+}
+
+/// Front-matter metadata and limits for a plan.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlanFrontMatter {
+    pub plan: String,
+    pub state: PlanState,
+    pub coordinator: CoordinatorSpec,
+    pub workers: WorkersSpec,
+    pub at_once: usize,
+    pub answers: AnswersPolicy,
+    pub budget: Option<f64>,
+    pub machines: Vec<String>,
+    pub branch: Option<String>,
+    pub base: Option<String>,
+}
+
+/// Completion mark of a single task line (`[ ]`, `[x]`, `[-]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TaskStatus {
+    Pending,
+    Taken,
+    Dropped,
+}
+
+impl TaskStatus {
+    pub fn mark(self) -> char {
+        match self {
+            Self::Pending => ' ',
+            Self::Taken => 'x',
+            Self::Dropped => '-',
+        }
+    }
+
+    pub fn from_mark(ch: char) -> Option<Self> {
+        match ch {
+            ' ' => Some(Self::Pending),
+            'x' => Some(Self::Taken),
+            '-' => Some(Self::Dropped),
+            _ => None,
+        }
+    }
+}
+
+/// One task inside a plan group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanTask {
+    pub number: u32,
+    pub status: TaskStatus,
+    pub title: String,
+    pub brief: Vec<String>,
+}
+
+/// A group of tasks that run concurrently and finish before the next group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanGroup {
+    pub letter: char,
+    pub starts_when: String,
+    pub tasks: Vec<PlanTask>,
+}
+
+/// One numbered choice for an open question.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionChoice {
+    pub number: u32,
+    pub text: String,
+}
+
+/// An open question to resolve before starting the plan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenQuestion {
+    pub number: u32,
+    pub question: String,
+    pub choices: Vec<QuestionChoice>,
+}
+
+/// A recorded decision in `## Decisions`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Decision {
+    pub time: Option<String>,
+    pub author: Option<String>,
+    pub text: String,
+}
+
+/// Leading verb of a progress note in `## Progress`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProgressKind {
+    Started,
+    Taken,
+    Learned,
+    Asked,
+    Moved,
+    Failed,
+    Done,
+}
+
+impl ProgressKind {
+    pub const ALL: [Self; 7] = [
+        Self::Started,
+        Self::Taken,
+        Self::Learned,
+        Self::Asked,
+        Self::Moved,
+        Self::Failed,
+        Self::Done,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Started => "Started",
+            Self::Taken => "Taken",
+            Self::Learned => "Learned",
+            Self::Asked => "Asked",
+            Self::Moved => "Moved",
+            Self::Failed => "Failed",
+            Self::Done => "Done",
+        }
+    }
+}
+
+/// A single bullet in `## Progress`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressNote {
+    pub time: Option<String>,
+    pub kind: ProgressKind,
+    /// Raw text after the verb (preserving leading `:` or space for round-trip).
+    pub rest: String,
+}
+
+/// A parsed plan Markdown document (`.agenkitty/plans/<slug>.md`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Plan {
+    pub front_matter: PlanFrontMatter,
+    pub title: String,
+    pub goal: String,
+    pub groups: Vec<PlanGroup>,
+    pub open_questions: Vec<OpenQuestion>,
+    pub decisions: Vec<Decision>,
+    pub progress: Vec<ProgressNote>,
+}
+
+impl Plan {
+    pub fn task_count(&self) -> usize {
+        self.groups.iter().map(|group| group.tasks.len()).sum()
+    }
+
+    pub fn group_count(&self) -> usize {
+        self.groups.len()
+    }
+
+    /// Answer an open question by selecting `choice_number` (1-based).
+    /// Removes the question from `open_questions`, renumbers any remaining
+    /// questions sequentially, and appends a decision line.
+    pub fn answer_open_question(
+        &mut self,
+        question_index: usize,
+        choice_number: u32,
+        time: Option<&str>,
+        author: &str,
+    ) -> Result<String, &'static str> {
+        let Some(question) = self.open_questions.get(question_index) else {
+            return Err("No open question at that index");
+        };
+        let Some(choice) = question
+            .choices
+            .iter()
+            .find(|choice| choice.number == choice_number)
+        else {
+            return Err("No choice with that number");
+        };
+        let choice_text = choice.text.clone();
+        let question_text = question.question.clone();
+        self.open_questions.remove(question_index);
+        for (idx, remaining) in self.open_questions.iter_mut().enumerate() {
+            remaining.number = (idx + 1) as u32;
+        }
+        let decision_text = format!("{question_text} -> {choice_text}");
+        self.decisions.push(Decision {
+            time: time.map(str::to_owned),
+            author: Some(author.to_owned()),
+            text: decision_text.clone(),
+        });
+        Ok(decision_text)
+    }
+}
+
+/// Strict parse error pointing to a 1-based line number in the plan file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanParseError {
+    pub line: usize,
+    pub message: String,
+}
+
+impl PlanParseError {
+    pub fn new(line: usize, message: impl Into<String>) -> Self {
+        Self {
+            line,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for PlanParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "line {}: {}", self.line, self.message)
+    }
+}
+
+impl std::error::Error for PlanParseError {}

@@ -26,6 +26,7 @@ pub(crate) enum Action {
     CopySelection,
     Retry,
     Permissions,
+    TogglePane,
     Interrupt,
     Quit,
     #[cfg(unix)]
@@ -119,7 +120,14 @@ const BINDINGS: &[Binding] = &[
         Undo,
         "Ctrl+_",
         "Undo the last edit",
-        &[(Char('_'), CTRL), (Char('_'), CTRL_SHIFT)],
+        // Terminals without the kitty keyboard protocol send Ctrl+_ and
+        // Ctrl+/ as the same byte, which arrives as Ctrl+7: it undoes while
+        // the plan pane is closed and switches panes while it is open.
+        &[
+            (Char('_'), CTRL),
+            (Char('_'), CTRL_SHIFT),
+            (Char('7'), CTRL),
+        ],
     ),
     key(
         "Composer",
@@ -204,6 +212,17 @@ const BINDINGS: &[Binding] = &[
         "Shift+Tab",
         "Cycle permission modes",
         &[(BackTab, NONE), (BackTab, SHIFT), (Tab, SHIFT)],
+    ),
+    key(
+        "Session",
+        TogglePane,
+        "Ctrl+/",
+        "Switch focus between the conversation and the plan pane",
+        &[
+            (Char('/'), CTRL),
+            (Char('/'), CTRL_SHIFT),
+            (Char('7'), CTRL),
+        ],
     ),
     key(
         "Session",

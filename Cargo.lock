@@ -204,9 +204,11 @@ dependencies = [
 name = "agk-tui"
 version = "0.2.0"
 dependencies = [
+ "agenkitty-core",
  "agk-core",
  "agk-primitives",
  "anyhow",
+ "chrono",
  "crossterm",
  "futures",
  "ignore",

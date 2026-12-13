@@ -135,6 +135,10 @@ enum Entry {
         attachments: Vec<AttachmentRef>,
     },
     Summary(String),
+    PlanDrafted {
+        title: String,
+        detail: String,
+    },
     Notice {
         id: String,
         summary: String,
@@ -201,7 +205,10 @@ impl Transcript {
                     *command = None;
                     files.iter_mut().for_each(FileDiff::invalidate_render);
                 }
-                Entry::User { .. } | Entry::Notice { .. } | Entry::Summary(_) => {}
+                Entry::User { .. }
+                | Entry::Notice { .. }
+                | Entry::Summary(_)
+                | Entry::PlanDrafted { .. } => {}
             }
         }
     }
@@ -323,6 +330,32 @@ impl Transcript {
             Some(_) => None,
             None => self.evicted_prompt.as_deref(),
         }
+    }
+
+    pub fn plan_drafted(
+        &mut self,
+        title: &str,
+        task_count: usize,
+        group_count: usize,
+        open_question_count: usize,
+    ) {
+        self.finish();
+        let task_word = if task_count == 1 { "task" } else { "tasks" };
+        let group_word = if group_count == 1 { "group" } else { "groups" };
+        let mut detail = format!("{task_count} {task_word} in {group_count} {group_word}");
+        if open_question_count > 0 {
+            let q_word = if open_question_count == 1 {
+                "open question"
+            } else {
+                "open questions"
+            };
+            detail.push_str(&format!(" · {open_question_count} {q_word}"));
+        }
+        detail.push_str(" · nothing runs until you start it");
+        self.push(Entry::PlanDrafted {
+            title: safe_text(title),
+            detail,
+        });
     }
 
     pub fn notice(&mut self, summary: &str, detail: &str, warning: bool) {
@@ -799,6 +832,26 @@ impl Transcript {
                         surface::fit(&format!("  {text}"), width),
                         surface::secondary(),
                     )),
+                    Entry::PlanDrafted { title, detail } => {
+                        let glyph = crate::app::plans::plan_glyph_style();
+                        let title_budget = width.saturating_sub(16).max(1);
+                        out.push(Line::from(vec![
+                            Span::styled("◇ ", glyph),
+                            Span::styled(
+                                "Plan drafted",
+                                surface::foreground().add_modifier(ratatui::style::Modifier::BOLD),
+                            ),
+                            Span::raw("  "),
+                            Span::styled(surface::fit(title, title_budget), surface::foreground()),
+                        ]));
+                        let wrapped = wrap_rows(&[Line::raw(detail.clone())], content_width);
+                        for line in wrapped {
+                            out.push(Line::from(vec![
+                                Span::raw("  "),
+                                Span::styled(line.to_string(), surface::quiet()),
+                            ]));
+                        }
+                    }
                     Entry::Notice {
                         id,
                         summary,
@@ -1305,8 +1358,18 @@ fn user_rows(text: &str, width: usize, content_width: usize) -> Vec<Line<'static
     let draft = text
         .trim_end_matches(['\r', '\n'])
         .split('\n')
-        .flat_map(|line| {
-            let logical = Line::from(line.replace('\t', "    "));
+        .enumerate()
+        .flat_map(|(index, line)| {
+            let expanded = line.replace('\t', "    ");
+            let logical = if index == 0 && (expanded == "/plan" || expanded.starts_with("/plan ")) {
+                let rest = expanded.strip_prefix("/plan").unwrap_or_default();
+                Line::from(vec![
+                    Span::styled("/plan", surface::accent_plain()),
+                    Span::raw(rest.to_owned()),
+                ])
+            } else {
+                Line::from(expanded)
+            };
             adaptive_wrap_line(&logical, wrap_options.clone())
                 .iter()
                 .map(line_to_static)

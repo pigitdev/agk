@@ -14,6 +14,7 @@ use super::layout::{
     show_welcome_kitty,
 };
 use super::picker::{ListRows, list};
+use super::plans::{self, PaneLayout};
 use super::search::Query;
 use super::status::shimmer_tool;
 use super::status_line::{self};
@@ -37,6 +38,7 @@ fn draw_themed(frame: &mut Frame<'_>, app: &mut App<'_>, links: &mut Links) {
     frame.buffer_mut().set_style(area, surface::screen_style());
     app.transcript_area = Rect::ZERO;
     app.composer_area = Rect::ZERO;
+    app.side_pane_area = Rect::ZERO;
     app.transcript_hits.clear();
     app.menu_hits.clear();
     if area.width < 8 || area.height < 5 {
@@ -66,35 +68,62 @@ fn draw_themed(frame: &mut Frame<'_>, app: &mut App<'_>, links: &mut Links) {
         }
         return;
     }
+    let modal = !matches!(app.panel, Panel::Compose) || !app.permissions.is_empty();
+    let pane_layout = if modal {
+        PaneLayout::MainOnly(area)
+    } else {
+        PaneLayout::compute(area, app.plans.open, app.plans.focused, app.plans.zoomed)
+    };
+    let (main_area, split_side) = match pane_layout {
+        PaneLayout::SideOnly(side) => {
+            app.side_pane_area = side;
+            let main_busy = app.is_turn();
+            plans::render_side_pane(frame, &mut app.plans, side, false, main_busy);
+            status_line::flash_over_keys(frame, app);
+            return;
+        }
+        PaneLayout::MainOnly(main) => (main, None),
+        PaneLayout::Split {
+            main,
+            divider,
+            side,
+        } => {
+            app.side_pane_area = side;
+            (main, Some((divider, side)))
+        }
+    };
+    let main_focused = !app.plans.open || !app.plans.focused;
     let working = app.turn_started_at.filter(|_| app.is_turn());
     let image_row = u16::from(app.has_attachments());
     let tray_focused = app.tray_focus.is_some();
-    let header_style = if show_welcome_kitty(area, app.transcript.is_empty()) {
+    let header_style = if show_welcome_kitty(main_area, app.transcript.is_empty()) {
         Header::Welcome
     } else {
         Header::Bare
     };
     let (rows, caret) = app.composer.viewport(
-        editor_width(area.width),
-        max_editor_rows(area, header_style)
+        editor_width(main_area.width),
+        max_editor_rows(main_area, header_style)
             .saturating_sub(image_row as usize)
             .max(1),
     );
     let workspace = app.workspace_label.clone();
-    let dock_height = app
-        .permissions
-        .front_mut()
-        .map(|permission| permission.height(area, &workspace, max_dock_rows(area, header_style)));
+    let dock_height = app.permissions.front_mut().map(|permission| {
+        permission.height(
+            main_area,
+            &workspace,
+            max_dock_rows(main_area, header_style),
+        )
+    });
     let layout = ChatLayout::new(
-        area,
+        main_area,
         rows.len() as u16 + image_row,
         dock_height,
         header_style,
     );
-    let modal = !matches!(app.panel, Panel::Compose) || !app.permissions.is_empty();
 
     header::render(frame, app, layout.header, header_style);
-    conversation(frame, app, &layout, !modal, working, links);
+    conversation(frame, app, &layout, !modal && main_focused, working, links);
 
     if !modal {
         let draft = if app.composer.text().is_empty() {
@@ -105,6 +134,7 @@ fn draw_themed(frame: &mut Frame<'_>, app: &mut App<'_>, links: &mut Links) {
             };
             vec![Line::styled(placeholder, surface::quiet())]
         } else if app.slash_open()
+            && main_focused
             && let [row] = rows.as_slice()
             && let Some(query) = row.strip_prefix('/')
         {
@@ -123,10 +153,11 @@ fn draw_themed(frame: &mut Frame<'_>, app: &mut App<'_>, links: &mut Links) {
             composer.y += 1;
             composer.height -= 1;
         }
+        let dim_composer = tray_focused || !main_focused;
         let draft = draft
             .into_iter()
             .map(|row| {
-                if tray_focused {
+                if dim_composer {
                     row.patch_style(surface::dim())
                 } else {
                     row
@@ -137,16 +168,23 @@ fn draw_themed(frame: &mut Frame<'_>, app: &mut App<'_>, links: &mut Links) {
             frame,
             composer,
             draft,
-            (!tray_focused && !app.transcript.activity_focused()).then_some(caret),
+            (main_focused && !tray_focused && !app.transcript.activity_focused()).then_some(caret),
             surface::prompt_style(false),
         );
-        if app.slash_open() {
+        if main_focused && app.slash_open() {
             ghost_completion(frame, app, caret);
         }
-        composer_hints(frame, app, composer);
+        if main_focused {
+            composer_hints(frame, app, composer);
+        }
     }
-    status_line::render(frame, app, layout.status);
+    status_line::render(frame, app, layout.status, main_focused);
     status_line::footer(frame, app, layout.footer);
+    if let Some((divider, side)) = split_side {
+        let main_busy = app.is_turn();
+        plans::render_divider(frame, divider);
+        plans::render_side_pane(frame, &mut app.plans, side, true, main_busy);
+    }
     let queued = app.permissions.len();
     if let Some(permission) = app.permissions.front_mut() {
         permission.render(frame, layout.composer, &app.workspace_label, queued);
@@ -159,7 +197,7 @@ fn draw_themed(frame: &mut Frame<'_>, app: &mut App<'_>, links: &mut Links) {
     }
     let mut menu_hits = std::mem::take(&mut app.menu_hits);
     match &app.panel {
-        Panel::Compose if let Some(query) = &app.mentions.query => {
+        Panel::Compose if main_focused && let Some(query) = &app.mentions.query => {
             let keep_activity = u16::from(app.is_turn());
             let mut area =
                 layout.command_popup(app.mentions.choices.len().max(1) as u16 + 1 + keep_activity);
@@ -202,7 +240,7 @@ fn draw_themed(frame: &mut Frame<'_>, app: &mut App<'_>, links: &mut Links) {
                 );
             }
         }
-        Panel::Compose if app.slash_open() => {
+        Panel::Compose if main_focused && app.slash_open() => {
             let menu = app.command_menu();
             let keep_activity = u16::from(app.is_turn());
             // The list may cover the transcript but its last few rows, so the
@@ -243,6 +281,8 @@ fn draw_themed(frame: &mut Frame<'_>, app: &mut App<'_>, links: &mut Links) {
         Panel::Key(input) => account_panels::render_key(frame, app, input),
         Panel::AddAccount(panel) => menu_hits.extend(panel.render(frame, app)),
         Panel::AccountForm(form) => form.render(frame, app),
+        Panel::Machines(panel) => menu_hits.extend(panel.render(frame, app)),
+        Panel::MachineForm(form) => form.render(frame, app),
         Panel::Settings(panel) => menu_hits.extend(
             panel
                 .render(frame, app.client.as_ref())

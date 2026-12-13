@@ -4,6 +4,8 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
+use agenkitty_core::plan::PLAN_DRAFT_REQUEST;
+use agk_core::ThinkingLevel;
 use agk_core::stream::{SESSION_COMPACT_REQUEST, SESSION_TITLE_EVENT, SESSION_TITLE_META};
 use anyhow::Result;
 use futures::StreamExt;
@@ -337,12 +339,14 @@ async fn serve(
         FuturesUnordered::new();
     let mut compactions: FuturesUnordered<BoxFuture<'static, (String, Value)>> =
         FuturesUnordered::new();
+    let mut plan_drafts: FuturesUnordered<BoxFuture<'static, Value>> = FuturesUnordered::new();
     loop {
         tokio::select! {
             ready = rpc::read_frame(&mut input, &mut frame) => {
                 if !ready? {
                     opens.clear();
                     compactions.clear();
+                    plan_drafts.clear();
                     for turn in &mut agent.active {
                         turn.cancel();
                     }
@@ -368,6 +372,13 @@ async fn serve(
                             {
                                 match agent.prepare_compaction(id, &request.params) {
                                     Ok(job) => { compactions.push(job); }
+                                    Err(response) => write_frame(&mut output, &response).await?,
+                                }
+                            } else if agent.initialized && request.method == PLAN_DRAFT_REQUEST
+                                && let Some(id) = request.id.take()
+                            {
+                                match agent.prepare_plan_draft(id, &request.params) {
+                                    Ok(job) => { plan_drafts.push(job); }
                                     Err(response) => write_frame(&mut output, &response).await?,
                                 }
                             } else if agent.initialized
@@ -413,6 +424,9 @@ async fn serve(
             }
             Some((session, response)) = compactions.next(), if !compactions.is_empty() => {
                 agent.opening.remove(&session);
+                write_frame(&mut output, &response).await?;
+            }
+            Some(response) = plan_drafts.next(), if !plan_drafts.is_empty() => {
                 write_frame(&mut output, &response).await?;
             }
             (index, event) = std::future::poll_fn(|cx| {
@@ -479,6 +493,65 @@ async fn serve(
 }
 
 impl Agent {
+    fn prepare_plan_draft(
+        &self,
+        id: Value,
+        params: &Value,
+    ) -> std::result::Result<BoxFuture<'static, Value>, Value> {
+        let Some(session_id) = params["sessionId"].as_str() else {
+            return Err(error(id, -32602, "A session ID is required"));
+        };
+        let Some(prompt) = params["prompt"]
+            .as_str()
+            .map(str::trim)
+            .filter(|prompt| !prompt.is_empty())
+        else {
+            return Err(error(id, -32602, "A plan prompt is required"));
+        };
+        let Some(session) = self.sessions.get(session_id) else {
+            return Err(error(id, -32602, "Create or load the session first"));
+        };
+        let Some(workspace) = session.runner.session_workspace() else {
+            return Err(error(
+                id,
+                -32602,
+                "Plan drafting requires an open workspace",
+            ));
+        };
+        let (model, effort, available_models) = session_draft_settings(session);
+        let runner = session.runner.clone();
+        let request = crate::plan::DraftRequest {
+            workspace: workspace.to_path_buf(),
+            session_id: Some(session_id.to_owned()),
+            model,
+            effort,
+            available_models,
+            prompt: prompt.to_owned(),
+        };
+        Ok(Box::pin(async move {
+            match crate::plan::draft_plan(runner, request).await {
+                Ok(drafted) => success(
+                    id,
+                    json!({
+                        "slug": drafted.slug,
+                        "title": drafted.title,
+                        "path": drafted.markdown_rel_path,
+                        "scriptPath": drafted.script_rel_path,
+                        "taskCount": drafted.plan.task_count(),
+                        "groupCount": drafted.plan.group_count(),
+                        "openQuestionCount": drafted.plan.open_questions.len(),
+                    }),
+                ),
+                Err(err) => error(
+                    id,
+                    -32010,
+                    // The whole reason, with secrets blanked: no length cut.
+                    &crate::tools::session::redact_text_to_limit(&format!("{err:#}"), usize::MAX),
+                ),
+            }
+        }))
+    }
+
     fn prepare_compaction(
         &mut self,
         id: Value,
@@ -1191,6 +1264,43 @@ impl Agent {
         self.active.push_back(turn);
         None
     }
+}
+
+fn session_draft_settings(session: &Session) -> (String, ThinkingLevel, Vec<String>) {
+    let mut model = session.options.model.clone();
+    let mut effort = ThinkingLevel::Off;
+    let mut available_models = Vec::new();
+    if let Some(options) = session.configuration.as_ref().and_then(Value::as_array) {
+        for option in options {
+            match option["id"].as_str() {
+                Some("model") => {
+                    if let Some(current) = option["currentValue"].as_str()
+                        && !current.is_empty()
+                    {
+                        model = current.to_owned();
+                    }
+                    if let Some(choices) = option["options"].as_array() {
+                        available_models = choices
+                            .iter()
+                            .filter_map(|choice| choice["value"].as_str().map(str::to_owned))
+                            .collect();
+                    }
+                }
+                Some("effort") => {
+                    if let Some(current) = option["currentValue"].as_str()
+                        && let Ok(parsed) = parse_choice::<ThinkingLevel>(current)
+                    {
+                        effort = parsed;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if available_models.is_empty() && !model.is_empty() {
+        available_models.push(model.clone());
+    }
+    (model, effort, available_models)
 }
 
 #[cfg(test)]

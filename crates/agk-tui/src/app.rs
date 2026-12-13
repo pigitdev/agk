@@ -16,6 +16,7 @@ use crate::accounts::{Account, AccountAccess, AccountStore, KeyChecker, KeyEntry
 use crate::acp::{Client, STEER_NOTIFICATION};
 use crate::bindings::Action;
 use crate::composer::{Composer, paste_burst::PasteBurst};
+use crate::machines::{LocalMachine, Machine, MachineChecker, MachineStore, SshHostOption};
 use crate::terminal::Screen;
 use crate::text::safe_text;
 use crate::theme::Theme;
@@ -45,11 +46,15 @@ mod footer_hint;
 mod header;
 mod input;
 mod layout;
+mod machine_checks;
+mod machine_form;
+mod machine_panels;
 mod mentions;
 pub(crate) mod models;
 mod notice;
 mod permission;
 mod picker;
+pub(crate) mod plans;
 mod pointer;
 mod search;
 pub(crate) mod sessions;
@@ -72,6 +77,20 @@ pub struct Options {
     pub check_key: Option<Box<KeyChecker>>,
     /// The APIs `/accounts` can add accounts for. Empty hides adding.
     pub providers: Vec<ProviderKind>,
+    /// This computer's hardware and power summary, shown under `HERE` in `/machines`.
+    pub local_machine: LocalMachine,
+    /// Saved SSH machines shown in `/machines`.
+    pub machines: Vec<Machine>,
+    /// Host aliases read from `~/.ssh/config` for tab completion in `/machines`.
+    pub ssh_hosts: Vec<SshHostOption>,
+    /// Runs a read-only SSH check against `(host, folder)`.
+    pub check_machine: Option<Box<MachineChecker>>,
+    /// Why the saved machines couldn't be read. `/machines` shows it, and
+    /// nothing is saved over the file until it is fixed.
+    pub machines_problem: Option<String>,
+    /// Reads this computer's power and specs again each time `/machines`
+    /// opens, so the battery rule sees a laptop that was just unplugged.
+    pub refresh_local_machine: Option<Box<dyn Fn() -> LocalMachine>>,
 }
 
 type Connector<'a> = dyn Fn(usize, Option<SecretString>) -> Result<DuplexStream> + 'a;
@@ -99,6 +118,8 @@ pub struct AppearancePreferences<'a> {
     pub command_history: CommandHistory<'a>,
     /// Saves accounts added, edited or removed in `/accounts`.
     pub account_store: Option<&'a dyn AccountStore>,
+    /// Saves machines added, edited or removed in `/machines`.
+    pub machine_store: Option<&'a dyn MachineStore>,
     /// Optional host notice for the selected model and the models offered by the picker.
     pub model_notice: Option<&'a ModelNotice<'a>>,
 }
@@ -288,6 +309,7 @@ async fn run_observed(
     app.record_prompt = appearance.prompt_history.record;
     app.command_uses = appearance.command_history.entries;
     app.account_store = appearance.account_store;
+    app.machine_store = appearance.machine_store;
     app.record_command = appearance.command_history.record;
     app.notify_when_unfocused = appearance.notify_when_unfocused;
     screen.draw_linked(|frame, links| view::draw(frame, &mut app, links))?;
@@ -326,8 +348,9 @@ async fn run_observed(
         } else {
             std::time::Duration::ZERO
         };
-        let working =
-            app.is_turn() && app.permissions.is_empty() && matches!(app.panel, Panel::Compose);
+        let working = (app.is_turn() || app.plans.is_drafting())
+            && app.permissions.is_empty()
+            && matches!(app.panel, Panel::Compose);
         let quit_deadline = app.quit_deadline;
         let flash_deadline = app.flash.as_ref().map(|flash| flash.expires);
         let mode_deadline = app.mode_flash;
@@ -368,6 +391,23 @@ async fn run_observed(
                     if app.event(event).await? {
                         break;
                     }
+                    if let Some(path) = app.pending_edit_file.take() {
+                        let workspace = app.options.workspace.clone();
+                        drop(input);
+                        screen.relinquish();
+                        let edited = tokio::task::spawn_blocking(move || {
+                            crate::composer::external::edit_file(&path, &workspace)
+                        })
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(|result| result);
+                        screen.resume()?;
+                        input = EventStream::new();
+                        app.plans.refresh(&app.options.workspace);
+                        if let Err(error) = edited {
+                            app.show_notice(Notice::error(&error.to_string()));
+                        }
+                    }
                 },
                 None => break,
             },
@@ -383,6 +423,9 @@ async fn run_observed(
                     None => pending().await,
                 }
             } => app.mentions.loaded(scanned.unwrap_or_default()),
+            checked = app.machine_checks.next(), if !app.machine_checks.is_idle() => {
+                app.machine_checked(checked);
+            },
             _ = model_notice_tick.tick(), if appearance.model_notice.is_some() => {
                 if app.notice.is_none()
                     && matches!(app.panel, Panel::Compose)
@@ -438,6 +481,8 @@ enum Panel {
     Region(account_panels::Regions),
     AddAccount(account_form::AddProvider),
     AccountForm(Box<account_form::AccountForm>),
+    Machines(machine_panels::Machines),
+    MachineForm(Box<machine_form::MachineForm>),
     Key(KeyEntry),
     Settings(Settings),
     Models(ModelPicker),
@@ -583,6 +628,7 @@ enum PickerPanel {
     Account,
     Region,
     Provider,
+    Machine,
     Setting,
     Catalog,
     Session,
@@ -616,6 +662,7 @@ impl Panel {
             (Self::Accounts(panel), PickerPanel::Account) => Some(&mut panel.picker),
             (Self::Region(panel), PickerPanel::Region) => Some(&mut panel.picker),
             (Self::AddAccount(panel), PickerPanel::Provider) => Some(&mut panel.picker),
+            (Self::Machines(panel), PickerPanel::Machine) => Some(&mut panel.picker),
             (Self::Theme(panel), PickerPanel::Theme) => Some(&mut panel.picker),
             (Self::Queue(panel), PickerPanel::Queue) => Some(&mut panel.picker),
             _ => None,
@@ -638,9 +685,12 @@ struct App<'a> {
     command_uses: Vec<CommandUse>,
     record_command: Option<&'a CommandHistoryStore<'a>>,
     account_store: Option<&'a dyn AccountStore>,
+    machine_store: Option<&'a dyn MachineStore>,
     client: Option<Client>,
     composer: Composer,
     mentions: mentions::Mentions,
+    /// `/machines` checks running beside the event loop.
+    machine_checks: machine_checks::MachineChecks,
     /// The draft's attachments, numbered in the order they were added.
     tray: Tray,
     /// Set while the tray has focus and the draft is dimmed.
@@ -675,6 +725,9 @@ struct App<'a> {
     quit_deadline: Option<Instant>,
     clear_screen: bool,
     scroll: Viewport,
+    plans: plans::PlanPane,
+    side_pane_area: Rect,
+    pending_edit_file: Option<PathBuf>,
     transcript_area: Rect,
     composer_area: Rect,
     transcript_hits: Vec<(Rect, TranscriptClick)>,
@@ -746,6 +799,8 @@ impl<'a> App<'a> {
         save_key: Option<&'a KeyStore<'a>>,
         models: ModelPreferences<'a>,
     ) -> Self {
+        let mut plans = plans::PlanPane::default();
+        plans.refresh(&options.workspace);
         Self {
             active: options.initial_account,
             keys: vec![None; options.accounts.len()],
@@ -760,12 +815,14 @@ impl<'a> App<'a> {
             command_uses: Vec::new(),
             record_command: None,
             account_store: None,
+            machine_store: None,
             options,
             connect,
             on_config,
             client: None,
             composer: Composer::default(),
             mentions: mentions::Mentions::default(),
+            machine_checks: machine_checks::MachineChecks::default(),
             tray: Tray::default(),
             tray_focus: None,
             refused_send: None,
@@ -794,6 +851,9 @@ impl<'a> App<'a> {
             quit_deadline: None,
             clear_screen: false,
             scroll: Viewport::default(),
+            plans,
+            side_pane_area: Rect::ZERO,
+            pending_edit_file: None,
             transcript_area: Rect::ZERO,
             composer_area: Rect::ZERO,
             transcript_hits: Vec::new(),
@@ -839,6 +899,7 @@ impl<'a> App<'a> {
                 self.welcome_sessions = Sessions::default();
                 self.welcome_tip = 0;
                 self.welcome_next_tip = Instant::now() + Duration::from_secs(9);
+                self.plans.session_changed();
                 self.client = Some(client);
                 self.active = account;
                 self.keys[account] = key;
@@ -850,6 +911,7 @@ impl<'a> App<'a> {
                 self.notice = None;
                 self.status = String::new();
                 self.options.thread = None;
+                self.plans.refresh(&self.options.workspace);
                 self.record_model(ModelActivity::Selected);
                 true
             }
@@ -1039,6 +1101,9 @@ impl<'a> App<'a> {
 
     fn disconnected(&mut self, error: anyhow::Error) {
         self.request = None;
+        if self.plans.is_drafting() {
+            self.plans.fail_draft(error.to_string());
+        }
         self.permissions.clear();
         self.summary.clear();
         self.transcript.end_turn(false);
@@ -1097,6 +1162,29 @@ impl<'a> App<'a> {
             && frame["id"].as_u64() == panel.analytics.request_id()
         {
             panel.analytics.receive(frame);
+            return;
+        }
+        if self.plans.draft_request.is_some() && frame["id"].as_u64() == self.plans.draft_request {
+            if let Some(error) = frame["error"]["message"].as_str() {
+                self.plans.fail_draft(error.to_owned());
+                self.show_notice(Notice::error(error));
+            } else if let Some(slug) = frame["result"]["slug"].as_str() {
+                let title = frame["result"]["title"].as_str().unwrap_or(slug);
+                let tasks = frame["result"]["taskCount"].as_u64().unwrap_or(0) as usize;
+                let groups = frame["result"]["groupCount"].as_u64().unwrap_or(0) as usize;
+                let questions = frame["result"]["openQuestionCount"].as_u64().unwrap_or(0) as usize;
+                self.plans.finish_draft(&self.options.workspace, slug);
+                self.transcript
+                    .plan_drafted(title, tasks, groups, questions);
+                if !self.plans.focused {
+                    self.flash(Action::TogglePane.hint("shows the plan"));
+                }
+                self.attention();
+            } else {
+                let message = "Plan drafting returned an unexpected response".to_owned();
+                self.plans.fail_draft(message.clone());
+                self.show_notice(Notice::error(&message));
+            }
             return;
         }
         if self.welcome_request.is_some() && frame["id"].as_u64() == self.welcome_request {
@@ -1460,7 +1548,7 @@ impl<'a> App<'a> {
                             self.slash_hidden = true;
                             return Ok(false);
                         }
-                        if self.command_waits(command) {
+                        if self.command_waits(command, "") {
                             return Ok(false);
                         }
                         self.composer.replace("");
@@ -1497,7 +1585,7 @@ impl<'a> App<'a> {
             && let Some((command, args)) = BuiltIn::parse(self.composer.text())
         {
             let args = args.to_owned();
-            if self.command_waits(command) {
+            if self.command_waits(command, &args) {
                 return Ok(false);
             }
             self.composer.replace("");
@@ -1730,6 +1818,7 @@ impl<'a> App<'a> {
         match command {
             BuiltIn::Quit => return Ok(true),
             BuiltIn::Accounts => self.open_accounts(),
+            BuiltIn::Machines => self.open_machines(),
             BuiltIn::Model => self.open_model_picker(),
             BuiltIn::Permissions => self.open_setting(Setting::Permissions),
             BuiltIn::Effort => self.open_setting(Setting::Effort),
@@ -1803,6 +1892,23 @@ impl<'a> App<'a> {
                     self.session_command(BuiltIn::Rename, args).await;
                 }
             }
+            BuiltIn::Plan if args.is_empty() => {
+                self.plans.open_list(&self.options.workspace);
+            }
+            BuiltIn::Plan => {
+                if self.plans.is_drafting() {
+                    self.flash("A plan is already being drafted");
+                } else if let Some(client) = self.client.as_mut() {
+                    let id = client.draft_plan(args).await?;
+                    let display_prompt = format!("/plan {args}");
+                    self.remember_prompt(&display_prompt);
+                    self.transcript.submit(&display_prompt);
+                    self.scroll.latest();
+                    self.plans.start_drafting(args.to_owned(), id);
+                } else {
+                    self.flash("Open a session from /accounts to draft a plan");
+                }
+            }
             BuiltIn::Resume if args.is_empty() => {
                 if let Some(client) = self.client.as_mut() {
                     let id = client.list_sessions(&self.options.workspace, None).await?;
@@ -1820,11 +1926,14 @@ impl<'a> App<'a> {
         Ok(false)
     }
 
-    fn command_waits(&mut self, command: BuiltIn) -> bool {
+    fn command_waits(&mut self, command: BuiltIn, args: &str) -> bool {
         let Some((_, kind)) = self.request else {
             return false;
         };
-        if command.runs_while_waiting() {
+        // `/plan` alone opens the list at any time; `/plan <words>` adds a
+        // message to the conversation, so it waits like a prompt would.
+        let drafts = command == BuiltIn::Plan && !args.trim().is_empty();
+        if command.runs_while_waiting() && !drafts {
             return false;
         }
         let pending = if kind == RequestKind::Prompt {
@@ -1937,7 +2046,7 @@ mod tests {
         ));
     }
 
-    fn test_app() -> App<'static> {
+    pub(super) fn test_app() -> App<'static> {
         test_app_with(vec![Account {
             name: "Mock".to_owned(),
             kind: "mock".to_owned(),
@@ -1962,6 +2071,12 @@ mod tests {
                 initial_account: 0,
                 check_key: None,
                 providers: Vec::new(),
+                local_machine: LocalMachine::default(),
+                machines: Vec::new(),
+                ssh_hosts: Vec::new(),
+                check_machine: None,
+                machines_problem: None,
+                refresh_local_machine: None,
             },
             &|_, _| unreachable!(),
             &|_| Ok(()),

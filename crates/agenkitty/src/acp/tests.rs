@@ -1039,3 +1039,129 @@ async fn a_waiting_approval_does_not_block_other_sessions_and_steering_is_confir
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn plan_draft_rpc_writes_plan_and_script_without_running_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sessions = root.join("sessions");
+    let drafted_reply = r#"```markdown
+---
+plan: acp-plan
+state: planning
+coordinator:
+  model: local/default
+  effort: medium
+workers:
+  models: [local/*]
+  effort: high
+at_once: 2
+answers: not-critical
+---
+
+# ACP Plan
+
+## Goal
+Verify plan drafting over ACP.
+
+## Tasks
+
+### A · its tasks run at once
+- [ ] 1 Inspect repository
+```
+
+```js
+await group("A", [task(1, "local/default", "low")])
+```"#;
+    let builder = Agenkit::builder()
+        .provider(MockProvider::new("local").default_text(drafted_reply))
+        .default_model(ModelRef::new("local/default"));
+    let runner =
+        FrameworkRunner::from_builder_with_repo_tools_and_session_root(builder, root, &sessions)
+            .unwrap()
+            .with_session_settings(SessionSettings {
+                registry: Default::default(),
+                workspace: root.to_path_buf(),
+                models: vec!["local/default".into()],
+                default_effort: None,
+                thought_summaries: false,
+                default_profile: agenkitty_core::ToolProfile::Configured,
+                overrides: Default::default(),
+            });
+    let mut options = AgentRunOptions {
+        agent_id: "fixture".into(),
+        model: "local/default".into(),
+        system: String::new(),
+        prompt: String::new(),
+        thread_id: None,
+        max_steps_per_turn: 0,
+        tool_ids: vec!["fs.read".into()],
+    };
+    let session_id = runner.create_session(&options).await.unwrap();
+    options.thread_id = Some(session_id.clone());
+    let agent = Agent {
+        options: TestArgs::parse_from(["agk acp", "--session-root", "sessions"]).session,
+        initialized: true,
+        sessions: HashMap::from([(
+            session_id.clone(),
+            Session {
+                runner,
+                options,
+                configuration: None,
+                approvals: Arc::default(),
+                naming: Naming::default(),
+            },
+        )]),
+        active: VecDeque::new(),
+        opening: HashSet::new(),
+        steering: false,
+        usage_extension: false,
+        turn_details: false,
+        automatic_titles: false,
+        turn_sequence: 0,
+    };
+
+    let (client, server_io) = tokio::io::duplex(65536);
+    let (server_in, server_out) = tokio::io::split(server_io);
+    let server = tokio::spawn(serve(BufReader::new(server_in), server_out, agent));
+    let (client_in, mut writer) = tokio::io::split(client);
+    let mut reader = BufReader::new(client_in);
+
+    write_frame(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": PLAN_DRAFT_REQUEST,
+            "params": {"sessionId": session_id, "prompt": "Draft an ACP plan"}
+        }),
+    )
+    .await
+    .unwrap();
+    let mut frame = Vec::new();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            rpc::read_frame(&mut reader, &mut frame),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    );
+    let response: Value = serde_json::from_slice(&frame).unwrap();
+    assert_eq!(response["id"], 9);
+    assert_eq!(response["result"]["slug"], "acp-plan");
+    assert_eq!(response["result"]["title"], "ACP Plan");
+    assert_eq!(response["result"]["taskCount"], 1);
+    assert_eq!(response["result"]["groupCount"], 1);
+    assert!(root.join(".agenkitty/plans/acp-plan.md").exists());
+    assert!(root.join(".agenkitty/plans/acp-plan.js").exists());
+
+    drop(writer);
+    drop(reader);
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

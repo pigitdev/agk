@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 
 use super::DRAFT_LIMIT;
 
-pub(crate) fn edit(draft: &str, workspace: &Path) -> Result<String> {
+fn resolve_editor() -> Result<(String, Vec<String>)> {
     let editor = ["VISUAL", "EDITOR"]
         .into_iter()
         .filter_map(|name| std::env::var(name).ok())
@@ -16,14 +16,31 @@ pub(crate) fn edit(draft: &str, workspace: &Path) -> Result<String> {
     let (program, arguments) = argv
         .split_first()
         .context("Choose an editor with $VISUAL or $EDITOR")?;
+    Ok((program.clone(), arguments.to_vec()))
+}
+
+pub(crate) fn edit_file(path: &Path, workspace: &Path) -> Result<()> {
+    let (program, arguments) = resolve_editor()?;
+    let status = Command::new(&program)
+        .args(&arguments)
+        .arg(path)
+        .current_dir(workspace)
+        .status()
+        .context("Could not launch the editor")?;
+    ensure!(status.success(), "The editor exited with {status}");
+    Ok(())
+}
+
+pub(crate) fn edit(draft: &str, workspace: &Path) -> Result<String> {
+    let (program, arguments) = resolve_editor()?;
     let mut draft_file = tempfile::Builder::new()
         .prefix("agk-draft-")
         .suffix(".md")
         .tempfile()?;
     draft_file.write_all(draft.as_bytes())?;
     let path = draft_file.into_temp_path();
-    let status = Command::new(program)
-        .args(arguments)
+    let status = Command::new(&program)
+        .args(&arguments)
         .arg(&path)
         .current_dir(workspace)
         .status()

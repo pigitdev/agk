@@ -9,6 +9,7 @@ mod bindings;
 mod composer;
 mod kitty;
 mod launcher;
+mod machines;
 mod surface;
 mod terminal;
 mod text;
@@ -28,4 +29,10 @@ pub use app::{
     run_with_model_history, run_with_preferences,
 };
 pub use launcher::{Interface, choose_interface, choose_interface_with_theme};
+pub use machines::{
+    DEFAULT_MACHINE_FOLDER, LOCAL_MACHINE_NAME, LocalMachine, LocalPower, Machine,
+    MachineCheckReport, MachineCheckResult, MachineChecker, MachineDraft, MachineRemoteReport,
+    MachineRuleIssue, MachineStore, MachineToolReport, MachineUse, MachineWhen, SshHostOption,
+    check_when_rule, complete_ssh_host, derive_machine_name,
+};
 pub use theme::Theme;

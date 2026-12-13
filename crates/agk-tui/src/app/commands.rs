@@ -30,6 +30,7 @@ pub(super) enum BuiltIn {
     Effort,
     Usage,
     New,
+    Plan,
     Clear,
     Resume,
     Rename,
@@ -40,6 +41,7 @@ pub(super) enum BuiltIn {
     Quit,
     Diff,
     Model,
+    Machines,
     Skills,
     Mcp,
     Attach,
@@ -53,12 +55,13 @@ pub(super) enum BuiltIn {
 }
 
 impl BuiltIn {
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 27] = [
         Self::Accounts,
         Self::Permissions,
         Self::Effort,
         Self::Usage,
         Self::New,
+        Self::Plan,
         Self::Clear,
         Self::Resume,
         Self::Rename,
@@ -69,6 +72,7 @@ impl BuiltIn {
         Self::Quit,
         Self::Diff,
         Self::Model,
+        Self::Machines,
         Self::Skills,
         Self::Mcp,
         Self::Attach,
@@ -88,6 +92,7 @@ impl BuiltIn {
             Self::Effort => "/effort",
             Self::Usage => "/usage",
             Self::New => "/new",
+            Self::Plan => "/plan",
             Self::Clear => "/clear",
             Self::Resume => "/resume",
             Self::Rename => "/rename",
@@ -98,6 +103,7 @@ impl BuiltIn {
             Self::Quit => "/quit",
             Self::Diff => "/diff",
             Self::Model => "/model",
+            Self::Machines => "/machines",
             Self::Skills => "/skills",
             Self::Mcp => "/mcp",
             Self::Attach => "/attach",
@@ -118,6 +124,7 @@ impl BuiltIn {
             Self::Effort => "Set reasoning effort",
             Self::Usage => "Token use and estimated cost",
             Self::New => "Start a fresh session",
+            Self::Plan => "Draft a plan or list plans in this repository",
             Self::Clear => "Clear the screen and start a fresh session",
             Self::Resume => "Reopen an earlier conversation",
             Self::Rename => "Name this session",
@@ -128,6 +135,7 @@ impl BuiltIn {
             Self::Quit => "Exit the terminal UI",
             Self::Diff => "Review file changes from this session",
             Self::Model => "Choose the model for this session",
+            Self::Machines => "SSH machines a plan may build or run on",
             Self::Skills => "Browse skills and add one to your prompt",
             Self::Mcp => "Browse MCP tools available to this session",
             Self::Attach => "Add or remove a workspace image or file",
@@ -142,8 +150,9 @@ impl BuiltIn {
     }
 
     /// Every command in the order the list shows them, section by section.
-    pub const LISTED: [Self; 25] = [
+    pub const LISTED: [Self; 27] = [
         Self::New,
+        Self::Plan,
         Self::Resume,
         Self::Rename,
         Self::Fork,
@@ -156,6 +165,7 @@ impl BuiltIn {
         Self::Accounts,
         Self::Usage,
         Self::Permissions,
+        Self::Machines,
         Self::Skills,
         Self::Mcp,
         Self::Attach,
@@ -174,6 +184,7 @@ impl BuiltIn {
     pub fn group(self) -> Group {
         match self {
             Self::New
+            | Self::Plan
             | Self::Resume
             | Self::Rename
             | Self::Fork
@@ -183,6 +194,7 @@ impl BuiltIn {
             | Self::Clear => Group::Session,
             Self::Model | Self::Effort | Self::Accounts | Self::Usage => Group::Model,
             Self::Permissions
+            | Self::Machines
             | Self::Skills
             | Self::Mcp
             | Self::Attach
@@ -200,6 +212,7 @@ impl BuiltIn {
         match self {
             Self::Resume => Some("‹id›"),
             Self::Rename => Some("‹title›"),
+            Self::Plan => Some("‹prompt›"),
             _ => None,
         }
     }
@@ -218,6 +231,7 @@ impl BuiltIn {
         matches!(
             self,
             Self::Usage
+                | Self::Plan
                 | Self::Help
                 | Self::Diff
                 | Self::Quit
@@ -227,6 +241,7 @@ impl BuiltIn {
                 | Self::Theme
                 | Self::Mention
                 | Self::Copy
+                | Self::Machines
                 | Self::Pwd
         )
     }
@@ -245,6 +260,7 @@ impl BuiltIn {
         matches!(
             self,
             Self::Resume
+                | Self::Plan
                 | Self::Attach
                 | Self::Rename
                 | Self::Fork

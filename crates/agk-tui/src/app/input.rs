@@ -13,6 +13,7 @@ use super::attachments::AttachmentAction;
 use super::choice_panels::QueueAction;
 use super::permission::Decision;
 use super::picker::{Input as PickerInput, Picker};
+use super::plans::PlanKeyAction;
 use super::sessions::SessionEdit;
 use super::tray::complete_path;
 use super::{App, MenuClick, Panel, PickerPanel, RequestKind, TranscriptClick, confirm_quit};
@@ -104,12 +105,30 @@ impl App<'_> {
         }
         if self.permissions.is_empty()
             && matches!(self.panel, Panel::Compose)
+            && self
+                .side_pane_area
+                .contains(Position::new(event.column, event.row))
+        {
+            match event.kind {
+                MouseEventKind::ScrollUp => self.plans.scroll_active(-3),
+                MouseEventKind::ScrollDown => self.plans.scroll_active(3),
+                MouseEventKind::Down(MouseButton::Left) if event.modifiers.is_empty() => {
+                    self.plans.focused = true;
+                }
+                _ => {}
+            }
+            return Ok(false);
+        }
+        if self.permissions.is_empty()
+            && matches!(self.panel, Panel::Compose)
             && event.kind == MouseEventKind::Down(MouseButton::Left)
             && event.modifiers.is_empty()
             && self
                 .composer_area
                 .contains(Position::new(event.column, event.row))
         {
+            self.plans.focused = false;
+            self.plans.zoomed = false;
             self.transcript_pointer.reset();
             self.menu_pointer.reset();
             self.transcript.clear_activity_focus();
@@ -265,6 +284,28 @@ impl App<'_> {
         };
 
         if matches!(self.panel, Panel::Compose) {
+            // Ctrl+7 is both keys on older terminals; with no pane open it undoes.
+            if Action::TogglePane.matches(key)
+                && key.kind == KeyEventKind::Press
+                && (self.plans.open || !Action::Undo.matches(key))
+            {
+                self.composer.finish_paste();
+                self.plans.toggle_focus(&self.options.workspace);
+                return Ok(false);
+            }
+            if self.plans.open && self.plans.focused {
+                match self.plans.key(key, &self.options.workspace) {
+                    PlanKeyAction::None | PlanKeyAction::FocusMain => {}
+                    PlanKeyAction::NewPlan => self.start_new_plan(),
+                    PlanKeyAction::EditPlan(path) => {
+                        self.pending_edit_file = Some(path);
+                    }
+                    PlanKeyAction::Flash(message) => {
+                        self.flash(message);
+                    }
+                }
+                return Ok(false);
+            }
             if self.mention_key(key) {
                 return Ok(false);
             }
@@ -512,6 +553,8 @@ impl App<'_> {
             Panel::Key(_) => self.key_entry_key(key).await?,
             Panel::AddAccount(_) => self.add_provider_key(key),
             Panel::AccountForm(_) => self.account_form_key(key).await?,
+            Panel::Machines(_) => self.machines_key(key)?,
+            Panel::MachineForm(_) => self.machine_form_key(key)?,
             Panel::Models(panel) => match panel.picker.key(key, panel.row_count, true) {
                 PickerInput::Activate(index) => self.activate_model_row(index).await?,
                 PickerInput::Close if !panel.picker.query.is_empty() => {
@@ -564,7 +607,7 @@ impl App<'_> {
                 super::text_panel::Input::Close => self.panel = Panel::Compose,
                 super::text_panel::Input::Submit(draft) => {
                     let command = panel.command;
-                    if !self.command_waits(command) {
+                    if !self.command_waits(command, &draft) {
                         self.panel = Panel::Compose;
                         return self.run_command(command, &draft).await;
                     }
@@ -609,6 +652,7 @@ impl Panel {
         match self {
             Self::Key(input) => input.insert(text.trim()),
             Self::AccountForm(form) => form.paste(text),
+            Self::MachineForm(form) => form.paste(text),
             Self::Catalog(panel) => panel.picker.paste(text),
             Self::Sessions(panel) => panel.paste(text),
             Self::Models(panel) => {

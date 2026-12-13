@@ -208,6 +208,14 @@ impl Client {
         .await
     }
 
+    pub async fn draft_plan(&mut self, prompt: &str) -> Result<u64> {
+        self.request(
+            agenkitty_core::plan::PLAN_DRAFT_REQUEST,
+            json!({"sessionId": self.session, "prompt": prompt}),
+        )
+        .await
+    }
+
     pub fn accepts_images(&self) -> bool {
         self.config_option("model")
             .and_then(|option| option["options"].as_array())

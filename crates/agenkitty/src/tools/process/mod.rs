@@ -39,5 +39,6 @@ pub use registry::{
     ProcessToolConfig, default_process_tool_ids, known_process_tool_ids, register_process_tools,
     register_process_tools_with,
 };
+pub(crate) use run::default_path;
 pub use run::{PROCESS_RUN_TOOL_ID, ProcessRunInput, ProcessRunOutput, ProcessRunTool};
 pub use sandbox::{SandboxBackend, SandboxPolicy};

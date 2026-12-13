@@ -39,6 +39,7 @@ fn draw_themed(frame: &mut Frame<'_>, app: &mut App<'_>, links: &mut Links) {
     app.transcript_area = Rect::ZERO;
     app.composer_area = Rect::ZERO;
     app.side_pane_area = Rect::ZERO;
+    app.divider_area = Rect::ZERO;
     app.transcript_hits.clear();
     app.menu_hits.clear();
     if area.width < 8 || area.height < 5 {
@@ -72,7 +73,13 @@ fn draw_themed(frame: &mut Frame<'_>, app: &mut App<'_>, links: &mut Links) {
     let pane_layout = if modal {
         PaneLayout::MainOnly(area)
     } else {
-        PaneLayout::compute(area, app.plans.open, app.plans.focused, app.plans.zoomed)
+        PaneLayout::compute(
+            area,
+            app.plans.open,
+            app.plans.focused,
+            app.plans.zoomed,
+            app.plans.preferred_width(area.width),
+        )
     };
     let (main_area, split_side) = match pane_layout {
         PaneLayout::SideOnly(side) => {
@@ -89,6 +96,7 @@ fn draw_themed(frame: &mut Frame<'_>, app: &mut App<'_>, links: &mut Links) {
             side,
         } => {
             app.side_pane_area = side;
+            app.divider_area = divider;
             (main, Some((divider, side)))
         }
     };
@@ -182,7 +190,8 @@ fn draw_themed(frame: &mut Frame<'_>, app: &mut App<'_>, links: &mut Links) {
     status_line::footer(frame, app, layout.footer);
     if let Some((divider, side)) = split_side {
         let main_busy = app.is_turn();
-        plans::render_divider(frame, divider);
+        let lit = app.plans.divider_hover || app.plans.is_dragging();
+        plans::render_divider(frame, divider, lit);
         plans::render_side_pane(frame, &mut app.plans, side, true, main_busy);
     }
     let queued = app.permissions.len();
@@ -392,6 +401,14 @@ fn conversation(
             }
         }
     }
+    app.transcript_first = window.start;
+    App::draw_conversation_selection(
+        &mut app.selector,
+        &mut app.selection_base,
+        transcript,
+        &mut visible,
+        window.start,
+    );
     // The message that started what is on screen stays on the top row once
     // its first line has scrolled away.
     if let Some(prompt) = app.transcript.prompt_above(window.start)

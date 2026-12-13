@@ -9,16 +9,12 @@ use agk_core::{AgenkitError, AgenkitResult, ToolDescriptor};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::common::{SessionRuntime, current_time_ms, redact_text_to_limit};
+use super::common::{SessionRuntime, current_time_ms, redact_text};
 use super::source_ref::{
     SessionEventRangeSpec, SessionSourceRefSpec, validate_event_range, validate_source_refs,
 };
 
 pub const SESSION_CHECKPOINT_TOOL_ID: &str = "session.checkpoint";
-
-const MAX_CHECKPOINT_NAME_BYTES: usize = 256;
-const MAX_CHECKPOINT_SUMMARY_BYTES: usize = 16 * 1024;
-const MAX_CHECKPOINT_SUMMARY_ID_BYTES: usize = 256;
 
 #[derive(Clone)]
 pub struct SessionCheckpointTool {
@@ -37,11 +33,7 @@ impl SessionCheckpointTool {
         let context = self
             .runtime
             .take_context(input.context_token.as_deref().unwrap_or(""))?;
-        let name = required_text(
-            "session.checkpoint name",
-            input.name,
-            MAX_CHECKPOINT_NAME_BYTES,
-        )?;
+        let name = required_text("session.checkpoint name", input.name)?;
         let kind = input.kind.unwrap_or_default().into();
         let covered_events = input
             .covered_events
@@ -58,23 +50,11 @@ impl SessionCheckpointTool {
         }
         let summary_id = input
             .summary_id
-            .map(|value| {
-                required_text(
-                    "session.checkpoint summary_id",
-                    value,
-                    MAX_CHECKPOINT_SUMMARY_ID_BYTES,
-                )
-            })
+            .map(|value| required_text("session.checkpoint summary_id", value))
             .transpose()?;
         let summary = input
             .summary
-            .map(|value| {
-                required_text(
-                    "session.checkpoint summary",
-                    value,
-                    MAX_CHECKPOINT_SUMMARY_BYTES,
-                )
-            })
+            .map(|value| required_text("session.checkpoint summary", value))
             .transpose()?;
         let mut source_refs = if input.source_refs.is_empty() {
             Vec::new()
@@ -254,17 +234,12 @@ impl From<SessionCheckpointKind> for SessionCheckpointKindSpec {
     }
 }
 
-fn required_text(field: &str, value: String, max_bytes: usize) -> AgenkitResult<String> {
+fn required_text(field: &str, value: String) -> AgenkitResult<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(AgenkitError::validation(format!("{field} is required")));
     }
-    if trimmed.len() > max_bytes {
-        return Err(AgenkitError::validation(format!(
-            "{field} must be at most {max_bytes} bytes"
-        )));
-    }
-    Ok(redact_text_to_limit(trimmed, max_bytes))
+    Ok(redact_text(trimmed))
 }
 
 fn add_range_source_refs(
@@ -323,6 +298,7 @@ mod tests {
 
     fn identity() -> SessionIdentity {
         SessionIdentity {
+            parent_thread_id: None,
             deleted_at_ms: None,
             thread_id: "thread-1".to_string(),
             title: None,

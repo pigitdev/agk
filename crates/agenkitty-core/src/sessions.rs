@@ -8,6 +8,10 @@ pub struct SessionConfiguration {
     pub effort: agk_core::ThinkingLevel,
     pub tool_profile: ToolProfile,
     pub tool_ids: Vec<String>,
+    /// What the session works toward until it holds, set with `/goal`. When
+    /// the agent is about to stop, a model checks it against the work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +63,11 @@ pub struct SessionIdentity {
     pub last_active_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    /// The session this thread works for, such as the one that asked for a
+    /// plan draft. A thread with a parent is part of that session, not a
+    /// session of its own, so session lists leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<String>,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -165,6 +174,9 @@ pub enum SessionEventKind {
     /// A message steered into the running turn reached the model.
     Steered,
     Compacted,
+    /// The agent was about to stop and the session's goal was checked. The
+    /// verdict rides in the payload, the reason in the message.
+    GoalChecked,
     SessionUsage,
     Stopped,
     Failed,
@@ -194,6 +206,7 @@ impl SessionEventKind {
             Self::ToolBlocked => "tool_blocked",
             Self::Steered => "steered",
             Self::Compacted => "compacted",
+            Self::GoalChecked => "goal_checked",
             Self::SessionUsage => "session_usage",
             Self::Stopped => "stopped",
             Self::Failed => "failed",
@@ -239,6 +252,7 @@ impl<'de> Deserialize<'de> for SessionEventKind {
             "tool_blocked" => Self::ToolBlocked,
             "steered" => Self::Steered,
             "compacted" => Self::Compacted,
+            "goal_checked" => Self::GoalChecked,
             "session_usage" => Self::SessionUsage,
             "stopped" => Self::Stopped,
             "failed" => Self::Failed,
@@ -488,6 +502,7 @@ mod tests {
             SessionEventKind::ToolBlocked,
             SessionEventKind::Steered,
             SessionEventKind::Compacted,
+            SessionEventKind::GoalChecked,
             SessionEventKind::Stopped,
             SessionEventKind::Failed,
             SessionEventKind::NoteCreated,

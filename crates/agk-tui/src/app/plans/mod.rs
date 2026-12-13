@@ -1,14 +1,34 @@
 //! Plan side pane: layout width rules, `.agenkitty/plans/` store, state, and rendering (RFC-122).
 
+mod agent_view;
+mod click;
 mod compose;
+mod divider;
+mod drafting;
 mod layout;
+mod log_tail;
+#[cfg(test)]
+mod mouse_tests;
+#[cfg(test)]
+mod run_tests;
+mod run_view;
+mod runs;
 mod state;
 mod store;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
+mod timeline;
+mod trust;
 mod view;
 
+pub(crate) use click::PaneClick;
+pub(crate) use divider::DividerEvent;
+pub(crate) use drafting::DraftNews;
 pub(crate) use layout::PaneLayout;
+pub(crate) use runs::RunNews;
 pub(crate) use state::{PlanKeyAction, PlanPane};
 pub(crate) use store::PlanCounts;
-pub(crate) use view::{plan_glyph_style, render as render_side_pane, render_divider};
+pub(crate) use trust::Trust;
+pub(crate) use view::{
+    plan_glyph_style, render as render_side_pane, render_divider, running_square_style,
+};

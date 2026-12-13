@@ -2,6 +2,8 @@
 
 mod agent;
 mod approvals;
+mod plan_drafts;
+mod plan_runs;
 mod replay;
 mod rpc;
 mod session_list;

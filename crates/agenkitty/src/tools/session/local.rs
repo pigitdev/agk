@@ -40,7 +40,7 @@ struct StoredSession {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum LocalMetadataRecord {
     Identity {
-        identity: SessionIdentity,
+        identity: Box<SessionIdentity>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         configuration: Option<SessionConfiguration>,
     },
@@ -99,7 +99,7 @@ impl LocalJsonlSessionMetadataStore {
             Ok((
                 identity.clone(),
                 LocalMetadataRecord::Identity {
-                    identity: identity.clone(),
+                    identity: Box::new(identity.clone()),
                     configuration,
                 },
             ))
@@ -628,7 +628,7 @@ fn apply_record(session: &mut StoredSession, record: LocalMetadataRecord) {
             identity,
             configuration,
         } => {
-            session.identity = Some(identity);
+            session.identity = Some(*identity);
             if let Some(configuration) = configuration {
                 session.configuration = Some(configuration);
             }
@@ -762,6 +762,7 @@ mod tests {
 
     fn identity(thread_id: &str) -> SessionIdentity {
         SessionIdentity {
+            parent_thread_id: None,
             deleted_at_ms: None,
             thread_id: thread_id.to_string(),
             title: None,

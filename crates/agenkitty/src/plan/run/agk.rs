@@ -1,0 +1,207 @@
+//! agk's own agent loop as an [`AgentHarness`]: a thread of the session the
+//! work belongs to, with the session's provider and tools rooted at the
+//! turn's folder, and whatever it would ask the person sent as a question.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use agenkitty_core::{ApprovalDecision, ApprovalRequest, FrameworkEventKind, ToolProfile};
+use agk_core::ThinkingLevel;
+use anyhow::{Context as _, Result, bail};
+use futures::future::BoxFuture;
+
+use crate::policy::ToolApprover;
+use crate::settings::ConfigChange;
+use crate::supervisor::{AgentRunOptions, FrameworkRunner};
+use crate::tools::default_fs_read_only_tool_ids;
+use crate::tools::session::redact_text;
+
+use super::harness::{AgentHarness, AgentReply, AgentTurn, GoalOutcome, Question, TurnEvents};
+
+/// Files of the project's own settings that a worktree gets a copy of, so an
+/// agent there runs under the same rules as the session.
+const SETTINGS: [&str; 2] = ["config.toml", "instructions.md"];
+
+/// Gives agk's harness a runner rooted at a folder: the session's provider,
+/// tools and settings, with that folder as the workspace.
+pub(crate) trait Runners: Send + Sync {
+    fn runner<'a>(
+        &'a self,
+        root: &'a Path,
+    ) -> BoxFuture<'a, Result<(FrameworkRunner, AgentRunOptions)>>;
+}
+
+pub(crate) struct AgkHarness {
+    runners: Arc<dyn Runners>,
+}
+
+impl AgkHarness {
+    pub(crate) fn new(runners: Arc<dyn Runners>) -> Self {
+        Self { runners }
+    }
+}
+
+impl AgentHarness for AgkHarness {
+    fn run<'a>(
+        &'a self,
+        turn: AgentTurn,
+        events: Arc<dyn TurnEvents>,
+    ) -> BoxFuture<'a, Result<AgentReply>> {
+        Box::pin(async move {
+            if turn.root != turn.workspace {
+                copy_settings(&turn.workspace, &turn.root)?;
+            }
+            let (runner, base) = self.runners.runner(&turn.root).await?;
+            let effort = effort_for(&runner, &turn.model, turn.effort);
+            let runner = runner
+                .with_configuration_overrides(ConfigChange {
+                    model: Some(turn.model.clone()),
+                    effort: Some(effort),
+                    profile: Some(turn.profile),
+                    goal: None,
+                })
+                .with_turn_goal(turn.goal.clone())
+                .with_approver(Arc::new(AskingApprover(events.clone())));
+            let tool_ids = if turn.profile == ToolProfile::ReadOnly {
+                default_fs_read_only_tool_ids()
+            } else {
+                base.tool_ids
+            };
+            let system = match (base.system.trim(), turn.instructions.trim()) {
+                ("", instructions) => instructions.to_owned(),
+                (base, "") => base.to_owned(),
+                (base, instructions) => format!("{base}\n\n{instructions}"),
+            };
+            let mut options = AgentRunOptions {
+                agent_id: turn.role.clone(),
+                model: turn.model.clone(),
+                system,
+                prompt: String::new(),
+                thread_id: None,
+                max_steps_per_turn: 0,
+                tool_ids,
+            };
+            let thread = match &turn.thread {
+                Some(thread) => thread.clone(),
+                None => runner
+                    .create_session_under(&options, turn.session.as_deref())
+                    .await
+                    .context("Could not start the agent's thread")?,
+            };
+            events.started(&thread);
+            options.thread_id = Some(thread.clone());
+            options.prompt = turn.prompt;
+            let report = runner.run_prompt(options).await?;
+            if report.failed() {
+                let message = report
+                    .events
+                    .iter()
+                    .rev()
+                    .find_map(|event| {
+                        (event.kind == FrameworkEventKind::Failed)
+                            .then(|| event.message.clone())
+                            .flatten()
+                    })
+                    .unwrap_or_else(|| "The agent's turn failed".to_owned());
+                bail!("{message}");
+            }
+            Ok(AgentReply {
+                thread,
+                text: crate::plan::draft::final_assistant_text(&report),
+                goal: goal_outcome(&report),
+            })
+        })
+    }
+}
+
+/// How the turn's last goal check went, if it had one.
+fn goal_outcome(report: &crate::supervisor::AgentRunReport) -> Option<GoalOutcome> {
+    let event = report
+        .events
+        .iter()
+        .rev()
+        .find(|event| event.kind == FrameworkEventKind::GoalChecked)?;
+    let reason = event.message.clone().unwrap_or_default();
+    let verdict = event.payload.as_ref()?.get("verdict")?.as_str()?;
+    Some(match verdict {
+        "met" => GoalOutcome::Met,
+        "stuck" => GoalOutcome::Stuck(reason),
+        // A turn that ends always ends on a final verdict; anything else
+        // means the check didn't work.
+        _ => GoalOutcome::Unchecked(reason),
+    })
+}
+
+/// The effort to run `model` at: `asked`, or the highest level the model
+/// offers below it. A plan's effort is a ceiling, and a model without
+/// levels runs without one.
+fn effort_for(runner: &FrameworkRunner, model: &str, asked: ThinkingLevel) -> ThinkingLevel {
+    let rank = |level: ThinkingLevel| match level {
+        ThinkingLevel::Off => 0,
+        ThinkingLevel::Minimal => 1,
+        ThinkingLevel::Low => 2,
+        ThinkingLevel::Medium => 3,
+        ThinkingLevel::High => 4,
+        ThinkingLevel::ExtraHigh => 5,
+        ThinkingLevel::Max => 6,
+    };
+    crate::settings::effort_levels(runner.model_registry(), model)
+        .into_iter()
+        .filter(|level| rank(*level) <= rank(asked))
+        .max_by_key(|level| rank(*level))
+        .unwrap_or(ThinkingLevel::Off)
+}
+
+/// Copy the project's settings from `workspace` into the folder at `root`,
+/// refusing a committed link in their place, which would send the copy
+/// somewhere else.
+fn copy_settings(workspace: &Path, root: &Path) -> Result<()> {
+    let from = workspace.join(".agenkitty");
+    let to = root.join(".agenkitty");
+    let linked = |path: &Path| {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+    };
+    for name in SETTINGS {
+        let source = from.join(name);
+        if !source.is_file() {
+            continue;
+        }
+        let target = to.join(name);
+        if linked(&to) || linked(&target) {
+            bail!(
+                "{} is a symbolic link; agk won't copy settings through it",
+                target.display()
+            );
+        }
+        std::fs::create_dir_all(&to)
+            .with_context(|| format!("Could not create {}", to.display()))?;
+        std::fs::copy(&source, &target)
+            .with_context(|| format!("Could not copy {} into the worktree", source.display()))?;
+    }
+    Ok(())
+}
+
+/// Sends each approval the session's profile asks for as a question.
+struct AskingApprover(Arc<dyn TurnEvents>);
+
+impl ToolApprover for AskingApprover {
+    fn approve<'a>(&'a self, request: ApprovalRequest) -> BoxFuture<'a, ApprovalDecision> {
+        Box::pin(async move {
+            let mut detail = redact_text(&request.reason);
+            if let Some(value) = &request.detail {
+                detail.push('\n');
+                detail.push_str(&redact_text(&value.to_string()));
+            }
+            let question = Question {
+                title: format!("Asks to use {}", redact_text(&request.tool_id)),
+                detail: Some(detail),
+                choices: vec!["Allow".to_owned(), "Deny".to_owned()],
+            };
+            match self.0.ask(question).await {
+                Some(0) => ApprovalDecision::Approved,
+                Some(_) => ApprovalDecision::denied("The person denied it"),
+                None => ApprovalDecision::denied("It couldn't be answered before the plan stopped"),
+            }
+        })
+    }
+}

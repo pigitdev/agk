@@ -11,9 +11,10 @@ use crate::{bindings::Action, theme::Theme, transcript::pager::PagerView};
 
 use super::attachments::AttachmentAction;
 use super::choice_panels::QueueAction;
+use super::notice::Notice;
 use super::permission::Decision;
 use super::picker::{Input as PickerInput, Picker};
-use super::plans::PlanKeyAction;
+use super::plans::{DividerEvent, PlanKeyAction};
 use super::sessions::SessionEdit;
 use super::tray::complete_path;
 use super::{App, MenuClick, Panel, PickerPanel, RequestKind, TranscriptClick, confirm_quit};
@@ -38,10 +39,19 @@ impl App<'_> {
             Event::Resize(..) | Event::FocusLost => {
                 if matches!(event, Event::FocusLost) {
                     self.focused = false;
+                    if let DividerEvent::Released(share) = self.plans.finish_drag() {
+                        self.save_side_pane_share(share);
+                    }
+                }
+                self.plans.cancel_drag();
+                if matches!(event, Event::Resize(..)) {
+                    // Rows wrap again at the new width.
+                    self.clear_selections();
                 }
                 self.quit_deadline = None;
                 self.transcript_pointer.reset();
                 self.menu_pointer.reset();
+                self.pane_pointer.reset();
                 if let Panel::Models(picker) = &mut self.panel {
                     picker.pointer.reset();
                 }
@@ -103,19 +113,55 @@ impl App<'_> {
             }
             return Ok(false);
         }
+        let position = Position::new(event.column, event.row);
+        // A selection being dragged follows the pointer anywhere.
+        if self.drag_selection(event) {
+            return Ok(false);
+        }
+        if self.permissions.is_empty() && matches!(self.panel, Panel::Compose) {
+            // A drag of the divider holds every event until it ends.
+            match self
+                .plans
+                .divider_mouse(event, self.divider_area, self.side_pane_area)
+            {
+                DividerEvent::Ignored => {}
+                DividerEvent::Dragging => {
+                    self.pane_pointer.reset();
+                    self.transcript_pointer.reset();
+                    return Ok(false);
+                }
+                DividerEvent::Released(share) => {
+                    self.save_side_pane_share(share);
+                    return Ok(false);
+                }
+            }
+        }
         if self.permissions.is_empty()
             && matches!(self.panel, Panel::Compose)
-            && self
-                .side_pane_area
-                .contains(Position::new(event.column, event.row))
+            && self.side_pane_area.contains(position)
         {
+            self.aside_selection(event);
+            let click = self.pane_pointer.click(event, &self.plans.hits);
+            let over_tabs = self.plans.tab_strip.contains(position);
+            let workspace = self.options.workspace.clone();
             match event.kind {
+                // The wheel over the tab strip steps through the tabs.
+                MouseEventKind::ScrollUp if over_tabs => {
+                    self.plans.key(plain_key(KeyCode::Char('[')), &workspace);
+                }
+                MouseEventKind::ScrollDown if over_tabs => {
+                    self.plans.key(plain_key(KeyCode::Char(']')), &workspace);
+                }
                 MouseEventKind::ScrollUp => self.plans.scroll_active(-3),
                 MouseEventKind::ScrollDown => self.plans.scroll_active(3),
                 MouseEventKind::Down(MouseButton::Left) if event.modifiers.is_empty() => {
                     self.plans.focused = true;
                 }
                 _ => {}
+            }
+            if let Some(click) = click {
+                let action = self.plans.click(click, &workspace);
+                self.plan_action(action).await?;
             }
             return Ok(false);
         }
@@ -131,6 +177,7 @@ impl App<'_> {
             self.plans.zoomed = false;
             self.transcript_pointer.reset();
             self.menu_pointer.reset();
+            self.clear_selections();
             self.transcript.clear_activity_focus();
             self.tray_focus = None;
             self.composer.click(
@@ -154,13 +201,23 @@ impl App<'_> {
             }
             return Ok(false);
         }
-        let click = self.transcript_pointer.click(event, &self.transcript_hits);
-        if self
-            .transcript_area
-            .contains(Position::new(event.column, event.row))
-            && self.scroll.wheel(event.kind)
+        // A click in the conversation moves focus back to it.
+        if self.plans.focused
+            && event.kind == MouseEventKind::Down(MouseButton::Left)
+            && event.modifiers.is_empty()
+            && self.transcript_area.contains(position)
         {
+            self.plans.focused = false;
+            self.plans.zoomed = false;
+        }
+        if self.transcript_area.contains(position) {
+            self.conversation_selection(event);
+        }
+        let click = self.transcript_pointer.click(event, &self.transcript_hits);
+        if self.transcript_area.contains(position) && self.scroll.wheel(event.kind) {
             self.transcript.clear_activity_focus();
+            // Letting go of a selection leaves the view where the wheel put it.
+            self.selection_followed = false;
         }
         match click {
             Some(TranscriptClick::Tool(id)) => {
@@ -174,6 +231,37 @@ impl App<'_> {
             None => {}
         }
         Ok(false)
+    }
+
+    async fn plan_action(&mut self, action: PlanKeyAction) -> Result<()> {
+        match action {
+            PlanKeyAction::None | PlanKeyAction::FocusMain => {}
+            PlanKeyAction::NewPlan => self.start_new_plan(),
+            PlanKeyAction::EditPlan(path) => self.pending_edit_file = Some(path),
+            PlanKeyAction::Flash(message) => self.flash(message),
+            PlanKeyAction::RetryDraft(draft) => self.plan_draft_action(&draft, true).await?,
+            PlanKeyAction::DismissDraft(draft) => self.plan_draft_action(&draft, false).await?,
+            PlanKeyAction::StartRun(slug) => self.start_plan_run(&slug).await?,
+            PlanKeyAction::StartTrusted(slug) => self.start_trusted_plan_run(&slug).await?,
+            PlanKeyAction::PauseRun(slug) => self.pause_plan_run(&slug).await?,
+            PlanKeyAction::AnswerCard { slug, card, choice } => {
+                self.answer_plan_card(&slug, card, choice).await?;
+            }
+            PlanKeyAction::LoadTranscript { slug, thread } => {
+                self.load_agent_transcript(&slug, &thread).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn save_side_pane_share(&mut self, share: f64) {
+        if let Some(save) = self.save_side_pane_share
+            && let Err(error) = save(share)
+        {
+            self.show_notice(Notice::error(&format!(
+                "Could not save the side pane width: {error}"
+            )));
+        }
     }
 
     async fn activate_menu_row(&mut self, target: MenuClick) -> Result<bool> {
@@ -245,6 +333,10 @@ impl App<'_> {
         if control_c && key.kind != KeyEventKind::Press {
             return Ok(false);
         }
+        if !matches!(self.panel, Panel::Pager { .. } | Panel::Help(_)) && self.selection_key(key) {
+            self.quit_deadline = None;
+            return Ok(false);
+        }
         if !control_c {
             self.quit_deadline = None;
         }
@@ -262,7 +354,7 @@ impl App<'_> {
         if let Panel::Pager { view, .. } | Panel::Help(view) = &mut self.panel {
             self.quit_deadline = None;
             if let Some(text) = view.copy(key) {
-                crate::terminal::copy_transcript_selection(&text)?;
+                self.copy_out(text);
             } else if view.handle_key_event(key) {
                 self.panel = Panel::Compose;
             }
@@ -294,16 +386,8 @@ impl App<'_> {
                 return Ok(false);
             }
             if self.plans.open && self.plans.focused {
-                match self.plans.key(key, &self.options.workspace) {
-                    PlanKeyAction::None | PlanKeyAction::FocusMain => {}
-                    PlanKeyAction::NewPlan => self.start_new_plan(),
-                    PlanKeyAction::EditPlan(path) => {
-                        self.pending_edit_file = Some(path);
-                    }
-                    PlanKeyAction::Flash(message) => {
-                        self.flash(message);
-                    }
-                }
+                let action = self.plans.key(key, &self.options.workspace);
+                self.plan_action(action).await?;
                 return Ok(false);
             }
             if self.mention_key(key) {
@@ -666,4 +750,8 @@ impl Panel {
             _ => {}
         }
     }
+}
+
+fn plain_key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
 }

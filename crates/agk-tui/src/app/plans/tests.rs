@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use agenkitty_core::plan::{PLANS_DIR, parse};
+use agenkitty_core::plan::{PLAN_DRAFT_STATUS_EVENT, PLANS_DIR, parse};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend, layout::Rect};
 use serde_json::json;
@@ -12,11 +12,12 @@ use crate::machines::LocalMachine;
 use crate::terminal::links::Links;
 use crate::theme::Theme;
 
+use super::drafting::DraftKey;
 use super::layout::{MIN_MAIN_WIDTH, MIN_SIDE_WIDTH, MIN_SPLIT_WIDTH, PaneLayout};
 use super::state::{PaneTab, PlanKeyAction, PlanPane};
 use super::store::{PlanListStatus, scan_plans};
 
-const STACKED_REVIEWS_MD: &str = r#"---
+pub(super) const STACKED_REVIEWS_MD: &str = r#"---
 plan: stacked-reviews
 state: planning
 coordinator:
@@ -55,7 +56,7 @@ Reviews shows a stack of pull requests as one row, folded under its base.
    2. No, it stays a plain row
 "#;
 
-const PLAIN_PLAN_MD: &str = r#"---
+pub(super) const PLAIN_PLAN_MD: &str = r#"---
 plan: docs-for-plan
 state: planning
 coordinator:
@@ -103,13 +104,13 @@ Track model limits.
 - [x] 1 Add model limits
 "#;
 
-fn write_plan_file(workspace: &Path, filename: &str, content: &str) {
+pub(super) fn write_plan_file(workspace: &Path, filename: &str, content: &str) {
     let dir = workspace.join(PLANS_DIR);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(filename), content).unwrap();
 }
 
-fn app_in(workspace: &Path) -> App<'static> {
+pub(crate) fn app_in(workspace: &Path) -> App<'static> {
     let mut app = App::new(
         Options {
             workspace: workspace.to_path_buf(),
@@ -147,7 +148,7 @@ fn app_in(workspace: &Path) -> App<'static> {
     app
 }
 
-fn render_text(
+pub(crate) fn render_text(
     app: &mut App<'_>,
     width: u16,
     height: u16,
@@ -175,11 +176,11 @@ fn side_pane_width_rules_cover_narrow_split_and_zoomed_widths() {
     for width in [60, 76, 99, 100] {
         let screen = Rect::new(0, 0, width, 30);
         assert_eq!(
-            PaneLayout::compute(screen, true, true, false),
+            PaneLayout::compute(screen, true, true, false, None),
             PaneLayout::SideOnly(screen)
         );
         assert_eq!(
-            PaneLayout::compute(screen, true, false, false),
+            PaneLayout::compute(screen, true, false, false, None),
             PaneLayout::MainOnly(screen)
         );
     }
@@ -189,7 +190,7 @@ fn side_pane_width_rules_cover_narrow_split_and_zoomed_widths() {
         main,
         divider,
         side,
-    } = PaneLayout::compute(Rect::new(0, 0, 101, 30), true, true, false)
+    } = PaneLayout::compute(Rect::new(0, 0, 101, 30), true, true, false, None)
     else {
         panic!("101 cols must split");
     };
@@ -203,7 +204,7 @@ fn side_pane_width_rules_cover_narrow_split_and_zoomed_widths() {
             main,
             divider,
             side,
-        } = PaneLayout::compute(Rect::new(0, 0, total, 36), true, true, false)
+        } = PaneLayout::compute(Rect::new(0, 0, total, 36), true, true, false, None)
         else {
             panic!("{total} cols must split");
         };
@@ -217,7 +218,7 @@ fn side_pane_width_rules_cover_narrow_split_and_zoomed_widths() {
     // Zoomed always fills the screen.
     let wide = Rect::new(0, 0, 120, 36);
     assert_eq!(
-        PaneLayout::compute(wide, true, true, true),
+        PaneLayout::compute(wide, true, true, true, None),
         PaneLayout::SideOnly(wide)
     );
 }
@@ -498,6 +499,7 @@ fn broken_plan_shows_parse_error_with_line_number_and_edit_action() {
 fn drafting_view_transitions_to_doc_view_and_adds_transcript_notice() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = app_in(dir.path());
+    app.client.as_mut().unwrap().session = "session-1".to_owned();
     app.transcript
         .submit("/plan Show a stack of pull requests as one row");
     app.plans
@@ -518,20 +520,11 @@ fn drafting_view_transitions_to_doc_view_and_adds_transcript_notice() {
         "{drafting_screen}"
     );
 
-    // Simulate ACP returning the drafted plan saved to disk.
+    // agk names the draft at once, and later tells how it went.
+    app.receive(&json!({"id": 42, "result": {"draftId": "draft-1", "state": "drafting"}}));
+    assert!(app.plans.is_drafting());
     write_plan_file(dir.path(), "stacked-reviews.md", STACKED_REVIEWS_MD);
-    app.receive(&json!({
-        "id": 42,
-        "result": {
-            "slug": "stacked-reviews",
-            "title": "Stacked reviews",
-            "path": ".agenkitty/plans/stacked-reviews.md",
-            "scriptPath": ".agenkitty/plans/stacked-reviews.js",
-            "taskCount": 6,
-            "groupCount": 3,
-            "openQuestionCount": 1
-        }
-    }));
+    app.receive(&drafted("draft-1", "session-1"));
 
     assert!(!app.plans.is_drafting());
     // The draft never takes the keys: the conversation kept them throughout.
@@ -561,10 +554,9 @@ async fn a_finished_draft_leaves_the_keys_with_the_conversation() {
     app.composer.replace("my next message");
     app.plans.start_drafting("Stacked reviews".to_owned(), 7);
     assert!(!app.plans.focused);
+    app.receive(&json!({"id": 7, "result": {"draftId": "draft-1"}}));
     write_plan_file(dir.path(), "stacked-reviews.md", STACKED_REVIEWS_MD);
-    app.receive(
-        &json!({"id": 7, "result": {"slug": "stacked-reviews", "title": "Stacked reviews"}}),
-    );
+    app.receive(&drafted("draft-1", "session-1"));
     assert!(!app.plans.focused);
 
     // A digit goes to the message, not to the plan's open question.
@@ -579,20 +571,131 @@ async fn a_finished_draft_leaves_the_keys_with_the_conversation() {
 }
 
 #[test]
-fn a_new_session_stops_the_draft_and_its_id_is_free_again() {
+fn a_new_connection_frees_an_unanswered_request_but_a_named_draft_runs_on() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = app_in(dir.path());
     app.plans.start_drafting("Stacked reviews".to_owned(), 3);
-    app.plans.session_changed();
-    assert!(!app.plans.is_drafting());
-    let Some(PaneTab::Drafting { error, .. }) = app.plans.active() else {
-        panic!("the drafting tab stays to show why it stopped");
-    };
-    assert!(error.as_deref().unwrap().contains("Run /plan again"));
+    app.plans.start_drafting("Release notes".to_owned(), 4);
+    app.receive(&json!({"id": 4, "result": {"draftId": "draft-2"}}));
+    app.plans.connection_changed();
 
-    // The new session's request 3 is not the draft's answer.
-    app.receive(&json!({"id": 3, "result": {"slug": "stacked-reviews"}}));
-    assert!(matches!(app.plans.active(), Some(PaneTab::Drafting { .. })));
+    let errors: Vec<_> = app
+        .plans
+        .tabs
+        .iter()
+        .filter_map(|tab| match tab {
+            PaneTab::Drafting { error, .. } => Some(error.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors.len(), 2);
+    assert!(errors[0].as_deref().unwrap().contains("Run /plan again"));
+    // agk named the second draft, so it runs whatever the connection does.
+    assert_eq!(errors[1], None);
+    assert!(app.plans.is_drafting());
+
+    // The new connection's request 3 is not the first draft's answer.
+    app.receive(&json!({"id": 3, "result": {"draftId": "elsewhere"}}));
+    assert!(!app.plans.awaits_draft(3));
+    assert!(app.plans.tabs.iter().all(|tab| !matches!(
+        tab,
+        PaneTab::Drafting { key: DraftKey::Draft(id), .. } if id == "elsewhere"
+    )));
+}
+
+#[tokio::test]
+async fn a_failed_draft_offers_a_retry_and_running_again_clears_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path());
+    app.client.as_mut().unwrap().session = "session-1".to_owned();
+    app.receive(&status("draft-1", "session-1", "failed"));
+    let Some(PaneTab::Drafting { error, key, .. }) = app.plans.active() else {
+        panic!("a failed draft of the session on screen gets a tab");
+    };
+    assert_eq!(error.as_deref(), Some("The model stopped"));
+    assert_eq!(key, &DraftKey::Draft("draft-1".to_owned()));
+    assert!(app.plans.open);
+
+    app.plans.focused = true;
+    let (rows, _) = render_text(&mut app, 120, 30);
+    let screen = rows.join("\n");
+    assert!(screen.contains("r retry"), "{screen}");
+    assert!(screen.contains("x let go"), "{screen}");
+
+    let workspace = dir.path().to_path_buf();
+    assert_eq!(
+        app.plans.key(
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+            &workspace
+        ),
+        PlanKeyAction::RetryDraft("draft-1".to_owned())
+    );
+    app.receive(&status("draft-1", "session-1", "drafting"));
+    assert!(app.plans.is_drafting());
+}
+
+#[test]
+fn another_sessions_draft_shows_only_if_this_screen_follows_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path());
+    app.client.as_mut().unwrap().session = "session-2".to_owned();
+    app.receive(&status("draft-1", "session-1", "drafting"));
+    assert!(app.plans.tabs.is_empty());
+
+    // Its plan is written all the same, and listed.
+    write_plan_file(dir.path(), "stacked-reviews.md", STACKED_REVIEWS_MD);
+    app.receive(&drafted("draft-1", "session-1"));
+    assert!(app.plans.tabs.is_empty());
+    assert_eq!(app.plans.counts().total, 1);
+    let (rows, _) = render_text(&mut app, 120, 30);
+    assert!(!rows.join("\n").contains("◇ Plan drafted"));
+}
+
+#[test]
+fn a_replayed_draft_shows_its_prompt_and_plan_in_the_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path());
+    let mut started = status("draft-1", "session-1", "started");
+    started["params"]["replayed"] = json!(true);
+    let mut done = drafted("draft-1", "session-1");
+    done["params"]["replayed"] = json!(true);
+    app.receive(&started);
+    app.receive(&done);
+
+    // A replay opens no tab: the draft is over.
+    assert!(app.plans.tabs.is_empty());
+    let (rows, _) = render_text(&mut app, 120, 30);
+    let screen = rows.join("\n");
+    assert!(screen.contains("/plan Stacked reviews"), "{screen}");
+    assert!(
+        screen.contains("◇ Plan drafted  Stacked reviews"),
+        "{screen}"
+    );
+}
+
+fn status(draft: &str, session: &str, state: &str) -> serde_json::Value {
+    let mut params = json!({
+        "draftId": draft, "sessionId": session, "prompt": "Stacked reviews",
+        "startedAtMs": 1, "state": state,
+    });
+    if state == "failed" {
+        params["error"] = json!("The model stopped");
+    }
+    json!({"jsonrpc": "2.0", "method": PLAN_DRAFT_STATUS_EVENT, "params": params})
+}
+
+fn drafted(draft: &str, session: &str) -> serde_json::Value {
+    let mut frame = status(draft, session, "drafted");
+    frame["params"]["result"] = json!({
+        "slug": "stacked-reviews",
+        "title": "Stacked reviews",
+        "path": ".agenkitty/plans/stacked-reviews.md",
+        "scriptPath": ".agenkitty/plans/stacked-reviews.js",
+        "taskCount": 6,
+        "groupCount": 3,
+        "openQuestionCount": 1
+    });
+    frame
 }
 
 #[test]

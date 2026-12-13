@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::task::{Context, Poll};
 
 use agk::server::{AgentEvent, AgentEventRedactor};
-use agk_core::{AgentWireEvent, ProviderFailure, Redactor, WireStopReason};
+use agk_core::stream::SESSION_GOAL_EVENT;
+use agk_core::{AgentWireEvent, GoalVerdict, ProviderFailure, Redactor, WireStopReason};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -70,9 +71,7 @@ impl Turn {
             failure_detail: None,
             sent_text_delta: false,
             redactor: AgentEventRedactor::new(
-                Redactor::new()
-                    .text_limit(rpc::TEXT_PREVIEW_BYTES)
-                    .secret_classifier(agenkitty_core::looks_like_secret),
+                Redactor::new().secret_classifier(agenkitty_core::looks_like_secret),
             ),
             calls: HashSet::new(),
             steer_sequence: 0,
@@ -143,13 +142,7 @@ impl Turn {
         if self.cancelled && !matches!(event, AgentEvent::SessionUsage { .. }) {
             return None;
         }
-        let assistant_preview = match &event {
-            AgentEvent::AssistantDelta { text } | AgentEvent::AssistantText { text } => {
-                text.len() > rpc::TEXT_PREVIEW_BYTES
-            }
-            _ => false,
-        };
-        let mut update = match self.redactor.redact(&event)? {
+        let update = match self.redactor.redact(&event)? {
             AgentWireEvent::AssistantDelta { text } => {
                 self.sent_text_delta = true;
                 rpc::message_chunk("agent_message_chunk", &text)
@@ -169,6 +162,9 @@ impl Turn {
                     "jsonrpc": "2.0", "method": STEER_NOTIFICATION,
                     "params": {"sessionId": self.session_id, "steerId": steer_id, "text": text}
                 }));
+            }
+            AgentWireEvent::GoalChecked { verdict, reason } => {
+                return Some(goal_frame(&self.session_id, verdict, &reason));
             }
             AgentWireEvent::ToolStarted {
                 id,
@@ -214,13 +210,6 @@ impl Turn {
             }
             _ => return None,
         };
-        if assistant_preview
-            && update["content"]["text"]
-                .as_str()
-                .is_some_and(|preview| preview.ends_with('…'))
-        {
-            update["_meta"][agk_core::stream::TEXT_TRUNCATED_META] = json!(true);
-        }
         Some(rpc::update(&self.session_id, update))
     }
 
@@ -269,4 +258,12 @@ impl Turn {
         };
         rpc::success(self.request_id, json!({"stopReason": stop}))
     }
+}
+
+/// A goal check, for the client to show.
+pub(super) fn goal_frame(session_id: &str, verdict: GoalVerdict, reason: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0", "method": SESSION_GOAL_EVENT,
+        "params": {"sessionId": session_id, "verdict": verdict, "reason": reason}
+    })
 }

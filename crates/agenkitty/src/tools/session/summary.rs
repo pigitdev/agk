@@ -9,16 +9,12 @@ use agk_core::{AgenkitError, AgenkitResult, ToolDescriptor};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::common::{SessionRuntime, current_time_ms, redact_text_to_limit};
+use super::common::{SessionRuntime, current_time_ms, redact_text};
 use super::source_ref::{
     SessionEventRangeSpec, SessionSourceRefSpec, validate_event_range, validate_source_refs,
 };
 
 pub const SESSION_SUMMARY_TOOL_ID: &str = "session.summary";
-
-const MAX_SUMMARY_TITLE_BYTES: usize = 256;
-const MAX_SUMMARY_BODY_BYTES: usize = 32 * 1024;
-const MAX_SUMMARY_MARKER_BYTES: usize = 512;
 
 #[derive(Clone)]
 pub struct SessionSummaryTool {
@@ -34,12 +30,8 @@ impl SessionSummaryTool {
         let context = self
             .runtime
             .take_context(input.context_token.as_deref().unwrap_or(""))?;
-        let title = required_text(
-            "session.summary title",
-            input.title,
-            MAX_SUMMARY_TITLE_BYTES,
-        )?;
-        let body = required_text("session.summary body", input.body, MAX_SUMMARY_BODY_BYTES)?;
+        let title = required_text("session.summary title", input.title)?;
+        let body = required_text("session.summary body", input.body)?;
         let covered_events = input
             .covered_events
             .map(|range| validate_event_range(SESSION_SUMMARY_TOOL_ID, "covered_events", range))
@@ -54,22 +46,12 @@ impl SessionSummaryTool {
             ));
         }
         let produced_by = match input.produced_by {
-            Some(value) => Some(required_text(
-                "session.summary produced_by",
-                value,
-                MAX_SUMMARY_MARKER_BYTES,
-            )?),
+            Some(value) => Some(required_text("session.summary produced_by", value)?),
             None => Some(format!("agent:{}", context.identity.agent_id)),
         };
         let source_marker = input
             .source_marker
-            .map(|marker| {
-                required_text(
-                    "session.summary source_marker",
-                    marker,
-                    MAX_SUMMARY_MARKER_BYTES,
-                )
-            })
+            .map(|marker| required_text("session.summary source_marker", marker))
             .transpose()?;
         let mut source_refs = if input.source_refs.is_empty() {
             Vec::new()
@@ -198,17 +180,12 @@ pub struct SessionSummaryOutput {
     pub event_seq: u64,
 }
 
-fn required_text(field: &str, value: String, max_bytes: usize) -> AgenkitResult<String> {
+fn required_text(field: &str, value: String) -> AgenkitResult<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(AgenkitError::validation(format!("{field} is required")));
     }
-    if trimmed.len() > max_bytes {
-        return Err(AgenkitError::validation(format!(
-            "{field} must be at most {max_bytes} bytes"
-        )));
-    }
-    Ok(redact_text_to_limit(trimmed, max_bytes))
+    Ok(redact_text(trimmed))
 }
 
 fn add_range_source_refs(
@@ -256,6 +233,7 @@ mod tests {
 
     fn identity() -> SessionIdentity {
         SessionIdentity {
+            parent_thread_id: None,
             deleted_at_ms: None,
             thread_id: "thread-1".to_string(),
             title: None,

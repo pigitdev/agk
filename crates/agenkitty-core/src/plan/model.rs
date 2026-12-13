@@ -8,6 +8,41 @@ pub const PLANS_DIR: &str = ".agenkitty/plans";
 /// ACP extension method for drafting a plan through the session's agent loop.
 pub const PLAN_DRAFT_REQUEST: &str = "_io.github.pigitdev.agk/plan/draft";
 
+/// ACP extension notification for a plan draft's state: drafting, drafted or
+/// failed. A draft runs apart from the session that asked for it, so its
+/// outcome arrives here rather than as the answer to its request.
+pub const PLAN_DRAFT_STATUS_EVENT: &str = "_agk/plan/draft_status";
+
+/// ACP extension method to run a failed plan draft again.
+pub const PLAN_DRAFT_RETRY_REQUEST: &str = "_agk/plan/draft_retry";
+
+/// ACP extension method to let go of a failed plan draft.
+pub const PLAN_DRAFT_DISMISS_REQUEST: &str = "_agk/plan/draft_dismiss";
+
+/// ACP extension method to start a plan, or carry on a paused or stopped one.
+pub const PLAN_RUN_REQUEST: &str = "_agk/plan/run";
+
+/// ACP extension method to answer a running plan's card with a choice.
+pub const PLAN_RUN_ANSWER_REQUEST: &str = "_agk/plan/run_answer";
+
+/// ACP extension method to pause a running plan, or resume a paused one.
+pub const PLAN_RUN_PAUSE_REQUEST: &str = "_agk/plan/run_pause";
+
+/// ACP extension method to read the transcript of one of a running plan's
+/// agents, as the frames loading its thread would replay.
+pub const PLAN_RUN_TRANSCRIPT_REQUEST: &str = "_agk/plan/run_transcript";
+
+/// ACP extension method asking whether a plan is trusted to run as it
+/// stands: agk drafted it here, or the person started it after reading it.
+pub const PLAN_TRUST_REQUEST: &str = "_agk/plan/trust";
+
+/// The JSON-RPC error code of a start refused because the plan came from
+/// elsewhere. Starting it again with `"trust": true` trusts it.
+pub const PLAN_UNTRUSTED_ERROR: i32 = -32011;
+
+/// ACP extension notification carrying a plan run's whole state.
+pub const PLAN_RUN_STATUS_EVENT: &str = "_agk/plan/run_status";
+
 /// Return the repository-relative path of a plan's Markdown document.
 pub fn plan_markdown_rel_path(slug: &str) -> String {
     format!("{PLANS_DIR}/{slug}.md")
@@ -121,6 +156,20 @@ impl PlanEffort {
             Self::ExtraHigh => "xhigh",
             Self::Max => "max",
         }
+    }
+
+    /// One level up, but never past `ceiling`: a task that failed runs
+    /// again with more thought, within the plan's limit.
+    pub fn raised(self, ceiling: Self) -> Self {
+        let next = match self {
+            Self::Off => Self::Minimal,
+            Self::Minimal => Self::Low,
+            Self::Low => Self::Medium,
+            Self::Medium => Self::High,
+            Self::High => Self::ExtraHigh,
+            Self::ExtraHigh | Self::Max => Self::Max,
+        };
+        next.min(ceiling).max(self)
     }
 
     pub fn parse(value: &str) -> Option<Self> {
@@ -249,6 +298,17 @@ pub struct PlanTask {
     pub status: TaskStatus,
     pub title: String,
     pub brief: Vec<String>,
+}
+
+impl PlanTask {
+    /// How to tell the task is done: its brief from "Done when" on, which
+    /// its worker's turn works toward until it holds.
+    pub fn done_when(&self) -> Option<String> {
+        let brief = self.brief.join(" ");
+        let at = brief.rfind("Done when")?;
+        let goal = brief[at..].trim();
+        (goal.len() > "Done when".len()).then(|| goal.to_owned())
+    }
 }
 
 /// A group of tasks that run concurrently and finish before the next group.

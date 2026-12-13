@@ -21,6 +21,25 @@ pub(super) fn config_directory() -> Option<PathBuf> {
     root.map(|path| path.join("agk"))
 }
 
+/// Where agk keeps data of its own that isn't settings or a cache, such as
+/// plan worktrees: `AGK_DATA_DIR`, or the system's data folder.
+pub(super) fn data_directory() -> Option<PathBuf> {
+    if let Some(path) = env::var_os("AGK_DATA_DIR").filter(|path| !path.is_empty()) {
+        return Some(PathBuf::from(path));
+    }
+    if cfg!(windows) {
+        return env::var_os("LOCALAPPDATA")
+            .map(|path| PathBuf::from(path).join("agk").join("data"));
+    }
+    env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share"))
+        })
+        .map(|root| root.join("agk"))
+}
+
 pub(super) fn save(path: &Path, contents: &[u8]) -> Result<()> {
     let parent = path
         .parent()
@@ -68,7 +87,6 @@ pub(super) fn record_prompt(path: &Path, prompt: &str) -> Result<()> {
     let mut history = load_prompt_history(Some(path));
     if history.last().is_none_or(|last| last != prompt) {
         history.push(prompt.to_owned());
-        history.drain(..history.len().saturating_sub(100));
         save(path, &serde_json::to_vec(&history)?)?;
     }
     Ok(())

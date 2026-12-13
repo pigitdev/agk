@@ -35,7 +35,8 @@ Plan document rules:
   single uppercase letters A, B, C, ...
 - Each task line is `- [ ] <n> <title>` with unique sequential positive numbers
   and no model or agent names on the task line. Put the task brief on 2-space
-  indented lines beneath it.
+  indented lines beneath it, ending with a sentence that starts with
+  `Done when`: the worker keeps going until it holds.
 - Tasks in the same group run at once and must not edit the same files.
 - Put only questions the repository cannot answer under `## Open questions`,
   numbered `1. <question>` with indented `1. <choice>`, `2. <choice>` options.
@@ -48,8 +49,17 @@ Script rules:
 - Nothing runs until the user starts the plan.
 - Never write credentials, tokens, or key material into a plan or script.";
 
+/// The agent id of a plan draft's thread.
+pub(crate) const COORDINATOR: &str = "plan-coordinator";
+
+/// What the coordinator is told when a draft carries on after it was cut off,
+/// such as by agk closing. Its thread holds what it read before.
+const CARRY_ON: &str = "Drafting was interrupted. Carry on from where you stopped, \
+then reply with the plan document inside a ```markdown fence and the script \
+inside a ```js fence.";
+
 /// Parameters for drafting a plan through the session's existing agent loop.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DraftRequest {
     pub workspace: PathBuf,
     pub session_id: Option<String>,
@@ -75,33 +85,80 @@ pub struct DraftedPlan {
 /// Draft a plan using the session's own model and provider through the existing
 /// [`FrameworkRunner`] agent loop, with read-only repository tools only.
 pub async fn draft_plan(runner: FrameworkRunner, request: DraftRequest) -> Result<DraftedPlan> {
-    let prompt = request.prompt.trim();
-    ensure!(!prompt.is_empty(), "Plan prompt cannot be empty");
+    let thread = draft_thread(&runner, &request).await?;
+    run_draft(runner, &request, &thread).await
+}
 
-    let conversation = match request.session_id.as_deref() {
-        Some(session_id) => summarize_conversation(&runner, session_id).await,
-        None => String::new(),
-    };
-    let existing_slugs = list_existing_slugs(&request.workspace);
-    let system = build_coordinator_system(&runner, &request, &existing_slugs);
-    let user_prompt = build_coordinator_prompt(prompt, &conversation);
-
-    // Run through the existing agent loop with the session's model and effort,
-    // constrained to read-only repository tools.
-    let coordinator_runner = runner.with_configuration_overrides(ConfigChange {
+/// The coordinator's runner: the session's model and effort, with read-only
+/// repository tools.
+fn coordinator(runner: &FrameworkRunner, request: &DraftRequest) -> FrameworkRunner {
+    runner.clone().with_configuration_overrides(ConfigChange {
         model: Some(request.model.clone()),
         effort: Some(request.effort),
         profile: Some(ToolProfile::ReadOnly),
-    });
-    let tool_ids = default_fs_read_only_tool_ids();
-    let options = AgentRunOptions {
-        agent_id: "plan-coordinator".to_owned(),
+        goal: None,
+    })
+}
+
+fn coordinator_options(request: &DraftRequest, system: String, prompt: String) -> AgentRunOptions {
+    AgentRunOptions {
+        agent_id: COORDINATOR.to_owned(),
         model: request.model.clone(),
-        system: system.clone(),
-        prompt: user_prompt,
+        system,
+        prompt,
         thread_id: None,
         max_steps_per_turn: 0,
-        tool_ids: tool_ids.clone(),
+        tool_ids: default_fs_read_only_tool_ids(),
+    }
+}
+
+/// Make the thread a draft runs on. It belongs to the session that asked
+/// for the plan, so it is not a session of its own.
+pub(crate) async fn draft_thread(
+    runner: &FrameworkRunner,
+    request: &DraftRequest,
+) -> Result<String> {
+    ensure!(
+        !request.prompt.trim().is_empty(),
+        "Plan prompt cannot be empty"
+    );
+    let options = coordinator_options(request, String::new(), String::new());
+    coordinator(runner, request)
+        .create_session_under(&options, request.session_id.as_deref())
+        .await
+        .context("Could not start the plan draft")
+}
+
+/// Draft a plan on `thread`. A thread that already holds part of the work,
+/// because an earlier run was cut off, carries on from there.
+pub(crate) async fn run_draft(
+    runner: FrameworkRunner,
+    request: &DraftRequest,
+    thread: &str,
+) -> Result<DraftedPlan> {
+    let prompt = request.prompt.trim();
+    ensure!(!prompt.is_empty(), "Plan prompt cannot be empty");
+
+    let coordinator_runner = coordinator(&runner, request);
+    let started = coordinator_runner
+        .session_replay(thread)
+        .await
+        .is_ok_and(|(history, _)| !history.is_empty());
+    let user_prompt = if started {
+        CARRY_ON.to_owned()
+    } else {
+        let conversation = match request.session_id.as_deref() {
+            Some(session_id) => summarize_conversation(&runner, session_id).await,
+            None => String::new(),
+        };
+        build_coordinator_prompt(prompt, &conversation)
+    };
+    let existing_slugs = list_existing_slugs(&request.workspace);
+    let system = build_coordinator_system(&runner, request, &existing_slugs);
+    let tool_ids = default_fs_read_only_tool_ids();
+    let options = AgentRunOptions {
+        thread_id: Some(thread.to_owned()),
+        ..coordinator_options(request, system.clone(), user_prompt)
     };
 
     let report = coordinator_runner
@@ -146,7 +203,7 @@ pub async fn draft_plan(runner: FrameworkRunner, request: DraftRequest) -> Resul
         );
         let repair_report = coordinator_runner
             .run_prompt(AgentRunOptions {
-                agent_id: "plan-coordinator".to_owned(),
+                agent_id: COORDINATOR.to_owned(),
                 model: request.model.clone(),
                 system: system.clone(),
                 prompt: repair_prompt,
@@ -305,7 +362,7 @@ fn parse_fenced_blocks(text: &str) -> Vec<FencedBlock> {
     blocks
 }
 
-fn final_assistant_text(report: &crate::supervisor::AgentRunReport) -> String {
+pub(super) fn final_assistant_text(report: &crate::supervisor::AgentRunReport) -> String {
     report
         .events
         .iter()
@@ -365,7 +422,7 @@ fn list_existing_slugs(workspace: &Path) -> HashSet<String> {
 /// The plans folder, made if needed, and only where it stays inside the
 /// workspace: a committed symlink at `.agenkitty` or its `plans` folder is
 /// refused rather than followed.
-fn plans_dir_inside(workspace: &Path) -> Result<PathBuf> {
+pub(super) fn plans_dir_inside(workspace: &Path) -> Result<PathBuf> {
     let dir = workspace.join(PLANS_DIR);
     let mut step = workspace.to_path_buf();
     for part in Path::new(PLANS_DIR).components() {

@@ -93,11 +93,11 @@ pub use reduce::ReduceBuilder;
 pub use retrieval::{AiRetriever, DynRetriever, RetrieverRegistry, retriever_as_tool};
 pub use runtime::{
     AbortHandle, AgentConfig, AgentEvent, AgentEventRedactor, AgentSession, AgentSessionBuilder,
-    CapturePolicy, StopReason, ToolDecision,
+    CapturePolicy, GoalCheck, StopReason, ToolDecision,
 };
 // Beside [`AgentEventRedactor`]: the policy it applies and the wire type it
 // produces (both live in the wasm-safe core crate so clients can decode).
-pub use agk_core::{AgentWireEvent, Redactor, WireStopReason};
+pub use agk_core::{AgentWireEvent, GoalVerdict, Redactor, WireStopReason};
 // Beside [`ToolDecision`]: the parameter type a `before_tool_call` hook receives.
 pub use agk_core::ToolCall;
 pub use thread::{

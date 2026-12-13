@@ -704,6 +704,7 @@ pub fn session_event_from_framework(event: &FrameworkEvent, timestamp_ms: u64) -
         FrameworkEventKind::ToolFailed => SessionEventKind::ToolFailed,
         FrameworkEventKind::ToolBlocked => SessionEventKind::ToolBlocked,
         FrameworkEventKind::Steered => SessionEventKind::Steered,
+        FrameworkEventKind::GoalChecked => SessionEventKind::GoalChecked,
         FrameworkEventKind::Compacted => SessionEventKind::Compacted,
         FrameworkEventKind::SessionUsage => SessionEventKind::SessionUsage,
         FrameworkEventKind::Stopped { .. } => SessionEventKind::Stopped,
@@ -738,12 +739,7 @@ pub fn session_event_from_framework(event: &FrameworkEvent, timestamp_ms: u64) -
         _ => Some(SessionEventPolicy::ReadOnly),
     };
     if let Some(payload) = &event.payload {
-        let limit = if event.kind == FrameworkEventKind::ToolFileChanges {
-            agk_core::ToolFileChange::MAX_TEXT_BYTES
-        } else {
-            2048
-        };
-        session_event.payload = Some(redact_json_value(payload, limit));
+        session_event.payload = Some(redact_json(payload));
     }
     if let FrameworkEventKind::Stopped { status } = &event.kind {
         session_event.payload = Some(serde_json::json!({ "status": status_name(*status) }));
@@ -774,12 +770,8 @@ fn status_name(status: RunStatus) -> &'static str {
     }
 }
 
-pub(super) fn redact_text(text: &str) -> String {
-    redact_text_to_limit(text, 4096)
-}
-
-/// The session redactor: the shared wire-boundary [`Redactor`] (truncation,
-/// sensitive-key blanking) plugged with [`agenkitty_core::looks_like_secret`]
+/// The session redactor: the shared wire-boundary [`Redactor`] (sensitive-key
+/// blanking) plugged with [`agenkitty_core::looks_like_secret`]
 /// — the redaction side of the shared classifier (F3), the same predicate
 /// memory/artifacts *reject* on — so every tool's output flowing through here
 /// (fs / patch / process / network results become session events) is covered
@@ -789,67 +781,51 @@ fn wire_redactor() -> &'static Redactor {
     REDACTOR.get_or_init(|| Redactor::new().secret_classifier(agenkitty_core::looks_like_secret))
 }
 
-pub(crate) fn redact_text_to_limit(text: &str, max_bytes: usize) -> String {
-    wire_redactor().text_to_limit(text, max_bytes)
+/// Redact secrets from `text`. The text is kept whole otherwise.
+pub(crate) fn redact_text(text: &str) -> String {
+    wire_redactor().text(text)
 }
 
-pub(crate) fn redact_json_value(value: &Value, max_string_bytes: usize) -> Value {
-    wire_redactor().json_to_limit(value, max_string_bytes)
+/// Redact secrets from a JSON value. Strings are kept whole otherwise.
+pub(crate) fn redact_json(value: &Value) -> Value {
+    wire_redactor().json(value)
 }
 
 pub(crate) fn redact_artifact_link(mut link: SessionArtifactLink) -> SessionArtifactLink {
-    link.artifact_id = redact_text_to_limit(&link.artifact_id, 512);
-    link.promotion_policy = link
-        .promotion_policy
-        .map(|policy| redact_text_to_limit(&policy, 512));
+    link.artifact_id = redact_text(&link.artifact_id);
+    link.promotion_policy = link.promotion_policy.map(|policy| redact_text(&policy));
     link.source_refs = redact_source_refs(link.source_refs);
     link
 }
 
 pub(crate) fn redact_note(mut note: SessionNote) -> SessionNote {
-    note.title = redact_text_to_limit(&note.title, 512);
-    note.body = redact_text_to_limit(&note.body, 16 * 1024);
-    note.tags = note
-        .tags
-        .into_iter()
-        .map(|tag| redact_text_to_limit(&tag, 256))
-        .collect();
-    note.reason = redact_text_to_limit(&note.reason, 1024);
+    note.title = redact_text(&note.title);
+    note.body = redact_text(&note.body);
+    note.tags = note.tags.into_iter().map(|tag| redact_text(&tag)).collect();
+    note.reason = redact_text(&note.reason);
     note.source_refs = redact_source_refs(note.source_refs);
     note
 }
 
 pub(crate) fn redact_summary(mut summary: SessionSummary) -> SessionSummary {
-    summary.title = redact_text_to_limit(&summary.title, 512);
-    summary.body = redact_text_to_limit(&summary.body, 16 * 1024);
-    summary.produced_by = summary
-        .produced_by
-        .map(|value| redact_text_to_limit(&value, 512));
-    summary.source_marker = summary
-        .source_marker
-        .map(|value| redact_text_to_limit(&value, 512));
+    summary.title = redact_text(&summary.title);
+    summary.body = redact_text(&summary.body);
+    summary.produced_by = summary.produced_by.map(|value| redact_text(&value));
+    summary.source_marker = summary.source_marker.map(|value| redact_text(&value));
     summary.source_refs = redact_source_refs(summary.source_refs);
     summary
 }
 
 pub(crate) fn redact_checkpoint(mut checkpoint: SessionCheckpoint) -> SessionCheckpoint {
-    checkpoint.name = checkpoint
-        .name
-        .map(|value| redact_text_to_limit(&value, 512));
-    checkpoint.summary_id = checkpoint
-        .summary_id
-        .map(|value| redact_text_to_limit(&value, 512));
-    checkpoint.summary = checkpoint
-        .summary
-        .map(|value| redact_text_to_limit(&value, 16 * 1024));
+    checkpoint.name = checkpoint.name.map(|value| redact_text(&value));
+    checkpoint.summary_id = checkpoint.summary_id.map(|value| redact_text(&value));
+    checkpoint.summary = checkpoint.summary.map(|value| redact_text(&value));
     checkpoint.source_refs = redact_source_refs(checkpoint.source_refs);
     checkpoint
 }
 
 pub(crate) fn redact_closure(mut closure: SessionClosure) -> SessionClosure {
-    closure.reason = closure
-        .reason
-        .map(|reason| redact_text_to_limit(&reason, 1024));
+    closure.reason = closure.reason.map(|reason| redact_text(&reason));
     closure.source_refs = redact_source_refs(closure.source_refs);
     closure
 }
@@ -859,15 +835,15 @@ pub(crate) fn redact_source_refs(source_refs: Vec<SessionSourceRef>) -> Vec<Sess
         .into_iter()
         .map(|source_ref| match source_ref {
             SessionSourceRef::Thread { thread_id } => SessionSourceRef::Thread {
-                thread_id: redact_text_to_limit(&thread_id, 512),
+                thread_id: redact_text(&thread_id),
             },
             SessionSourceRef::SessionThread { session_thread_id } => {
                 SessionSourceRef::SessionThread {
-                    session_thread_id: redact_text_to_limit(&session_thread_id, 512),
+                    session_thread_id: redact_text(&session_thread_id),
                 }
             }
             SessionSourceRef::Record { thread_id, seq } => SessionSourceRef::Record {
-                thread_id: redact_text_to_limit(&thread_id, 512),
+                thread_id: redact_text(&thread_id),
                 seq,
             },
             SessionSourceRef::RecordRange {
@@ -875,7 +851,7 @@ pub(crate) fn redact_source_refs(source_refs: Vec<SessionSourceRef>) -> Vec<Sess
                 start_seq,
                 end_seq,
             } => SessionSourceRef::RecordRange {
-                thread_id: redact_text_to_limit(&thread_id, 512),
+                thread_id: redact_text(&thread_id),
                 start_seq,
                 end_seq,
             },
@@ -884,23 +860,23 @@ pub(crate) fn redact_source_refs(source_refs: Vec<SessionSourceRef>) -> Vec<Sess
                 SessionSourceRef::EventRange { start_seq, end_seq }
             }
             SessionSourceRef::Step { step_id } => SessionSourceRef::Step {
-                step_id: redact_text_to_limit(&step_id, 512),
+                step_id: redact_text(&step_id),
             },
             SessionSourceRef::ToolCall { call_id, tool_id } => SessionSourceRef::ToolCall {
-                call_id: redact_text_to_limit(&call_id, 512),
-                tool_id: redact_text_to_limit(&tool_id, 512),
+                call_id: redact_text(&call_id),
+                tool_id: redact_text(&tool_id),
             },
             SessionSourceRef::Tool { tool_id } => SessionSourceRef::Tool {
-                tool_id: redact_text_to_limit(&tool_id, 512),
+                tool_id: redact_text(&tool_id),
             },
             SessionSourceRef::Artifact { artifact_id } => SessionSourceRef::Artifact {
-                artifact_id: redact_text_to_limit(&artifact_id, 512),
+                artifact_id: redact_text(&artifact_id),
             },
             SessionSourceRef::Checkpoint { checkpoint_id } => SessionSourceRef::Checkpoint {
-                checkpoint_id: redact_text_to_limit(&checkpoint_id, 512),
+                checkpoint_id: redact_text(&checkpoint_id),
             },
             SessionSourceRef::Path { path } => SessionSourceRef::Path {
-                path: redact_text_to_limit(&path, 1024),
+                path: redact_text(&path),
             },
         })
         .collect()
@@ -929,6 +905,7 @@ mod tests {
 
     fn identity() -> SessionIdentity {
         SessionIdentity {
+            parent_thread_id: None,
             deleted_at_ms: None,
             thread_id: "thread-1".to_string(),
             title: None,
@@ -1384,6 +1361,21 @@ mod tests {
     }
 
     #[test]
+    fn session_events_keep_long_text_and_output_whole() {
+        let reply = "a line of the reply\n".repeat(2000);
+        let output = "a line of test output\n".repeat(2000);
+        let text = session_event_from_framework(&FrameworkEvent::assistant_text(reply.clone()), 1);
+        let tool = session_event_from_framework(
+            &FrameworkEvent::tool_completed("process.run")
+                .with_payload(serde_json::json!({ "output": output })),
+            2,
+        );
+
+        assert_eq!(text.message.as_deref(), Some(reply.as_str()));
+        assert_eq!(tool.payload.unwrap()["output"], output);
+    }
+
+    #[test]
     fn compaction_events_include_folded_count() {
         let event = FrameworkEvent::compacted(4);
 
@@ -1398,18 +1390,15 @@ mod tests {
 
     #[test]
     fn redaction_covers_common_secret_keys_without_destroying_benign_text() {
-        let redacted = redact_json_value(
-            &serde_json::json!({
-                "x-api-key": "sk-live",
-                "authorization": "Basic abc",
-                "token": "ghp_secret",
-                "access_token": "access",
-                "body": "the secret to performance is caching",
-                "path": "src/secrets/config.rs",
-                "help": "reset your password"
-            }),
-            2048,
-        );
+        let redacted = redact_json(&serde_json::json!({
+            "x-api-key": "sk-live",
+            "authorization": "Basic abc",
+            "token": "ghp_secret",
+            "access_token": "access",
+            "body": "the secret to performance is caching",
+            "path": "src/secrets/config.rs",
+            "help": "reset your password"
+        }));
 
         assert_eq!(redacted["x-api-key"], "[redacted]");
         assert_eq!(redacted["authorization"], "[redacted]");
@@ -1418,7 +1407,7 @@ mod tests {
         assert_eq!(redacted["body"], "the secret to performance is caching");
         assert_eq!(redacted["path"], "src/secrets/config.rs");
         assert_eq!(redacted["help"], "reset your password");
-        assert_eq!(redact_text_to_limit("api_key=abc", 128), "[redacted]");
+        assert_eq!(redact_text("api_key=abc"), "[redacted]");
     }
 
     #[tokio::test]
@@ -1503,7 +1492,7 @@ mod tests {
             value = serde_json::json!([value]);
         }
 
-        let redacted = redact_json_value(&value, 2048);
+        let redacted = redact_json(&value);
 
         assert!(format!("{redacted}").contains("[redacted: too deep]"));
     }

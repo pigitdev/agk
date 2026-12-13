@@ -214,7 +214,10 @@ pub(crate) fn register_project_tools_with_skills(
 /// process tools' sandbox settings. The workspace and `/tmp` stay writable
 /// either way.
 #[cfg(unix)]
-fn command_sandbox(root: &Path, config: &AgenkittyConfig) -> AgenkitResult<ProcessToolConfig> {
+pub(crate) fn command_sandbox(
+    root: &Path,
+    config: &AgenkittyConfig,
+) -> AgenkitResult<ProcessToolConfig> {
     let extra_writable_roots = config
         .workspace
         .writable_roots

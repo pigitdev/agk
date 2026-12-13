@@ -169,10 +169,7 @@ impl App<'_> {
 
     pub(super) fn copy_text(&mut self, text: Option<&str>) {
         if let Some(text) = text {
-            match crate::terminal::copy_transcript_selection(text) {
-                Ok(()) => self.flash("Copied to clipboard"),
-                Err(error) => self.show_notice(Notice::error(&error.to_string())),
-            }
+            self.copy_out(text.to_owned());
         } else {
             self.flash("No completed response to copy");
         }

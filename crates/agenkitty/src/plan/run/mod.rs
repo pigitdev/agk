@@ -1,0 +1,30 @@
+//! Running a plan (RFC-122): its script read into steps, each task done by a
+//! worker in a worktree of its own, each group taken in one commit on the
+//! plan's branch, and the checks run in between.
+//!
+//! The run depends on its host only through [`AgentHarness`], [`Checker`]
+//! and [`RunWatcher`], so any harness that runs an agent turn can do a
+//! plan's work.
+
+mod agk;
+mod check;
+mod engine;
+mod git;
+mod harness;
+mod hub;
+mod log;
+mod script;
+mod task;
+
+pub(crate) use agk::{AgkHarness, Runners};
+pub(crate) use check::SandboxChecker;
+pub use engine::{PlanRun, RunControl, RunHost, RunLock, RunRequest, idle_status};
+pub use harness::{
+    AgentHarness, AgentReply, AgentTurn, CheckJob, CheckRun, Checker, GoalOutcome, Question,
+    RunWatcher, TurnEvents,
+};
+pub(crate) use hub::PlanRuns;
+pub use task::WORKER;
+
+#[cfg(test)]
+mod tests;

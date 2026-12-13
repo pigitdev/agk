@@ -75,14 +75,14 @@ pub use id::{
     AgentThreadId, ModelRef, ParallelGroupId, ProviderRef, RunId, SessionId, StepId, TraceId,
 };
 pub use manifest::{ContextGapDiagnostic, ContextManifest, DeclaredResource};
-pub use redact::{Redactor, is_sensitive_key, truncate_utf8};
+pub use redact::{Redactor, is_sensitive_key};
 pub use reduce::ReducerDecision;
 pub use retrieval::{
     Citation, RetrievalHit, RetrievalQuery, RetrievalSet, RetrieverDescriptor, SourceRef,
 };
 pub use schema::SchemaRef;
 pub use sse::SseFraming;
-pub use stream::{AgentWireEvent, FlowStreamEvent, ToolFileChange, WireStopReason};
+pub use stream::{AgentWireEvent, FlowStreamEvent, GoalVerdict, ToolFileChange, WireStopReason};
 pub use thread::{AgentThreadDescriptor, ThreadCheckpoint, ThreadMessage};
 pub use tool::{ToolCall, ToolDescriptor, ToolResult};
 pub use tool_name::{ToolNameMap, sanitize_tool_name};

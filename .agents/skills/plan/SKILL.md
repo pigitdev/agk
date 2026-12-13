@@ -41,9 +41,12 @@ You write both. Nothing runs until the user starts the plan.
    brief in this order:
    - what to change;
    - where;
-   - how to tell it is done.
+   - how to tell it is done, as a last sentence that starts with "Done
+     when".
 
-   Name the files.
+   Name the files. The worker keeps going until its "Done when" holds: a
+   checker reads its work against that sentence each time it would stop.
+   So make it something the work can show, such as a command that passes.
 4. **Put tasks in groups.** Tasks in a group run at the same time, so they must
    not edit the same files. Groups run in order; a later group builds on the
    commits of the ones before it. Prefer fewer, wider groups.
@@ -157,9 +160,13 @@ Your part ends with the draft: agk runs the script. Plan for what it does.
 - Each task runs in a worktree of its own. When its agent finishes, agk
   commits its work; when every task in a group is done, agk merges them and
   runs the checks after the group.
-- A task that fails runs once more with its error. A second failure, a
-  failed check or a merge conflict waits for the user on a card, and so does
-  an approval a worker needs.
+- A task that fails runs once more with its error, one effort level higher
+  within the plan's limit. A second failure, or a worker blocked by
+  something outside its task, waits for the user on a card.
+- A failed check goes to an agent, on the coordinator's model, with all of
+  its output; the check runs again after the fix. If it fails again, or the
+  fix can't be made, the user decides on a card.
+- A merge conflict, and an approval a worker needs, wait on a card too.
 
 So write briefs a worker can finish without asking, and checks narrow
 enough to show which task broke.

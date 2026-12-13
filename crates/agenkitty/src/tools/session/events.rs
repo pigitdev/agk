@@ -112,6 +112,7 @@ pub enum SessionEventKindFilter {
     ToolBlocked,
     Steered,
     Compacted,
+    GoalChecked,
     SessionUsage,
     Stopped,
     Failed,
@@ -135,6 +136,7 @@ impl From<SessionEventKindFilter> for SessionEventKind {
             SessionEventKindFilter::ToolBlocked => Self::ToolBlocked,
             SessionEventKindFilter::Steered => Self::Steered,
             SessionEventKindFilter::Compacted => Self::Compacted,
+            SessionEventKindFilter::GoalChecked => Self::GoalChecked,
             SessionEventKindFilter::SessionUsage => Self::SessionUsage,
             SessionEventKindFilter::Stopped => Self::Stopped,
             SessionEventKindFilter::Failed => Self::Failed,
@@ -230,6 +232,7 @@ mod tests {
 
     fn identity() -> SessionIdentity {
         SessionIdentity {
+            parent_thread_id: None,
             deleted_at_ms: None,
             thread_id: "thread-1".to_string(),
             title: None,

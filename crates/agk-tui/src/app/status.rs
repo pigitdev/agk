@@ -18,7 +18,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::surface;
 use crate::text::safe_text;
 
-const FRAME_INTERVAL: Duration = Duration::from_millis(32);
+pub(crate) const FRAME_INTERVAL: Duration = Duration::from_millis(32);
 const DOT_INTERVAL: Duration = Duration::from_millis(500);
 const SUMMARY_LIMIT: usize = 4096;
 

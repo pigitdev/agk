@@ -14,10 +14,12 @@ use ratatui::{
 use serde_json::Value;
 
 use crate::bindings::Action;
+use crate::selection::RowCopy;
 use crate::surface;
 use crate::text::{
     lines::{line_to_static, prefix_lines},
     safe_text,
+    width::display_width,
     wrapping::{RtOptions, adaptive_wrap_line, word_wrap_line},
 };
 use crate::theme::Theme;
@@ -29,7 +31,7 @@ use self::viewport::{RowBlock, Viewport};
 pub(crate) mod diff;
 pub(crate) mod fields;
 pub(crate) mod highlight;
-mod markdown;
+pub(crate) mod markdown;
 pub(crate) mod pager;
 mod pager_text;
 mod shell;
@@ -89,6 +91,8 @@ pub(crate) struct TranscriptRows {
     width: u16,
     detailed: bool,
     pub lines: Vec<Line<'static>>,
+    /// How to copy each row of `lines`.
+    pub copies: Vec<RowCopy>,
     pub focused_row: Option<usize>,
     pub tools: Vec<ToolRow>,
     /// The first text row of each user message, with its entry.
@@ -100,6 +104,26 @@ pub(crate) struct TranscriptRows {
 }
 
 impl TranscriptRows {
+    /// The entry that drew `row`, and its first row.
+    pub(crate) fn block_at(&self, row: usize) -> Option<(usize, usize)> {
+        let index = self.blocks.partition_point(|block| block.end <= row);
+        self.blocks
+            .get(index)
+            .or(self.live_block.as_ref())
+            .filter(|block| (block.start..block.end).contains(&row))
+            .map(|block| (block.entry, block.start))
+    }
+
+    /// Where the rows of `entry` start, if it is still shown.
+    pub(crate) fn block_start(&self, entry: usize) -> Option<usize> {
+        let index = self.blocks.partition_point(|block| block.entry < entry);
+        self.blocks
+            .get(index)
+            .or(self.live_block.as_ref())
+            .filter(|block| block.entry == entry)
+            .map(|block| block.start)
+    }
+
     pub fn window(&self, viewport: &mut Viewport, height: usize) -> Range<usize> {
         viewport.show_with_tail(
             self.blocks.clone(),
@@ -127,6 +151,19 @@ pub(crate) struct ToolRow {
     pub expandable: Option<String>,
 }
 
+/// The `sessionUpdate` a goal check comes as, live or replayed.
+pub(crate) const GOAL_UPDATE: &str = "agk_goal";
+
+/// What a goal check found, as the transcript says it.
+fn goal_label(verdict: &str) -> (&'static str, ratatui::style::Style) {
+    match verdict {
+        "met" => ("Goal met", surface::ok()),
+        "not_yet" => ("Not there yet", surface::accent_plain()),
+        "stuck" => ("Goal needs you", surface::fault()),
+        _ => ("Goal not checked", surface::dim()),
+    }
+}
+
 enum Entry {
     User {
         text: CappedText,
@@ -135,7 +172,9 @@ enum Entry {
         attachments: Vec<AttachmentRef>,
     },
     Summary(String),
+    /// A plan's news: drafted, or waiting on the person.
     PlanDrafted {
+        heading: &'static str,
         title: String,
         detail: String,
     },
@@ -146,10 +185,15 @@ enum Entry {
         warning: bool,
         expanded: bool,
     },
+    /// The agent was about to stop and its goal was checked.
+    Goal {
+        verdict: String,
+        reason: String,
+    },
     Assistant {
         source: String,
         truncated: bool,
-        rendered: Option<(usize, Vec<Line<'static>>)>,
+        rendered: Option<(usize, AssistantRows)>,
     },
     Tool {
         id: String,
@@ -207,6 +251,7 @@ impl Transcript {
                 }
                 Entry::User { .. }
                 | Entry::Notice { .. }
+                | Entry::Goal { .. }
                 | Entry::Summary(_)
                 | Entry::PlanDrafted { .. } => {}
             }
@@ -353,8 +398,20 @@ impl Transcript {
         }
         detail.push_str(" · nothing runs until you start it");
         self.push(Entry::PlanDrafted {
+            heading: "Plan drafted",
             title: safe_text(title),
             detail,
+        });
+    }
+
+    /// A running plan waits on the person: the one thing a plan writes into
+    /// the conversation.
+    pub fn plan_needs_you(&mut self, title: &str, asks: &str, answer_hint: &str) {
+        self.finish();
+        self.push(Entry::PlanDrafted {
+            heading: "Plan needs you",
+            title: safe_text(title),
+            detail: format!("{} · {answer_hint}", safe_text(asks)),
         });
     }
 
@@ -541,10 +598,7 @@ impl Transcript {
                     let text = safe_text(text);
                     let remaining = MAX_ENTRY_BYTES - self.live_bytes;
                     let end = text.floor_char_boundary(remaining.min(text.len()));
-                    if (end < text.len()
-                        || update["_meta"][agk_core::stream::TEXT_TRUNCATED_META] == true)
-                        && !self.live_truncated
-                    {
+                    if end < text.len() && !self.live_truncated {
                         self.live_truncated = true;
                         self.live_dirty = true;
                     }
@@ -556,6 +610,13 @@ impl Transcript {
                 }
             }
             Some("tool_call" | "tool_call_update") => self.tool(update),
+            Some(GOAL_UPDATE) => {
+                self.finish();
+                self.push(Entry::Goal {
+                    verdict: update["verdict"].as_str().unwrap_or_default().to_owned(),
+                    reason: safe_text(update["reason"].as_str().unwrap_or_default()),
+                });
+            }
             _ => {}
         }
     }
@@ -579,11 +640,7 @@ impl Transcript {
             .filter(|block| block["type"] == "content" && block["content"]["type"] == "text")
             .filter_map(|block| block["content"]["text"].as_str())
             .next()
-            .map(|text| {
-                let mut text = CappedText::new(safe_text(text));
-                text.truncated |= update["_meta"][agk_core::stream::TEXT_TRUNCATED_META] == true;
-                text
-            });
+            .map(|text| CappedText::new(safe_text(text)));
         let files: Vec<_> = update["content"]
             .as_array()
             .into_iter()
@@ -715,15 +772,22 @@ impl Transcript {
         if start != 0 && rows.lines.len() == start {
             rows.lines.push(Line::default());
         }
+        rows.copies.resize(rows.lines.len(), RowCopy::default());
         let content_start = start + usize::from(start != 0);
         let width = usize::from(rows.width)
             .saturating_sub(MESSAGE_INDENT + 1)
             .max(1);
-        self.live
-            .update_rows(&mut rows.lines, content_start, width, rebuild);
+        self.live.update_rows(
+            &mut rows.lines,
+            &mut rows.copies,
+            content_start,
+            width,
+            rebuild,
+        );
         if self.live_truncated {
             rows.lines.push(truncated_row(usize::from(rows.width)));
         }
+        rows.copies.resize(rows.lines.len(), RowCopy::default());
         let block = RowBlock {
             entry: self.first_entry + self.entries.len(),
             start,
@@ -738,7 +802,7 @@ impl Transcript {
         detailed: bool,
         previous: Option<(TranscriptRows, usize)>,
     ) -> TranscriptRows {
-        let (mut out, mut focused_row, mut tools, mut prompts, mut blocks, mut index) =
+        let (mut out, mut copies, mut focused_row, mut tools, mut prompts, mut blocks, mut index) =
             if let Some((mut rows, dirty)) = previous {
                 let settled = &rows.blocks;
                 let (keep, next, row) = if dirty >= rows.settled_end_entry {
@@ -754,12 +818,14 @@ impl Transcript {
                         })
                 };
                 rows.lines.truncate(row);
+                rows.copies.truncate(row);
                 rows.tools
                     .truncate(rows.tools.partition_point(|tool| tool.row < row));
                 rows.prompts
                     .truncate(rows.prompts.partition_point(|&(prompt, _)| prompt < row));
                 (
                     rows.lines,
+                    rows.copies,
                     rows.focused_row.filter(|&focused| focused < row),
                     rows.tools,
                     rows.prompts,
@@ -768,6 +834,7 @@ impl Transcript {
                 )
             } else {
                 (
+                    Vec::new(),
                     Vec::new(),
                     None,
                     Vec::new(),
@@ -832,13 +899,17 @@ impl Transcript {
                         surface::fit(&format!("  {text}"), width),
                         surface::secondary(),
                     )),
-                    Entry::PlanDrafted { title, detail } => {
+                    Entry::PlanDrafted {
+                        heading,
+                        title,
+                        detail,
+                    } => {
                         let glyph = crate::app::plans::plan_glyph_style();
-                        let title_budget = width.saturating_sub(16).max(1);
+                        let title_budget = width.saturating_sub(4 + heading.len()).max(1);
                         out.push(Line::from(vec![
                             Span::styled("◇ ", glyph),
                             Span::styled(
-                                "Plan drafted",
+                                *heading,
                                 surface::foreground().add_modifier(ratatui::style::Modifier::BOLD),
                             ),
                             Span::raw("  "),
@@ -849,6 +920,34 @@ impl Transcript {
                             out.push(Line::from(vec![
                                 Span::raw("  "),
                                 Span::styled(line.to_string(), surface::quiet()),
+                            ]));
+                        }
+                    }
+                    Entry::Goal { verdict, reason } => {
+                        let (label, style) = goal_label(verdict);
+                        let mut spans = vec![
+                            Span::styled("◎ ", style),
+                            Span::styled(label, style.add_modifier(ratatui::style::Modifier::BOLD)),
+                        ];
+                        let lead = 2 + display_width(label) + 2;
+                        let wrapped = if reason.is_empty() {
+                            Vec::new()
+                        } else {
+                            wrap_rows(
+                                &[Line::raw(reason.clone())],
+                                content_width.saturating_sub(lead).max(1),
+                            )
+                        };
+                        let mut rows = wrapped.into_iter();
+                        if let Some(first) = rows.next() {
+                            spans.push(Span::raw("  "));
+                            spans.push(Span::styled(first.to_string(), surface::quiet()));
+                        }
+                        out.push(Line::from(spans));
+                        for row in rows {
+                            out.push(Line::from(vec![
+                                Span::raw(" ".repeat(lead)),
+                                Span::styled(row.to_string(), surface::quiet()),
                             ]));
                         }
                     }
@@ -908,7 +1007,10 @@ impl Transcript {
                     Entry::User { text, attachments } => {
                         // The rows open with a blank line above the text.
                         prompts.push((out.len() + 1, self.first_entry + index));
-                        out.extend(user_rows(&text.value, width, content_width));
+                        let (rows, row_copies) = user_rows(&text.value, width, content_width);
+                        copies.resize(out.len(), RowCopy::default());
+                        copies.extend(row_copies);
+                        out.extend(rows);
                         if text.truncated {
                             out.push(truncated_row(width));
                         }
@@ -928,7 +1030,9 @@ impl Transcript {
                             *rows = assistant_rows(source, content_width, false);
                             *cached_width = content_width;
                         }
-                        out.extend(rows.iter().cloned());
+                        copies.resize(out.len(), RowCopy::default());
+                        copies.extend(rows.copies.iter().copied());
+                        out.extend(rows.lines.iter().cloned());
                         if *truncated {
                             out.push(truncated_row(width));
                         }
@@ -1007,6 +1111,7 @@ impl Transcript {
                     }
                 }
             }
+            copies.resize(out.len(), RowCopy::default());
             if start < out.len() {
                 blocks.push(RowBlock {
                     entry: self.first_entry + index,
@@ -1023,6 +1128,7 @@ impl Transcript {
             live_block: None,
             settled_end_entry: self.first_entry + self.entries.len(),
             lines: out,
+            copies,
             focused_row,
             tools,
             prompts,
@@ -1349,7 +1455,7 @@ fn file_rows(files: &mut [FileDiff], width: usize) -> Vec<Line<'static>> {
     rows
 }
 
-fn user_rows(text: &str, width: usize, content_width: usize) -> Vec<Line<'static>> {
+fn user_rows(text: &str, width: usize, content_width: usize) -> (Vec<Line<'static>>, Vec<RowCopy>) {
     let style = surface::prompt_style(true);
     // Codex's history_cell/messages.rs wraps the prompt body before adding
     // the gutter and background padding. AGK user turns are ACP text blocks.
@@ -1370,12 +1476,18 @@ fn user_rows(text: &str, width: usize, content_width: usize) -> Vec<Line<'static
             } else {
                 Line::from(expanded)
             };
-            adaptive_wrap_line(&logical, wrap_options.clone())
+            let rows: Vec<_> = adaptive_wrap_line(&logical, wrap_options.clone())
                 .iter()
                 .map(line_to_static)
-                .collect::<Vec<_>>()
+                .collect();
+            let joins = crate::selection::wrap_joins(&logical, &rows, [0, 0]);
+            rows.into_iter().zip(joins).collect::<Vec<_>>()
         })
-        .collect();
+        .collect::<Vec<_>>();
+    let (draft, joins): (Vec<_>, Vec<_>) = draft.into_iter().unzip();
+    let mut copies = vec![RowCopy::default()];
+    copies.extend(markdown::gutter_copies(&joins));
+    copies.push(RowCopy::default());
     let mut rows = prefix_lines(
         draft,
         Span::styled("› ", surface::quiet().bold()),
@@ -1388,7 +1500,7 @@ fn user_rows(text: &str, width: usize, content_width: usize) -> Vec<Line<'static
         row.spans
             .push(Span::raw(" ".repeat(width.saturating_sub(row.width()))));
     }
-    rows
+    (rows, copies)
 }
 
 fn wrap_rows(rows: &[Line<'static>], width: usize) -> Vec<Line<'static>> {
@@ -1443,9 +1555,22 @@ fn is_image_name(name: &str) -> bool {
     })
 }
 
-fn assistant_rows(source: &str, width: usize, streaming: bool) -> Vec<Line<'static>> {
-    let rows = markdown::render(source, width, streaming);
-    prefix_lines(rows, Span::styled("• ", surface::quiet()), Span::raw("  "))
+/// An answer's rows, with how to copy each.
+struct AssistantRows {
+    lines: Vec<Line<'static>>,
+    copies: Vec<RowCopy>,
+}
+
+fn assistant_rows(source: &str, width: usize, streaming: bool) -> AssistantRows {
+    let rendered = markdown::render_rows(source, width, streaming);
+    AssistantRows {
+        copies: markdown::gutter_copies(&rendered.joins).collect(),
+        lines: prefix_lines(
+            rendered.lines,
+            Span::styled("• ", surface::quiet()),
+            Span::raw("  "),
+        ),
+    }
 }
 
 fn truncated_row(width: usize) -> Line<'static> {

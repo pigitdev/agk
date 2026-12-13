@@ -199,6 +199,18 @@ pub(crate) struct SessionOptions {
     /// and usage across workspaces reads every store on it.
     #[arg(skip)]
     session_stores: Option<PathBuf>,
+    /// The plan drafts running in this agk, shared by every connection.
+    #[arg(skip)]
+    plan_drafts: crate::plan::PlanDrafts,
+    /// The plan runs going in this agk, shared by every connection.
+    #[arg(skip)]
+    plan_runs: crate::plan::PlanRuns,
+    /// Where plan runs make their worktrees, outside every repository.
+    #[arg(skip)]
+    plan_worktrees: Option<PathBuf>,
+    /// The plans this user trusts, outside every repository.
+    #[arg(skip)]
+    plan_trust: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -524,7 +536,7 @@ pub async fn run() -> Result<()> {
         Command::Run(args) => run_prompt(args).await,
         Command::Decide(args) => decide(args).await,
         Command::Acp(options) => {
-            crate::acp::run(options.with_session_stores().with_host_mcp()?).await
+            crate::acp::run(options.with_user_directories().with_host_mcp()?).await
         }
         Command::Auth(args) => auth::run(args).await,
         Command::Session(args) => inspect_session(args).await,
@@ -759,9 +771,13 @@ impl SessionOptions {
     /// Keeps this user's list of session stores, for the TUI, ACP and
     /// `agk run`. Tests build options without it, so they never touch the
     /// user's config.
-    fn with_session_stores(mut self) -> Self {
+    fn with_user_directories(mut self) -> Self {
         self.session_stores = preferences::config_directory()
             .map(|directory| directory.join(crate::sessions::stores::FILE));
+        self.plan_worktrees =
+            preferences::data_directory().map(|directory| directory.join("worktrees"));
+        self.plan_trust =
+            preferences::data_directory().map(|directory| directory.join("plan-trust.json"));
         self
     }
 
@@ -833,6 +849,52 @@ impl SessionOptions {
     }
 
     /// Where the workspace's session transcripts are kept.
+    pub(crate) fn plan_drafts(&self) -> &crate::plan::PlanDrafts {
+        &self.plan_drafts
+    }
+
+    /// The plans this user trusts, when agk has a folder of its own for it.
+    pub(crate) fn plan_trust(&self) -> Option<crate::plan::PlanTrust> {
+        self.plan_trust.clone().map(crate::plan::PlanTrust::new)
+    }
+
+    /// The plan drafts saved for `workspace`, beside its sessions.
+    pub(crate) fn plan_draft_store(&self, workspace: &Path) -> crate::plan::DraftStore {
+        crate::plan::DraftStore::new(crate::plan::draft_dir(&resolve_session_root(
+            workspace,
+            self.session_root.as_deref(),
+        )))
+        .with_trust(self.plan_trust())
+    }
+
+    pub(crate) fn plan_runs(&self) -> &crate::plan::PlanRuns {
+        &self.plan_runs
+    }
+
+    /// What a plan run in `workspace` runs with: agk's own agents, with the
+    /// session's provider and tools rooted at each worktree and threads
+    /// saved with the workspace's sessions, and agk's command sandbox.
+    pub(crate) fn plan_host(
+        &self,
+        workspace: &Path,
+        watcher: Arc<dyn crate::plan::run::RunWatcher>,
+    ) -> crate::plan::run::RunHost {
+        let mut options = self.clone();
+        options.session_root = Some(resolve_session_root(
+            workspace,
+            self.session_root.as_deref(),
+        ));
+        options.interactive_tools = true;
+        crate::plan::run::RunHost {
+            harness: Arc::new(crate::plan::run::AgkHarness::new(Arc::new(PlanRunners(
+                options,
+            )))),
+            checker: Arc::new(crate::plan::run::SandboxChecker),
+            watcher,
+            worktrees: self.plan_worktrees.clone(),
+        }
+    }
+
     pub(crate) fn thread_root(&self, workspace: &Path) -> PathBuf {
         resolve_session_root(workspace, self.session_root.as_deref()).join("threads")
     }
@@ -982,8 +1044,21 @@ impl SessionOptions {
     }
 }
 
+/// Runners for a plan's workers: the session's options, prepared at each
+/// worktree.
+struct PlanRunners(SessionOptions);
+
+impl crate::plan::run::Runners for PlanRunners {
+    fn runner<'a>(
+        &'a self,
+        root: &'a Path,
+    ) -> futures::future::BoxFuture<'a, Result<(FrameworkRunner, AgentRunOptions)>> {
+        Box::pin(self.0.prepare(root, &[]))
+    }
+}
+
 async fn run_prompt(args: RunArgs) -> Result<()> {
-    let mut session = args.session.with_session_stores().with_host_mcp()?;
+    let mut session = args.session.with_user_directories().with_host_mcp()?;
     // Edits and commands as in the TUI. Their Ask-gated calls still need
     // `--yes` or a terminal to answer them, and fail closed otherwise.
     session.interactive_tools = true;
@@ -999,6 +1074,7 @@ async fn run_prompt(args: RunArgs) -> Result<()> {
             .map(|_| options.model.clone()),
         effort: session.effort,
         profile: session.tool_options.tool_profile,
+        goal: None,
     });
     let mut context = PromptContent::default();
     context.text(args.prompt);

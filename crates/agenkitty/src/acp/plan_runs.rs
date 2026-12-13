@@ -1,0 +1,295 @@
+//! The ACP side of plan runs: starting a plan or carrying it on, pausing
+//! it, answering its cards, telling clients how runs go, and carrying on
+//! the runs that were going when agk last stopped.
+
+use std::path::Path;
+
+use agenkitty_core::ToolProfile;
+use agenkitty_core::plan::{
+    PLAN_RUN_STATUS_EVENT, PLAN_UNTRUSTED_ERROR, PLANS_DIR, PlanRunStatus, RunState, RunStep,
+    is_valid_slug,
+};
+use serde_json::{Value, json};
+
+use crate::args::SessionOptions;
+use crate::plan::run::{RunRequest, idle_status};
+use crate::supervisor::{AgentRunOptions, FrameworkRunner};
+use crate::tools::session::redact_text;
+
+use super::rpc::{error, success};
+
+/// The notification that tells a client a run's whole state.
+pub(super) fn status_frame(status: &PlanRunStatus) -> Value {
+    json!({"jsonrpc":"2.0","method":PLAN_RUN_STATUS_EVENT,"params":status})
+}
+
+fn slug_of(params: &Value) -> Option<&str> {
+    params["slug"].as_str().filter(|slug| is_valid_slug(slug))
+}
+
+/// Start a plan for the session `session`, or carry on one that is paused,
+/// stopped or couldn't go on.
+pub(super) async fn start(
+    options: &SessionOptions,
+    runner: &FrameworkRunner,
+    run_options: &AgentRunOptions,
+    session: &str,
+    id: Value,
+    params: &Value,
+) -> Value {
+    let Some(slug) = slug_of(params) else {
+        return error(id, -32602, "A plan name is required");
+    };
+    let Some(workspace) = runner.session_workspace() else {
+        return error(id, -32602, "Running a plan needs an open workspace");
+    };
+    if !workspace
+        .join(PLANS_DIR)
+        .join(format!("{slug}.md"))
+        .is_file()
+    {
+        return error(id, -32602, "There is no plan by that name");
+    }
+    if let Ok(Some(status)) = idle_status(workspace, slug)
+        && status.state == RunState::Done
+    {
+        return error(id, -32010, "This plan is done");
+    }
+    // A plan from elsewhere runs once the person says they read it.
+    if params["trust"] == true {
+        if let Some(trust) = options.plan_trust()
+            && let Err(err) = trust.trust(workspace, slug)
+        {
+            return error(id, -32010, &redact_text(&format!("{err:#}")));
+        }
+    } else if !trusted(options, workspace, slug) {
+        return error(
+            id,
+            PLAN_UNTRUSTED_ERROR,
+            "This plan came from elsewhere. Read it, then start it saying you trust it",
+        );
+    }
+    let profile = match runner.session_tool_profile(run_options).await {
+        Ok(profile) => profile,
+        Err(err) => return error(id, -32010, &redact_text(&format!("{err:#}"))),
+    };
+    let request = RunRequest {
+        workspace: workspace.to_path_buf(),
+        slug: slug.to_owned(),
+        session: session.to_owned(),
+        profile,
+    };
+    match options
+        .plan_runs()
+        .start(request, |watcher| options.plan_host(workspace, watcher))
+    {
+        Ok(()) => success(id, json!({"slug":slug,"state":"running"})),
+        Err(err) => error(id, -32010, &redact_text(&format!("{err:#}"))),
+    }
+}
+
+/// Pause a running plan, or carry on one that isn't running.
+pub(super) async fn pause(
+    options: &SessionOptions,
+    runner: &FrameworkRunner,
+    run_options: &AgentRunOptions,
+    session: &str,
+    id: Value,
+    params: &Value,
+) -> Value {
+    let Some(slug) = slug_of(params) else {
+        return error(id, -32602, "A plan name is required");
+    };
+    let Some(workspace) = runner.session_workspace() else {
+        return error(id, -32602, "Running a plan needs an open workspace");
+    };
+    match options.plan_runs().control(workspace, slug) {
+        Some(control) => {
+            control.pause();
+            success(id, json!({"slug":slug,"state":"pausing"}))
+        }
+        None => start(options, runner, run_options, session, id, params).await,
+    }
+}
+
+/// Answer a running plan's card. Choices count from 1, as the person
+/// presses them.
+pub(super) async fn answer(
+    options: &SessionOptions,
+    runner: &FrameworkRunner,
+    id: Value,
+    params: &Value,
+) -> Value {
+    let Some(slug) = slug_of(params) else {
+        return error(id, -32602, "A plan name is required");
+    };
+    let (Some(card), Some(choice)) = (params["card"].as_u64(), params["choice"].as_u64()) else {
+        return error(id, -32602, "A card and a choice are required");
+    };
+    let Some(choice) = usize::try_from(choice)
+        .ok()
+        .and_then(|choice| choice.checked_sub(1))
+    else {
+        return error(id, -32602, "Choices count from 1");
+    };
+    let Some(workspace) = runner.session_workspace() else {
+        return error(id, -32602, "Running a plan needs an open workspace");
+    };
+    let Some(control) = options.plan_runs().control(workspace, slug) else {
+        return error(id, -32010, "That plan isn't running");
+    };
+    match control.answer(card, choice).await {
+        Ok(()) => success(id, json!({"slug":slug})),
+        Err(err) => error(id, -32010, &redact_text(&format!("{err:#}"))),
+    }
+}
+
+/// Whether the plan runs as it stands without asking the person again.
+/// With nowhere to keep trust, every plan asks.
+fn trusted(options: &SessionOptions, workspace: &Path, slug: &str) -> bool {
+    options
+        .plan_trust()
+        .is_some_and(|trust| trust.is_trusted(workspace, slug).unwrap_or(false))
+}
+
+/// Whether the plan `slug` runs as it stands, for a client to say so
+/// before the person tries to start it.
+pub(super) fn trust(
+    options: &SessionOptions,
+    runner: &FrameworkRunner,
+    id: Value,
+    params: &Value,
+) -> Value {
+    let Some(slug) = slug_of(params) else {
+        return error(id, -32602, "A plan name is required");
+    };
+    let Some(workspace) = runner.session_workspace() else {
+        return error(id, -32602, "Plans need an open workspace");
+    };
+    success(
+        id,
+        json!({"slug": slug, "trusted": trusted(options, workspace, slug)}),
+    )
+}
+
+/// The transcript of one of a plan's agents, as the frames loading its
+/// thread would replay. Only a thread the run itself reports is read.
+pub(super) async fn transcript(
+    options: &SessionOptions,
+    runner: &FrameworkRunner,
+    id: Value,
+    params: &Value,
+) -> Value {
+    let Some(slug) = slug_of(params) else {
+        return error(id, -32602, "A plan name is required");
+    };
+    let Some(thread) = params["thread"].as_str() else {
+        return error(id, -32602, "An agent's thread is required");
+    };
+    let Some(workspace) = runner.session_workspace() else {
+        return error(id, -32602, "Running a plan needs an open workspace");
+    };
+    let status = match options.plan_runs().status(workspace, slug) {
+        Some(status) => Some(status),
+        None => match idle_status(workspace, slug) {
+            Ok(status) => status,
+            Err(err) => return error(id, -32010, &redact_text(&format!("{err:#}"))),
+        },
+    };
+    let Some(status) = status else {
+        return error(id, -32010, "That plan hasn't run");
+    };
+    if !runs_thread(&status, thread) {
+        return error(id, -32602, "That isn't one of the plan's agents");
+    }
+    let (history, events) = match runner.agent_replay(thread).await {
+        Ok(replay) => replay,
+        Err(err) => return error(id, -32010, &redact_text(&format!("{err:#}"))),
+    };
+    let mut frames = Vec::new();
+    if let Err(err) =
+        super::replay::write_replay(&mut frames, thread, &history, &events, false, false).await
+    {
+        return error(id, -32603, &redact_text(&format!("{err:#}")));
+    }
+    let frames: Vec<Value> = String::from_utf8_lossy(&frames)
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    success(
+        id,
+        json!({"slug": slug, "thread": thread, "frames": frames}),
+    )
+}
+
+/// Whether `thread` is one of the run's workers or check fixers.
+fn runs_thread(status: &PlanRunStatus, thread: &str) -> bool {
+    status
+        .tasks
+        .iter()
+        .any(|task| task.thread.as_deref() == Some(thread))
+        || status.steps.iter().any(
+            |step| matches!(step, RunStep::Check { fixer: Some(fixer), .. } if fixer == thread),
+        )
+}
+
+/// Carry on the workspace's runs that were going when agk last stopped,
+/// now that a session in it is open, and return the state of every other
+/// run of the workspace for the client: one that starts is heard from like
+/// any running plan.
+pub(super) fn resume(
+    options: &SessionOptions,
+    runner: &FrameworkRunner,
+    session: &str,
+) -> Vec<Value> {
+    let Some(workspace) = runner.session_workspace() else {
+        return Vec::new();
+    };
+    let mut frames = Vec::new();
+    for slug in logged_plans(workspace) {
+        let runs = options.plan_runs();
+        if runs.is_running(workspace, &slug) {
+            if let Some(status) = runs.status(workspace, &slug) {
+                frames.push(status_frame(&status));
+            }
+            continue;
+        }
+        let Ok(Some(status)) = idle_status(workspace, &slug) else {
+            continue;
+        };
+        if status.state == RunState::Running && trusted(options, workspace, &slug) {
+            // The run keeps the session and profile it started with.
+            let request = RunRequest {
+                workspace: workspace.to_path_buf(),
+                slug: slug.clone(),
+                session: session.to_owned(),
+                profile: ToolProfile::default(),
+            };
+            if runs
+                .start(request, |watcher| options.plan_host(workspace, watcher))
+                .is_ok()
+            {
+                continue;
+            }
+        }
+        frames.push(status_frame(&status));
+    }
+    frames
+}
+
+/// Plans of the workspace that have a run log.
+fn logged_plans(workspace: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(workspace.join(PLANS_DIR)) else {
+        return Vec::new();
+    };
+    let mut slugs: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let slug = name.to_str()?.strip_suffix(".log.jsonl")?;
+            is_valid_slug(slug).then(|| slug.to_owned())
+        })
+        .collect();
+    slugs.sort();
+    slugs
+}

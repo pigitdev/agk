@@ -6,10 +6,12 @@ mod accounts;
 mod acp;
 mod app;
 mod bindings;
+mod clipboard;
 mod composer;
 mod kitty;
 mod launcher;
 mod machines;
+mod selection;
 mod surface;
 mod terminal;
 mod text;
@@ -35,4 +37,5 @@ pub use machines::{
     MachineRuleIssue, MachineStore, MachineToolReport, MachineUse, MachineWhen, SshHostOption,
     check_when_rule, complete_ssh_host, derive_machine_name,
 };
+pub use surface::reduce_motion;
 pub use theme::Theme;

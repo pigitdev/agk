@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Adapted from Codex's PagerView in pager_overlay.rs.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Position, Rect},
@@ -14,12 +14,12 @@ use ratatui::{
 use super::{TranscriptRows, pager_text, viewport::Viewport};
 use crate::{
     bindings::Action,
+    selection::{Gesture, Lines, Selector},
     surface,
     text::{safe_text, width::display_width},
 };
 
 const MAX_QUERY_BYTES: usize = 256;
-const MAX_COPY_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
 struct Find {
@@ -55,18 +55,12 @@ impl Find {
     }
 }
 
-struct Selection {
-    start: (u16, u16),
-    end: (u16, u16),
-    text: String,
-}
-
 pub(crate) struct PagerView {
     scroll: Viewport,
     content: Rect,
     first_visible: usize,
     find: Option<Find>,
-    selection: Option<Selection>,
+    selector: Selector,
 }
 
 impl PagerView {
@@ -80,7 +74,7 @@ impl PagerView {
             content: Rect::ZERO,
             first_visible: 0,
             find: None,
-            selection: None,
+            selector: Selector::default(),
         }
     }
 
@@ -142,9 +136,6 @@ impl PagerView {
             }
             hit
         });
-        if self.content != content || self.first_visible != window.start {
-            self.selection = None;
-        }
         self.content = content;
         self.first_visible = window.start;
         let mut visible = lines[window].to_vec();
@@ -154,9 +145,15 @@ impl PagerView {
                 .checked_sub(self.first_visible)
                 .and_then(|i| visible.get_mut(i))
         {
-            pager_text::paint(row, hit.cells, surface::selected());
+            crate::selection::paint(row, hit.cells, surface::selected());
         }
-        self.highlight_selection(&mut visible);
+        let copies = rows.map_or(&[][..], |rows| rows.copies.as_slice());
+        self.selector.draw(
+            &Lines { lines, copies },
+            &mut visible,
+            self.first_visible,
+            surface::selected(),
+        );
         visible.resize_with(height, || Line::from("~".dim()));
         frame.render_widget(Paragraph::new(visible), content);
         let hint = if let Some(find) = &self.find {
@@ -181,13 +178,9 @@ impl PagerView {
                 bottom.y,
             ));
             " Enter / Shift+Enter Match   Esc Clear find"
-        } else if self
-            .selection
-            .as_ref()
-            .is_some_and(|selection| !selection.text.is_empty())
-        {
+        } else if !self.selector.text().is_empty() {
             self.render_bottom_bar(frame, bottom);
-            " Ctrl+Shift+C / y Copy   Esc Clear selection"
+            " Copied on release · Ctrl+C / y Copy again   Esc Clear selection"
         } else {
             self.render_bottom_bar(frame, bottom);
             " Wheel/↑↓ Scroll   / Find   Drag Select   Esc Close"
@@ -229,86 +222,47 @@ impl PagerView {
     }
 
     pub fn mouse(&mut self, event: MouseEvent) {
-        if !self
-            .content
-            .contains(Position::new(event.column, event.row))
+        if self.selector.mouse(event, self.content, self.first_visible) == Gesture::Ignored
+            && self
+                .content
+                .contains(Position::new(event.column, event.row))
         {
-            return;
-        }
-        let point = (event.row - self.content.y, event.column - self.content.x);
-        match event.kind {
-            MouseEventKind::Down(MouseButton::Left) if event.modifiers.is_empty() => {
-                self.selection = Some(Selection {
-                    start: point,
-                    end: point,
-                    text: String::new(),
-                });
-            }
-            MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => {
-                if let Some(selection) = &mut self.selection {
-                    selection.end = point;
-                }
-            }
-            kind if self.scroll.wheel(kind) => self.selection = None,
-            _ => {}
+            self.scroll.wheel(event.kind);
         }
     }
 
-    fn highlight_selection(&mut self, visible: &mut [Line<'static>]) {
-        let Some(selection) = self.selection.as_mut() else {
-            return;
-        };
-        selection.text.clear();
-        if selection.start == selection.end {
-            return;
+    /// Scroll one row while a drag is held past the top or bottom edge.
+    pub fn edge_scroll(&mut self) -> bool {
+        let edge = self.selector.edge();
+        if edge == 0 {
+            return false;
         }
-        let (first, last) = (
-            selection.start.min(selection.end),
-            selection.start.max(selection.end),
-        );
-        for (row, line) in visible
-            .iter_mut()
-            .enumerate()
-            .take(usize::from(last.0) + 1)
-            .skip(usize::from(first.0))
-        {
-            let left = if row == usize::from(first.0) {
-                usize::from(first.1)
-            } else {
-                0
-            };
-            let right = if row == usize::from(last.0) {
-                usize::from(last.1) + 1
-            } else {
-                usize::MAX
-            };
-            let fragment = pager_text::paint(line, left..right, surface::selected());
-            if row != usize::from(first.0) && selection.text.len() < MAX_COPY_BYTES {
-                selection.text.push('\n');
-            }
-            let end = fragment
-                .floor_char_boundary((MAX_COPY_BYTES - selection.text.len()).min(fragment.len()));
-            selection.text.push_str(&fragment[..end]);
-        }
+        self.scroll.scroll(edge);
+        self.selector.follow_edge(edge);
+        true
     }
 
+    /// Whether a selection drag is held past the top or bottom edge.
+    pub fn is_edge_scrolling(&self) -> bool {
+        self.selector.edge() != 0
+    }
+
+    /// The selection to copy after a release or a right-click.
+    pub fn take_copy(&mut self) -> Option<String> {
+        self.selector.take_copy()
+    }
+
+    /// The selection, when `key` copies it: Ctrl+C, Ctrl+Shift+C or `y`.
     pub fn copy(&mut self, key: KeyEvent) -> Option<String> {
-        let shortcut = Action::CopySelection.matches(key);
+        let shortcut = Action::CopySelection.matches(key) || Action::Quit.matches(key);
         let plain = (key.code, key.modifiers) == (KeyCode::Char('y'), KeyModifiers::NONE)
             && self.find.is_none();
-        if (shortcut || plain)
-            && self
-                .selection
-                .as_ref()
-                .is_some_and(|selection| !selection.text.is_empty())
-        {
-            return self
-                .selection
-                .take()
-                .map(|selection| selection.text)
-                .filter(|text| !text.is_empty());
+        if !(shortcut || plain) || self.selector.text().is_empty() {
+            return None;
         }
-        None
+        let text = self.selector.text().to_owned();
+        self.selector.clear();
+        Some(text)
     }
 
     pub fn paste(&mut self, text: &str) {
@@ -320,20 +274,15 @@ impl PagerView {
     /// Return true when the pager should close.
     pub fn handle_key_event(&mut self, key: KeyEvent) -> bool {
         use KeyCode::{Char, Down, End, Esc, Home, PageDown, PageUp, Up};
-        if key.code == Esc
-            && (self
-                .selection
-                .take()
-                .is_some_and(|selection| !selection.text.is_empty())
-                || self.find.take().is_some())
-        {
+        let selected = self.selector.is_active();
+        self.selector.clear();
+        if key.code == Esc && (selected || self.find.take().is_some()) {
             return false;
         }
         if let Some(find) = &mut self.find {
             match (key.code, key.modifiers) {
                 (KeyCode::Enter, KeyModifiers::NONE | KeyModifiers::SHIFT) => {
                     find.next(key.modifiers.contains(KeyModifiers::SHIFT));
-                    self.selection = None;
                     return false;
                 }
                 (KeyCode::Backspace, KeyModifiers::NONE) => {
@@ -349,7 +298,6 @@ impl PagerView {
             }
         } else if (key.code, key.modifiers) == (Char('/'), KeyModifiers::NONE) {
             self.find = Some(Find::default());
-            self.selection = None;
             return false;
         }
         let page_height = self.scroll.height().saturating_sub(1).max(1);
@@ -382,5 +330,73 @@ impl PagerView {
             _ => {}
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    use ratatui::{Terminal, backend::TestBackend};
+    use serde_json::json;
+
+    use super::*;
+    use crate::transcript::Transcript;
+
+    fn mouse(
+        kind: MouseEventKind,
+        (column, row): (u16, u16),
+        modifiers: KeyModifiers,
+    ) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn a_selection_copies_the_whole_transcript_whatever_its_size() {
+        let mut transcript = Transcript::default();
+        let paragraph = "Every row of this answer is copied, however long it runs.\n\n";
+        for _ in 0..3 {
+            transcript.submit("Go on");
+            transcript.update(&json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": paragraph.repeat(500)},
+            }));
+            transcript.finish();
+        }
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("a test terminal");
+        let mut view = PagerView::new(false);
+        let mut draw = |view: &mut PagerView, transcript: &mut Transcript| {
+            terminal
+                .draw(|frame| view.render_transcript(frame, transcript.viewport(80, true)))
+                .expect("the pager draws");
+        };
+        draw(&mut view, &mut transcript);
+        let left = MouseButton::Left;
+        view.mouse(mouse(
+            MouseEventKind::Down(left),
+            (0, 1),
+            KeyModifiers::NONE,
+        ));
+        view.mouse(mouse(MouseEventKind::Up(left), (0, 1), KeyModifiers::NONE));
+        // The wheel keeps the selection; Shift+click carries it to the end.
+        view.scroll.latest();
+        draw(&mut view, &mut transcript);
+        let bottom = (view.content.right() - 1, view.content.bottom() - 1);
+        view.mouse(mouse(
+            MouseEventKind::Down(left),
+            bottom,
+            KeyModifiers::SHIFT,
+        ));
+        view.mouse(mouse(MouseEventKind::Up(left), bottom, KeyModifiers::SHIFT));
+        draw(&mut view, &mut transcript);
+        let text = view.take_copy().expect("the release copies");
+        // More than the 64 KiB the pager used to stop at.
+        assert!(text.len() > 64 * 1024, "{} bytes", text.len());
+        assert_eq!(text.matches("however long it runs.").count(), 1500);
+        assert!(!text.contains("• "));
     }
 }

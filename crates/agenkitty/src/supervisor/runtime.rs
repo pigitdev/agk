@@ -7,8 +7,8 @@ use agk::prelude::{Agenkit, AgenkitBuilder, ModelRef};
 use agk::server::SecretString;
 use agk::server::session::JsonlSessionStore;
 use agk::server::{
-    AgentConfig, AgentEvent, AgentEventRedactor, AgentSession, AuthUser, MockProvider, Principal,
-    SessionThreadStore, StopReason, ToolCall, ToolDecision,
+    AgentConfig, AgentEvent, AgentEventRedactor, AgentSession, AuthUser, GoalVerdict, MockProvider,
+    Principal, SessionThreadStore, StopReason, ToolCall, ToolDecision,
 };
 use agk_core::{AgentThreadId, AgentWireEvent, Content, Message, Redactor};
 use agk_oai::OpenAiProvider;
@@ -28,7 +28,7 @@ use crate::tools::ProcessTable;
 use crate::tools::mcp::{
     McpRuntime, McpServerConfig, native::bind_credentials, registry::register_session_mcp_tools,
 };
-use crate::tools::session::{SessionEventFilter, redact_json_value, redact_text_to_limit};
+use crate::tools::session::{SessionEventFilter, redact_json, redact_text};
 use crate::tools::{
     ArtifactRuntime, ArtifactScope, CurrentArtifactContext, CurrentMemoryContext,
     CurrentSessionContext, CurrentSkillContext, InMemoryArtifactStore, LocalArtifactStore,
@@ -41,7 +41,7 @@ use agenkitty_core::config::PolicyConfigSection;
 use agenkitty_core::{
     ApprovalDecision, ApprovalRequest, PolicyDecision, PolicyEvaluator, SessionArtifactLink,
     SessionConfiguration, SessionEvent, SessionEventKind, SessionIdentity, SessionSourceRef,
-    SessionStoreKind, ToolMode,
+    SessionStoreKind, ToolMode, ToolProfile,
 };
 
 #[derive(Clone, Debug)]
@@ -112,6 +112,12 @@ pub struct FrameworkRunner {
     /// `[titles] model`: the model that names sessions in place of each
     /// session's own chat model.
     title_model: Option<String>,
+    /// `[goals] model`: the model that checks goals in place of each
+    /// session's own chat model.
+    goal_model: Option<String>,
+    /// A goal for the next turns of this runner in place of the session's
+    /// own, such as a plan task's: it isn't saved, and stays when met.
+    turn_goal: Option<String>,
     /// The host approver for `Ask` decisions (M1d). `None` = headless: every
     /// Ask fails closed.
     approver: Option<Arc<dyn ToolApprover>>,
@@ -187,6 +193,8 @@ impl FrameworkRunner {
             turn_lock_root: None,
             policy: default_policy(),
             title_model: None,
+            goal_model: None,
+            turn_goal: None,
             approver: None,
             settings: None,
             #[cfg(unix)]
@@ -265,6 +273,8 @@ impl FrameworkRunner {
             turn_lock_root: None,
             policy: default_policy(),
             title_model: None,
+            goal_model: None,
+            turn_goal: None,
             approver: None,
             settings: None,
             #[cfg(unix)]
@@ -342,6 +352,8 @@ impl FrameworkRunner {
             turn_lock_root: None,
             policy,
             title_model: config.titles.model.clone(),
+            goal_model: config.goals.model.clone(),
+            turn_goal: None,
             approver: None,
             settings: None,
             #[cfg(unix)]
@@ -445,6 +457,8 @@ impl FrameworkRunner {
             turn_lock_root: Some(session_root.join("turn-locks")),
             policy,
             title_model: config.titles.model.clone(),
+            goal_model: config.goals.model.clone(),
+            turn_goal: None,
             approver: None,
             settings: None,
             #[cfg(unix)]
@@ -830,6 +844,27 @@ impl FrameworkRunner {
         } else {
             builder
         };
+        // The goal this turn works toward: the runner's own, such as a plan
+        // task's, or the one the session set with `/goal`.
+        let session_goal = configuration
+            .as_ref()
+            .and_then(|config| config.goal.clone())
+            .filter(|_| self.turn_goal.is_none());
+        let goal = self.turn_goal.clone().or_else(|| session_goal.clone());
+        let builder = match goal {
+            Some(goal) => {
+                let kit = self.agenkit.clone();
+                let model = super::goal::checker_model(self.goal_model.as_deref(), &options.model);
+                builder.goal_check(move |messages| {
+                    let kit = kit.clone();
+                    let model = model.clone();
+                    let goal = goal.clone();
+                    Box::pin(async move { super::goal::check(&kit, &model, &goal, messages).await })
+                })
+            }
+            None => builder,
+        };
+        let mut goal_met = false;
         let session = match options.thread_id.as_deref() {
             Some(id) => builder.open_existing(AgentThreadId::new(id)).await?,
             None => builder.open(None).await?,
@@ -863,6 +898,7 @@ impl FrameworkRunner {
                     text: &prompt,
                     earlier: u32::try_from(earlier).unwrap_or(u32::MAX),
                 }),
+                None,
             )
             .await?;
         if let Some(config_options) = config_options
@@ -977,6 +1013,13 @@ impl FrameworkRunner {
                     }
                 }
             }
+            goal_met |= matches!(
+                event,
+                AgentEvent::GoalChecked {
+                    verdict: GoalVerdict::Met,
+                    ..
+                }
+            );
             self.publish_event(&thread_id, event, live.as_ref(), &mut events)
                 .await?;
             if live_usage
@@ -989,6 +1032,10 @@ impl FrameworkRunner {
         }
         if let Some(live) = &live {
             live.handle.detach();
+        }
+        // A goal the session set is done with once it holds.
+        if goal_met && let Some(goal) = &session_goal {
+            self.clear_session_goal(&thread_id, goal).await?;
         }
         if let Ok(mut current) = current_session.lock() {
             *current = None;
@@ -1050,6 +1097,16 @@ impl FrameworkRunner {
     }
 
     pub(crate) async fn create_session(&self, options: &AgentRunOptions) -> Result<String> {
+        self.create_session_under(options, None).await
+    }
+
+    /// Create a thread that belongs to the session `parent`, such as a plan
+    /// draft's: it is part of that session rather than one of its own.
+    pub(crate) async fn create_session_under(
+        &self,
+        options: &AgentRunOptions,
+        parent: Option<&str>,
+    ) -> Result<String> {
         let configuration = if let Some(settings) = &self.settings {
             let policy = self.current_policy()?;
             Some(settings.resolve(options, None, &settings.overrides, &policy)?)
@@ -1062,9 +1119,22 @@ impl FrameworkRunner {
             .open(None)
             .await?;
         let id = session.id().as_str().to_owned();
-        self.persist_identity(&id, options, configuration, None)
+        self.persist_identity(&id, options, configuration, None, parent)
             .await?;
         Ok(id)
+    }
+
+    /// Add `event` to the log of the session `thread`.
+    pub(crate) async fn append_session_event(
+        &self,
+        thread: &str,
+        event: SessionEvent,
+    ) -> Result<()> {
+        self.session_runtime
+            .store()
+            .append_event(thread, event)
+            .await?;
+        Ok(())
     }
 
     pub(crate) async fn configuration_options(
@@ -1113,6 +1183,21 @@ impl FrameworkRunner {
         Ok(config)
     }
 
+    /// The tool profile the session of `options` works under.
+    pub(crate) async fn session_tool_profile(
+        &self,
+        options: &AgentRunOptions,
+    ) -> Result<ToolProfile> {
+        let settings = self
+            .settings
+            .as_ref()
+            .context("The session has no settings")?;
+        Ok(self
+            .session_configuration(options, settings, None)
+            .await?
+            .tool_profile)
+    }
+
     pub(crate) async fn session_catalog(
         &self,
         options: &AgentRunOptions,
@@ -1125,8 +1210,8 @@ impl FrameworkRunner {
         let enabled = |id: &str| config.tool_ids.iter().any(|tool| tool == id);
         let entry = |id: &str, description: &str| {
             serde_json::json!({
-                "id": redact_text_to_limit(id, 256),
-                "description": redact_text_to_limit(description, 512)
+                "id": redact_text(id),
+                "description": redact_text(description)
             })
         };
         const LIMIT: usize = 256;
@@ -1149,8 +1234,8 @@ impl FrameworkRunner {
                 .map(|tool| {
                     let mut value =
                         entry(&tool.id, tool.description.as_deref().unwrap_or_default());
-                    value["server"] = redact_text_to_limit(&tool.server, 256).into();
-                    value["name"] = redact_text_to_limit(&tool.name, 256).into();
+                    value["server"] = redact_text(&tool.server).into();
+                    value["name"] = redact_text(&tool.name).into();
                     value
                 })
                 .collect()),
@@ -1164,6 +1249,31 @@ impl FrameworkRunner {
     ) -> Result<(Vec<Message>, Vec<SessionEvent>)> {
         let _turn_lock = self.lock_turn(id)?;
         self.owned_session_identity(id).await?;
+        self.replay_of(id).await
+    }
+
+    /// The thread of an agent working for one of this workspace's
+    /// sessions, such as a plan's worker, read while it may still work: it
+    /// takes no turn lock, and the thread's parent must be a session here.
+    pub(crate) async fn agent_replay(&self, id: &str) -> Result<(Vec<Message>, Vec<SessionEvent>)> {
+        let (identity, _) = self
+            .session_runtime
+            .store()
+            .configured_identity(id)
+            .await?
+            .filter(|(identity, _)| {
+                identity.deleted_at_ms.is_none()
+                    && identity.principal_key.as_deref() == Some(LOCAL_PRINCIPAL)
+            })
+            .context("That agent's thread isn't here")?;
+        let parent = identity
+            .parent_thread_id
+            .context("That thread isn't an agent's")?;
+        self.owned_session_identity(&parent).await?;
+        self.replay_of(id).await
+    }
+
+    async fn replay_of(&self, id: &str) -> Result<(Vec<Message>, Vec<SessionEvent>)> {
         let session = self.open_existing_session(id).await?;
         let history = session.history().await?;
         let events = self
@@ -1177,6 +1287,7 @@ impl FrameworkRunner {
                         SessionEventKind::Started,
                         SessionEventKind::AssistantText,
                         SessionEventKind::Steered,
+                        SessionEventKind::GoalChecked,
                         SessionEventKind::ToolStarted,
                         SessionEventKind::ToolCompleted,
                         SessionEventKind::ToolFileChanges,
@@ -1185,6 +1296,9 @@ impl FrameworkRunner {
                         SessionEventKind::SessionUsage,
                         SessionEventKind::Stopped,
                         SessionEventKind::Failed,
+                        // Plan drafts the session asked for.
+                        SessionEventKind::SubagentStarted,
+                        SessionEventKind::SubagentFinished,
                     ],
                     ..SessionEventFilter::default()
                 },
@@ -1228,6 +1342,7 @@ impl FrameworkRunner {
         options: &AgentRunOptions,
         configuration: Option<SessionConfiguration>,
         prompt: Option<AskedPrompt<'_>>,
+        parent: Option<&str>,
     ) -> Result<SessionIdentity> {
         let now = current_time_ms();
         let existing_identity = self.session_runtime.store().identity(thread_id).await?;
@@ -1258,6 +1373,10 @@ impl FrameworkRunner {
             .and_then(|identity| identity.project_id.clone())
             .or_else(|| self.project_id.clone());
         let identity = SessionIdentity {
+            parent_thread_id: existing_identity
+                .as_ref()
+                .and_then(|identity| identity.parent_thread_id.clone())
+                .or_else(|| parent.map(str::to_owned)),
             thread_id: thread_id.to_owned(),
             deleted_at_ms: existing_identity
                 .as_ref()
@@ -1296,6 +1415,38 @@ impl FrameworkRunner {
         }
     }
 
+    /// Clear the session's goal, if it is still `goal`: one set again while
+    /// the turn ran stays.
+    async fn clear_session_goal(&self, id: &str, goal: &str) -> Result<()> {
+        let (identity, saved) = self.owned_session_configuration(id).await?;
+        if let Some(mut config) = saved
+            && config.goal.as_deref() == Some(goal)
+        {
+            config.goal = None;
+            self.session_runtime
+                .store()
+                .upsert_configured_identity(identity, config)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// The session's goal, if it has one.
+    pub(crate) async fn session_goal(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .owned_session_configuration(id)
+            .await?
+            .1
+            .and_then(|config| config.goal))
+    }
+
+    /// Work toward `goal` on every turn of this runner, in place of the
+    /// session's own goal. It isn't saved and stays when met.
+    pub(crate) fn with_turn_goal(mut self, goal: Option<String>) -> Self {
+        self.turn_goal = goal;
+        self
+    }
+
     pub(crate) async fn rename_session(
         &self,
         id: &str,
@@ -1327,6 +1478,14 @@ impl FrameworkRunner {
             .context("session not found in this workspace")?;
         identity.deleted_at_ms = deleted.then(current_time_ms);
         store.upsert_identity(identity).await?;
+        // Threads that worked for the session, such as its plan drafts, go
+        // and come back with it.
+        for mut child in store.list_identities().await? {
+            if child.parent_thread_id.as_deref() == Some(id) {
+                child.deleted_at_ms = deleted.then(current_time_ms);
+                store.upsert_identity(child).await?;
+            }
+        }
         Ok(())
     }
 
@@ -1411,7 +1570,7 @@ impl FrameworkRunner {
                 agk_core::Role::Assistant => "Assistant",
                 _ => continue,
             };
-            let text = redact_text_to_limit(&message.text(), usize::MAX);
+            let text = redact_text(&message.text());
             if !text.trim().is_empty() {
                 writeln!(output, "## {role}\n\n{text}\n")?;
             }
@@ -1690,6 +1849,10 @@ pub(crate) fn qwen_builder(config: QwenProviderConfig) -> AgenkitBuilder {
 /// live-UI concern (ephemeral by contract) — this batch runner persists the
 /// assembled `AssistantText` that follows them, so folding every word-sized
 /// fragment into the session log would only bloat it.
+///
+/// Text, arguments and output are redacted but kept whole: callers such as the
+/// plan drafter read the assistant's reply from these events, and a cut reply
+/// loses its closing code fence.
 fn map_agent_event(event: AgentEvent) -> Option<FrameworkEvent> {
     Some(match event {
         AgentEvent::Started => FrameworkEvent::started("turn started"),
@@ -1697,9 +1860,7 @@ fn map_agent_event(event: AgentEvent) -> Option<FrameworkEvent> {
         | AgentEvent::ThoughtSummary { .. }
         | AgentEvent::ToolInputStarted { .. }
         | AgentEvent::ToolInputDelta { .. } => return None,
-        AgentEvent::AssistantText { text } => {
-            FrameworkEvent::assistant_text(redact_text_to_limit(&text, 4096))
-        }
+        AgentEvent::AssistantText { text } => FrameworkEvent::assistant_text(redact_text(&text)),
         AgentEvent::ToolStarted {
             id,
             tool,
@@ -1709,7 +1870,7 @@ fn map_agent_event(event: AgentEvent) -> Option<FrameworkEvent> {
             .with_call_id(id.clone())
             .with_payload(serde_json::json!({
                 "call_id": id,
-                "args": redact_json_value(&args, 2048),
+                "args": redact_json(&args),
                 "parent_call_id": parent_call_id,
             }))
             .with_source_ref(tool_call_ref(&id, &tool)),
@@ -1718,7 +1879,7 @@ fn map_agent_event(event: AgentEvent) -> Option<FrameworkEvent> {
                 .with_call_id(id.clone())
                 .with_payload(serde_json::json!({
                     "call_id": id,
-                    "output": redact_json_value(&output, 2048),
+                    "output": redact_json(&output),
                 }))
                 .with_source_ref(tool_call_ref(&id, &tool))
         }
@@ -1736,7 +1897,7 @@ fn map_agent_event(event: AgentEvent) -> Option<FrameworkEvent> {
             FrameworkEvent::tool_file_changes(tool, id, changes).with_source_ref(source)
         }
         AgentEvent::ToolFailed { id, tool, error } => {
-            FrameworkEvent::tool_failed(tool.clone(), redact_text_to_limit(&error, 4096))
+            FrameworkEvent::tool_failed(tool.clone(), redact_text(&error))
                 .with_call_id(id.clone())
                 .with_payload(serde_json::json!({ "call_id": id }))
                 .with_source_ref(tool_call_ref(&id, &tool))
@@ -1746,15 +1907,18 @@ fn map_agent_event(event: AgentEvent) -> Option<FrameworkEvent> {
             tool,
             args,
             reason,
-        } => FrameworkEvent::tool_blocked(tool.clone(), redact_text_to_limit(&reason, 4096))
+        } => FrameworkEvent::tool_blocked(tool.clone(), redact_text(&reason))
             .with_call_id(id.clone())
             .with_payload(serde_json::json!({
                 "call_id": id,
-                "args": redact_json_value(&args, 2048),
+                "args": redact_json(&args),
             }))
             .with_source_ref(tool_call_ref(&id, &tool)),
-        AgentEvent::Steered { text } => FrameworkEvent::steered(redact_text_to_limit(&text, 4096)),
+        AgentEvent::Steered { text } => FrameworkEvent::steered(redact_text(&text)),
         AgentEvent::Compacted { folded } => FrameworkEvent::compacted(folded),
+        AgentEvent::GoalChecked { verdict, reason } => {
+            FrameworkEvent::goal_checked(goal_verdict_name(verdict), redact_text(&reason))
+        }
         AgentEvent::SessionUsage { usage } => FrameworkEvent::session_usage(usage),
         AgentEvent::Stopped { reason } => FrameworkEvent::stopped(match reason {
             StopReason::Idle => RunStatus::Idle,
@@ -1764,7 +1928,7 @@ fn map_agent_event(event: AgentEvent) -> Option<FrameworkEvent> {
             _ => RunStatus::Unknown,
         }),
         AgentEvent::Failed { error, failure } => {
-            let event = FrameworkEvent::failed(redact_text_to_limit(&error, 4096));
+            let event = FrameworkEvent::failed(redact_text(&error));
             match failure {
                 Some(failure) => event.with_payload(
                     serde_json::json!({"kind":failure,"retryable":failure.retryable()}),
@@ -1774,6 +1938,16 @@ fn map_agent_event(event: AgentEvent) -> Option<FrameworkEvent> {
         }
         _ => FrameworkEvent::unknown("unknown agenkit event"),
     })
+}
+
+/// A verdict's name in stored events and on the wire.
+pub(crate) fn goal_verdict_name(verdict: GoalVerdict) -> &'static str {
+    match verdict {
+        GoalVerdict::Met => "met",
+        GoalVerdict::NotYet => "not_yet",
+        GoalVerdict::Stuck => "stuck",
+        GoalVerdict::Unchecked => "unchecked",
+    }
 }
 
 fn tool_call_ref(call_id: &str, tool_id: &str) -> SessionSourceRef {
@@ -1796,6 +1970,15 @@ mod tests {
         .expect("assistant text maps to an event");
 
         assert_eq!(event.message.as_deref(), Some("[redacted]"));
+    }
+
+    #[test]
+    fn map_agent_event_keeps_a_long_reply_whole() {
+        let text = format!("```markdown\n{}\n```", "a line of the plan\n".repeat(1000));
+        let event = map_agent_event(AgentEvent::AssistantText { text: text.clone() })
+            .expect("assistant text maps to an event");
+
+        assert_eq!(event.message.as_deref(), Some(text.as_str()));
     }
 
     #[test]
@@ -2040,6 +2223,7 @@ mod tests {
                     model: Some(chosen_model.into()),
                     effort: Some(ThinkingLevel::High),
                     profile: None,
+                    goal: None,
                 }),
             )
             .await

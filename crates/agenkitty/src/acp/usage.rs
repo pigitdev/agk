@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::sessions::{SessionHost, SessionListFilter};
-use crate::tools::session::{SessionEventFilter, redact_text_to_limit};
+use crate::tools::session::{SessionEventFilter, redact_text};
 
 pub(super) const USAGE_SUMMARY_REQUEST: &str = "_io.github.pigitdev.agk/usage/summary";
 
@@ -56,7 +56,7 @@ pub(super) async fn summary(
     let mut identities = Vec::new();
     for host in hosts {
         for identity in host
-            .list_identities(SessionListFilter::local(project.clone()))
+            .list_identities(SessionListFilter::local(project.clone()).with_attached())
             .await?
         {
             if identity.last_active_at_ms >= since_ms {
@@ -65,25 +65,78 @@ pub(super) async fn summary(
         }
     }
     identities.sort_by_key(|(_, identity)| std::cmp::Reverse(identity.last_active_at_ms));
-    let mut sessions = Vec::new();
+    // A thread that worked for a session, such as a plan draft, counts in
+    // that session's row rather than one of its own.
+    let mut rows: Vec<(SessionIdentity, SessionDays)> = Vec::new();
+    let mut attached = Vec::new();
     for (host, identity) in identities {
-        let events = host
-            .store()
-            .list_events(
-                &identity.thread_id,
-                SessionEventFilter {
-                    limit: 0,
-                    kinds: vec![SessionEventKind::SessionUsage],
-                    ..SessionEventFilter::default()
-                },
-            )
-            .await?;
-        let days = session_days(&events, since_ms);
-        if !days.days.is_empty() {
-            sessions.push(session_json(&identity, days));
+        let days = usage_days(host, &identity.thread_id, since_ms).await?;
+        match identity.parent_thread_id.clone() {
+            Some(parent) => attached.push((host, parent, days)),
+            None => rows.push((identity, days)),
         }
     }
+    for (host, parent, days) in attached {
+        let index = match rows
+            .iter()
+            .position(|(identity, _)| identity.thread_id == parent)
+        {
+            Some(index) => index,
+            None => {
+                // The session itself was quiet in the range.
+                let Some(identity) = host.store().identity(&parent).await? else {
+                    continue;
+                };
+                if identity.deleted_at_ms.is_some() {
+                    continue;
+                }
+                rows.push((identity, SessionDays::default()));
+                rows.len() - 1
+            }
+        };
+        rows[index].1.add(days);
+    }
+    let sessions: Vec<_> = rows
+        .into_iter()
+        .filter(|(_, days)| !days.days.is_empty())
+        .map(|(identity, days)| session_json(&identity, days))
+        .collect();
     Ok(json!({"sessions": sessions, "today": now_ms / DAY_MS}))
+}
+
+async fn usage_days(
+    host: &SessionHost,
+    thread: &str,
+    since_ms: u64,
+) -> agk_core::AgenkitResult<SessionDays> {
+    let events = host
+        .store()
+        .list_events(
+            thread,
+            SessionEventFilter {
+                limit: 0,
+                kinds: vec![SessionEventKind::SessionUsage],
+                ..SessionEventFilter::default()
+            },
+        )
+        .await?;
+    Ok(session_days(&events, since_ms))
+}
+
+impl SessionDays {
+    /// Count `other`'s usage in these days too.
+    fn add(&mut self, other: SessionDays) {
+        for (day, (usage, cost)) in other.days {
+            let entry = self.days.entry(day).or_insert((Usage::default(), None));
+            entry.0 = entry.0.merge(usage);
+            if let Some(cost) = cost {
+                entry.1 = Some(entry.1.unwrap_or(0.0) + cost);
+            }
+        }
+        if self.currency.is_none() {
+            self.currency = other.currency;
+        }
+    }
 }
 
 fn snapshot(event: &SessionEvent) -> Option<SessionUsage> {
@@ -157,9 +210,7 @@ fn session_days(events: &[SessionEvent], since_ms: u64) -> SessionDays {
 }
 
 fn session_json(identity: &SessionIdentity, days: SessionDays) -> Value {
-    let title = identity
-        .display_title()
-        .map(|title| redact_text_to_limit(title, 256));
+    let title = identity.display_title().map(redact_text);
     json!({
         "sessionId": identity.thread_id,
         "title": title,
@@ -187,6 +238,7 @@ mod tests {
 
     fn identity(thread_id: &str, project_id: &str) -> SessionIdentity {
         SessionIdentity {
+            parent_thread_id: None,
             deleted_at_ms: None,
             thread_id: thread_id.to_owned(),
             title: None,
@@ -281,6 +333,37 @@ mod tests {
                 .unwrap()),
             ["copy"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_plan_draft_counts_in_the_session_that_asked_for_it() {
+        let store = Arc::new(InMemorySessionMetadataStore::new());
+        let mut asked = identity("asked", "/work/agk");
+        // The session was quiet in the range; only its draft worked.
+        asked.last_active_at_ms = 1;
+        store.upsert_identity(asked).await.unwrap();
+        store
+            .append_event("asked", event(1, 50, 5, Some(0.05)))
+            .await
+            .unwrap();
+        let mut draft = identity("draft", "/work/agk");
+        draft.parent_thread_id = Some("asked".to_owned());
+        store.upsert_identity(draft).await.unwrap();
+        store
+            .append_event("draft", event(20_000 * DAY_MS, 100, 10, Some(0.1)))
+            .await
+            .unwrap();
+        let host = [SessionHost::new(store)];
+        let since = 20_000 * DAY_MS;
+        let summary = summary(&host, Some("/work/agk".to_owned()), since, since + 1)
+            .await
+            .unwrap();
+        let sessions = summary["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1, "{summary}");
+        assert_eq!(sessions[0]["sessionId"], "asked");
+        let day = &sessions[0]["days"][0];
+        assert_eq!(day["usage"]["input_tokens"], 100);
+        assert_eq!(day["cost"], 0.1);
     }
 
     fn event(timestamp_ms: u64, input: u64, output: u64, cost: Option<f64>) -> SessionEvent {

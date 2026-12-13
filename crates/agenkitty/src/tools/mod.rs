@@ -99,6 +99,8 @@ pub use session::{
     resolve_session_tool_ids, session_event_from_framework,
 };
 
+#[cfg(unix)]
+pub(crate) use registration::command_sandbox;
 pub(crate) use registration::register_project_tools_with_skills;
 pub use registration::{
     register_tools, register_tools_with_all_runtimes,

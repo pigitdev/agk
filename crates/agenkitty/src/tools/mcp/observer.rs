@@ -11,7 +11,7 @@
 //! ([`shape_call_result`](super::adapter::shape_call_result)) before they reach
 //! the model or any event, and the only free-form text the observer records is an
 //! [`AgenkitError`] message (our own diagnostic text), which is additionally run
-//! through [`redact_text_to_limit`] (the same heuristic redaction the session
+//! through [`redact_text`] (the same heuristic redaction the session
 //! event mapper uses) and byte-bounded. No event or audit row carries a server
 //! body, a header, an env value, or argument payloads.
 //!

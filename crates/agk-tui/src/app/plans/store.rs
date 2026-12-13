@@ -50,6 +50,8 @@ impl PlanListStatus {
 pub(crate) struct PlanCounts {
     pub total: usize,
     pub needs_you: usize,
+    /// Plans with agents at work.
+    pub working: usize,
 }
 
 /// One plan file discovered under `.agenkitty/plans/`.
@@ -61,6 +63,8 @@ pub(crate) struct PlanEntry {
     pub status: PlanListStatus,
     pub modified: Option<SystemTime>,
     pub content: std::result::Result<Plan, PlanParseError>,
+    /// The plan's script beside it, if it has one.
+    pub script: Option<String>,
 }
 
 /// Scan `<workspace>/.agenkitty/plans/*.md` and sort with plans that need the
@@ -90,6 +94,12 @@ pub(crate) fn scan_plans(workspace: &Path) -> Vec<PlanEntry> {
             entries.push(entry);
         }
     }
+    sort_entries(&mut entries);
+    entries
+}
+
+/// Plans that need the user first, then the rest newest first.
+pub(crate) fn sort_entries(entries: &mut [PlanEntry]) {
     entries.sort_by(|left, right| {
         left.status
             .attention_rank()
@@ -97,7 +107,6 @@ pub(crate) fn scan_plans(workspace: &Path) -> Vec<PlanEntry> {
             .then_with(|| right.modified.cmp(&left.modified))
             .then_with(|| left.slug.cmp(&right.slug))
     });
-    entries
 }
 
 /// Load a single plan by slug from `<workspace>/.agenkitty/plans/<slug>.md`.
@@ -137,6 +146,7 @@ fn load_entry_from_path(workspace: &Path, slug: &str, path: PathBuf) -> Option<P
         .ok()
         .and_then(|meta| meta.modified().ok());
     let content = parse(&raw);
+    let script = std::fs::read_to_string(path.with_extension("js")).ok();
     let (title, status) = match &content {
         Ok(plan) => (plan.title.clone(), derive_status(plan)),
         Err(_) => (slug.to_owned(), PlanListStatus::Failed),
@@ -148,6 +158,7 @@ fn load_entry_from_path(workspace: &Path, slug: &str, path: PathBuf) -> Option<P
         status,
         modified,
         content,
+        script,
     })
 }
 

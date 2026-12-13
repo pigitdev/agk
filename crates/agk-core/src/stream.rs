@@ -237,13 +237,16 @@ pub const TURN_REPLAY_META: &str = "io.github.pigitdev.agk/turnReplay";
 /// Marks the first ACP replay chunk of a user message, including a steer.
 pub const USER_MESSAGE_START_META: &str = "io.github.pigitdev.agk/userMessageStart";
 
-/// The ACP display text was shortened before reaching the client.
-pub const TEXT_TRUNCATED_META: &str = "io.github.pigitdev.agk/textTruncated";
-
 /// Session title metadata shared by the native terminal and ACP host.
 pub const SESSION_TITLE_META: &str = "io.github.pigitdev.agk/sessionTitle";
 pub const SESSION_TITLE_EVENT: &str = "_io.github.pigitdev.agk/session/title";
 pub const SESSION_COMPACT_REQUEST: &str = "_io.github.pigitdev.agk/session/compact";
+/// The session's goal, set with `/goal`, in a session's open result and in
+/// the answer to setting it: a string, absent when it has none.
+pub const SESSION_GOAL_META: &str = "agk/sessionGoal";
+/// A goal check, sent when the agent was about to stop: `sessionId`,
+/// `verdict` (`met`, `not_yet`, `stuck` or `unchecked`) and `reason`.
+pub const SESSION_GOAL_EVENT: &str = "_agk/session/goal";
 
 pub fn session_title_preview(prompt: &str) -> Option<String> {
     const MAX_CHARS: usize = 60;
@@ -257,6 +260,20 @@ pub fn session_title_preview(prompt: &str) -> Option<String> {
         title.push('…');
     }
     Some(title)
+}
+
+/// What a goal check found when the agent was about to stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalVerdict {
+    /// The goal holds: the turn ends.
+    Met,
+    /// It doesn't hold yet and the agent can get there: the turn goes on.
+    NotYet,
+    /// It can't hold without the person, so the turn ends with the goal kept.
+    Stuck,
+    /// The check itself failed, so the turn ends with the goal kept.
+    Unchecked,
 }
 
 /// The public, client-safe projection of a conversational agent turn — the
@@ -404,6 +421,13 @@ pub enum AgentWireEvent {
     Compacted {
         /// How many messages were folded into the summary.
         folded: u64,
+    },
+    /// The agent was about to stop and its goal was checked.
+    GoalChecked {
+        /// What the check found.
+        verdict: GoalVerdict,
+        /// Why, in a line (redacted).
+        reason: String,
     },
     /// The latest cumulative usage snapshot for the durable session.
     SessionUsage { usage: crate::SessionUsage },

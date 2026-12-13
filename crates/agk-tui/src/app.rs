@@ -3,7 +3,8 @@ use std::future::pending;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use agk_core::stream::{SESSION_COMPACT_REQUEST, session_title_preview};
+use agenkitty_core::plan::{PLAN_DRAFT_STATUS_EVENT, PLAN_RUN_STATUS_EVENT};
+use agk_core::stream::{SESSION_COMPACT_REQUEST, SESSION_GOAL_EVENT, session_title_preview};
 use agk_primitives::SecretString;
 use anyhow::{Result, ensure};
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -43,6 +44,9 @@ mod command_list;
 mod commands;
 mod followups;
 mod footer_hint;
+mod goal;
+#[cfg(test)]
+mod goal_tests;
 mod header;
 mod input;
 mod layout;
@@ -54,9 +58,12 @@ pub(crate) mod models;
 mod notice;
 mod permission;
 mod picker;
+mod plan_drafts;
+mod plan_runs;
 pub(crate) mod plans;
 mod pointer;
 mod search;
+mod selecting;
 pub(crate) mod sessions;
 pub(crate) mod status;
 mod status_line;
@@ -109,10 +116,17 @@ pub struct AppearancePreferences<'a> {
     pub status_line: workflows::StatusLinePreferences<'a>,
     pub theme: Theme,
     pub save_theme: Option<&'a dyn Fn(Theme) -> Result<()>>,
+    /// The share of the screen the side pane was last dragged to.
+    pub side_pane_share: Option<f64>,
+    /// Saves the share when the person drags the divider.
+    pub save_side_pane_share: Option<&'a dyn Fn(f64) -> Result<()>>,
     /// Leave terminal mouse events to the terminal emulator.
     pub no_mouse: bool,
     /// Ring the terminal bell when AGK needs attention while unfocused.
     pub notify_when_unfocused: bool,
+    /// AGK runs over SSH, where the system clipboard is the remote
+    /// machine's, so copies ask the terminal to copy instead.
+    pub remote_clipboard: bool,
     pub prompt_history: PromptHistory<'a>,
     /// Commands run before, so the command list can lead with the ones used most.
     pub command_history: CommandHistory<'a>,
@@ -305,6 +319,8 @@ async fn run_observed(
     app.status_line = appearance.status_line;
     app.theme = appearance.theme;
     app.save_theme = appearance.save_theme;
+    app.plans.width_share = appearance.side_pane_share;
+    app.save_side_pane_share = appearance.save_side_pane_share;
     app.composer.load_history(appearance.prompt_history.entries);
     app.record_prompt = appearance.prompt_history.record;
     app.command_uses = appearance.command_history.entries;
@@ -312,6 +328,7 @@ async fn run_observed(
     app.machine_store = appearance.machine_store;
     app.record_command = appearance.command_history.record;
     app.notify_when_unfocused = appearance.notify_when_unfocused;
+    app.clipboard = crate::clipboard::Clipboard::start(appearance.remote_clipboard);
     screen.draw_linked(|frame, links| view::draw(frame, &mut app, links))?;
 
     if app.options.accounts[app.active].access == AccountAccess::MissingKey {
@@ -337,6 +354,7 @@ async fn run_observed(
         }
         screen.title(&app.terminal_title())?;
         screen.draw_linked(|frame, links| view::draw(frame, &mut app, links))?;
+        app.copy_drawn_selection();
         if app.follow_up_ready() {
             if app.send_next_follow_up().await? {
                 break;
@@ -348,7 +366,7 @@ async fn run_observed(
         } else {
             std::time::Duration::ZERO
         };
-        let working = (app.is_turn() || app.plans.is_drafting())
+        let working = (app.is_turn() || app.plans.animating())
             && app.permissions.is_empty()
             && matches!(app.panel, Panel::Compose);
         let quit_deadline = app.quit_deadline;
@@ -391,6 +409,7 @@ async fn run_observed(
                     if app.event(event).await? {
                         break;
                     }
+                    app.plan_upkeep().await;
                     if let Some(path) = app.pending_edit_file.take() {
                         let workspace = app.options.workspace.clone();
                         drop(input);
@@ -416,13 +435,21 @@ async fn run_observed(
                     Some(client) => client.receive().await,
                     None => pending().await,
                 }
-            } => app.receive_batch(frame),
+            } => {
+                app.receive_batch(frame);
+                app.plan_upkeep().await;
+            },
             scanned = async {
                 match app.mentions.scan.as_mut() {
                     Some(scan) => scan.await,
                     None => pending().await,
                 }
             } => app.mentions.loaded(scanned.unwrap_or_default()),
+            copied = app.clipboard.next(), if app.clipboard.is_copying() => app.copied(copied),
+            // A selection drag held past an edge scrolls a row a frame.
+            () = tokio::time::sleep(status::FRAME_INTERVAL), if app.edge_scrolling() => {
+                app.edge_scroll();
+            },
             checked = app.machine_checks.next(), if !app.machine_checks.is_idle() => {
                 app.machine_checked(checked);
             },
@@ -681,6 +708,7 @@ struct App<'a> {
     status_line: workflows::StatusLinePreferences<'a>,
     theme: Theme,
     save_theme: Option<&'a dyn Fn(Theme) -> Result<()>>,
+    save_side_pane_share: Option<&'a dyn Fn(f64) -> Result<()>>,
     record_prompt: Option<&'a PromptHistoryStore<'a>>,
     command_uses: Vec<CommandUse>,
     record_command: Option<&'a CommandHistoryStore<'a>>,
@@ -706,6 +734,8 @@ struct App<'a> {
     panel: Panel,
     permissions: VecDeque<Permission>,
     request: Option<(u64, RequestKind)>,
+    /// Setting or clearing the goal, until agk answers.
+    goal_request: Option<u64>,
     welcome_request: Option<u64>,
     welcome_sessions: Sessions,
     welcome_tip: usize,
@@ -727,8 +757,20 @@ struct App<'a> {
     scroll: Viewport,
     plans: plans::PlanPane,
     side_pane_area: Rect,
+    divider_area: Rect,
+    pane_pointer: pointer::Pointer<plans::PaneClick>,
     pending_edit_file: Option<PathBuf>,
     transcript_area: Rect,
+    /// The conversation row on the top row of `transcript_area`.
+    transcript_first: usize,
+    /// The selection in the conversation.
+    selector: crate::selection::Selector,
+    /// The entry the conversation's selection started in and its first
+    /// row then, so the selection moves when rows above it change.
+    selection_base: Option<(usize, usize)>,
+    /// The view followed new output before the selection held it still.
+    selection_followed: bool,
+    clipboard: crate::clipboard::Clipboard,
     composer_area: Rect,
     transcript_hits: Vec<(Rect, TranscriptClick)>,
     transcript_pointer: pointer::Pointer<TranscriptClick>,
@@ -811,6 +853,7 @@ impl<'a> App<'a> {
             status_line: workflows::StatusLinePreferences::default(),
             theme: Theme::default(),
             save_theme: None,
+            save_side_pane_share: None,
             record_prompt: None,
             command_uses: Vec::new(),
             record_command: None,
@@ -834,6 +877,7 @@ impl<'a> App<'a> {
             panel: Panel::Compose,
             permissions: VecDeque::new(),
             request: None,
+            goal_request: None,
             welcome_request: None,
             welcome_sessions: Sessions::default(),
             welcome_tip: 0,
@@ -853,8 +897,15 @@ impl<'a> App<'a> {
             scroll: Viewport::default(),
             plans,
             side_pane_area: Rect::ZERO,
+            divider_area: Rect::ZERO,
+            pane_pointer: pointer::Pointer::default(),
             pending_edit_file: None,
             transcript_area: Rect::ZERO,
+            transcript_first: 0,
+            selector: crate::selection::Selector::default(),
+            selection_base: None,
+            selection_followed: false,
+            clipboard: crate::clipboard::Clipboard::default(),
             composer_area: Rect::ZERO,
             transcript_hits: Vec::new(),
             transcript_pointer: pointer::Pointer::default(),
@@ -899,7 +950,7 @@ impl<'a> App<'a> {
                 self.welcome_sessions = Sessions::default();
                 self.welcome_tip = 0;
                 self.welcome_next_tip = Instant::now() + Duration::from_secs(9);
-                self.plans.session_changed();
+                self.plans.connection_changed();
                 self.client = Some(client);
                 self.active = account;
                 self.keys[account] = key;
@@ -1101,9 +1152,7 @@ impl<'a> App<'a> {
 
     fn disconnected(&mut self, error: anyhow::Error) {
         self.request = None;
-        if self.plans.is_drafting() {
-            self.plans.fail_draft(error.to_string());
-        }
+        self.plans.connection_lost(&error.to_string());
         self.permissions.clear();
         self.summary.clear();
         self.transcript.end_turn(false);
@@ -1164,27 +1213,65 @@ impl<'a> App<'a> {
             panel.analytics.receive(frame);
             return;
         }
-        if self.plans.draft_request.is_some() && frame["id"].as_u64() == self.plans.draft_request {
-            if let Some(error) = frame["error"]["message"].as_str() {
-                self.plans.fail_draft(error.to_owned());
-                self.show_notice(Notice::error(error));
-            } else if let Some(slug) = frame["result"]["slug"].as_str() {
-                let title = frame["result"]["title"].as_str().unwrap_or(slug);
-                let tasks = frame["result"]["taskCount"].as_u64().unwrap_or(0) as usize;
-                let groups = frame["result"]["groupCount"].as_u64().unwrap_or(0) as usize;
-                let questions = frame["result"]["openQuestionCount"].as_u64().unwrap_or(0) as usize;
-                self.plans.finish_draft(&self.options.workspace, slug);
-                self.transcript
-                    .plan_drafted(title, tasks, groups, questions);
-                if !self.plans.focused {
-                    self.flash(Action::TogglePane.hint("shows the plan"));
+        if let Some(request) = frame["id"].as_u64()
+            && frame.get("method").is_none()
+        {
+            if self.plans.awaits_draft(request) {
+                if let Some(error) = self.plans.draft_answered(request, frame) {
+                    self.show_notice(Notice::error(&error));
                 }
-                self.attention();
-            } else {
-                let message = "Plan drafting returned an unexpected response".to_owned();
-                self.plans.fail_draft(message.clone());
-                self.show_notice(Notice::error(&message));
+                return;
             }
+            if let Some(index) = self
+                .plans
+                .draft_actions
+                .iter()
+                .position(|id| *id == request)
+            {
+                self.plans.draft_actions.remove(index);
+                if let Some(error) = frame["error"]["message"].as_str() {
+                    self.show_notice(Notice::error(error));
+                }
+                return;
+            }
+            if let Some(index) = self
+                .plans
+                .run_requests
+                .iter()
+                .position(|(id, _)| *id == request)
+            {
+                let (_, slug) = self.plans.run_requests.remove(index);
+                if frame["error"]["code"] == agenkitty_core::plan::PLAN_UNTRUSTED_ERROR {
+                    self.plans.refused_from_elsewhere(&slug);
+                    self.flash("This plan came from elsewhere · read it, then hold s to start it");
+                } else if let Some(error) = frame["error"]["message"].as_str() {
+                    self.show_notice(Notice::error(error));
+                }
+                return;
+            }
+            if self.plans.trust_answered(frame) {
+                return;
+            }
+        }
+        if frame["method"] == PLAN_RUN_STATUS_EVENT {
+            self.plan_run_status(&frame["params"]);
+            return;
+        }
+        if frame["method"] == SESSION_GOAL_EVENT {
+            self.goal_checked(&frame["params"]);
+            return;
+        }
+        if self
+            .plans
+            .agent_answered(frame, &self.options.workspace, self.theme)
+        {
+            return;
+        }
+        if self.goal_answered(frame) {
+            return;
+        }
+        if frame["method"] == PLAN_DRAFT_STATUS_EVENT {
+            self.plan_draft_status(&frame["params"]);
             return;
         }
         if self.welcome_request.is_some() && frame["id"].as_u64() == self.welcome_request {
@@ -1895,10 +1982,9 @@ impl<'a> App<'a> {
             BuiltIn::Plan if args.is_empty() => {
                 self.plans.open_list(&self.options.workspace);
             }
+            BuiltIn::Goal => self.goal_command(args).await?,
             BuiltIn::Plan => {
-                if self.plans.is_drafting() {
-                    self.flash("A plan is already being drafted");
-                } else if let Some(client) = self.client.as_mut() {
+                if let Some(client) = self.client.as_mut() {
                     let id = client.draft_plan(args).await?;
                     let display_prompt = format!("/plan {args}");
                     self.remember_prompt(&display_prompt);

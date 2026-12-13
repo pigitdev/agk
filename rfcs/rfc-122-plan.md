@@ -348,7 +348,8 @@ Each answer becomes a line under Decisions.
 - **Branch:** at the start, agk creates `plan/<slug>` from the current `HEAD` and
   records `base`. The user's working tree is never touched.
 - **Tasks:** each task runs as a child agent thread in its own worktree on branch
-  `plan/<slug>/t<n>`.
+  `plan/<slug>.t<n>`. Git can't hold a branch `plan/<slug>` and branches under
+  `plan/<slug>/` at once.
 - **Worker tools:** a worker uses the tools of the user's permission profile, with
   the worktree as its root.
 - **Taking a group:** when every task in a group is done, agk merges their
@@ -356,10 +357,20 @@ Each answer becomes a line under Decisions.
   "Group B: <titles>". The group is then taken.
 - **Merge conflicts:** on a conflict, the coordinator re-briefs one task to rebase.
   A second conflict asks the user.
-- **Failures:** a failed task gets one retry, `plan.retry`. A second failure stops
-  that task and asks the user. Its group waits; other agents keep working.
-- **Failed checks:** a failed check gets one retry, after the coordinator re-briefs
-  the task the output points to. A second failure asks the user.
+- **Goals:** a task's brief ends with "Done when …". That sentence is its worker's
+  goal: each time the worker would stop, a checker model reads its work against
+  it and sends back what is missing, until it holds or the checker finds the
+  worker stuck. `/goal` gives the main session a goal the same way.
+- **Failures:** a failed task gets one retry, one effort level higher within the
+  plan's `workers.effort`. A second failure stops that task and asks the user.
+  Its group waits; other agents keep working. A worker ending with no reply and
+  no changes has failed.
+- **Blocks:** a worker blocked by something outside its task answers
+  `BLOCKED: <why>`, and so does one whose goal the checker finds stuck. A block
+  asks the user at once, with no retry.
+- **Failed checks:** a failed check goes to an agent on the coordinator's model
+  and effort, with all of the check's output. Its fix is committed on the plan's
+  branch and the check runs again. A second failure, or no fix, asks the user.
 - **The end:** when the last group is taken the plan is done. agk pushes nothing.
 
 ## Machines

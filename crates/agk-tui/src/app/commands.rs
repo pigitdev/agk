@@ -31,6 +31,7 @@ pub(super) enum BuiltIn {
     Usage,
     New,
     Plan,
+    Goal,
     Clear,
     Resume,
     Rename,
@@ -55,13 +56,14 @@ pub(super) enum BuiltIn {
 }
 
 impl BuiltIn {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::Accounts,
         Self::Permissions,
         Self::Effort,
         Self::Usage,
         Self::New,
         Self::Plan,
+        Self::Goal,
         Self::Clear,
         Self::Resume,
         Self::Rename,
@@ -93,6 +95,7 @@ impl BuiltIn {
             Self::Usage => "/usage",
             Self::New => "/new",
             Self::Plan => "/plan",
+            Self::Goal => "/goal",
             Self::Clear => "/clear",
             Self::Resume => "/resume",
             Self::Rename => "/rename",
@@ -125,6 +128,7 @@ impl BuiltIn {
             Self::Usage => "Token use and estimated cost",
             Self::New => "Start a fresh session",
             Self::Plan => "Draft a plan or list plans in this repository",
+            Self::Goal => "Keep working until a condition holds",
             Self::Clear => "Clear the screen and start a fresh session",
             Self::Resume => "Reopen an earlier conversation",
             Self::Rename => "Name this session",
@@ -150,9 +154,10 @@ impl BuiltIn {
     }
 
     /// Every command in the order the list shows them, section by section.
-    pub const LISTED: [Self; 27] = [
+    pub const LISTED: [Self; 28] = [
         Self::New,
         Self::Plan,
+        Self::Goal,
         Self::Resume,
         Self::Rename,
         Self::Fork,
@@ -185,6 +190,7 @@ impl BuiltIn {
         match self {
             Self::New
             | Self::Plan
+            | Self::Goal
             | Self::Resume
             | Self::Rename
             | Self::Fork
@@ -213,6 +219,7 @@ impl BuiltIn {
             Self::Resume => Some("‹id›"),
             Self::Rename => Some("‹title›"),
             Self::Plan => Some("‹prompt›"),
+            Self::Goal => Some("‹condition›"),
             _ => None,
         }
     }
@@ -261,6 +268,7 @@ impl BuiltIn {
             self,
             Self::Resume
                 | Self::Plan
+                | Self::Goal
                 | Self::Attach
                 | Self::Rename
                 | Self::Fork

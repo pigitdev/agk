@@ -118,6 +118,7 @@ mod tests {
 
     fn identity() -> SessionIdentity {
         SessionIdentity {
+            parent_thread_id: None,
             deleted_at_ms: None,
             thread_id: "thread-1".to_string(),
             title: None,

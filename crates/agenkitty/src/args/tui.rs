@@ -60,6 +60,20 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
         }
         Ok(())
     };
+    let side_pane_file = config_root
+        .as_ref()
+        .map(|root| root.join("aside-width.json"));
+    let side_pane_share = side_pane_file
+        .as_ref()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<f64>(&bytes).ok())
+        .filter(|share| share.is_finite() && *share > 0.0 && *share < 1.0);
+    let save_side_pane_share = |share: f64| {
+        if let Some(path) = &side_pane_file {
+            preferences::save(path, &serde_json::to_vec(&share)?)?;
+        }
+        Ok(())
+    };
     let status_line_file = config_root
         .as_ref()
         .map(|root| root.join("status-line.json"));
@@ -100,7 +114,7 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
             .and_then(|path| std::fs::read(path).ok())
             .and_then(|bytes| serde_json::from_slice::<SavedSettings>(&bytes).ok())
     };
-    let mut options = args.options.with_session_stores().with_host_mcp()?;
+    let mut options = args.options.with_user_directories().with_host_mcp()?;
     // The mock provider is listed only when asked for by name.
     let explicit_mock = options.provider.provider == Some(ProviderArg::Mock);
     options.interactive_tools = true;
@@ -234,6 +248,12 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
             &mut checked_notices.borrow_mut(),
         )
     };
+    // `[tui] motion = "reduced"` keeps spinners still and titles unlit.
+    if crate::project::load_project_config(&workspace)
+        .is_ok_and(|config| config.tui.motion == Some(agenkitty_core::config::Motion::Reduced))
+    {
+        agk_tui::reduce_motion();
+    }
     let ui = agk_tui::run_with_appearance(
         agk_tui::Options {
             workspace,
@@ -354,8 +374,13 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
             },
             theme,
             save_theme: Some(&save_theme),
+            side_pane_share,
+            save_side_pane_share: Some(&save_side_pane_share),
             no_mouse: args.no_mouse,
             notify_when_unfocused: args.notify,
+            remote_clipboard: ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"]
+                .iter()
+                .any(|name| std::env::var_os(name).is_some()),
             model_notice: Some(&model_notice),
             prompt_history: agk_tui::PromptHistory {
                 entries: preferences::load_prompt_history(prompt_history_file.as_deref()),

@@ -1,7 +1,9 @@
 use std::path::Path;
 use std::time::Duration;
 
-use agk_core::stream::{SESSION_TITLE_EVENT, SESSION_TITLE_META};
+use agk_core::stream::{
+    SESSION_GOAL_EVENT, SESSION_GOAL_META, SESSION_TITLE_EVENT, SESSION_TITLE_META,
+};
 use agk_core::{SessionContextUsage, SessionUsage};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -24,6 +26,8 @@ pub(crate) struct Client {
     next_id: u64,
     pub session: String,
     pub title: Option<String>,
+    /// What the session works toward until it holds, set with `/goal`.
+    pub goal: Option<String>,
     pub model: String,
     pub usage: Option<SessionUsage>,
     /// Each turn finished while this client was open, oldest first.
@@ -58,6 +62,7 @@ impl Client {
             next_id: 1,
             session: String::new(),
             title: None,
+            goal: None,
             model: model.to_owned(),
             usage: None,
             turns: Vec::new(),
@@ -95,6 +100,7 @@ impl Client {
                 next_id: 1,
                 session: String::new(),
                 title: None,
+                goal: None,
                 model: String::new(),
                 usage: None,
                 turns: Vec::new(),
@@ -142,6 +148,7 @@ impl Client {
                 client.update_config_usage(&result);
             }
             client.title = result["_meta"][SESSION_TITLE_META].as_str().map(str::to_owned);
+            client.goal = result["_meta"][SESSION_GOAL_META].as_str().map(str::to_owned);
             Ok(client)
         })
         .await
@@ -216,6 +223,24 @@ impl Client {
         .await
     }
 
+    /// Start, pause or answer a plan run: `method` is one of the plan run
+    /// requests, and `params` name the plan.
+    pub async fn plan_run(&mut self, method: &str, mut params: Value) -> Result<u64> {
+        params["sessionId"] = json!(self.session);
+        self.request(method, params).await
+    }
+
+    /// Run a failed plan draft again, or let it go when `retry` is false.
+    pub async fn plan_draft_action(&mut self, draft: &str, retry: bool) -> Result<u64> {
+        let method = if retry {
+            agenkitty_core::plan::PLAN_DRAFT_RETRY_REQUEST
+        } else {
+            agenkitty_core::plan::PLAN_DRAFT_DISMISS_REQUEST
+        };
+        self.request(method, json!({"sessionId": self.session, "draftId": draft}))
+            .await
+    }
+
     pub fn accepts_images(&self) -> bool {
         self.config_option("model")
             .and_then(|option| option["options"].as_array())
@@ -281,6 +306,10 @@ impl Client {
             }
             if frame["method"] == "session/update" {
                 update(&frame["params"]["update"]);
+            }
+            if frame["method"] == SESSION_GOAL_EVENT && frame["params"]["sessionId"] == self.session
+            {
+                update(&goal_update(&frame["params"]));
             }
             self.update_usage(&frame);
             self.update_title(&frame);
@@ -451,4 +480,13 @@ fn read_usage(frame: &Value) -> Option<SessionUsage> {
         }
         _ => None,
     }
+}
+
+/// A goal check from agk, as the transcript update it shows as.
+pub(crate) fn goal_update(params: &Value) -> Value {
+    json!({
+        "sessionUpdate": crate::transcript::GOAL_UPDATE,
+        "verdict": params["verdict"],
+        "reason": params["reason"],
+    })
 }

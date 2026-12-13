@@ -6,8 +6,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
-pub(super) const TEXT_PREVIEW_BYTES: usize = 4096;
-
 #[derive(Deserialize)]
 pub(super) struct Request {
     pub jsonrpc: String,
@@ -139,12 +137,7 @@ pub(super) fn tool_update(
 }
 
 pub(super) fn with_tool_input(mut update: Value, args: Value) -> Value {
-    const MAX_INPUT_BYTES: usize = 64 * 1024;
-    update["rawInput"] = if args.to_string().len() <= MAX_INPUT_BYTES {
-        args
-    } else {
-        json!("Arguments exceed the transcript display limit")
-    };
+    update["rawInput"] = args;
     update
 }
 
@@ -237,10 +230,7 @@ pub(super) fn with_tool_parent(mut update: Value, parent: Option<&str>) -> Value
 }
 
 pub(super) fn with_tool_text(mut update: Value, text: &str) -> Value {
-    let preview = crate::tools::session::redact_text_to_limit(text, TEXT_PREVIEW_BYTES);
-    if text.len() > TEXT_PREVIEW_BYTES && preview.ends_with('…') {
-        update["_meta"][agk_core::stream::TEXT_TRUNCATED_META] = json!(true);
-    }
-    update["content"] = json!([{"type":"content","content":{"type":"text","text":preview}}]);
+    let text = crate::tools::session::redact_text(text);
+    update["content"] = json!([{"type":"content","content":{"type":"text","text":text}}]);
     update
 }

@@ -1,10 +1,6 @@
 use std::ops::Range;
 
-use ratatui::{
-    style::Style,
-    text::{Line, Span},
-};
-use unicode_segmentation::UnicodeSegmentation;
+use ratatui::text::Line;
 
 use crate::text::width::display_width;
 
@@ -44,39 +40,11 @@ pub(super) fn find(lines: &[Line<'static>], query: &str, index: usize) -> (usize
     (count, active.or(first))
 }
 
-/// Apply styling and extract the same characters. Mouse positions refer to
-/// cells, so a wide grapheme is selected as a whole if either cell is hit.
-pub(super) fn paint(line: &mut Line<'static>, cells: Range<usize>, style: Style) -> String {
-    let mut column = 0;
-    let mut text = String::new();
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    for span in std::mem::take(&mut line.spans) {
-        for glyph in span.content.graphemes(true) {
-            let next = column + display_width(glyph);
-            let selected = column < cells.end && next > cells.start;
-            let ink = if selected {
-                span.style.patch(style)
-            } else {
-                span.style
-            };
-            if selected {
-                text.push_str(glyph);
-            }
-            if let Some(previous) = spans.last_mut().filter(|previous| previous.style == ink) {
-                previous.content.to_mut().push_str(glyph);
-            } else {
-                spans.push(Span::styled(glyph.to_owned(), ink));
-            }
-            column = next;
-        }
-    }
-    line.spans = spans;
-    text
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::selection::paint;
+    use ratatui::style::Style;
 
     #[test]
     fn literal_matches_and_selection_share_terminal_columns() {

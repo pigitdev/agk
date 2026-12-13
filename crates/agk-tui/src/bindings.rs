@@ -203,7 +203,7 @@ const BINDINGS: &[Binding] = &[
         "Transcript",
         CopySelection,
         "Ctrl+Shift+C",
-        "Copy selected text in the detailed transcript",
+        "Copy the text selected with the mouse; Ctrl+C does too",
         &[(Char('c'), CTRL_SHIFT), (Char('C'), CTRL_SHIFT)],
     ),
     key(

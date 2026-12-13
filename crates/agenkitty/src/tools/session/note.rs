@@ -8,16 +8,10 @@ use agk_core::{AgenkitError, AgenkitResult, ToolDescriptor};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::common::{SessionRuntime, current_time_ms, redact_text_to_limit};
+use super::common::{SessionRuntime, current_time_ms, redact_text};
 use super::source_ref::{SessionSourceRefSpec, validate_source_refs};
 
 pub const SESSION_NOTE_TOOL_ID: &str = "session.note";
-
-const MAX_NOTE_TITLE_BYTES: usize = 256;
-const MAX_NOTE_BODY_BYTES: usize = 16 * 1024;
-const MAX_NOTE_REASON_BYTES: usize = 1024;
-const MAX_NOTE_TAG_BYTES: usize = 64;
-const MAX_NOTE_TAGS: usize = 16;
 
 #[derive(Clone)]
 pub struct SessionNoteTool {
@@ -33,9 +27,9 @@ impl SessionNoteTool {
         let context = self
             .runtime
             .take_context(input.context_token.as_deref().unwrap_or(""))?;
-        let title = required_text("session.note title", input.title, MAX_NOTE_TITLE_BYTES)?;
-        let body = required_text("session.note body", input.body, MAX_NOTE_BODY_BYTES)?;
-        let reason = required_text("session.note reason", input.reason, MAX_NOTE_REASON_BYTES)?;
+        let title = required_text("session.note title", input.title)?;
+        let body = required_text("session.note body", input.body)?;
+        let reason = required_text("session.note reason", input.reason)?;
         let source_refs = validate_source_refs(SESSION_NOTE_TOOL_ID, input.source_refs)?;
         let tags = normalize_tags(input.tags)?;
         let timestamp_ms = current_time_ms();
@@ -143,17 +137,12 @@ pub struct SessionNoteOutput {
     pub created_at_ms: u64,
 }
 
-fn required_text(field: &str, value: String, max_bytes: usize) -> AgenkitResult<String> {
+fn required_text(field: &str, value: String) -> AgenkitResult<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(AgenkitError::validation(format!("{field} is required")));
     }
-    if trimmed.len() > max_bytes {
-        return Err(AgenkitError::validation(format!(
-            "{field} must be at most {max_bytes} bytes"
-        )));
-    }
-    Ok(redact_text_to_limit(trimmed, max_bytes))
+    Ok(redact_text(trimmed))
 }
 
 fn normalize_tags(tags: Vec<String>) -> AgenkitResult<Vec<String>> {
@@ -163,18 +152,8 @@ fn normalize_tags(tags: Vec<String>) -> AgenkitResult<Vec<String>> {
         if tag.is_empty() {
             continue;
         }
-        if tag.len() > MAX_NOTE_TAG_BYTES {
-            return Err(AgenkitError::validation(format!(
-                "session.note tag must be at most {MAX_NOTE_TAG_BYTES} bytes"
-            )));
-        }
         if !normalized.iter().any(|existing| existing == tag) {
             normalized.push(tag.to_string());
-        }
-        if normalized.len() > MAX_NOTE_TAGS {
-            return Err(AgenkitError::validation(format!(
-                "session.note accepts at most {MAX_NOTE_TAGS} tags"
-            )));
         }
     }
     Ok(normalized)
@@ -192,6 +171,7 @@ mod tests {
 
     fn identity() -> SessionIdentity {
         SessionIdentity {
+            parent_thread_id: None,
             deleted_at_ms: None,
             thread_id: "thread-1".to_string(),
             title: None,

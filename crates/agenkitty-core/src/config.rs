@@ -24,6 +24,10 @@ pub struct AgenkittyConfig {
     pub web: WebConfigSection,
     #[serde(default)]
     pub titles: TitlesConfigSection,
+    #[serde(default)]
+    pub goals: GoalsConfigSection,
+    #[serde(default)]
+    pub tui: TuiConfigSection,
 }
 
 // `default`: a partial `[agent]` table (e.g. only `model`) fills its other
@@ -128,6 +132,35 @@ pub struct TitlesConfigSection {
     /// session's own chat model names it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+}
+
+/// How goals set with `/goal`, and the goals of plan tasks, are checked.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GoalsConfigSection {
+    /// The model that checks a goal when the agent is about to stop, from
+    /// the session's provider. Unset, the session's own chat model checks it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// How the terminal interface looks.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TuiConfigSection {
+    /// `reduced` keeps spinners still and drops the light that runs across
+    /// a working task's title. `NO_COLOR` does the same.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub motion: Option<Motion>,
+}
+
+/// How much the interface moves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Motion {
+    #[default]
+    Full,
+    Reduced,
 }
 
 /// Per-class [`ToolMode`] overrides. `None` (the field absent from the config

@@ -20,9 +20,7 @@ pub use common::{
     SessionMetadataCloseResult, SessionMetadataFuture, SessionMetadataStore, SessionRuntime,
     current_time_ms, session_event_from_framework,
 };
-pub(crate) use common::{
-    redact_artifact_link, redact_closure, redact_json_value, redact_text_to_limit,
-};
+pub(crate) use common::{redact_artifact_link, redact_closure, redact_json, redact_text};
 pub use events::{
     SESSION_EVENTS_TOOL_ID, SessionEventKindFilter, SessionEventView, SessionEventsInput,
     SessionEventsOutput, SessionEventsTool,

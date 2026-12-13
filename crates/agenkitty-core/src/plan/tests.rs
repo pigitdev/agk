@@ -394,3 +394,34 @@ fn answering_edits_the_file_text_and_keeps_what_the_person_wrote() {
     // A choice that doesn't exist changes nothing.
     assert!(answer_question_in_text(&source, 0, 9, "11:00", "You").is_err());
 }
+
+#[test]
+fn a_task_is_done_when_its_brief_says() {
+    let task = PlanTask {
+        number: 1,
+        status: TaskStatus::Pending,
+        title: "Find chains".to_owned(),
+        brief: vec![
+            "Add `chains()` to model.rs. Done when `cargo test -p reviews chains`".to_owned(),
+            "passes.".to_owned(),
+        ],
+    };
+    assert_eq!(
+        task.done_when().as_deref(),
+        Some("Done when `cargo test -p reviews chains` passes.")
+    );
+    let bare = PlanTask {
+        brief: vec!["Add it.".to_owned()],
+        ..task
+    };
+    assert_eq!(bare.done_when(), None);
+}
+
+#[test]
+fn a_raised_effort_stays_within_the_plan() {
+    assert_eq!(PlanEffort::Low.raised(PlanEffort::High), PlanEffort::Medium);
+    assert_eq!(PlanEffort::High.raised(PlanEffort::High), PlanEffort::High);
+    assert_eq!(PlanEffort::Max.raised(PlanEffort::Max), PlanEffort::Max);
+    // A task already past the plan's limit keeps its own.
+    assert_eq!(PlanEffort::High.raised(PlanEffort::Low), PlanEffort::High);
+}

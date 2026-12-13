@@ -3,10 +3,9 @@ use agk_core::stream::session_title_preview;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::tools::session::redact_text_to_limit;
+use crate::tools::session::redact_text;
 
 const TITLE_LIMIT: usize = 60;
-const PROMPT_LIMIT: usize = 2_000;
 
 #[derive(Deserialize, JsonSchema)]
 struct GeneratedTitle {
@@ -14,7 +13,7 @@ struct GeneratedTitle {
 }
 
 pub(super) fn normalize(text: &str) -> Option<String> {
-    let safe = redact_text_to_limit(text, TITLE_LIMIT * 4);
+    let safe = redact_text(text);
     let normalized = safe.split_whitespace().collect::<Vec<_>>().join(" ");
     let title: String = normalized
         .chars()
@@ -26,7 +25,7 @@ pub(super) fn normalize(text: &str) -> Option<String> {
 
 /// A prompt shortened and redacted for session lists.
 pub(crate) fn preview(prompt: &str) -> Option<String> {
-    session_title_preview(&redact_text_to_limit(prompt, PROMPT_LIMIT))
+    session_title_preview(&redact_text(prompt))
 }
 
 /// Words that greet, thank, or move a conversation along without asking for
@@ -88,7 +87,7 @@ pub(crate) fn is_small_talk(prompt: &str) -> bool {
 pub(super) async fn generate(kit: &Agenkit, model: &str, prompts: &[String]) -> Option<String> {
     let mut text = String::new();
     for (index, prompt) in prompts.iter().enumerate() {
-        let prompt = redact_text_to_limit(prompt, PROMPT_LIMIT / prompts.len().max(1));
+        let prompt = redact_text(prompt);
         text.push_str(&format!("Prompt {}: {prompt}\n", index + 1));
     }
     let request = kit.ai()

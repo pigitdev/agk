@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::policy::ToolApprover;
-use crate::tools::session::{redact_json_value, redact_text_to_limit};
+use crate::tools::session::{redact_json, redact_text};
 
 pub(super) const ALLOW_ONCE: &str = "allow-once";
 const ALLOW_ALWAYS: &str = "allow-always";
@@ -41,7 +41,7 @@ fn remembered_key(request: &ApprovalRequest) -> Option<String> {
     let detail = request.detail.as_ref()?;
     // A standing choice covers the whole operation the client can review,
     // including arguments such as the environment and working directory.
-    if redact_json_value(detail, 1024) != *detail {
+    if redact_json(detail) != *detail {
         return None;
     }
     let encoded = serde_json::to_vec(&(&request.tool_id, &request.reason, detail)).ok()?;
@@ -115,18 +115,14 @@ impl Approval {
     }
 
     pub fn title(&self) -> String {
-        redact_text_to_limit(
-            &format!("{}: {}", self.request.tool_id, self.request.reason),
-            512,
-        )
+        redact_text(&format!(
+            "{}: {}",
+            self.request.tool_id, self.request.reason
+        ))
     }
 
     pub fn message(&self, request_id: &str, session_id: &str, tool_call_id: &str) -> Value {
-        let input = self
-            .request
-            .detail
-            .as_ref()
-            .map(|value| redact_json_value(value, 1024));
+        let input = self.request.detail.as_ref().map(redact_json);
         let mut options = vec![
             json!({"optionId": ALLOW_ONCE, "name": "Allow once", "kind": "allow_once"}),
             json!({"optionId": REJECT_ONCE, "name": "Deny once", "kind": "reject_once"}),

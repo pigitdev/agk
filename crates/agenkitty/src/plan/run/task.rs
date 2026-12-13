@@ -1,0 +1,297 @@
+//! One task: its worker's turn, in the task's own worktree, and the commit
+//! that keeps its work on the task's branch.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use agenkitty_core::ToolProfile;
+use agenkitty_core::plan::PlanEffort;
+use agk_core::ThinkingLevel;
+use anyhow::{Result, bail};
+use futures::future::BoxFuture;
+use tokio::sync::{mpsc, oneshot};
+
+use super::engine::Control;
+use super::git;
+use super::harness::{AgentHarness, AgentTurn, GoalOutcome, Question, TurnEvents};
+
+/// What worker threads are saved as.
+pub const WORKER: &str = "plan-worker";
+
+/// What the threads of agents that fix a failed check are saved as.
+pub const FIXER: &str = "plan-fixer";
+
+const FIXER_RULES: &str = "\
+You fix a plan's check that failed after the plan's workers finished a group \
+of tasks. You work in the plan's own git worktree, on its branch, and agk \
+commits your work when you finish.
+
+- Fix what the check's output shows, and only that. Don't change the check \
+itself, and don't weaken or skip a test to make it pass.
+- Don't commit or change git's state.
+- When you're done, reply with a short summary of what you changed.
+- If something outside the code stops you, such as a tool that doesn't \
+work or access you don't have, reply with a first line that starts with \
+\"BLOCKED:\" and says what.";
+
+const RULES: &str = "\
+You are a worker on a plan. You work in a git worktree of your own. Other \
+workers do the plan's other tasks at the same time in theirs, and agk merges \
+and commits the work when your group is done.
+
+- Do your task and only your task. Leave files it doesn't need alone.
+- Don't commit or change git's state: agk commits your work when you finish.
+- When you're done, reply with a short summary of what you changed.
+- If something outside your task stops you, such as a tool that doesn't \
+work, a file or command the task needs that isn't there, or access you \
+don't have, don't work around it: reply with a first line that starts with \
+\"BLOCKED:\" and says what, so the person can fix it.
+- If you can't do the task for another reason, reply with a first line that \
+starts with \"FAILED:\" and says why.";
+
+/// A task its worker can't finish without the person: it goes to a card
+/// with no retry.
+#[derive(Debug)]
+pub(super) struct Blocked(pub String);
+
+impl std::fmt::Display for Blocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Blocked {}
+
+/// What every task of a run shares.
+pub(super) struct Crew {
+    pub harness: Arc<dyn AgentHarness>,
+    /// The session the plan belongs to. Its workers are part of it.
+    pub session: String,
+    pub profile: ToolProfile,
+    /// The repository's root, where git runs.
+    pub repo: PathBuf,
+    /// The workspace's path inside the repository.
+    pub prefix: PathBuf,
+    /// The person's own checkout.
+    pub workspace: PathBuf,
+    /// The plan's branch, which each task's branch starts from.
+    pub branch: String,
+    pub control: mpsc::UnboundedSender<Control>,
+    pub plan_title: String,
+    pub goal: String,
+    pub decisions: Vec<String>,
+}
+
+/// Why a worker runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Why {
+    Fresh,
+    /// Its last run failed with this.
+    Retry(String),
+    /// The run stopped while it worked.
+    CarryOn,
+}
+
+/// One task, as its worker gets it.
+pub(super) struct Job {
+    pub number: u32,
+    pub title: String,
+    pub brief: Vec<String>,
+    pub model: String,
+    pub effort: PlanEffort,
+    pub worktree: PathBuf,
+    pub branch: String,
+    pub thread: Option<String>,
+    pub why: Why,
+    /// How to tell it's done, which its worker's turn works toward.
+    pub goal: Option<String>,
+}
+
+/// Do `job` and commit its work on the task's branch. Returns the commit,
+/// or `None` when the task changed nothing.
+pub(super) async fn work(crew: Arc<Crew>, job: Job) -> Result<Option<String>> {
+    git::worktree(&crew.repo, &job.worktree, &job.branch, &crew.branch).await?;
+    let turn = AgentTurn {
+        workspace: crew.workspace.clone(),
+        root: job.worktree.join(&crew.prefix),
+        session: Some(crew.session.clone()),
+        thread: job.thread.clone(),
+        role: WORKER.to_owned(),
+        model: job.model.clone(),
+        effort: thinking(job.effort),
+        profile: crew.profile,
+        instructions: RULES.to_owned(),
+        prompt: prompt(&crew, &job),
+        goal: job.goal.clone(),
+    };
+    let events = Arc::new(TaskEvents {
+        task: Some(job.number),
+        step: None,
+        control: crew.control.clone(),
+    });
+    let reply = crew.harness.run(turn, events).await?;
+    reply_outcome(&reply)?;
+    let commit = git::commit_all(
+        &job.worktree,
+        &format!("Task {}: {}", job.number, job.title),
+    )
+    .await?;
+    // An agent that ends saying nothing and changing nothing didn't do
+    // the task, unless its goal was checked and held.
+    anyhow::ensure!(
+        commit.is_some()
+            || !reply.text.trim().is_empty()
+            || matches!(reply.goal, Some(GoalOutcome::Met)),
+        "Its agent ended with no reply and no changes"
+    );
+    Ok(commit)
+}
+
+/// A failed check, for an agent to fix.
+pub(super) struct Fix {
+    pub step: usize,
+    pub command: String,
+    /// How it ended, such as "exit 101".
+    pub ending: String,
+    /// All of its output.
+    pub output: String,
+    /// The plan's own worktree, on its branch.
+    pub worktree: PathBuf,
+    pub model: String,
+    pub effort: PlanEffort,
+}
+
+/// Have an agent fix what a failed check shows, in the plan's worktree, and
+/// commit the fix on the plan's branch. Returns the commit, or `None` when
+/// the agent changed nothing.
+pub(super) async fn fix(crew: Arc<Crew>, fix: Fix) -> Result<Option<String>> {
+    let turn = AgentTurn {
+        workspace: crew.workspace.clone(),
+        root: fix.worktree.join(&crew.prefix),
+        session: Some(crew.session.clone()),
+        thread: None,
+        role: FIXER.to_owned(),
+        model: fix.model.clone(),
+        effort: thinking(fix.effort),
+        profile: crew.profile,
+        instructions: FIXER_RULES.to_owned(),
+        prompt: format!(
+            "Plan: {}\n\nThe check `{}` failed: it ended with {}. All of its output:\n\n{}\n\n\
+             Fix what it shows, then run the check again to see it pass.",
+            crew.plan_title,
+            fix.command,
+            fix.ending,
+            fix.output.trim_end()
+        ),
+        goal: Some(format!("`{}` passes", fix.command)),
+    };
+    let events = Arc::new(TaskEvents {
+        task: None,
+        step: Some(fix.step),
+        control: crew.control.clone(),
+    });
+    let reply = crew.harness.run(turn, events).await?;
+    reply_outcome(&reply)?;
+    git::commit_all(&fix.worktree, &format!("Fix the check: {}", fix.command)).await
+}
+
+/// What an agent's reply says about how its turn went: an error when it
+/// failed or is blocked.
+fn reply_outcome(reply: &super::harness::AgentReply) -> Result<()> {
+    let text = reply.text.trim_start();
+    if let Some(reason) = text.strip_prefix("BLOCKED:") {
+        return Err(Blocked(reason.trim().to_owned()).into());
+    }
+    if let Some(reason) = text.strip_prefix("FAILED:") {
+        bail!("{}", reason.trim());
+    }
+    match &reply.goal {
+        Some(GoalOutcome::Stuck(reason)) => Err(Blocked(reason.clone()).into()),
+        Some(GoalOutcome::Unchecked(reason)) => {
+            Err(Blocked(format!("Its goal couldn't be checked: {reason}")).into())
+        }
+        Some(GoalOutcome::Met) | None => Ok(()),
+    }
+}
+
+fn prompt(crew: &Crew, job: &Job) -> String {
+    match &job.why {
+        Why::Fresh => {
+            let mut prompt = format!("Plan: {}\n\nGoal:\n{}\n", crew.plan_title, crew.goal.trim());
+            if !crew.decisions.is_empty() {
+                prompt.push_str("\nDecided already:\n");
+                for decision in &crew.decisions {
+                    prompt.push_str("- ");
+                    prompt.push_str(decision);
+                    prompt.push('\n');
+                }
+            }
+            prompt.push_str(&format!("\nYour task, {}: {}\n", job.number, job.title));
+            for line in &job.brief {
+                prompt.push_str(line);
+                prompt.push('\n');
+            }
+            prompt
+        }
+        Why::Retry(error) => format!(
+            "Your last attempt at task {} failed:\n{error}\n\nYour worktree still has the \
+             changes you made. Do the task again: {}",
+            job.number, job.title
+        ),
+        Why::CarryOn => format!(
+            "The plan stopped while you worked on task {}. Your worktree still has the \
+             changes you made so far. Carry on with the task and finish it: {}",
+            job.number, job.title
+        ),
+    }
+}
+
+fn thinking(effort: PlanEffort) -> ThinkingLevel {
+    match effort {
+        PlanEffort::Off => ThinkingLevel::Off,
+        PlanEffort::Minimal => ThinkingLevel::Minimal,
+        PlanEffort::Low => ThinkingLevel::Low,
+        PlanEffort::Medium => ThinkingLevel::Medium,
+        PlanEffort::High => ThinkingLevel::High,
+        PlanEffort::ExtraHigh => ThinkingLevel::ExtraHigh,
+        PlanEffort::Max => ThinkingLevel::Max,
+    }
+}
+
+/// Sends what a task's turn, or a check fixer's, says to the run, which
+/// turns questions into cards.
+struct TaskEvents {
+    task: Option<u32>,
+    /// The check step a fixer works for.
+    step: Option<usize>,
+    control: mpsc::UnboundedSender<Control>,
+}
+
+impl TurnEvents for TaskEvents {
+    fn started(&self, thread: &str) {
+        let thread = thread.to_owned();
+        let _ = match (self.task, self.step) {
+            (Some(task), _) => self.control.send(Control::Started { task, thread }),
+            (None, Some(step)) => self.control.send(Control::FixStarted { step, thread }),
+            (None, None) => Ok(()),
+        };
+    }
+
+    fn ask(&self, question: Question) -> BoxFuture<'static, Option<usize>> {
+        let (reply, answer) = oneshot::channel();
+        let sent = self
+            .control
+            .send(Control::Ask {
+                task: self.task,
+                question,
+                reply,
+            })
+            .is_ok();
+        Box::pin(async move {
+            if !sent {
+                return None;
+            }
+            answer.await.ok()
+        })
+    }
+}

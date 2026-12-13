@@ -1,18 +1,26 @@
 //! Plan file types, strict parser, and canonical printer (RFC-122).
 
 mod answer;
+mod edit;
 mod model;
 mod parse;
 mod print;
+mod run_status;
 #[cfg(test)]
 mod tests;
 
 pub use answer::answer_question_in_text;
+pub use edit::{add_progress_in_text, set_field_in_text, set_task_mark_in_text};
 pub use model::{
-    AnswersPolicy, CoordinatorSpec, Decision, OpenQuestion, PLAN_DRAFT_REQUEST, PLANS_DIR, Plan,
-    PlanEffort, PlanFrontMatter, PlanGroup, PlanParseError, PlanState, PlanTask, ProgressKind,
-    ProgressNote, QuestionChoice, TaskStatus, WorkersSpec, is_valid_slug, plan_markdown_rel_path,
-    plan_script_rel_path, slugify,
+    AnswersPolicy, CoordinatorSpec, Decision, OpenQuestion, PLAN_DRAFT_DISMISS_REQUEST,
+    PLAN_DRAFT_REQUEST, PLAN_DRAFT_RETRY_REQUEST, PLAN_DRAFT_STATUS_EVENT, PLAN_RUN_ANSWER_REQUEST,
+    PLAN_RUN_PAUSE_REQUEST, PLAN_RUN_REQUEST, PLAN_RUN_STATUS_EVENT, PLAN_RUN_TRANSCRIPT_REQUEST,
+    PLAN_TRUST_REQUEST, PLAN_UNTRUSTED_ERROR, PLANS_DIR, Plan, PlanEffort, PlanFrontMatter,
+    PlanGroup, PlanParseError, PlanState, PlanTask, ProgressKind, ProgressNote, QuestionChoice,
+    TaskStatus, WorkersSpec, is_valid_slug, plan_markdown_rel_path, plan_script_rel_path, slugify,
 };
 pub use parse::parse;
 pub use print::print;
+pub use run_status::{
+    CheckRunState, PlanRunStatus, RunCard, RunState, RunStep, RunTask, TaskMark, TaskRunState,
+};

@@ -18,6 +18,8 @@ pub(crate) struct ConfigChange {
     pub model: Option<String>,
     pub effort: Option<ThinkingLevel>,
     pub profile: Option<ToolProfile>,
+    /// `Some(None)` clears the goal.
+    pub goal: Option<Option<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -51,6 +53,7 @@ impl SessionSettings {
             effort: ThinkingLevel::Off,
             tool_profile: ToolProfile::Configured,
             tool_ids: identity.tool_ids.clone(),
+            goal: None,
         }
     }
 
@@ -100,6 +103,14 @@ impl SessionSettings {
                 .as_ref()
                 .map_or(self.default_profile, |config| config.tool_profile)
         });
+        let goal = match &change.goal {
+            Some(goal) => goal
+                .as_deref()
+                .map(str::trim)
+                .filter(|goal| !goal.is_empty())
+                .map(str::to_owned),
+            None => saved.as_ref().and_then(|config| config.goal.clone()),
+        };
         let mut tool_ids = profile_tools(&options.tool_ids, tool_profile, policy);
         // The saved set is a ceiling on automatic resume. A new explicit
         // profile selection can opt back into tools allowed by the host today.
@@ -113,6 +124,7 @@ impl SessionSettings {
             effort,
             tool_profile,
             tool_ids,
+            goal,
         })
     }
 

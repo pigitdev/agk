@@ -2,10 +2,10 @@
 //! map trusted host-side data onto a client-facing surface, instead of each
 //! consumer hand-rolling its own (redaction-by-construction).
 //!
-//! A [`Redactor`] bounds text/JSON payload sizes, blanks values under
-//! credential-shaped keys ([`is_sensitive_key`]), and — when the host plugs in
-//! a secret-content classifier — fully redacts any string the classifier
-//! flags. The classifier is pluggable because content classification is host
+//! A [`Redactor`] blanks values under credential-shaped keys
+//! ([`is_sensitive_key`]), and — when the host plugs in a secret-content
+//! classifier — fully redacts any string the classifier flags. It never cuts
+//! text short: callers that show a preview decide its length themselves. The classifier is pluggable because content classification is host
 //! policy (e.g. agenkitty's shared `looks_like_secret`), while the structural
 //! rules here are universal.
 
@@ -26,35 +26,19 @@ type SecretClassifier = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// A reusable text/JSON redaction policy for one wire boundary.
 ///
-/// Defaults: text capped at 4096 bytes, JSON strings at 2048 bytes, values
-/// under credential-shaped keys blanked, no content classifier. Plug one in
-/// with [`secret_classifier`](Redactor::secret_classifier) to also fully
-/// redact any string whose *content* looks like a secret.
+/// Defaults: values under credential-shaped keys blanked, no content
+/// classifier. Plug one in with
+/// [`secret_classifier`](Redactor::secret_classifier) to also fully redact
+/// any string whose *content* looks like a secret.
 #[derive(Clone, Default)]
 pub struct Redactor {
-    text_limit: Option<usize>,
-    json_string_limit: Option<usize>,
     is_secret: Option<SecretClassifier>,
 }
 
 impl Redactor {
-    /// The default policy (4096-byte text, 2048-byte JSON strings, no
-    /// content classifier).
+    /// The default policy (no content classifier).
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Override the byte cap applied by [`text`](Redactor::text).
-    pub fn text_limit(mut self, bytes: usize) -> Self {
-        self.text_limit = Some(bytes);
-        self
-    }
-
-    /// Override the byte cap applied to each JSON string by
-    /// [`json`](Redactor::json).
-    pub fn json_string_limit(mut self, bytes: usize) -> Self {
-        self.json_string_limit = Some(bytes);
-        self
     }
 
     /// Plug in a secret-content classifier: any string it flags is replaced
@@ -76,42 +60,31 @@ impl Redactor {
     }
 
     /// Redact free text: fully replaced if the classifier flags it, else
-    /// truncated to the configured text limit.
+    /// returned whole.
     pub fn text(&self, text: &str) -> String {
-        self.text_to_limit(text, self.text_limit.unwrap_or(4096))
-    }
-
-    /// [`text`](Redactor::text) with an explicit byte cap (for callers with
-    /// per-field limits, e.g. a short title vs a long body).
-    pub fn text_to_limit(&self, text: &str, max_bytes: usize) -> String {
         if self.flags_secret(text) {
             return REDACTED.to_string();
         }
-        truncate_utf8(text, max_bytes)
+        text.to_string()
     }
 
     /// Redact a JSON payload: values under credential-shaped keys are blanked,
-    /// every string is classifier-checked and capped at the configured JSON
-    /// string limit, and pathologically deep values are cut off.
+    /// every string is classifier-checked, and pathologically deep values are
+    /// cut off.
     pub fn json(&self, value: &Value) -> Value {
-        self.json_to_limit(value, self.json_string_limit.unwrap_or(2048))
+        self.json_at_depth(value, 0)
     }
 
-    /// [`json`](Redactor::json) with an explicit per-string byte cap.
-    pub fn json_to_limit(&self, value: &Value, max_string_bytes: usize) -> Value {
-        self.json_at_depth(value, max_string_bytes, 0)
-    }
-
-    fn json_at_depth(&self, value: &Value, max_string_bytes: usize, depth: usize) -> Value {
+    fn json_at_depth(&self, value: &Value, depth: usize) -> Value {
         if depth > MAX_JSON_REDACTION_DEPTH {
             return Value::String("[redacted: too deep]".to_string());
         }
         match value {
-            Value::String(text) => Value::String(self.text_to_limit(text, max_string_bytes)),
+            Value::String(text) => Value::String(self.text(text)),
             Value::Array(items) => Value::Array(
                 items
                     .iter()
-                    .map(|item| self.json_at_depth(item, max_string_bytes, depth + 1))
+                    .map(|item| self.json_at_depth(item, depth + 1))
                     .collect(),
             ),
             Value::Object(object) => {
@@ -120,7 +93,7 @@ impl Redactor {
                     let value = if is_sensitive_key(key) {
                         Value::String(REDACTED.to_string())
                     } else {
-                        self.json_at_depth(value, max_string_bytes, depth + 1)
+                        self.json_at_depth(value, depth + 1)
                     };
                     redacted.insert(key.clone(), value);
                 }
@@ -134,8 +107,6 @@ impl Redactor {
 impl std::fmt::Debug for Redactor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Redactor")
-            .field("text_limit", &self.text_limit)
-            .field("json_string_limit", &self.json_string_limit)
             .field("has_secret_classifier", &self.is_secret.is_some())
             .finish()
     }
@@ -175,29 +146,16 @@ pub fn is_sensitive_key(key: &str) -> bool {
         || normalized.ends_with("password")
 }
 
-/// Truncate `text` to at most `max_bytes` bytes on a char boundary, appending
-/// `…` when anything was cut.
-pub fn truncate_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_string();
-    }
-    let mut end = max_bytes;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn text_truncates_on_char_boundaries() {
-        let redactor = Redactor::new().text_limit(4);
-        // "héllo" = h(1) é(2) l(1)… — byte 4 falls inside a char? h=1,é=2..3,l=4
-        assert_eq!(redactor.text("héllo"), "hél…");
-        assert_eq!(redactor.text("hey"), "hey");
+    fn text_is_kept_whole() {
+        let long = "a plain line of text\n".repeat(1000);
+        assert_eq!(Redactor::new().text(&long), long);
+        let value = serde_json::json!({ "output": long });
+        assert_eq!(Redactor::new().json(&value), value);
     }
 
     #[test]

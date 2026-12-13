@@ -29,8 +29,8 @@ use tracing::Instrument as _;
 use crate::server::Principal;
 use agk_core::{
     AgenkitError, AgenkitResult, AgentThreadId, AgentWireEvent, ArtifactRef, Content, ContentPart,
-    CostEstimate, MediaGroupRef, Message, ModelRef, ProviderFailure, Redactor, Role, RunId,
-    SessionContextUsage, SessionUsage, StepId, StepKind, StepStatus, ThinkingLevel,
+    CostEstimate, GoalVerdict, MediaGroupRef, Message, ModelRef, ProviderFailure, Redactor, Role,
+    RunId, SessionContextUsage, SessionUsage, StepId, StepKind, StepStatus, ThinkingLevel,
     ThreadRetention, ToolCall, ToolDescriptor, ToolFileChange, TraceId, TurnUsage, Usage,
     WireArtifactOrigin, WireMediaMode, WireStopReason, events,
 };
@@ -210,6 +210,15 @@ pub enum AgentEvent {
         /// How many messages were folded into the summary.
         folded: u64,
     },
+    /// The agent was about to stop and the session's goal hook checked its
+    /// goal. On [`GoalVerdict::NotYet`] the turn goes on with the hook's
+    /// follow-up as the next user message.
+    GoalChecked {
+        /// What the check found.
+        verdict: GoalVerdict,
+        /// Why, in a line.
+        reason: String,
+    },
     /// The latest cumulative accounting snapshot for a host-observed turn.
     SessionUsage { usage: SessionUsage },
     /// Terminal: the turn finished successfully.
@@ -368,7 +377,7 @@ impl AgentConfig {
 /// [`AssistantText`] is redacted whole as usual, so the client's replace-on-
 /// final rendering converges. Non-delta events map statelessly: free text and
 /// error strings through [`Redactor::text`], tool args/outputs through
-/// [`Redactor::json`] (size-capped, credential-shaped keys blanked).
+/// [`Redactor::json`] (credential-shaped keys blanked).
 ///
 /// One adapter instance per event stream (its state is one in-flight
 /// message); construct with the same [`Redactor`] the bridge uses elsewhere.
@@ -462,7 +471,7 @@ fn redact_agent_event(event: &AgentEvent, redactor: &Redactor) -> AgentWireEvent
             text: redactor.text(text),
         },
         AgentEvent::ThoughtSummary { text } => AgentWireEvent::ThoughtSummary {
-            text: redactor.text_to_limit(text, 16 * 1024),
+            text: redactor.text(text),
         },
         AgentEvent::ToolStarted {
             id,
@@ -491,12 +500,8 @@ fn redact_agent_event(event: &AgentEvent, redactor: &Redactor) -> AgentWireEvent
                         .is_absolute()
                         .then(|| ToolFileChange {
                             path,
-                            old_text: change.old_text.as_deref().map(|text| {
-                                redactor.text_to_limit(text, ToolFileChange::MAX_TEXT_BYTES)
-                            }),
-                            new_text: change.new_text.as_deref().map(|text| {
-                                redactor.text_to_limit(text, ToolFileChange::MAX_TEXT_BYTES)
-                            }),
+                            old_text: change.old_text.as_deref().map(|text| redactor.text(text)),
+                            new_text: change.new_text.as_deref().map(|text| redactor.text(text)),
                         })
                 })
                 .collect(),
@@ -534,8 +539,8 @@ fn redact_agent_event(event: &AgentEvent, redactor: &Redactor) -> AgentWireEvent
             origin,
         } => AgentWireEvent::MediaStarted {
             stream_id: stream_id.clone(),
-            media_type: redactor.text_to_limit(media_type, 256),
-            name: name.as_deref().map(|n| redactor.text_to_limit(n, 256)),
+            media_type: redactor.text(media_type),
+            name: name.as_deref().map(|n| redactor.text(n)),
             mode: *mode,
             group: group.clone(),
             origin: origin.clone(),
@@ -566,6 +571,10 @@ fn redact_agent_event(event: &AgentEvent, redactor: &Redactor) -> AgentWireEvent
             text: redactor.text(text),
         },
         AgentEvent::Compacted { folded } => AgentWireEvent::Compacted { folded: *folded },
+        AgentEvent::GoalChecked { verdict, reason } => AgentWireEvent::GoalChecked {
+            verdict: *verdict,
+            reason: redactor.text(reason),
+        },
         AgentEvent::Stopped { reason } => AgentWireEvent::Stopped {
             reason: match reason {
                 StopReason::Idle => WireStopReason::Idle,
@@ -581,22 +590,15 @@ fn redact_agent_event(event: &AgentEvent, redactor: &Redactor) -> AgentWireEvent
     }
 }
 
-/// Cap every [`ArtifactRef`] string at the wire (RFC-122 §3): a sink minting
-/// a pathological multi-KB uri or name gets truncated here — and the
-/// conformance suite flags it earlier.
+/// Redact every [`ArtifactRef`] string at the wire. Strings cross whole; the
+/// conformance suite flags a sink that mints a pathological uri or name.
 fn redact_artifact_ref(artifact: &ArtifactRef, redactor: &Redactor) -> ArtifactRef {
     ArtifactRef {
-        id: redactor.text_to_limit(&artifact.id, 256),
-        uri: artifact
-            .uri
-            .as_deref()
-            .map(|u| redactor.text_to_limit(u, 2048)),
-        media_type: redactor.text_to_limit(&artifact.media_type, 256),
-        name: artifact
-            .name
-            .as_deref()
-            .map(|n| redactor.text_to_limit(n, 256)),
-        sha256: redactor.text_to_limit(&artifact.sha256, 64),
+        id: redactor.text(&artifact.id),
+        uri: artifact.uri.as_deref().map(|u| redactor.text(u)),
+        media_type: redactor.text(&artifact.media_type),
+        name: artifact.name.as_deref().map(|n| redactor.text(n)),
+        sha256: redactor.text(&artifact.sha256),
         len: artifact.len,
     }
 }
@@ -787,8 +789,25 @@ fn replace_history_images(messages: &mut [Message]) {
 #[derive(Clone, Default)]
 pub(crate) struct Hooks {
     before_tool_call: Option<Arc<super::loop_core::ToolCallHook>>,
+    goal: Option<Arc<GoalHook>>,
     invocation_ids: Option<Arc<super::loop_core::ToolInvocationIds>>,
     capture_file_changes: bool,
+}
+
+/// Checks the session's goal when the agent is about to stop, from the whole
+/// conversation so far. See [`AgentSessionBuilder::goal_check`].
+pub(crate) type GoalHook =
+    dyn for<'a> Fn(&'a [Message]) -> BoxFuture<'a, AgenkitResult<GoalCheck>> + Send + Sync;
+
+/// What a goal hook found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoalCheck {
+    pub verdict: GoalVerdict,
+    /// Why, in a line, for the person.
+    pub reason: String,
+    /// The next user message when the goal doesn't hold yet: what is
+    /// missing, for the agent to carry on with.
+    pub follow_up: String,
 }
 
 /// A handle to cancel a running turn. Cancellation interrupts provider work and
@@ -1153,7 +1172,35 @@ impl AgentLoop {
                             deliver_steer(messages, events, steer);
                             continue;
                         }
-                        None => return Ok(StopReason::Idle),
+                        None => {
+                            let Some(hook) = controls.hooks.goal.clone() else {
+                                return Ok(StopReason::Idle);
+                            };
+                            let check = tokio::select! {
+                                biased;
+                                () = controls.cancelled(events) => return Ok(StopReason::Aborted),
+                                check = hook(messages.as_slice()) => check,
+                            };
+                            let check = check.unwrap_or_else(|error| GoalCheck {
+                                verdict: GoalVerdict::Unchecked,
+                                reason: error.to_string(),
+                                follow_up: String::new(),
+                            });
+                            let _ = events.send(AgentEvent::GoalChecked {
+                                verdict: check.verdict,
+                                reason: check.reason,
+                            });
+                            if check.verdict != GoalVerdict::NotYet {
+                                return Ok(StopReason::Idle);
+                            }
+                            // A steer that came in during the check goes
+                            // with the follow-up.
+                            messages.push(Message::user(check.follow_up));
+                            for steer in controls.drain_steers() {
+                                deliver_steer(messages, events, steer);
+                            }
+                            continue;
+                        }
                     }
                 }
 
@@ -2063,6 +2110,24 @@ impl AgentSessionBuilder {
         self
     }
 
+    /// Set a goal hook: when the model answers without calling a tool and no
+    /// steer is queued, the hook reads the conversation and says whether the
+    /// session's goal holds. [`GoalVerdict::NotYet`] carries the turn on with
+    /// [`GoalCheck::follow_up`] as the next user message; every other verdict
+    /// ends it. An error ends it as [`GoalVerdict::Unchecked`]. Each check is
+    /// reported as [`AgentEvent::GoalChecked`]. There is no cap on how many
+    /// times a turn goes on: the hook decides, and an abort stops it.
+    pub fn goal_check<F>(mut self, hook: F) -> Self
+    where
+        F: for<'a> Fn(&'a [Message]) -> BoxFuture<'a, AgenkitResult<GoalCheck>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.hooks.goal = Some(Arc::new(hook));
+        self
+    }
+
     /// Set the agent config (model, system prompt, tools, limits).
     pub fn config(mut self, config: AgentConfig) -> Self {
         self.config = config;
@@ -2736,7 +2801,7 @@ mod tests {
     }
 
     #[test]
-    fn media_chunks_ride_the_wire_uncapped_while_ref_strings_are_capped() {
+    fn media_chunks_and_ref_strings_ride_the_wire_whole() {
         // §D10 / RFC-122 §3: the chunk payload is framework-generated binary
         // bounded at the capture surface — exempt from the text caps and the
         // secret classifier. Ref strings get the standard caps.
@@ -2763,8 +2828,7 @@ mod tests {
             other => panic!("expected MediaChunk, got {other:?}"),
         }
 
-        // A sink minting a pathological multi-KB uri/name is truncated at the
-        // wire (the conformance suite flags it earlier).
+        // A long uri or name crosses whole; only secrets are redacted.
         let wire = adapter
             .redact(&AgentEvent::ArtifactProduced {
                 stream_id: None,
@@ -2787,16 +2851,15 @@ mod tests {
                 derived_from,
                 ..
             } => {
-                // Caps + the truncation ellipsis `…` (3 bytes).
-                assert!(artifact.uri.unwrap().len() <= 2048 + 3);
-                assert!(artifact.name.unwrap().len() <= 256 + 3);
+                assert_eq!(artifact.uri.unwrap(), "u".repeat(10_000));
+                assert_eq!(artifact.name.unwrap(), "n".repeat(10_000));
                 assert_eq!(artifact.sha256.len(), 64);
                 assert_eq!(derived_from, vec!["art_0".to_string()]);
             }
             other => panic!("expected ArtifactProduced, got {other:?}"),
         }
 
-        // MediaStarted display strings are capped too.
+        // MediaStarted display strings cross whole too.
         let wire = adapter
             .redact(&AgentEvent::MediaStarted {
                 stream_id: "m1".to_string(),
@@ -2816,7 +2879,7 @@ mod tests {
             .unwrap();
         match wire {
             AgentWireEvent::MediaStarted { name, group, .. } => {
-                assert!(name.unwrap().len() <= 256 + 3);
+                assert_eq!(name.unwrap(), "x".repeat(5_000));
                 assert_eq!(group.unwrap().expected, Some(4));
             }
             other => panic!("expected MediaStarted, got {other:?}"),
@@ -3232,6 +3295,73 @@ mod tests {
         let history = session.history().await.unwrap();
         assert_eq!(history[0].content.as_text(), "first");
         assert_eq!(history[2].content.as_text(), "and another thing");
+    }
+
+    #[tokio::test]
+    async fn a_goal_that_does_not_hold_yet_carries_the_turn_on() {
+        let agenkit = chat("answer");
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = checks.clone();
+        let session = AgentSession::builder(&agenkit)
+            .goal_check(move |messages: &[Message]| {
+                let round = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let last = messages.last().map(|m| m.content.as_text());
+                Box::pin(async move {
+                    assert_eq!(last.as_deref(), Some("answer"));
+                    Ok(if round == 0 {
+                        GoalCheck {
+                            verdict: GoalVerdict::NotYet,
+                            reason: "the tests haven't run".to_owned(),
+                            follow_up: "Run the tests.".to_owned(),
+                        }
+                    } else {
+                        GoalCheck {
+                            verdict: GoalVerdict::Met,
+                            reason: "they pass".to_owned(),
+                            follow_up: String::new(),
+                        }
+                    })
+                })
+            })
+            .open(None)
+            .await
+            .unwrap();
+        let events = session.prompt("first").collect::<Vec<_>>().await;
+        let verdicts: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::GoalChecked { verdict, .. } => Some(*verdict),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(verdicts, [GoalVerdict::NotYet, GoalVerdict::Met]);
+        let history = session.history().await.unwrap();
+        let texts: Vec<_> = history.iter().map(|m| m.content.as_text()).collect();
+        assert_eq!(texts, ["first", "answer", "Run the tests.", "answer"]);
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Stopped {
+                reason: StopReason::Idle
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_goal_check_that_fails_ends_the_turn() {
+        let agenkit = chat("answer");
+        let session = AgentSession::builder(&agenkit)
+            .goal_check(|_: &[Message]| {
+                Box::pin(async { Err(AgenkitError::config("no checker model")) })
+            })
+            .open(None)
+            .await
+            .unwrap();
+        let events = session.prompt("first").collect::<Vec<_>>().await;
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::GoalChecked { verdict: GoalVerdict::Unchecked, reason } if reason.contains("no checker model")
+        )));
+        assert_eq!(session.history().await.unwrap().len(), 2);
     }
 
     /// A tool that, while it runs, does what a person does mid-run: queues a

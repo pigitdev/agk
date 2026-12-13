@@ -4,9 +4,17 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use agenkitty_core::plan::PLAN_DRAFT_REQUEST;
+use agenkitty_core::plan::{
+    PLAN_DRAFT_DISMISS_REQUEST, PLAN_DRAFT_REQUEST, PLAN_DRAFT_RETRY_REQUEST,
+    PLAN_RUN_ANSWER_REQUEST, PLAN_RUN_PAUSE_REQUEST, PLAN_RUN_REQUEST, PLAN_RUN_TRANSCRIPT_REQUEST,
+    PLAN_TRUST_REQUEST,
+};
 use agk_core::ThinkingLevel;
-use agk_core::stream::{SESSION_COMPACT_REQUEST, SESSION_TITLE_EVENT, SESSION_TITLE_META};
+use agk_core::stream::{
+    SESSION_COMPACT_REQUEST, SESSION_GOAL_META, SESSION_TITLE_EVENT, SESSION_TITLE_META,
+};
+
+use crate::tools::session::redact_text;
 use anyhow::Result;
 use futures::StreamExt;
 use futures::future::BoxFuture;
@@ -22,6 +30,8 @@ use crate::settings::{ConfigChange, parse_choice};
 use crate::supervisor::{AgentRunOptions, FrameworkRunner};
 
 use super::approvals::{ClientApprover, RememberedApprovals};
+use super::plan_drafts::{self, DraftStart};
+use super::plan_runs;
 use super::replay;
 use super::rpc::{self, Request, error, success, update, write_frame};
 use super::turn::{Turn, Update};
@@ -339,7 +349,12 @@ async fn serve(
         FuturesUnordered::new();
     let mut compactions: FuturesUnordered<BoxFuture<'static, (String, Value)>> =
         FuturesUnordered::new();
-    let mut plan_drafts: FuturesUnordered<BoxFuture<'static, Value>> = FuturesUnordered::new();
+    let mut plan_drafts: FuturesUnordered<BoxFuture<'static, (Value, Option<DraftStart>)>> =
+        FuturesUnordered::new();
+    // Drafts run apart from any connection; each hears how all of them go.
+    let mut draft_status = agent.options.plan_drafts().listen();
+    // Runs too: each connection hears every run's state.
+    let mut run_status = agent.options.plan_runs().listen();
     loop {
         tokio::select! {
             ready = rpc::read_frame(&mut input, &mut frame) => {
@@ -409,7 +424,9 @@ async fn serve(
                     agent.opening.remove(session_id);
                 }
                 let response = agent.finish_open(open, result, &mut output).await?;
-                write_frame(&mut output, &response).await?;
+                if !response.is_null() {
+                    write_frame(&mut output, &response).await?;
+                }
             }
             Some((session, title)) = titles.next(), if !titles.is_empty() => {
                 if let Some(title) = title {
@@ -426,8 +443,21 @@ async fn serve(
                 agent.opening.remove(&session);
                 write_frame(&mut output, &response).await?;
             }
-            Some(response) = plan_drafts.next(), if !plan_drafts.is_empty() => {
+            Some((response, start)) = plan_drafts.next(), if !plan_drafts.is_empty() => {
                 write_frame(&mut output, &response).await?;
+                if let Some(start) = start {
+                    plan_drafts::launch(&agent.options, start);
+                }
+            }
+            Some(status) = draft_status.recv() => {
+                if agent.initialized {
+                    write_frame(&mut output, &plan_drafts::status_frame(status)).await?;
+                }
+            }
+            Some(status) = run_status.recv() => {
+                if agent.initialized {
+                    write_frame(&mut output, &plan_runs::status_frame(&status)).await?;
+                }
             }
             (index, event) = std::future::poll_fn(|cx| {
                 for (index, turn) in agent.active.iter_mut().enumerate() {
@@ -497,7 +527,7 @@ impl Agent {
         &self,
         id: Value,
         params: &Value,
-    ) -> std::result::Result<BoxFuture<'static, Value>, Value> {
+    ) -> std::result::Result<BoxFuture<'static, (Value, Option<DraftStart>)>, Value> {
         let Some(session_id) = params["sessionId"].as_str() else {
             return Err(error(id, -32602, "A session ID is required"));
         };
@@ -528,28 +558,53 @@ impl Agent {
             available_models,
             prompt: prompt.to_owned(),
         };
-        Ok(Box::pin(async move {
-            match crate::plan::draft_plan(runner, request).await {
-                Ok(drafted) => success(
-                    id,
-                    json!({
-                        "slug": drafted.slug,
-                        "title": drafted.title,
-                        "path": drafted.markdown_rel_path,
-                        "scriptPath": drafted.script_rel_path,
-                        "taskCount": drafted.plan.task_count(),
-                        "groupCount": drafted.plan.group_count(),
-                        "openQuestionCount": drafted.plan.open_questions.len(),
-                    }),
-                ),
-                Err(err) => error(
-                    id,
-                    -32010,
-                    // The whole reason, with secrets blanked: no length cut.
-                    &crate::tools::session::redact_text_to_limit(&format!("{err:#}"), usize::MAX),
-                ),
+        Ok(plan_drafts::start(&self.options, runner, request, id))
+    }
+
+    /// Start, pause or carry on a plan run, or answer one of its cards.
+    async fn plan_run_action(&self, method: &str, id: Value, params: &Value) -> Value {
+        let Some(session_id) = params["sessionId"].as_str() else {
+            return error(id, -32602, "A session ID is required");
+        };
+        let Some(session) = self.sessions.get(session_id) else {
+            return error(id, -32602, "Create or load the session first");
+        };
+        let (options, runner) = (&self.options, &session.runner);
+        match method {
+            PLAN_RUN_REQUEST => {
+                plan_runs::start(options, runner, &session.options, session_id, id, params).await
             }
-        }))
+            PLAN_RUN_PAUSE_REQUEST => {
+                plan_runs::pause(options, runner, &session.options, session_id, id, params).await
+            }
+            _ => plan_runs::answer(options, runner, id, params).await,
+        }
+    }
+
+    /// The transcript of one of a plan's agents.
+    async fn plan_run_transcript(&self, id: Value, params: &Value) -> Value {
+        let Some(session) = params["sessionId"]
+            .as_str()
+            .and_then(|session| self.sessions.get(session))
+        else {
+            return error(id, -32602, "Create or load the session first");
+        };
+        plan_runs::transcript(&self.options, &session.runner, id, params).await
+    }
+
+    /// Run a failed plan draft again, or let it go.
+    fn plan_draft_action(&self, id: Value, params: &Value, retry: bool) -> Value {
+        let Some(session) = params["sessionId"]
+            .as_str()
+            .and_then(|session| self.sessions.get(session))
+        else {
+            return error(id, -32602, "Create or load the session first");
+        };
+        if retry {
+            plan_drafts::retry(&self.options, &session.runner, id, params)
+        } else {
+            plan_drafts::dismiss(&self.options, &session.runner, id, params)
+        }
     }
 
     fn prepare_compaction(
@@ -571,15 +626,9 @@ impl Agent {
         let thread = thread.to_owned();
         self.opening.insert(thread.clone());
         Ok(Box::pin(async move {
-            let result =
-                tokio::time::timeout(Duration::from_secs(60), runner.compact_session(&thread))
-                    .await;
-            let response = match result {
-                Ok(Ok((compacted, usage))) => {
-                    success(id, json!({"compacted":compacted,"usage":usage}))
-                }
-                Ok(Err(_)) => error(id, -32010, "Could not compact the session"),
-                Err(_) => error(id, -32010, "Context compaction timed out"),
+            let response = match runner.compact_session(&thread).await {
+                Ok((compacted, usage)) => success(id, json!({"compacted":compacted,"usage":usage})),
+                Err(_) => error(id, -32010, "Could not compact the session"),
             };
             (thread, response)
         }))
@@ -624,6 +673,19 @@ impl Agent {
             }
             "_io.github.pigitdev.agk/session/fork" => self.session_action(id, &params, true).await,
             "_io.github.pigitdev.agk/session/export" => self.export_session(id, &params).await,
+            PLAN_DRAFT_RETRY_REQUEST => self.plan_draft_action(id, &params, true),
+            PLAN_RUN_REQUEST | PLAN_RUN_PAUSE_REQUEST | PLAN_RUN_ANSWER_REQUEST => {
+                self.plan_run_action(&request.method, id, &params).await
+            }
+            PLAN_DRAFT_DISMISS_REQUEST => self.plan_draft_action(id, &params, false),
+            PLAN_RUN_TRANSCRIPT_REQUEST => self.plan_run_transcript(id, &params).await,
+            PLAN_TRUST_REQUEST => match params["sessionId"]
+                .as_str()
+                .and_then(|session| self.sessions.get(session))
+            {
+                Some(session) => plan_runs::trust(&self.options, &session.runner, id, &params),
+                None => error(id, -32602, "Create or load the session first"),
+            },
             STEER_REQUEST if self.steering => self.steer_session(id, &params),
             "session/close" => {
                 let Some(response) = self.close_session(id, &params).await else {
@@ -639,6 +701,10 @@ impl Agent {
             }
             _ => error(id, -32601, "Method not supported"),
         };
+        if response.is_null() {
+            // The handler wrote its answer itself.
+            return Ok(());
+        }
         write_frame(output, &response).await
     }
 
@@ -810,6 +876,13 @@ impl Agent {
         if let Some(title) = title {
             result["_meta"][SESSION_TITLE_META] = json!(title);
         }
+        if let Ok(Some(goal)) = runner.session_goal(&session_id).await {
+            result["_meta"][SESSION_GOAL_META] = json!(redact_text(&goal));
+        }
+        // Drafts cut off when agk last closed carry on now. The answer goes
+        // first, so the client knows the session before it hears of them.
+        let mut drafts = plan_drafts::resume(&self.options, &runner, &session_id);
+        drafts.extend(plan_runs::resume(&self.options, &runner, &session_id));
         let previous = self.sessions.insert(
             session_id.clone(),
             Session {
@@ -823,7 +896,16 @@ impl Agent {
         if let Some(previous) = previous {
             previous.runner.close_tools().await;
         }
-        Ok(success(id, result))
+        let response = success(id, result);
+        if drafts.is_empty() {
+            return Ok(response);
+        }
+        write_frame(output, &response).await?;
+        for frame in &drafts {
+            write_frame(output, frame).await?;
+        }
+        // Written already: the caller has nothing left to send.
+        Ok(Value::Null)
     }
 
     async fn session_action(&self, id: Value, params: &Value, fork: bool) -> Value {
@@ -925,11 +1007,7 @@ impl Agent {
         };
         match session.runner.export_session_markdown(thread, path).await {
             Ok(()) => success(id, json!({"path":path})),
-            Err(err) => error(
-                id,
-                -32010,
-                &crate::tools::session::redact_text_to_limit(&err.to_string(), 512),
-            ),
+            Err(err) => error(id, -32010, &redact_text(&err.to_string())),
         }
     }
 
@@ -988,6 +1066,11 @@ impl Agent {
                 };
                 change.profile = Some(profile);
             }
+            // Free text: what the session works toward. Empty clears it.
+            "goal" => {
+                let goal = params.value.trim();
+                change.goal = Some((!goal.is_empty()).then(|| goal.to_owned()));
+            }
             _ => return error(id, -32602, "Unknown session configuration option"),
         }
         match session
@@ -1001,6 +1084,11 @@ impl Agent {
                     session.approvals = Arc::default();
                 }
                 let mut result = json!({"configOptions":config_options});
+                if change.goal.is_some()
+                    && let Ok(goal) = session.runner.session_goal(&params.session_id).await
+                {
+                    result["_meta"][SESSION_GOAL_META] = json!(goal.as_deref().map(redact_text));
+                }
                 // A new model has its own window, so the client gets the
                 // context measured against it.
                 if change.model.is_some()
@@ -1097,7 +1185,8 @@ impl Agent {
         };
         let sessions = match self.options.session_host(&cwd) {
             Ok(Some(host)) => {
-                let filter = SessionListFilter::local(Some(cwd.to_string_lossy().into_owned()));
+                let filter = SessionListFilter::local(Some(cwd.to_string_lossy().into_owned()))
+                    .with_attached();
                 match host.list_identities(filter).await {
                     Ok(sessions) => sessions,
                     Err(_) => return error(id, -32603, "AGK could not list sessions"),
@@ -1106,6 +1195,15 @@ impl Agent {
             Ok(None) => Vec::new(),
             Err(_) => return error(id, -32603, "AGK could not open session metadata"),
         };
+        // A plan draft's thread is part of the session that asked for it, so
+        // it is not listed. That session counts as used even when the draft
+        // is all it holds.
+        let (attached, sessions): (Vec<_>, Vec<_>) =
+            sessions.into_iter().partition(crate::sessions::is_attached);
+        let parents: HashSet<String> = attached
+            .into_iter()
+            .filter_map(|thread| thread.parent_thread_id)
+            .collect();
         let recent = params.meta[RECENT] == true;
         // The recent list leaves out a session where nothing was asked, so
         // opening AGK and closing it again leaves no row behind. A plain list
@@ -1116,7 +1214,7 @@ impl Agent {
             let mut asked = Vec::with_capacity(sessions.len());
             for entry in sessions {
                 let counted = super::session_list::prompts(&threads, &entry).await;
-                if counted.count > 0 {
+                if counted.count > 0 || parents.contains(&entry.thread_id) {
                     prompts.insert(entry.thread_id.clone(), counted);
                     asked.push(entry);
                 }
@@ -1158,7 +1256,7 @@ impl Agent {
                 }
                 if recent {
                     let short = |text: Option<String>| {
-                        text.map(|text| crate::tools::session::redact_text_to_limit(&text, 256))
+                        text.map(|text| crate::tools::session::redact_text(&text))
                     };
                     info["_meta"][RECENT] = json!({
                         "model":entry.model,"lastActiveAtMs":entry.last_active_at_ms,

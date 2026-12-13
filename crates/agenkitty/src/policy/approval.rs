@@ -8,7 +8,7 @@ use std::io::{BufRead, IsTerminal, Write};
 use agenkitty_core::policy::{ApprovalDecision, ApprovalRequest};
 use futures::future::BoxFuture;
 
-use crate::tools::session::redact_json_value;
+use crate::tools::session::redact_json;
 
 /// A host-side approver for Ask-gated tool calls. Implementations decide one
 /// request at a time; the gates await the decision, so a slow human answer
@@ -71,7 +71,7 @@ fn prompt_on_tty(request: &ApprovalRequest) -> ApprovalDecision {
     let _ = writeln!(stderr, "agenkitty approval required: {}", request.reason);
     if let Some(detail) = &request.detail {
         // Bounded + redacted before it reaches the operator's terminal.
-        let rendered = redact_json_value(detail, 512);
+        let rendered = redact_json(detail);
         let _ = writeln!(stderr, "  {}: {rendered}", request.tool_id);
     }
     let _ = write!(stderr, "  approve `{}`? [y/N] ", request.tool_id);

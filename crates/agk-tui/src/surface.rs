@@ -154,6 +154,18 @@ pub(crate) fn color_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()))
 }
 
+static REDUCED_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keep spinners still and titles unlit from now on.
+pub fn reduce_motion() {
+    REDUCED_MOTION.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether to draw without motion: asked for, or with `NO_COLOR`.
+pub(crate) fn motion_reduced() -> bool {
+    !color_enabled() || REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn light_background() -> bool {
     resolved_theme().light()
 }

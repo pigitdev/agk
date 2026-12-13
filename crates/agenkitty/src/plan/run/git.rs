@@ -1,0 +1,222 @@
+//! The git a plan run does: its branch, a worktree per task, the commits
+//! that take a task's work and a group's, and nothing else. agk pushes
+//! nothing, and never touches the user's own working tree.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use anyhow::{Context as _, Result, bail};
+
+/// Files of agk's own, never part of a plan's commits. A worktree gets a
+/// copy of the project's settings here, which isn't the plan's work.
+const OWN: &str = ":(top,exclude).agenkitty";
+
+/// Run git in `dir` and return what it printed, trimmed.
+///
+/// Hooks are off: a worker could write a hook into its worktree, and agk's
+/// commit would run it outside the sandbox. Variables that would point git
+/// at another repository are removed, and git never asks for a password.
+pub(super) async fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let output = command(dir, args)
+        .output()
+        .await
+        .context("Could not run git")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let said = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        bail!("git {} failed: {said}", args.join(" "));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Whether git in `dir` succeeds, for commands that answer by their status.
+async fn git_status(dir: &Path, args: &[&str]) -> Result<bool> {
+    Ok(command(dir, args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .context("Could not run git")?
+        .success())
+}
+
+fn command(dir: &Path, args: &[&str]) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("git");
+    command
+        .current_dir(dir)
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_NAMESPACE")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    command
+}
+
+/// Where `workspace` sits in its repository: the repository's root and the
+/// workspace's path inside it, empty at the root.
+pub(super) async fn locate(workspace: &Path) -> Result<(PathBuf, PathBuf)> {
+    let root = git(workspace, &["rev-parse", "--show-toplevel"])
+        .await
+        .context("A plan runs in a git repository, and this workspace isn't in one")?;
+    let prefix = git(workspace, &["rev-parse", "--show-prefix"]).await?;
+    Ok((PathBuf::from(root), PathBuf::from(prefix)))
+}
+
+/// The commit `HEAD` names.
+pub(super) async fn head(dir: &Path) -> Result<String> {
+    git(dir, &["rev-parse", "--verify", "HEAD^{commit}"])
+        .await
+        .context("The repository has no commit to start the plan from")
+}
+
+pub(super) async fn branch_exists(dir: &Path, branch: &str) -> Result<bool> {
+    git_status(
+        dir,
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ],
+    )
+    .await
+}
+
+/// Make `branch` at `start`. A branch already there is an error: it may hold
+/// work that isn't agk's.
+pub(super) async fn create_branch(dir: &Path, branch: &str, start: &str) -> Result<()> {
+    if branch_exists(dir, branch).await? {
+        bail!("The branch {branch} already exists; delete or rename it to start this plan");
+    }
+    git(dir, &["branch", "--no-track", branch, start]).await?;
+    Ok(())
+}
+
+/// A worktree at `path` on `branch`, made from `start` when the branch is
+/// new. One already there is kept, with whatever work it holds.
+pub(super) async fn worktree(repo: &Path, path: &Path, branch: &str, start: &str) -> Result<()> {
+    if path.join(".git").exists() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Could not create {}", parent.display()))?;
+    }
+    // A folder left from a worktree git forgot.
+    let _ = git(repo, &["worktree", "prune"]).await;
+    let target = path.to_string_lossy();
+    if branch_exists(repo, branch).await? {
+        git(repo, &["worktree", "add", &target, branch]).await?;
+    } else {
+        git(repo, &["worktree", "add", "-b", branch, &target, start]).await?;
+    }
+    Ok(())
+}
+
+/// Take away a worktree, and its branch when given, once its work is kept
+/// elsewhere.
+pub(super) async fn remove_worktree(repo: &Path, path: &Path, branch: Option<&str>) -> Result<()> {
+    if path.exists() {
+        git(
+            repo,
+            &["worktree", "remove", "--force", &path.to_string_lossy()],
+        )
+        .await?;
+    }
+    if let Some(branch) = branch
+        && branch_exists(repo, branch).await?
+    {
+        git(repo, &["branch", "-D", branch]).await?;
+    }
+    Ok(())
+}
+
+/// Commit everything changed in the worktree at `dir` but agk's own files.
+/// Returns the commit, or `None` when nothing changed.
+pub(super) async fn commit_all(dir: &Path, message: &str) -> Result<Option<String>> {
+    git(dir, &["add", "--all", "--", ".", OWN]).await?;
+    commit_staged(dir, message).await
+}
+
+async fn commit_staged(dir: &Path, message: &str) -> Result<Option<String>> {
+    if git_status(dir, &["diff", "--cached", "--quiet"]).await? {
+        return Ok(None);
+    }
+    git(dir, &["commit", "--quiet", "--no-verify", "-m", message]).await?;
+    Ok(Some(head(dir).await?))
+}
+
+/// What taking a group came to.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Taken {
+    /// The commit that holds the group's work, or `None` when it changed
+    /// nothing.
+    Committed(Option<String>),
+    /// A task's work doesn't apply on top of the others'. Nothing changed.
+    Conflict { task: u32, files: Vec<String> },
+}
+
+/// The commits on `task_branch` that `plan_branch` doesn't have, oldest
+/// first: the task's work, however many commits it took.
+pub(super) async fn task_commits(
+    dir: &Path,
+    plan_branch: &str,
+    task_branch: &str,
+) -> Result<Vec<String>> {
+    if !branch_exists(dir, task_branch).await? {
+        return Ok(Vec::new());
+    }
+    let range = format!("{plan_branch}..{task_branch}");
+    Ok(git(dir, &["rev-list", "--reverse", &range])
+        .await?
+        .lines()
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Put each task's commits on the plan's worktree at `dir`, in order, and
+/// commit them as one.
+pub(super) async fn take_group(
+    dir: &Path,
+    work: &[(u32, Vec<String>)],
+    message: &str,
+) -> Result<Taken> {
+    for (task, commits) in work {
+        let mut applied = true;
+        for commit in commits {
+            if !git_status(dir, &["cherry-pick", "--no-commit", commit]).await? {
+                applied = false;
+                break;
+            }
+        }
+        if applied {
+            continue;
+        }
+        let files = git(dir, &["diff", "--name-only", "--diff-filter=U"])
+            .await
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let _ = git_status(dir, &["cherry-pick", "--quit"]).await;
+        git(dir, &["reset", "--quiet", "--hard", "HEAD"]).await?;
+        return Ok(Taken::Conflict { task: *task, files });
+    }
+    Ok(Taken::Committed(commit_staged(dir, message).await?))
+}
+
+/// The first characters of a commit, as people write it.
+pub(super) fn short(commit: &str) -> &str {
+    &commit[..commit.len().min(7)]
+}

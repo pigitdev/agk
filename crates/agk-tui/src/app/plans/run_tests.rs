@@ -1,0 +1,489 @@
+//! Plan runs in the pane: starting, the Run and Script views, cards, and
+//! what the conversation hears.
+
+use agenkitty_core::plan::{
+    CheckRunState, PLAN_RUN_STATUS_EVENT, PlanRunStatus, RunCard, RunState, RunStep, RunTask,
+    TaskRunState,
+};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde_json::json;
+
+use super::click::PaneClick;
+use super::state::{PaneTab, PlanKeyAction, PlanPane, PlanViewTab};
+use super::store::PlanListStatus;
+use super::tests::{PLAIN_PLAN_MD, STACKED_REVIEWS_MD, app_in, render_text, write_plan_file};
+
+const SCRIPT: &str = "await group(\"A\", [task(1, \"qwen/coder\", \"low\")])\n";
+
+fn press(pane: &mut PlanPane, code: KeyCode, workspace: &std::path::Path) -> PlanKeyAction {
+    pane.key(KeyEvent::new(code, KeyModifiers::NONE), workspace)
+}
+
+fn view_of(pane: &PlanPane) -> PlanViewTab {
+    match pane.active() {
+        Some(PaneTab::Plan { view, .. }) => *view,
+        other => panic!("not a plan tab: {other:?}"),
+    }
+}
+
+fn task(number: u32, state: TaskRunState) -> RunTask {
+    RunTask {
+        number,
+        group: "A".to_owned(),
+        title: "Write the /plan section".to_owned(),
+        model: "qwen/coder".to_owned(),
+        effort: "low".to_owned(),
+        state,
+        attempt: 1,
+        started_at_ms: None,
+        finished_at_ms: None,
+        thread: None,
+        note: None,
+        timeline: Vec::new(),
+    }
+}
+
+fn run(workspace: &std::path::Path, state: RunState, cards: Vec<RunCard>) -> PlanRunStatus {
+    PlanRunStatus {
+        slug: "docs-for-plan".to_owned(),
+        title: "Docs for /plan".to_owned(),
+        workspace: workspace.display().to_string(),
+        state,
+        branch: Some("plan/docs-for-plan".to_owned()),
+        step: 0,
+        steps: vec![
+            RunStep::Group {
+                name: "A".to_owned(),
+                commit: None,
+            },
+            RunStep::Check {
+                command: "cargo test".to_owned(),
+                state: CheckRunState::Waiting,
+                log: None,
+                fixer: None,
+            },
+        ],
+        tasks: vec![task(1, TaskRunState::Working)],
+        cards,
+        error: None,
+    }
+}
+
+fn card(id: u64) -> RunCard {
+    RunCard {
+        id,
+        task: Some(1),
+        title: "Asks to use fs.write".to_owned(),
+        detail: Some("path: docs/plan.md".to_owned()),
+        choices: vec!["Allow".to_owned(), "Deny".to_owned()],
+    }
+}
+
+#[test]
+fn tab_steps_through_doc_run_and_script_and_s_starts_into_run() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    write_plan_file(dir.path(), "docs-for-plan.md", PLAIN_PLAN_MD);
+    let mut pane = PlanPane::default();
+    assert!(pane.open_plan(dir.path(), "docs-for-plan"));
+
+    assert_eq!(view_of(&pane), PlanViewTab::Doc);
+    for wanted in [PlanViewTab::Run, PlanViewTab::Script, PlanViewTab::Doc] {
+        assert_eq!(
+            press(&mut pane, KeyCode::Tab, dir.path()),
+            PlanKeyAction::None
+        );
+        assert_eq!(view_of(&pane), wanted);
+    }
+    // A click on a view's name shows it.
+    pane.click(PaneClick::View(PlanViewTab::Script), dir.path());
+    assert_eq!(view_of(&pane), PlanViewTab::Script);
+
+    assert_eq!(
+        press(&mut pane, KeyCode::Char('s'), dir.path()),
+        PlanKeyAction::StartRun("docs-for-plan".to_owned())
+    );
+    assert_eq!(view_of(&pane), PlanViewTab::Run);
+}
+
+#[test]
+fn a_plan_with_open_questions_or_a_run_going_does_not_start() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    write_plan_file(dir.path(), "stacked-reviews.md", STACKED_REVIEWS_MD);
+    write_plan_file(dir.path(), "docs-for-plan.md", PLAIN_PLAN_MD);
+    let mut pane = PlanPane::default();
+    pane.open_plan(dir.path(), "stacked-reviews");
+    assert_eq!(
+        press(&mut pane, KeyCode::Char('s'), dir.path()),
+        PlanKeyAction::Flash("Answer the open questions first".to_owned())
+    );
+
+    pane.open_plan(dir.path(), "docs-for-plan");
+    pane.run_status(dir.path(), run(dir.path(), RunState::Running, Vec::new()));
+    assert_eq!(
+        press(&mut pane, KeyCode::Char('s'), dir.path()),
+        PlanKeyAction::Flash("This plan is running".to_owned())
+    );
+    // In Run, p pauses a running plan and carries on a paused one.
+    press(&mut pane, KeyCode::Tab, dir.path());
+    assert_eq!(
+        press(&mut pane, KeyCode::Char('p'), dir.path()),
+        PlanKeyAction::PauseRun("docs-for-plan".to_owned())
+    );
+    pane.run_status(dir.path(), run(dir.path(), RunState::Paused, Vec::new()));
+    assert_eq!(
+        press(&mut pane, KeyCode::Char('p'), dir.path()),
+        PlanKeyAction::StartRun("docs-for-plan".to_owned())
+    );
+}
+
+#[test]
+fn a_card_marks_the_plan_as_needing_you_and_a_digit_or_click_answers_it() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    write_plan_file(dir.path(), "docs-for-plan.md", PLAIN_PLAN_MD);
+    let mut pane = PlanPane::default();
+    pane.open_list(dir.path());
+    pane.open_plan(dir.path(), "docs-for-plan");
+    pane.run_status(dir.path(), run(dir.path(), RunState::Running, Vec::new()));
+    assert_eq!(pane.entries[0].status, PlanListStatus::Running);
+    assert_eq!(pane.counts().working, 1);
+
+    pane.run_status(
+        dir.path(),
+        run(dir.path(), RunState::Running, vec![card(7)]),
+    );
+    assert_eq!(pane.entries[0].status, PlanListStatus::NeedsYou);
+    assert_eq!(pane.counts().needs_you, 1);
+
+    press(&mut pane, KeyCode::Tab, dir.path());
+    assert_eq!(
+        press(&mut pane, KeyCode::Char('2'), dir.path()),
+        PlanKeyAction::AnswerCard {
+            slug: "docs-for-plan".to_owned(),
+            card: 7,
+            choice: 2,
+        }
+    );
+    // A card has only its own choices.
+    assert_eq!(
+        press(&mut pane, KeyCode::Char('3'), dir.path()),
+        PlanKeyAction::None
+    );
+    assert_eq!(
+        pane.click(PaneClick::Card { card: 7, choice: 1 }, dir.path()),
+        PlanKeyAction::AnswerCard {
+            slug: "docs-for-plan".to_owned(),
+            card: 7,
+            choice: 1,
+        }
+    );
+}
+
+#[test]
+fn another_workspaces_run_is_not_this_panes() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let other = tempfile::tempdir().expect("another folder");
+    write_plan_file(dir.path(), "docs-for-plan.md", PLAIN_PLAN_MD);
+    let mut pane = PlanPane::default();
+    pane.run_status(dir.path(), run(other.path(), RunState::Running, Vec::new()));
+    assert!(pane.runs.is_empty());
+}
+
+#[test]
+fn the_run_view_shows_tasks_checks_and_the_card_with_its_choices() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    write_plan_file(dir.path(), "docs-for-plan.md", PLAIN_PLAN_MD);
+    let mut app = app_in(dir.path());
+    app.plans.open_plan(dir.path(), "docs-for-plan");
+    app.receive(&json!({
+        "jsonrpc": "2.0",
+        "method": PLAN_RUN_STATUS_EVENT,
+        "params": run(dir.path(), RunState::Running, vec![card(3)]),
+    }));
+    press(&mut app.plans, KeyCode::Tab, dir.path());
+
+    let (rows, _) = render_text(&mut app, 120, 36);
+    let screen = rows.join("\n");
+    for wanted in [
+        "Running · needs you",
+        "Doc Run Script",
+        "plan/docs-for-plan",
+        "1 Write the /plan section",
+        "check cargo test",
+        "NEEDS YOU",
+        "? Task 1: Asks to use fs.write",
+        "path: docs/plan.md",
+        "1 Allow   2 Deny",
+        "1-9 answer",
+        "p pause",
+    ] {
+        assert!(screen.contains(wanted), "{wanted:?} in\n{screen}");
+    }
+    // The conversation hears once that the plan needs the person.
+    assert!(
+        screen.contains("◇ Plan needs you  Docs for /plan"),
+        "{screen}"
+    );
+    assert!(screen.contains("task 1: Asks to use fs.write"), "{screen}");
+    app.receive(&json!({
+        "jsonrpc": "2.0",
+        "method": PLAN_RUN_STATUS_EVENT,
+        "params": run(dir.path(), RunState::Running, vec![card(3), card(4)]),
+    }));
+    let (rows, _) = render_text(&mut app, 120, 36);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.contains("Plan needs you"))
+            .count(),
+        1
+    );
+
+    // Answered, and asked again while the person watches the Run view: the
+    // card is in front of them, so the conversation hears nothing more.
+    let mut taken = run(dir.path(), RunState::Running, Vec::new());
+    taken.steps[0] = RunStep::Group {
+        name: "A".to_owned(),
+        commit: Some("305089eaaad21b513e629c68d7dfaad02a08b103".to_owned()),
+    };
+    app.receive(&json!({"jsonrpc": "2.0", "method": PLAN_RUN_STATUS_EVENT, "params": taken}));
+    app.receive(&json!({
+        "jsonrpc": "2.0",
+        "method": PLAN_RUN_STATUS_EVENT,
+        "params": run(dir.path(), RunState::Running, vec![card(5)]),
+    }));
+    let (rows, _) = render_text(&mut app, 120, 36);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.contains("Plan needs you"))
+            .count(),
+        1
+    );
+    app.receive(&json!({"jsonrpc": "2.0", "method": PLAN_RUN_STATUS_EVENT, "params": taken}));
+    let (rows, _) = render_text(&mut app, 120, 36);
+    let screen = rows.join("\n");
+    assert!(
+        screen.contains("A  ▪  taken 305089e\n") || screen.contains("taken 305089e "),
+        "{screen}"
+    );
+    assert!(!screen.contains("305089ea"), "{screen}");
+}
+
+#[test]
+fn the_script_view_numbers_the_lines_and_e_edits_the_script() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    write_plan_file(dir.path(), "docs-for-plan.md", PLAIN_PLAN_MD);
+    write_plan_file(dir.path(), "docs-for-plan.js", SCRIPT);
+    let mut app = app_in(dir.path());
+    app.plans.open_plan(dir.path(), "docs-for-plan");
+    app.plans.focused = true;
+    press(&mut app.plans, KeyCode::Tab, dir.path());
+    press(&mut app.plans, KeyCode::Tab, dir.path());
+
+    let (rows, _) = render_text(&mut app, 120, 30);
+    let screen = rows.join("\n");
+    assert!(screen.contains("1 await group(\"A\""), "{screen}");
+    assert!(screen.contains("s start"), "{screen}");
+    let PlanKeyAction::EditPlan(path) = press(&mut app.plans, KeyCode::Char('e'), dir.path())
+    else {
+        panic!("e edits the script");
+    };
+    assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("js"));
+}
+
+#[test]
+fn the_status_line_counts_plans_at_work_and_ctrl_slash_goes_to_the_one_that_waits() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    write_plan_file(dir.path(), "docs-for-plan.md", PLAIN_PLAN_MD);
+    let mut app = app_in(dir.path());
+    app.receive(&json!({
+        "jsonrpc": "2.0",
+        "method": PLAN_RUN_STATUS_EVENT,
+        "params": run(dir.path(), RunState::Running, Vec::new()),
+    }));
+    let (rows, _) = render_text(&mut app, 120, 24);
+    let status = &rows[rows.len() - 2];
+    assert!(status.contains("▪ 1 plan at work"), "{status}");
+
+    app.receive(&json!({
+        "jsonrpc": "2.0",
+        "method": PLAN_RUN_STATUS_EVENT,
+        "params": run(dir.path(), RunState::Running, vec![card(1)]),
+    }));
+    let (rows, _) = render_text(&mut app, 120, 24);
+    let status = &rows[rows.len() - 2];
+    assert!(status.contains("▪ 1 plan needs you"), "{status}");
+
+    app.plans.toggle_focus(dir.path());
+    assert!(app.plans.focused);
+    assert_eq!(view_of(&app.plans), PlanViewTab::Run);
+}
+
+/// Task 1 worked from a minute ago, waited on the person for a moment, and
+/// works on; task 2 worked and finished before it.
+fn run_with_agents(workspace: &std::path::Path) -> PlanRunStatus {
+    use agenkitty_core::plan::TaskMark;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or_default();
+    let mark = |ago_s: u64, state| TaskMark {
+        at_ms: now - ago_s * 1000,
+        state,
+    };
+    let mut status = run(workspace, RunState::Running, Vec::new());
+    let mut one = task(1, TaskRunState::Working);
+    one.thread = Some("thread-one".to_owned());
+    one.timeline = vec![
+        mark(60, TaskRunState::Working),
+        mark(30, TaskRunState::NeedsYou),
+        mark(25, TaskRunState::Working),
+    ];
+    let mut two = task(2, TaskRunState::Finished);
+    two.model = "qwen/coder-plus".to_owned();
+    two.thread = Some("thread-two".to_owned());
+    two.timeline = vec![
+        mark(60, TaskRunState::Working),
+        mark(40, TaskRunState::Finished),
+    ];
+    status.tasks = vec![one, two];
+    status
+}
+
+#[test]
+fn the_run_view_draws_a_row_of_squares_per_agent_over_the_time_it_ran() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    write_plan_file(dir.path(), "docs-for-plan.md", PLAIN_PLAN_MD);
+    let mut app = app_in(dir.path());
+    app.plans.open_plan(dir.path(), "docs-for-plan");
+    app.receive(&json!({
+        "jsonrpc": "2.0",
+        "method": PLAN_RUN_STATUS_EVENT,
+        "params": run_with_agents(dir.path()),
+    }));
+    press(&mut app.plans, KeyCode::Tab, dir.path());
+    let (rows, _) = render_text(&mut app, 140, 40);
+    let screen = rows.join("\n");
+    for wanted in [
+        "AGENTS",
+        "TASKS",
+        "1 coder",
+        "2 coder-plus",
+        "1m ago",
+        "now",
+        "⏎ agent",
+    ] {
+        assert!(screen.contains(wanted), "{wanted:?} in\n{screen}");
+    }
+    let agent_row = rows
+        .iter()
+        .find(|row| row.contains("1 coder") && !row.contains("plus"))
+        .expect("task 1's agent");
+    assert!(agent_row.matches('▪').count() >= 2, "{agent_row}");
+}
+
+#[test]
+fn enter_reads_the_agent_the_run_is_about_and_esc_goes_back() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    write_plan_file(dir.path(), "docs-for-plan.md", PLAIN_PLAN_MD);
+    let mut app = app_in(dir.path());
+    app.plans.open_plan(dir.path(), "docs-for-plan");
+    app.plans
+        .run_status(dir.path(), run_with_agents(dir.path()));
+    press(&mut app.plans, KeyCode::Tab, dir.path());
+    assert_eq!(
+        press(&mut app.plans, KeyCode::Enter, dir.path()),
+        PlanKeyAction::LoadTranscript {
+            slug: "docs-for-plan".to_owned(),
+            thread: "thread-one".to_owned(),
+        }
+    );
+    app.plans.agent_requested(7);
+    let (rows, _) = render_text(&mut app, 120, 30);
+    assert!(rows.join("\n").contains("Reading its thread"), "{rows:#?}");
+
+    app.receive(&json!({
+        "jsonrpc": "2.0", "id": 7,
+        "result": {"slug": "docs-for-plan", "thread": "thread-one", "frames": [
+            {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "thread-one",
+                "update": {"sessionUpdate": "user_message_chunk",
+                    "content": {"type": "text", "text": "Your task, 1: write the docs"}}}},
+            {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "thread-one",
+                "update": {"sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Wrote docs/plan.md."}}}}
+        ]}
+    }));
+    let (rows, _) = render_text(&mut app, 120, 30);
+    let screen = rows.join("\n");
+    for wanted in [
+        "Task 1 · coder",
+        "Your task, 1: write the docs",
+        "Wrote docs/plan.md.",
+        "esc back",
+    ] {
+        assert!(screen.contains(wanted), "{wanted:?} in\n{screen}");
+    }
+
+    // The run moves on, so the thread is read again.
+    app.receive(&json!({
+        "jsonrpc": "2.0",
+        "method": PLAN_RUN_STATUS_EVENT,
+        "params": run_with_agents(dir.path()),
+    }));
+    assert_eq!(
+        app.plans.agent_to_reload(),
+        Some(("docs-for-plan".to_owned(), "thread-one".to_owned()))
+    );
+
+    assert_eq!(
+        press(&mut app.plans, KeyCode::Esc, dir.path()),
+        PlanKeyAction::None
+    );
+    let (rows, _) = render_text(&mut app, 120, 30);
+    assert!(rows.join("\n").contains("AGENTS"), "{rows:#?}");
+
+    // A click on a task opens its own agent.
+    assert_eq!(
+        app.plans.click(PaneClick::Agent(2), dir.path()),
+        PlanKeyAction::LoadTranscript {
+            slug: "docs-for-plan".to_owned(),
+            thread: "thread-two".to_owned(),
+        }
+    );
+}
+
+#[test]
+fn a_plan_from_elsewhere_opens_with_start_held_and_a_refusal_comes_back_to_it() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    write_plan_file(dir.path(), "docs-for-plan.md", PLAIN_PLAN_MD);
+    let mut app = app_in(dir.path());
+    app.plans.open_plan(dir.path(), "docs-for-plan");
+    assert_eq!(app.plans.trust_to_ask().as_deref(), Some("docs-for-plan"));
+    app.plans.trust_requested("docs-for-plan".to_owned(), 11);
+    app.receive(&json!({
+        "jsonrpc": "2.0", "id": 11,
+        "result": {"slug": "docs-for-plan", "trusted": false}
+    }));
+    assert_eq!(app.plans.trust_to_ask(), None);
+    let (rows, _) = render_text(&mut app, 120, 30);
+    let screen = rows.join("\n");
+    assert!(screen.contains("From elsewhere · hold s"), "{screen}");
+    assert!(screen.contains("hold s start"), "{screen}");
+    assert!(matches!(
+        press(&mut app.plans, KeyCode::Char('s'), dir.path()),
+        PlanKeyAction::Flash(_)
+    ));
+    assert_eq!(view_of(&app.plans), PlanViewTab::Doc);
+
+    // agk refuses a plain start of a plan it doesn't trust.
+    app.plans.set_trust("docs-for-plan", super::Trust::Trusted);
+    press(&mut app.plans, KeyCode::Char('s'), dir.path());
+    assert_eq!(view_of(&app.plans), PlanViewTab::Run);
+    app.plans
+        .run_requests
+        .push((12, "docs-for-plan".to_owned()));
+    app.receive(&json!({
+        "jsonrpc": "2.0", "id": 12,
+        "error": {"code": agenkitty_core::plan::PLAN_UNTRUSTED_ERROR, "message": "from elsewhere"}
+    }));
+    assert!(app.plans.came_from_elsewhere("docs-for-plan"));
+    assert_eq!(view_of(&app.plans), PlanViewTab::Doc);
+}

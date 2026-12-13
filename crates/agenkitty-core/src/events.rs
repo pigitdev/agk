@@ -145,6 +145,19 @@ impl FrameworkEvent {
         }
     }
 
+    /// The agent was about to stop and the session's goal was checked.
+    /// `verdict` is the check's snake-case verdict, such as `not_yet`.
+    pub fn goal_checked(verdict: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            kind: FrameworkEventKind::GoalChecked,
+            message: Some(reason.into()),
+            tool: None,
+            call_id: None,
+            source_refs: Vec::new(),
+            payload: Some(serde_json::json!({ "verdict": verdict.into() })),
+        }
+    }
+
     /// A message steered into the running turn reached the model.
     pub fn steered(text: impl Into<String>) -> Self {
         Self {
@@ -196,8 +209,12 @@ pub enum FrameworkEventKind {
     ToolBlocked,
     Steered,
     Compacted,
+    /// The agent was about to stop and the session's goal was checked.
+    GoalChecked,
     SessionUsage,
-    Stopped { status: RunStatus },
+    Stopped {
+        status: RunStatus,
+    },
     Failed,
     Unknown,
 }

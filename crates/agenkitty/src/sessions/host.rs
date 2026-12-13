@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::tools::session::{
     SessionEventFilter, SessionMetadataStore, current_time_ms, redact_artifact_link,
-    redact_closure, redact_json_value, redact_text_to_limit,
+    redact_closure, redact_json, redact_text,
 };
 
 pub const DEFAULT_SESSION_EXPORT_EVENT_LIMIT: usize = 1_000;
@@ -24,6 +24,9 @@ pub struct SessionHost {
 pub struct SessionListFilter {
     pub principal_key: Option<String>,
     pub project_id: Option<String>,
+    /// Also list threads that are part of another session, such as plan
+    /// drafts. Lists of sessions leave them out; usage counts them.
+    pub attached: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -38,11 +41,21 @@ impl SessionListFilter {
         Self {
             principal_key: Some(LOCAL_PRINCIPAL.to_owned()),
             project_id,
+            attached: false,
+        }
+    }
+
+    /// The same list, with the threads that are part of other sessions.
+    pub(crate) fn with_attached(self) -> Self {
+        Self {
+            attached: true,
+            ..self
         }
     }
 
     fn matches(&self, identity: &SessionIdentity) -> bool {
         identity.deleted_at_ms.is_none()
+            && (self.attached || !is_attached(identity))
             && self
                 .principal_key
                 .as_ref()
@@ -52,6 +65,12 @@ impl SessionListFilter {
                 .as_ref()
                 .is_none_or(|project| identity.project_id.as_ref() == Some(project))
     }
+}
+
+/// Whether `identity` is part of another session rather than one of its own.
+/// Plan drafts made before drafts had a parent are known by their agent.
+pub(crate) fn is_attached(identity: &SessionIdentity) -> bool {
+    identity.parent_thread_id.is_some() || identity.agent_id == crate::plan::COORDINATOR
 }
 
 pub(crate) fn project_id_from_root(root: &Path) -> String {
@@ -244,7 +263,7 @@ impl SessionHost {
                 thread_id,
                 SessionClosure {
                     closed_at_ms: current_time_ms(),
-                    reason: reason.map(|reason| redact_text_to_limit(&reason, 1024)),
+                    reason: reason.map(|reason| redact_text(&reason)),
                     source_refs,
                 },
             )
@@ -294,47 +313,29 @@ fn redact_identity(mut identity: SessionIdentity) -> SessionIdentity {
 }
 
 fn redact_event(mut event: SessionEvent) -> SessionEvent {
-    event.message = event
-        .message
-        .map(|message| redact_text_to_limit(&message, 4096));
-    let limit = if event.kind == SessionEventKind::ToolFileChanges {
-        agk_core::ToolFileChange::MAX_TEXT_BYTES
-    } else {
-        2048
-    };
-    event.payload = event
-        .payload
-        .as_ref()
-        .map(|payload| redact_json_value(payload, limit));
+    event.message = event.message.map(|message| redact_text(&message));
+    event.payload = event.payload.as_ref().map(redact_json);
     event
 }
 
 fn redact_note(mut note: SessionNote) -> SessionNote {
-    note.title = redact_text_to_limit(&note.title, 512);
-    note.body = redact_text_to_limit(&note.body, 4096);
-    note.reason = redact_text_to_limit(&note.reason, 1024);
-    note.tags = note
-        .tags
-        .into_iter()
-        .map(|tag| redact_text_to_limit(&tag, 128))
-        .collect();
+    note.title = redact_text(&note.title);
+    note.body = redact_text(&note.body);
+    note.reason = redact_text(&note.reason);
+    note.tags = note.tags.into_iter().map(|tag| redact_text(&tag)).collect();
     note
 }
 
 fn redact_summary(mut summary: SessionSummary) -> SessionSummary {
-    summary.title = redact_text_to_limit(&summary.title, 512);
-    summary.body = redact_text_to_limit(&summary.body, 8192);
-    summary.source_marker = summary
-        .source_marker
-        .map(|marker| redact_text_to_limit(&marker, 512));
+    summary.title = redact_text(&summary.title);
+    summary.body = redact_text(&summary.body);
+    summary.source_marker = summary.source_marker.map(|marker| redact_text(&marker));
     summary
 }
 
 fn redact_checkpoint(mut checkpoint: SessionCheckpoint) -> SessionCheckpoint {
-    checkpoint.name = checkpoint.name.map(|name| redact_text_to_limit(&name, 512));
-    checkpoint.summary = checkpoint
-        .summary
-        .map(|summary| redact_text_to_limit(&summary, 4096));
+    checkpoint.name = checkpoint.name.map(|name| redact_text(&name));
+    checkpoint.summary = checkpoint.summary.map(|summary| redact_text(&summary));
     checkpoint
 }
 
@@ -349,6 +350,7 @@ mod tests {
 
     fn identity(thread_id: &str, principal_key: &str, project_id: Option<&str>) -> SessionIdentity {
         SessionIdentity {
+            parent_thread_id: None,
             deleted_at_ms: None,
             thread_id: thread_id.to_string(),
             title: None,
@@ -396,6 +398,7 @@ mod tests {
             .list(SessionListFilter {
                 principal_key: Some("alice".to_string()),
                 project_id: Some("project-a".to_string()),
+                attached: false,
             })
             .await
             .unwrap();

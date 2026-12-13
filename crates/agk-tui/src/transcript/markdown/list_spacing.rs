@@ -5,6 +5,8 @@
 
 use ratatui::text::Line;
 
+use crate::selection::Join;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum ListSpacing {
     /// Preserve the historical spacing for terminal-owned scrollback.
@@ -24,23 +26,26 @@ pub(super) struct UniformList {
 }
 
 impl UniformList {
-    pub(super) fn finish(self, lines: &mut Vec<Line<'static>>) {
+    pub(super) fn finish(self, lines: &mut Vec<Line<'static>>, joins: &mut Vec<Join>) {
         if self.multiline {
             return;
         }
-        let mut separators = self.separators.into_iter().peekable();
-        let Some(&start) = separators.peek() else {
+        let Some(&start) = self.separators.first() else {
             return;
         };
         // Only remove this list's provisional separators, preserving source and link metadata.
+        let keep = |offset: usize| !self.separators.contains(&(start + offset));
         let tail = lines.split_off(start);
-        lines.extend(tail.into_iter().enumerate().filter_map(|(offset, line)| {
-            if separators.peek() == Some(&(start + offset)) {
-                separators.next();
-                None
-            } else {
-                Some(line)
-            }
-        }));
+        lines.extend(
+            tail.into_iter()
+                .enumerate()
+                .filter_map(|(offset, line)| keep(offset).then_some(line)),
+        );
+        let tail = joins.split_off(start.min(joins.len()));
+        joins.extend(
+            tail.into_iter()
+                .enumerate()
+                .filter_map(|(offset, join)| keep(offset).then_some(join)),
+        );
     }
 }

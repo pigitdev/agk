@@ -25,7 +25,9 @@ use crate::text::{
 };
 
 pub(super) use self::stream::MarkdownStreamCollector;
+pub(crate) use self::stream::gutter_copies;
 use self::text_merge::DecodedTextMerge;
+use crate::selection::{Join, wrap_joins};
 
 mod list_spacing;
 mod math;
@@ -42,8 +44,41 @@ fn options() -> Options {
         | Options::ENABLE_MATH
 }
 
+#[cfg(test)]
 pub(crate) fn render(input: &str, width: usize, streaming: bool) -> Vec<Line<'static>> {
+    render_segment(input, width, streaming, BlockSpacing::default())
+        .0
+        .lines
+}
+
+/// Rendered rows, with how each continues the row above when copied.
+pub(crate) struct Rendered {
+    pub lines: Vec<Line<'static>>,
+    pub joins: Vec<Join>,
+}
+
+/// Render like [`render`], keeping which rows the wrap made.
+pub(crate) fn render_rows(input: &str, width: usize, streaming: bool) -> Rendered {
     render_segment(input, width, streaming, BlockSpacing::default()).0
+}
+
+/// Render a short piece of inline Markdown, such as a title or a choice, as
+/// one unwrapped line. Separate paragraphs are joined with a space.
+pub(crate) fn render_inline(input: &str) -> Line<'static> {
+    let normalized = math::normalize_delimiters(input, options());
+    let input = normalized.as_ref();
+    let mut writer = Writer::new(input, None);
+    writer.run(&mut DecodedTextMerge::new(
+        Parser::new_ext(input, options()).into_offset_iter(),
+    ));
+    let mut spans = Vec::new();
+    for line in writer.text.into_iter().filter(|line| line.width() > 0) {
+        if !spans.is_empty() {
+            spans.push(Span::raw(" "));
+        }
+        spans.extend(line.spans);
+    }
+    Line::from(spans)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -57,7 +92,7 @@ fn render_segment(
     width: usize,
     streaming: bool,
     spacing: BlockSpacing,
-) -> (Vec<Line<'static>>, BlockSpacing) {
+) -> (Rendered, BlockSpacing) {
     let normalized = math::normalize_delimiters(input, options());
     let input = normalized.as_ref();
     let mut writer = Writer::new(input, Some(width));
@@ -75,7 +110,14 @@ fn render_segment(
         needs_newline: writer.needs_newline,
         has_prior_rows: writer.has_prior_rows || !writer.text.is_empty(),
     };
-    (writer.text, spacing)
+    debug_assert_eq!(writer.text.len(), writer.joins.len());
+    (
+        Rendered {
+            lines: writer.text,
+            joins: writer.joins,
+        },
+        spacing,
+    )
 }
 
 fn ink() -> Style {
@@ -296,6 +338,8 @@ struct TableColumnMetrics {
 struct Writer<'a> {
     input: &'a str,
     text: Vec<Line<'static>>,
+    /// How each row of `text` continues the row above, for copying.
+    joins: Vec<Join>,
     styles: MarkdownStyles,
     inline_styles: Vec<Style>,
     indent_stack: Vec<IndentContext>,
@@ -326,6 +370,7 @@ impl<'a> Writer<'a> {
         Self {
             input,
             text: Vec::new(),
+            joins: Vec::new(),
             styles: MarkdownStyles::default(),
             inline_styles: Vec::new(),
             indent_stack: Vec::new(),
@@ -726,7 +771,7 @@ impl<'a> Writer<'a> {
     fn end_list(&mut self) {
         self.flush_current_line();
         if let Some(list) = self.uniform_lists.pop() {
-            list.finish(&mut self.text);
+            list.finish(&mut self.text, &mut self.joins);
         }
         self.list_indices.pop();
         self.list_needs_blank_before_next_item.pop();
@@ -1719,17 +1764,27 @@ impl<'a> Writer<'a> {
                 };
                 prefix.extend(chunk);
                 self.text.push(Line::from(prefix).style(style));
+                self.joins.push(if index == 0 {
+                    Join::NewLine
+                } else {
+                    Join::Direct
+                });
             }
         } else {
             let width = self.wrap_width.unwrap_or(usize::MAX);
+            let indents = [
+                Self::spans_display_width(&initial),
+                Self::spans_display_width(&subsequent),
+            ];
             let opts = RtOptions::new(width)
                 .initial_indent(initial.into())
                 .subsequent_indent(subsequent.into());
-            self.text.extend(
-                adaptive_wrap_line(&line, opts)
-                    .iter()
-                    .map(|row| line_to_static(row).style(style)),
-            );
+            let rows: Vec<_> = adaptive_wrap_line(&line, opts)
+                .iter()
+                .map(|row| line_to_static(row).style(style))
+                .collect();
+            self.joins.extend(wrap_joins(&line, &rows, indents));
+            self.text.extend(rows);
         }
     }
 
@@ -1749,6 +1804,7 @@ impl<'a> Writer<'a> {
         let mut spans = self.prefix_spans(pending_marker_line);
         spans.append(&mut line.spans);
         self.text.push(Line::from(spans).style(style));
+        self.joins.push(Join::NewLine);
     }
 
     fn push_line(&mut self, line: Line<'static>) {
@@ -1778,6 +1834,7 @@ impl<'a> Writer<'a> {
         self.flush_current_line();
         if self.indent_stack.iter().all(|ctx| ctx.is_list) {
             self.text.push(Line::default());
+            self.joins.push(Join::NewLine);
         } else {
             self.push_line(Line::default());
             self.flush_current_line();

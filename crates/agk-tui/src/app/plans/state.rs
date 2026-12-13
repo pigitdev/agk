@@ -1,17 +1,39 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use agenkitty_core::plan::{PlanRunStatus, PlanState, RunState};
+
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::Rect;
 
 use crate::bindings::Action;
+use crate::selection::Selector;
 
-use super::store::{PlanCounts, PlanEntry, answer_question, load_plan, scan_plans};
+use super::click::PaneClick;
+use super::divider::DividerDrag;
+use super::drafting::DraftKey;
+use super::store::{PlanCounts, PlanEntry, PlanListStatus, load_plan, scan_plans};
 
-/// Which view inside a single plan tab is active. Run and Script join Doc
-/// when they are built; until then the tab strip shows them inactive.
+/// Which view of a plan its tab shows, switched with `⇥`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PlanViewTab {
+    /// The plan file, rendered.
     Doc,
+    /// How its run goes, and the cards it waits on.
+    Run,
+    /// The script, with line numbers.
+    Script,
+}
+
+impl PlanViewTab {
+    pub(crate) fn next(self) -> Self {
+        match self {
+            Self::Doc => Self::Run,
+            Self::Run => Self::Script,
+            Self::Script => Self::Doc,
+        }
+    }
 }
 
 /// One tab in the side pane's tab strip.
@@ -23,6 +45,7 @@ pub(crate) enum PaneTab {
         prompt: String,
         started_at: Instant,
         error: Option<String>,
+        key: DraftKey,
     },
     Plan {
         slug: String,
@@ -40,6 +63,24 @@ pub(crate) enum PlanKeyAction {
     NewPlan,
     EditPlan(PathBuf),
     Flash(String),
+    RetryDraft(String),
+    DismissDraft(String),
+    /// Start the plan, or carry on its run.
+    StartRun(String),
+    /// Start a plan from elsewhere, which the person held `s` to trust.
+    StartTrusted(String),
+    PauseRun(String),
+    /// Answer a run's card; choices count from 1.
+    AnswerCard {
+        slug: String,
+        card: u64,
+        choice: usize,
+    },
+    /// Read the thread of one of a run's agents.
+    LoadTranscript {
+        slug: String,
+        thread: String,
+    },
 }
 
 /// State of the side pane holding the plan list, drafting view, and open plan tabs.
@@ -51,19 +92,90 @@ pub(crate) struct PlanPane {
     pub tabs: Vec<PaneTab>,
     pub active_tab: usize,
     pub entries: Vec<PlanEntry>,
-    pub draft_request: Option<u64>,
+    /// Requests to retry or let go of a draft, whose failure is shown.
+    pub draft_actions: Vec<u64>,
+    /// The last state agk sent of each of this workspace's plan runs.
+    pub runs: HashMap<String, PlanRunStatus>,
+    /// Requests to start, pause or answer a run, whose failure is shown.
+    pub run_requests: Vec<(u64, String)>,
+    /// A plan that began waiting on the person while they were elsewhere:
+    /// `^/` shows its Run view.
+    pub waiting: Option<String>,
+    /// One of a run's agents, open over its Run view.
+    pub agent: Option<super::agent_view::AgentView>,
+    /// Whether each plan runs as it stands, as agk last said.
+    pub trust: HashMap<String, super::trust::Trust>,
+    /// Plans agk was asked about since their files were last read, with
+    /// the request while it is out.
+    pub trust_asked: HashMap<String, Option<u64>>,
+    /// `s` held on a plan from elsewhere.
+    pub(super) hold: Option<super::trust::Hold>,
+    /// The share of the screen the person dragged the pane to, if they did.
+    pub width_share: Option<f64>,
+    pub(super) drag: Option<DividerDrag>,
+    pub divider_hover: bool,
+    /// What each part of the last frame does when clicked.
+    pub hits: Vec<(Rect, PaneClick)>,
+    /// Where the last frame drew the tab strip, for the wheel.
+    pub tab_strip: Rect,
+    /// The selection in the open plan's doc.
+    pub selector: Selector,
+    /// Where the last frame drew the open plan's doc.
+    pub doc: DocView,
+}
+
+/// Where a plan's doc was drawn, so the mouse can select in it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DocView {
+    pub area: Rect,
+    /// The doc row on the area's top row.
+    pub first: usize,
+    /// How far the doc can scroll.
+    pub max_scroll: usize,
+    /// The tab that showed it.
+    pub tab: Option<(usize, PlanViewTab)>,
+}
+
+impl PlanPane {
+    /// Scroll the doc one row while a selection drag is held past its top
+    /// or bottom edge.
+    pub(crate) fn edge_scroll(&mut self) -> bool {
+        let edge = self.selector.edge();
+        if edge == 0 {
+            return false;
+        }
+        let next = self
+            .doc
+            .first
+            .saturating_add_signed(edge)
+            .min(self.doc.max_scroll);
+        let moved = next as isize - self.doc.first as isize;
+        if let Some(PaneTab::Plan { scroll, .. }) = self.tabs.get_mut(self.active_tab) {
+            *scroll = next;
+        }
+        self.doc.first = next;
+        self.selector.follow_edge(moved);
+        true
+    }
 }
 
 impl PlanPane {
     pub(crate) fn refresh(&mut self, workspace: &Path) {
+        // The files may have changed: agk is asked about them again.
+        self.trust_asked.retain(|_, asked| asked.is_some());
         self.entries = scan_plans(workspace);
+        for entry in &mut self.entries {
+            entry.status = run_list_status(entry.status, self.runs.get(&entry.slug));
+        }
+        super::store::sort_entries(&mut self.entries);
         for tab in &mut self.tabs {
             match tab {
                 PaneTab::List { selected } => {
                     *selected = (*selected).min(self.entries.len());
                 }
                 PaneTab::Plan { slug, entry, .. } => {
-                    if let Some(fresh) = load_plan(workspace, slug) {
+                    if let Some(mut fresh) = load_plan(workspace, slug) {
+                        fresh.status = run_list_status(fresh.status, self.runs.get(slug.as_str()));
                         **entry = fresh;
                     }
                 }
@@ -80,11 +192,8 @@ impl PlanPane {
                 .iter()
                 .filter(|entry| entry.status.needs_attention())
                 .count(),
+            working: self.working(),
         }
-    }
-
-    pub(crate) fn is_drafting(&self) -> bool {
-        self.draft_request.is_some()
     }
 
     pub(crate) fn active(&self) -> Option<&PaneTab> {
@@ -108,88 +217,6 @@ impl PlanPane {
         }
         self.open = true;
         self.focused = true;
-    }
-
-    /// Open the side pane in the drafting view while `/plan <prompt>` runs.
-    /// Focus stays where it was: drafting is slow, and the conversation keeps
-    /// its keys until the person moves to the pane.
-    pub(crate) fn start_drafting(&mut self, prompt: String, request_id: u64) {
-        self.draft_request = Some(request_id);
-        let tab = PaneTab::Drafting {
-            prompt,
-            started_at: Instant::now(),
-            error: None,
-        };
-        if let Some(index) = self
-            .tabs
-            .iter()
-            .position(|existing| matches!(existing, PaneTab::Drafting { .. }))
-        {
-            self.tabs[index] = tab;
-            self.active_tab = index;
-        } else {
-            self.tabs.push(tab);
-            self.active_tab = self.tabs.len() - 1;
-        }
-        self.open = true;
-    }
-
-    /// Replace the drafting tab with the newly drafted plan in Doc view.
-    /// Focus doesn't move: keys meant for the conversation must not land on
-    /// the plan, where a digit answers a question.
-    pub(crate) fn finish_draft(&mut self, workspace: &Path, slug: &str) -> Option<PlanEntry> {
-        self.draft_request = None;
-        self.refresh(workspace);
-        let entry = load_plan(workspace, slug)?;
-        let tab = PaneTab::Plan {
-            slug: entry.slug.clone(),
-            view: PlanViewTab::Doc,
-            scroll: 0,
-            entry: Box::new(entry.clone()),
-        };
-        if let Some(index) = self
-            .tabs
-            .iter()
-            .position(|existing| matches!(existing, PaneTab::Drafting { .. }))
-        {
-            self.tabs[index] = tab;
-            self.active_tab = index;
-        } else if let Some(index) = self
-            .tabs
-            .iter()
-            .position(|existing| matches!(existing, PaneTab::Plan { slug: s, .. } if s == slug))
-        {
-            self.tabs[index] = tab;
-            self.active_tab = index;
-        } else {
-            self.tabs.push(tab);
-            self.active_tab = self.tabs.len() - 1;
-        }
-        self.open = true;
-        Some(entry)
-    }
-
-    /// Record a drafting error on the drafting tab so the user sees what failed.
-    pub(crate) fn fail_draft(&mut self, message: String) {
-        self.draft_request = None;
-        if let Some(PaneTab::Drafting { error, .. }) = self
-            .tabs
-            .iter_mut()
-            .find(|tab| matches!(tab, PaneTab::Drafting { .. }))
-        {
-            *error = Some(message);
-        }
-    }
-
-    /// A new session replaced the one drafting. The draft's answer will never
-    /// come, and the new session numbers its requests from the start again,
-    /// so a reply there must not be taken for the draft's.
-    pub(crate) fn session_changed(&mut self) {
-        if self.is_drafting() {
-            self.fail_draft(
-                "The session changed, so this draft stopped. Run /plan again.".to_owned(),
-            );
-        }
     }
 
     /// Open a plan from `.agenkitty/plans/<slug>.md` as a tab in Doc view.
@@ -243,6 +270,12 @@ impl PlanPane {
 
     /// Switch focus between the main conversation and the side pane (`^/`).
     pub(crate) fn toggle_focus(&mut self, workspace: &Path) {
+        if !self.focused
+            && let Some(slug) = self.waiting.take()
+            && self.show_run(workspace, &slug)
+        {
+            return;
+        }
         if !self.open {
             if self.tabs.is_empty() {
                 self.open_list(workspace);
@@ -304,6 +337,9 @@ impl PlanPane {
             self.active_tab = (self.active_tab + 1) % self.tabs.len();
             return PlanKeyAction::None;
         }
+        if let Some(action) = self.agent_key(key.code, plain) {
+            return action;
+        }
 
         match self.tabs.get_mut(self.active_tab) {
             Some(PaneTab::List { selected }) => match key.code {
@@ -345,12 +381,22 @@ impl PlanPane {
                 }
                 _ => PlanKeyAction::None,
             },
-            Some(PaneTab::Drafting { error, .. }) => {
+            Some(PaneTab::Drafting {
+                error, key: draft, ..
+            }) => {
                 let has_error = error.is_some();
+                // A draft agk saved can run again, or be let go of for good.
+                let saved = match draft {
+                    DraftKey::Draft(id) => Some(id.clone()),
+                    DraftKey::Request(_) => None,
+                };
                 match key.code {
                     KeyCode::Char('x') if plain && has_error => {
                         self.close_active_tab();
-                        PlanKeyAction::None
+                        saved.map_or(PlanKeyAction::None, PlanKeyAction::DismissDraft)
+                    }
+                    KeyCode::Char('r') if plain && has_error => {
+                        saved.map_or(PlanKeyAction::None, PlanKeyAction::RetryDraft)
                     }
                     KeyCode::Char('l') if plain => {
                         self.open_list(workspace);
@@ -364,7 +410,12 @@ impl PlanPane {
                     _ => PlanKeyAction::None,
                 }
             }
-            Some(PaneTab::Plan { scroll, entry, .. }) => match key.code {
+            Some(PaneTab::Plan {
+                scroll,
+                entry,
+                view,
+                slug,
+            }) => match key.code {
                 KeyCode::Up | KeyCode::Char('k') if plain => {
                     *scroll = scroll.saturating_sub(1);
                     PlanKeyAction::None
@@ -381,12 +432,64 @@ impl PlanPane {
                     *scroll = scroll.saturating_add(10);
                     PlanKeyAction::None
                 }
-                KeyCode::Char('e') if plain => PlanKeyAction::EditPlan(entry.path.clone()),
-                KeyCode::Char('s') if plain => {
-                    PlanKeyAction::Flash("Running plans isn't built yet".to_owned())
+                KeyCode::Char('e') if plain => match view {
+                    PlanViewTab::Doc => PlanKeyAction::EditPlan(entry.path.clone()),
+                    PlanViewTab::Script => PlanKeyAction::EditPlan(entry.path.with_extension("js")),
+                    PlanViewTab::Run => PlanKeyAction::None,
+                },
+                KeyCode::Char('s') if plain && *view != PlanViewTab::Run => {
+                    let slug = slug.clone();
+                    if let Some(why) = start_refusal(entry, self.runs.get(&slug)) {
+                        return PlanKeyAction::Flash(why.to_owned());
+                    }
+                    let action = if self.came_from_elsewhere(&slug) {
+                        self.hold_to_start(&slug, Instant::now())
+                    } else {
+                        PlanKeyAction::StartRun(slug.clone())
+                    };
+                    if matches!(
+                        action,
+                        PlanKeyAction::StartRun(_) | PlanKeyAction::StartTrusted(_)
+                    ) && let Some(PaneTab::Plan { view, scroll, .. }) =
+                        self.tabs.get_mut(self.active_tab)
+                    {
+                        *view = PlanViewTab::Run;
+                        *scroll = 0;
+                    }
+                    action
+                }
+                KeyCode::Enter if key.modifiers.is_empty() && *view == PlanViewTab::Run => {
+                    let slug = slug.clone();
+                    match self
+                        .runs
+                        .get(&slug)
+                        .and_then(super::agent_view::current_agent)
+                    {
+                        Some(agent) => self.open_agent(&slug, agent),
+                        None => PlanKeyAction::Flash("No agent has started yet".to_owned()),
+                    }
+                }
+                KeyCode::Char('p') if plain && *view == PlanViewTab::Run => {
+                    let slug = slug.clone();
+                    match self.runs.get(&slug).map(|run| run.state) {
+                        Some(RunState::Running) => PlanKeyAction::PauseRun(slug),
+                        Some(RunState::Pausing) => {
+                            PlanKeyAction::Flash("Pausing once its agents finish".to_owned())
+                        }
+                        // Resuming carries the run on from where it stopped.
+                        Some(RunState::Paused | RunState::Stopped | RunState::Failed) => {
+                            PlanKeyAction::StartRun(slug)
+                        }
+                        Some(RunState::Done) => {
+                            PlanKeyAction::Flash("This plan is done".to_owned())
+                        }
+                        None => PlanKeyAction::Flash("Press s in Doc to start it".to_owned()),
+                    }
                 }
                 KeyCode::Tab if key.modifiers.is_empty() => {
-                    PlanKeyAction::Flash("The Run and Script views aren't built yet".to_owned())
+                    *view = view.next();
+                    *scroll = 0;
+                    PlanKeyAction::None
                 }
                 KeyCode::Char('n') if plain => {
                     self.focused = false;
@@ -406,28 +509,70 @@ impl PlanPane {
                     self.zoomed = false;
                     PlanKeyAction::FocusMain
                 }
-                KeyCode::Char(digit @ '1'..='9') if key.modifiers.is_empty() => {
-                    let choice_number = u32::from(digit as u8 - b'0');
-                    if entry
-                        .content
-                        .as_ref()
-                        .map_or(true, |plan| plan.open_questions.is_empty())
-                    {
-                        return PlanKeyAction::None;
-                    }
-                    // The file is read again and edited as text, so changes
-                    // made outside agk and the person's own layout stay.
-                    let path = entry.path.clone();
-                    let message = match answer_question(&path, 0, choice_number, "You") {
-                        Ok(()) => "Answer recorded in the plan file".to_owned(),
-                        Err(error) => format!("Could not record the answer: {error:#}"),
-                    };
-                    self.refresh(workspace);
-                    PlanKeyAction::Flash(message)
+                // A digit answers the first card of the run, or in Doc the
+                // first open question; a click can answer any of them.
+                KeyCode::Char(digit @ '1'..='9')
+                    if key.modifiers.is_empty() && *view == PlanViewTab::Run =>
+                {
+                    let choice = usize::from(digit as u8 - b'0');
+                    let slug = slug.clone();
+                    let card = self
+                        .runs
+                        .get(&slug)
+                        .and_then(|run| run.cards.first())
+                        .filter(|card| choice <= card.choices.len())
+                        .map(|card| card.id);
+                    card.map_or(PlanKeyAction::None, |card| PlanKeyAction::AnswerCard {
+                        slug,
+                        card,
+                        choice,
+                    })
+                }
+                KeyCode::Char(digit @ '1'..='9')
+                    if key.modifiers.is_empty() && *view == PlanViewTab::Doc =>
+                {
+                    self.answer(0, u32::from(digit as u8 - b'0'), workspace)
                 }
                 _ => PlanKeyAction::None,
             },
             None => PlanKeyAction::None,
         }
+    }
+}
+
+/// Why `s` can't start the plan now, if it can't.
+fn start_refusal(entry: &PlanEntry, run: Option<&PlanRunStatus>) -> Option<&'static str> {
+    let Ok(plan) = &entry.content else {
+        return Some("Fix the plan before starting it");
+    };
+    match run.map(|run| run.state) {
+        Some(RunState::Running | RunState::Pausing) => return Some("This plan is running"),
+        Some(RunState::Done) => return Some("This plan is done"),
+        _ => {}
+    }
+    if plan.front_matter.state == PlanState::Done {
+        return Some("This plan is done");
+    }
+    if !plan.open_questions.is_empty() {
+        return Some("Answer the open questions first");
+    }
+    None
+}
+
+/// The list's word for a plan, with what its run says over what its file
+/// says: the run knows of cards and failures first.
+pub(super) fn run_list_status(file: PlanListStatus, run: Option<&PlanRunStatus>) -> PlanListStatus {
+    let Some(run) = run else {
+        return file;
+    };
+    if !run.cards.is_empty() {
+        return PlanListStatus::NeedsYou;
+    }
+    match run.state {
+        RunState::Running | RunState::Pausing => PlanListStatus::Running,
+        RunState::Paused => PlanListStatus::Paused,
+        RunState::Done => PlanListStatus::Done,
+        RunState::Stopped => PlanListStatus::Stopped,
+        RunState::Failed => PlanListStatus::Failed,
     }
 }

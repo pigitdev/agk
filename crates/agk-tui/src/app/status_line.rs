@@ -125,6 +125,16 @@ fn plan_status_spans(plans: PlanCounts) -> Vec<Span<'static>> {
             Span::styled("▪", surface::accent_plain()),
             Span::styled(text, surface::quiet()),
         ]
+    } else if plans.working > 0 {
+        let text = if plans.working == 1 {
+            " 1 plan at work".to_owned()
+        } else {
+            format!(" {} plans at work", plans.working)
+        };
+        vec![
+            Span::styled("▪", super::plans::running_square_style()),
+            Span::styled(text, surface::quiet()),
+        ]
     } else {
         let text = if plans.total == 1 {
             " 1 plan".to_owned()
@@ -237,7 +247,15 @@ fn standard(
     let total = usize::from(cells);
     let model = safe_text(model_alias(&client.model));
     let lamp = mode_lamp(client, flashed);
-    let plan_chip = plan_status_spans(plans);
+    let mut plan_chip = plan_status_spans(plans);
+    // A session with a goal keeps working until it holds.
+    if client.goal.is_some() {
+        if !plan_chip.is_empty() {
+            plan_chip.push(Span::raw("   "));
+        }
+        plan_chip.push(Span::styled("◎", surface::accent_plain()));
+        plan_chip.push(Span::styled(" goal", surface::quiet()));
+    }
     let place_width = display_width(path) + branch.map_or(0, |branch| display_width(branch) + 3);
     // Try the full line first, then give up pieces from the least needed.
     for (effort, label, gauge, cost, place, show_plans) in [

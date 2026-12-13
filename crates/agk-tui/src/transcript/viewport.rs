@@ -140,6 +140,11 @@ impl Viewport {
         self.anchor = None;
     }
 
+    /// The row at the top of the view.
+    pub fn top(&self) -> usize {
+        self.top
+    }
+
     pub fn is_away(&self) -> bool {
         self.top < self.bottom
     }

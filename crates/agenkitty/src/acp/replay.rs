@@ -1,19 +1,21 @@
 use std::collections::{HashMap, HashSet};
 
+use agenkitty_core::plan::PLAN_DRAFT_STATUS_EVENT;
 use agenkitty_core::{SessionEvent, SessionEventKind, SessionSourceRef};
 use agk_core::stream::{TURN_REPLAY_META, USER_MESSAGE_START_META};
-use agk_core::{ContentPart, Message, Role, SessionUsage, ToolFileChange};
+use agk_core::{ContentPart, GoalVerdict, Message, Role, SessionUsage, ToolFileChange};
 use anyhow::Result;
 use serde_json::{Value, json};
 use tokio::io::AsyncWrite;
 
 use crate::attachments::{decode_image, has_images};
-use crate::tools::session::{redact_json_value, redact_text_to_limit};
+use crate::tools::session::{redact_json, redact_text};
 
 use super::rpc::{
     file_changes, message_chunk, tool_update, update, usage_frame, with_tool_input,
     with_tool_result, with_tool_text, write_frame,
 };
+use super::turn::goal_frame;
 
 /// The name a client gave an attached image, kept in a block's `_meta`.
 pub(super) const ATTACHMENT_NAME_META: &str = "io.github.pigitdev.agk/attachmentName";
@@ -43,6 +45,8 @@ pub(super) async fn write_replay(
         .peek()
         .map_or(history.len(), |&(_, offset)| offset.min(history.len()));
     write_legacy(output, session_id, &history[..legacy_end]).await?;
+    let first_turn = turns.peek().map_or(events.len(), |&(index, _)| index);
+    write_plan_drafts(output, session_id, &events[..first_turn]).await?;
     let mut consumed = legacy_end;
     let mut calls = HashSet::new();
     while let Some((event_at, start)) = turns.next() {
@@ -70,6 +74,30 @@ pub(super) async fn write_replay(
                 }
                 SessionEventKind::AssistantText => {
                     write_through(output, session_id, &mut messages, Role::Assistant).await?;
+                }
+                SessionEventKind::GoalChecked => {
+                    let verdict = event
+                        .payload
+                        .as_ref()
+                        .and_then(|payload| payload.get("verdict"))
+                        .and_then(|verdict| serde_json::from_value(verdict.clone()).ok())
+                        .unwrap_or(GoalVerdict::Unchecked);
+                    let reason = event
+                        .message
+                        .as_deref()
+                        .map(redact_text)
+                        .unwrap_or_default();
+                    write_frame(output, &goal_frame(session_id, verdict, &reason)).await?;
+                    // The turn went on with a message agk wrote, not the
+                    // person: it shows as the check, not as a prompt.
+                    if verdict == GoalVerdict::NotYet
+                        && messages
+                            .as_slice()
+                            .first()
+                            .is_some_and(|message| message.role == Role::User)
+                    {
+                        messages.next();
+                    }
                 }
                 _ => {
                     if let Some(tool) = replay_tool(event, &mut calls) {
@@ -103,7 +131,7 @@ pub(super) async fn write_replay(
                     terminal
                         .message
                         .as_deref()
-                        .map(|text| redact_text_to_limit(text, 4096))
+                        .map(redact_text)
                         .unwrap_or_else(|| "The turn failed".to_owned()),
                 )
             } else {
@@ -115,6 +143,9 @@ pub(super) async fn write_replay(
             });
             write_frame(output, &turn_replay_frame(session_id, details)).await?;
         }
+        // A plan draft asked for during the turn, or after it, shows once
+        // the turn is over.
+        write_plan_drafts(output, session_id, turn_events).await?;
         consumed = end;
     }
     let latest = events
@@ -129,6 +160,41 @@ pub(super) async fn write_replay(
         && let Some(frame) = usage_frame(session_id, &usage, usage_extension)
     {
         write_frame(output, &frame).await?;
+    }
+    Ok(())
+}
+
+/// Replay the plan drafts that `events` started and ended, as the
+/// notifications that told of them, marked as replayed.
+async fn write_plan_drafts(
+    output: &mut (impl AsyncWrite + Unpin),
+    session_id: &str,
+    events: &[SessionEvent],
+) -> Result<()> {
+    for event in events {
+        let Some(draft) = event
+            .payload
+            .as_ref()
+            .and_then(|payload| payload.get(crate::plan::EVENT_KEY))
+        else {
+            continue;
+        };
+        let mut status = match event.kind {
+            SessionEventKind::SubagentStarted => json!({
+                "draftId": draft["draftId"],
+                "prompt": draft["prompt"],
+                "state": "started",
+            }),
+            SessionEventKind::SubagentFinished => draft.clone(),
+            _ => continue,
+        };
+        status["sessionId"] = json!(session_id);
+        status["replayed"] = json!(true);
+        write_frame(
+            output,
+            &json!({"jsonrpc":"2.0","method":PLAN_DRAFT_STATUS_EVENT,"params":redact_json(&status)}),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -168,7 +234,7 @@ async fn write_text(
         for part in &message.content.parts {
             let mut chunk = match part {
                 ContentPart::Text { text } if !text.is_empty() => {
-                    message_chunk(kind, &redact_text_to_limit(text, 256 * 1024))
+                    message_chunk(kind, &redact_text(text))
                 }
                 ContentPart::Media(media) => {
                     let Some(data) = media
@@ -180,8 +246,7 @@ async fn write_text(
                     };
                     let mut chunk = json!({"sessionUpdate":kind,"content":{"type":"image","mimeType":media.media_type,"data":data}});
                     if let Some(name) = &media.name {
-                        chunk["_meta"][ATTACHMENT_NAME_META] =
-                            json!(redact_text_to_limit(name, 256));
+                        chunk["_meta"][ATTACHMENT_NAME_META] = json!(redact_text(name));
                     }
                     chunk
                 }
@@ -195,7 +260,7 @@ async fn write_text(
         }
         return Ok(shown);
     }
-    let text = redact_text_to_limit(&message.text(), 256 * 1024);
+    let text = redact_text(&message.text());
     if text.is_empty() {
         return Ok(false);
     }
@@ -241,7 +306,7 @@ fn replay_tool(event: &SessionEvent, calls: &mut HashSet<String>) -> Option<Valu
         .as_ref()
         .and_then(|payload| payload.get("args"))
     {
-        update = with_tool_input(update, redact_json_value(args, 2048));
+        update = with_tool_input(update, redact_json(args));
     }
     if status == "failed"
         && let Some(message) = &event.message
@@ -273,7 +338,7 @@ async fn write_legacy(
             let started = json!({
                 "sessionUpdate":"tool_call", "toolCallId":id, "title":call.tool_id, "status":"in_progress"
             });
-            let started = with_tool_input(started, redact_json_value(&call.args, 2048));
+            let started = with_tool_input(started, redact_json(&call.args));
             write_frame(output, &update(session_id, started)).await?;
         }
         if let Some(id) = message

@@ -9,7 +9,7 @@ use super::{DraftRequest, draft_plan, extract_plan_and_script};
 use crate::settings::SessionSettings;
 use crate::supervisor::FrameworkRunner;
 
-const VALID_RESPONSE: &str = r#"Here is the drafted plan.
+pub(super) const VALID_RESPONSE: &str = r#"Here is the drafted plan.
 
 ```markdown
 ---
@@ -200,7 +200,7 @@ async fn drafting_refuses_to_write_secret_material() {
     );
 }
 
-fn runner_with(dir: &std::path::Path, provider: MockProvider) -> FrameworkRunner {
+pub(super) fn runner_with(dir: &std::path::Path, provider: MockProvider) -> FrameworkRunner {
     let builder = Agenkit::builder()
         .provider(provider)
         .default_model(ModelRef::new("local/default"));
@@ -221,7 +221,7 @@ fn runner_with(dir: &std::path::Path, provider: MockProvider) -> FrameworkRunner
     })
 }
 
-fn request_in(dir: &std::path::Path) -> DraftRequest {
+pub(super) fn request_in(dir: &std::path::Path) -> DraftRequest {
     DraftRequest {
         workspace: dir.to_path_buf(),
         session_id: None,
@@ -267,6 +267,34 @@ async fn a_plans_folder_linked_outside_the_workspace_is_refused() {
         .expect_err("a linked plans folder is refused");
     assert!(format!("{error:#}").contains("symbolic link"), "{error:#}");
     assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn a_long_drafted_plan_is_read_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let context =
+        "The stack view keeps every pull request in the order it was opened. ".repeat(200);
+    let long_reply = VALID_RESPONSE.replace(
+        "Show a stack of pull requests as one row in Reviews, folded under its base.",
+        &format!("Show a stack of pull requests as one row in Reviews, folded under its base.\n\n{context}"),
+    );
+    assert!(
+        long_reply.len() > 3 * 4096,
+        "the reply is longer than any old cut"
+    );
+
+    let runner = runner_with(
+        dir.path(),
+        MockProvider::new("local").default_text(long_reply),
+    );
+    let drafted = draft_plan(runner, request_in(dir.path()))
+        .await
+        .expect("a long plan drafts in one reply");
+    let saved = std::fs::read_to_string(&drafted.markdown_path).unwrap();
+    assert!(saved.contains(context.trim_end()));
+    assert!(saved.contains("2. No, it stays a plain row"));
+    let script = std::fs::read_to_string(&drafted.script_path).unwrap();
+    assert!(script.contains("await check(\"cargo test\")"));
 }
 
 #[tokio::test]

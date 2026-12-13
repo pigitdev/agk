@@ -1150,10 +1150,37 @@ await group("A", [task(1, "local/default", "low")])
     );
     let response: Value = serde_json::from_slice(&frame).unwrap();
     assert_eq!(response["id"], 9);
-    assert_eq!(response["result"]["slug"], "acp-plan");
-    assert_eq!(response["result"]["title"], "ACP Plan");
-    assert_eq!(response["result"]["taskCount"], 1);
-    assert_eq!(response["result"]["groupCount"], 1);
+    assert_eq!(response["result"]["state"], "drafting");
+    let draft = response["result"]["draftId"].clone();
+
+    // The draft runs on its own and tells how it went.
+    let status = loop {
+        frame.clear();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                rpc::read_frame(&mut reader, &mut frame),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        );
+        let message: Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(
+            message["method"],
+            agenkitty_core::plan::PLAN_DRAFT_STATUS_EVENT
+        );
+        assert_eq!(message["params"]["draftId"], draft);
+        if message["params"]["state"] == "drafted" {
+            break message["params"].clone();
+        }
+        assert_eq!(message["params"]["state"], "drafting");
+    };
+    assert_eq!(status["sessionId"], session_id.as_str());
+    assert_eq!(status["result"]["slug"], "acp-plan");
+    assert_eq!(status["result"]["title"], "ACP Plan");
+    assert_eq!(status["result"]["taskCount"], 1);
+    assert_eq!(status["result"]["groupCount"], 1);
     assert!(root.join(".agenkitty/plans/acp-plan.md").exists());
     assert!(root.join(".agenkitty/plans/acp-plan.js").exists());
 
@@ -1164,4 +1191,235 @@ await group("A", [task(1, "local/default", "low")])
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_goal_carries_the_turn_on_until_it_holds_then_clears_and_replays() {
+    use agk_core::stream::{SESSION_GOAL_EVENT, SESSION_GOAL_META};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    // The checker finds the goal unmet once, then met. Rules match in
+    // order, and only the checker's prompt quotes the follow-up as a line
+    // of the conversation.
+    let provider = MockProvider::new("local")
+        .on_prompt_structured(
+            "User: The goal isn't met yet",
+            json!({"verdict":"met","reason":"notes.txt is there","next":""}),
+        )
+        .on_prompt_structured(
+            "Conversation:",
+            json!({"verdict":"not_yet","reason":"No file yet","next":"Write notes.txt."}),
+        )
+        .default_text("Wrote it.");
+    let builder = Agenkit::builder()
+        .provider(provider)
+        .default_model(ModelRef::new("local/default"));
+    let runner = FrameworkRunner::from_builder_with_repo_tools_and_session_root(
+        builder,
+        &root,
+        root.join("sessions"),
+    )
+    .unwrap()
+    .with_session_settings(SessionSettings {
+        registry: Default::default(),
+        workspace: root.clone(),
+        models: vec!["local/default".into()],
+        default_effort: None,
+        thought_summaries: false,
+        default_profile: Default::default(),
+        overrides: Default::default(),
+    });
+    let mut options = AgentRunOptions {
+        agent_id: "fixture".into(),
+        model: "local/default".into(),
+        system: String::new(),
+        prompt: String::new(),
+        thread_id: None,
+        max_steps_per_turn: 0,
+        tool_ids: vec![],
+    };
+    let id = runner.create_session(&options).await.unwrap();
+    options.thread_id = Some(id.clone());
+    let mut agent = Agent {
+        options: TestArgs::parse_from(["agk acp", "--session-root", "sessions"]).session,
+        initialized: true,
+        sessions: HashMap::from([(
+            id.clone(),
+            Session {
+                runner,
+                options,
+                configuration: None,
+                approvals: Arc::default(),
+                naming: Naming::default(),
+            },
+        )]),
+        active: VecDeque::new(),
+        opening: HashSet::new(),
+        turn_sequence: 0,
+        steering: false,
+        usage_extension: false,
+        turn_details: false,
+        automatic_titles: false,
+    };
+
+    let set = agent
+        .set_config_option(
+            json!(1),
+            json!({"sessionId":id,"configId":"goal","value":"  notes.txt exists "}),
+        )
+        .await;
+    assert_eq!(
+        set["result"]["_meta"][SESSION_GOAL_META],
+        "notes.txt exists"
+    );
+
+    assert!(
+        agent
+            .prompt(
+                json!(2),
+                json!({"sessionId":id,"prompt":[{"type":"text","text":"write notes"}]})
+            )
+            .is_none()
+    );
+    let (updates, terminal) = finish_with_updates(agent.active.pop_front().unwrap()).await;
+    assert_eq!(terminal["result"]["stopReason"], "end_turn");
+    let checks: Vec<_> = updates
+        .iter()
+        .filter(|frame| frame["method"] == SESSION_GOAL_EVENT)
+        .map(|frame| {
+            (
+                frame["params"]["verdict"].as_str().unwrap().to_owned(),
+                frame["params"]["reason"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        checks,
+        [
+            ("not_yet".to_owned(), "No file yet".to_owned()),
+            ("met".to_owned(), "notes.txt is there".to_owned())
+        ]
+    );
+    let runner = agent.sessions[&id].runner.clone();
+    assert_eq!(
+        runner.session_goal(&id).await.unwrap(),
+        None,
+        "a goal that holds is done with"
+    );
+
+    agent.sessions.clear();
+    let mut wire = Vec::new();
+    agent
+        .handle(
+            Request {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(3)),
+                method: "session/load".into(),
+                params: json!({"sessionId":id,"cwd":root}),
+            },
+            &mut wire,
+        )
+        .await
+        .unwrap();
+    let frames: Vec<Value> = String::from_utf8(wire)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let replayed: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["method"] == SESSION_GOAL_EVENT)
+        .map(|frame| frame["params"]["verdict"].clone())
+        .collect();
+    assert_eq!(replayed, [json!("not_yet"), json!("met")]);
+    let prompts: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["params"]["update"]["sessionUpdate"] == "user_message_chunk")
+        .map(|frame| frame["params"]["update"]["content"]["text"].clone())
+        .collect();
+    assert_eq!(
+        prompts,
+        [json!("write notes")],
+        "the follow-up isn't a prompt"
+    );
+    let loaded = frames.last().unwrap();
+    assert_eq!(loaded["id"], 3);
+    assert!(loaded["result"]["_meta"].get(SESSION_GOAL_META).is_none());
+}
+
+#[tokio::test]
+async fn a_plan_from_elsewhere_waits_for_trust_and_only_its_own_agents_are_read() {
+    use agenkitty_core::plan::{
+        PLAN_RUN_REQUEST, PLAN_RUN_TRANSCRIPT_REQUEST, PLAN_TRUST_REQUEST, PLAN_UNTRUSTED_ERROR,
+        PLANS_DIR,
+    };
+
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let plans = root.join(PLANS_DIR);
+    std::fs::create_dir_all(&plans).unwrap();
+    std::fs::write(
+        plans.join("fetched.md"),
+        "---\nplan: fetched\nstate: planning\ncoordinator:\n  model: local/default\n  effort: low\nworkers:\n  models: [local/*]\n  effort: low\nat_once: 1\nanswers: all\n---\n\n# Fetched\n\n## Goal\nCame with a branch.\n\n## Tasks\n\n### A · first\n- [ ] 1 Do it\n  Done when it is done.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plans.join("fetched.js"),
+        "await group(\"A\", [task(1, \"local/default\", \"low\")])\n",
+    )
+    .unwrap();
+    let (mut agent, id) = tool_agent(&root).await;
+
+    let ask = |method: &str, params: Value| Request {
+        jsonrpc: "2.0".into(),
+        id: Some(json!(1)),
+        method: method.into(),
+        params,
+    };
+    let answer = |wire: Vec<u8>| -> Value {
+        serde_json::from_str(String::from_utf8(wire).unwrap().lines().last().unwrap()).unwrap()
+    };
+
+    let mut wire = Vec::new();
+    agent
+        .handle(
+            ask(
+                PLAN_TRUST_REQUEST,
+                json!({"sessionId": id, "slug": "fetched"}),
+            ),
+            &mut wire,
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer(wire)["result"]["trusted"], false);
+
+    let mut wire = Vec::new();
+    agent
+        .handle(
+            ask(
+                PLAN_RUN_REQUEST,
+                json!({"sessionId": id, "slug": "fetched"}),
+            ),
+            &mut wire,
+        )
+        .await
+        .unwrap();
+    let refused = answer(wire);
+    assert_eq!(refused["error"]["code"], PLAN_UNTRUSTED_ERROR, "{refused}");
+    assert!(!plans.join("fetched.log.jsonl").exists(), "nothing ran");
+
+    // A thread the run doesn't report isn't read, even the session's own.
+    let mut wire = Vec::new();
+    agent
+        .handle(
+            ask(
+                PLAN_RUN_TRANSCRIPT_REQUEST,
+                json!({"sessionId": id, "slug": "fetched", "thread": id}),
+            ),
+            &mut wire,
+        )
+        .await
+        .unwrap();
+    assert!(answer(wire)["error"].is_object());
 }

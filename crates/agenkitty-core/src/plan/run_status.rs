@@ -1,0 +1,167 @@
+//! A running plan's state as clients see it. agk sends the whole of it on
+//! every change, so a client never has to piece a run together.
+
+use serde::{Deserialize, Serialize};
+
+/// Where a run as a whole stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    /// Work is under way, or waiting on a card.
+    Running,
+    /// Asked to pause: running agents finish, nothing new starts.
+    Pausing,
+    Paused,
+    Done,
+    Stopped,
+    /// The run couldn't go on, such as a script that no longer validates.
+    Failed,
+}
+
+impl TaskRunState {
+    /// Whether an agent is on it: working, or waiting on a card.
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Working | Self::NeedsYou | Self::Failed)
+    }
+}
+
+/// When a task came to a state, for its agent's timeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskMark {
+    pub at_ms: u64,
+    pub state: TaskRunState,
+}
+
+impl RunState {
+    /// Whether nothing more will happen without the person.
+    pub fn is_over(self) -> bool {
+        matches!(self, Self::Done | Self::Stopped | Self::Failed)
+    }
+}
+
+/// Where one task stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskRunState {
+    /// Its group hasn't started, or no agent is free for it yet.
+    Waiting,
+    Working,
+    /// Its agent waits on a card.
+    NeedsYou,
+    /// It failed and waits on a card.
+    Failed,
+    /// Its agent finished; its group isn't taken yet.
+    Finished,
+    /// Its group was taken with its work in it.
+    Taken,
+    Dropped,
+}
+
+/// Where one check stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckRunState {
+    Waiting,
+    Running,
+    /// It failed, and an agent works on a fix before it runs again.
+    Fixing,
+    Passed,
+    Failed,
+    Skipped,
+}
+
+/// One task of the run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunTask {
+    pub number: u32,
+    pub group: String,
+    pub title: String,
+    pub model: String,
+    pub effort: String,
+    pub state: TaskRunState,
+    /// Tries so far: a retry after a failure makes it 2, carrying on after
+    /// agk stopped doesn't.
+    pub attempt: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<u64>,
+    /// The agent's thread, for its transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    /// The last thing worth saying about it, such as why it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Each change of state, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timeline: Vec<TaskMark>,
+}
+
+/// One step of the script, in order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RunStep {
+    Group {
+        name: String,
+        /// The commit that took it, once taken.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
+    },
+    Check {
+        command: String,
+        state: CheckRunState,
+        /// Where its whole output is kept.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        log: Option<String>,
+        /// The thread of the agent that fixed it, for its transcript.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fixer: Option<String>,
+    },
+}
+
+/// Something the run waits on the person for, answered with a choice.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunCard {
+    pub id: u64,
+    /// The task it is about, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<u32>,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Answered with 1 for the first, and so on.
+    pub choices: Vec<String>,
+}
+
+/// A plan run, whole.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanRunStatus {
+    pub slug: String,
+    pub title: String,
+    /// The workspace the plan belongs to.
+    pub workspace: String,
+    pub state: RunState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The step under way, an index into `steps`.
+    pub step: usize,
+    pub steps: Vec<RunStep>,
+    pub tasks: Vec<RunTask>,
+    pub cards: Vec<RunCard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl PlanRunStatus {
+    /// How many agents are at work.
+    pub fn working(&self) -> usize {
+        self.tasks
+            .iter()
+            .filter(|task| task.state == TaskRunState::Working)
+            .count()
+    }
+}

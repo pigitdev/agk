@@ -2236,3 +2236,131 @@ async fn native_file_and_embedded_context_replay_and_reject_outside_workspace() 
     assert!(users[1].contains("headless context") && users[1].contains("workspace file body"));
     client.shutdown().await;
 }
+
+const PLAN_DRAFT_STATUS: &str = agenkitty_core::plan::PLAN_DRAFT_STATUS_EVENT;
+
+/// Read frames until the answer to `id`, keeping plan draft statuses and
+/// leaving out other notifications.
+async fn statuses_until(client: &mut Client, id: i64) -> (Vec<Value>, Value) {
+    let mut statuses = Vec::new();
+    loop {
+        let message = client.read().await;
+        if message["id"] == id {
+            return (statuses, message);
+        }
+        if message["method"] == PLAN_DRAFT_STATUS {
+            statuses.push(message["params"].clone());
+        }
+    }
+}
+
+/// Read plan draft statuses until one in `state`.
+async fn status_in(client: &mut Client, state: &str) -> Vec<Value> {
+    let mut statuses = Vec::new();
+    loop {
+        let message = client.read().await;
+        if message["method"] == PLAN_DRAFT_STATUS {
+            let done = message["params"]["state"] == state;
+            statuses.push(message["params"].clone());
+            if done {
+                return statuses;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_plan_draft_is_part_of_its_session_and_waits_there_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let mut client = Client::launch(&cwd, None).await;
+    let id = client.open(&cwd).await;
+
+    // agk names the draft at once and drafts on its own. The mock model
+    // never answers with a plan, so this draft fails.
+    client
+        .send(
+            json!(2),
+            agenkitty_core::plan::PLAN_DRAFT_REQUEST,
+            json!({"sessionId":id, "prompt":"Stacked reviews"}),
+        )
+        .await;
+    let (_, response) = statuses_until(&mut client, 2).await;
+    let draft = response["result"]["draftId"].as_str().unwrap().to_owned();
+    assert_eq!(response["result"]["sessionId"], id);
+    assert_eq!(response["result"]["state"], "drafting");
+    let statuses = status_in(&mut client, "failed").await;
+    let states: Vec<_> = statuses.iter().map(|status| &status["state"]).collect();
+    assert_eq!(states, ["drafting", "failed"]);
+    assert_eq!(statuses[1]["draftId"], draft.as_str());
+
+    // The draft's thread is not a session of its own.
+    client.send(json!(3), "session/list", json!({})).await;
+    let (_, listed) = statuses_until(&mut client, 3).await;
+    let listed: Vec<_> = listed["result"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|session| session["sessionId"].clone())
+        .collect();
+    assert_eq!(listed, [json!(id)]);
+    client.shutdown().await;
+    let entries = session_command(&cwd, None, &["list"]).await;
+    assert_eq!(entries.as_array().unwrap().len(), 1);
+
+    // After a restart, the session shows the draft where it was asked for,
+    // then tells its client the draft is waiting to run again.
+    let mut restarted = Client::launch(&cwd, None).await;
+    restarted
+        .send(
+            json!(4),
+            "session/load",
+            json!({"sessionId":id, "cwd":cwd, "mcpServers":[]}),
+        )
+        .await;
+    let (replayed, response) = statuses_until(&mut restarted, 4).await;
+    assert!(response["result"]["configOptions"].is_array());
+    let replayed: Vec<_> = replayed
+        .iter()
+        .map(|status| {
+            assert_eq!(status["replayed"], true);
+            assert_eq!(status["draftId"], draft.as_str());
+            status["state"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(replayed, ["started", "failed"]);
+    assert_eq!(replayed_prompt(&cwd, &id).await, "Stacked reviews");
+    let waiting = status_in(&mut restarted, "failed").await;
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0]["draftId"], draft.as_str());
+    assert!(waiting[0].get("replayed").is_none());
+
+    restarted
+        .send(
+            json!(5),
+            agenkitty_core::plan::PLAN_DRAFT_DISMISS_REQUEST,
+            json!({"sessionId":id, "draftId":draft}),
+        )
+        .await;
+    let (_, dismissed) = statuses_until(&mut restarted, 5).await;
+    assert_eq!(dismissed["result"]["draftId"], draft.as_str());
+    restarted.shutdown().await;
+    let saved = cwd.join(".agenkitty/sessions/plan-drafts");
+    let left: Vec<_> = std::fs::read_dir(&saved)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// The prompt the session's log keeps for its plan draft.
+async fn replayed_prompt(cwd: &Path, id: &str) -> String {
+    let export = session_command(cwd, None, &["export", id]).await;
+    export["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|event| event["payload"]["plan_draft"]["prompt"].as_str())
+        .expect("the session's log marks the draft's start")
+        .to_owned()
+}

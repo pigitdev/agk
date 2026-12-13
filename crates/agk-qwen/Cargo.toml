@@ -12,10 +12,11 @@ description = "First-party Qwen/DashScope provider for AGK. Wraps the OpenAI-com
 agk = { workspace = true }
 agk-core = { workspace = true }
 agk-oai = { workspace = true }
-reqwest = { version = "0.12", default-features = false, features = [
+# TLS: rustls; `agk::server::http_client_builder` sets the trusted roots.
+reqwest = { version = "0.13", default-features = false, features = [
     "json",
     "stream",
-    "rustls-tls-webpki-roots",
+    "rustls",
 ] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

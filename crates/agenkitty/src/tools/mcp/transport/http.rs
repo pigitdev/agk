@@ -316,7 +316,7 @@ impl GuardedHttpClient {
         target: &ValidatedTarget,
         streaming: bool,
     ) -> Result<reqwest::Client, HttpTransportError> {
-        let mut builder = reqwest::Client::builder()
+        let mut builder = agk::server::http_client_builder()
             .redirect(Policy::none())
             .no_proxy()
             .connect_timeout(CONNECT_TIMEOUT)

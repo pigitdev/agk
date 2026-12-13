@@ -127,7 +127,7 @@ fn discovery_client(
     connect: std::time::Duration,
     idle: std::time::Duration,
 ) -> AgenkitResult<Client> {
-    Client::builder()
+    super::http_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(connect)
         .read_timeout(idle)

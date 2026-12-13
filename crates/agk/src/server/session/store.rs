@@ -54,7 +54,7 @@ impl ThreadId {
     /// Mint a fresh random id (base64url of 12 CSPRNG bytes — url/filename-safe).
     pub fn mint() -> SessionResult<Self> {
         let mut bytes = [0u8; 12];
-        getrandom::getrandom(&mut bytes)
+        getrandom::fill(&mut bytes)
             .map_err(|e| SessionError::Backend(format!("no secure RNG: {e}")))?;
         Ok(Self(format!(
             "t-{}",

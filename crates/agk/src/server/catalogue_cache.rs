@@ -57,7 +57,7 @@ impl CatalogueCache {
         {
             return Err(error("invalid catalogue URL"));
         }
-        let client = Client::builder()
+        let client = super::http_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(connect)
             .read_timeout(idle)

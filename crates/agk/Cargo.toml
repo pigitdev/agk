@@ -17,7 +17,7 @@ agk-core = { workspace = true }
 agk-primitives = { workspace = true }
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-toml = "0.8"
+toml = "1"
 tempfile = "3"
 # Authoring macros (`#[ai_tool]` / `#[ai_flow]`), re-exported as
 # `agk::{ai_tool, ai_flow}` (RFC-093 §D14). Server-only: the
@@ -30,24 +30,27 @@ serde_json = { workspace = true }
 # `fs`/`io-util` back the durable JSONL session store (W7).
 tokio = { version = "1", features = ["macros", "rt", "time", "sync", "fs", "io-util", "io-std", "process"] }
 # Type-driven JSON Schemas for robust structured output (§D10).
-schemars = "0.8"
+schemars = "1"
 futures = "0.3"
 rquickjs = { version = "0.15", features = ["futures"] }
 tokio-stream = "0.1"
-getrandom = "0.2"
+getrandom = "0.4"
 # Optional indexed SQLite session store (W7). Applications using another
 # SessionStore should not link SQLite into their host binaries.
-rusqlite = { version = "0.32", features = ["bundled"], optional = true }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
+rusqlite = { version = "0.44", features = ["bundled"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "form", "rustls"] }
+# The Mozilla roots every HTTP client trusts (see `server::http_client_builder`),
+# built in so a static binary works without a system trust store.
+webpki-root-certs = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # `multi_thread` so parallel-branch cancellation tests actually race.
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time", "sync"] }
 # Tests/examples derive JsonSchema on their structured-output types.
-schemars = "0.8"
+schemars = "1"
 # Capture emitted `agk.trace` events in flow/parallel trace-tree tests.
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true, features = ["registry", "std"] }
+tracing-subscriber = { workspace = true, features = ["fmt", "registry", "std"] }
 # Mock the OAuth token endpoint for the W6.3 flow tests (no network).
 wiremock = "0.6"
 axum = "0.8"

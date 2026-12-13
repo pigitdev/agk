@@ -85,7 +85,7 @@ fn decision_http() -> AgenkitResult<&'static reqwest::Client> {
     static HTTP: OnceLock<Result<reqwest::Client, reqwest::Error>> = OnceLock::new();
     HTTP.get_or_init(|| {
         // Google's authentication header is destination-bound, including on redirects.
-        reqwest::Client::builder()
+        agk::server::http_client_builder()
             .connect_timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())
             .build()

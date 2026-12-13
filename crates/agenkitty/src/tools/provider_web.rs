@@ -107,7 +107,7 @@ impl ProviderWeb {
                 }
             };
         }
-        let http = Client::builder()
+        let http = agk::server::http_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {

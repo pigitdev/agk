@@ -148,7 +148,7 @@ impl AnthropicProvider {
             // Connect timeout only on the shared client; a long reply, streamed
             // or not, is never cut off. `with_request_timeout` caps a
             // non-streaming request; `with_http_client` gives finer control.
-            http: reqwest::Client::builder()
+            http: agk::server::http_client_builder()
                 .connect_timeout(Duration::from_secs(15))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()

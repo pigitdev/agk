@@ -312,7 +312,7 @@ impl GuardedHttp {
 /// Build a client pinned to the target's validated addresses, with redirects
 /// disabled (we follow them manually so each hop is re-guarded).
 fn pinned_client(target: &ValidatedTarget) -> NetResult<reqwest::Client> {
-    reqwest::Client::builder()
+    agk::server::http_client_builder()
         .redirect(Policy::none())
         // Disable system/env proxies (HTTPS_PROXY/ALL_PROXY): a proxy would do
         // its own DNS + connection, bypassing the resolve_to_addrs pin and

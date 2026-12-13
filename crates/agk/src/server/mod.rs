@@ -12,6 +12,7 @@ pub mod credentials;
 pub mod embed;
 pub mod flow;
 pub mod generate;
+mod http;
 mod identity;
 /// Shared model↔tool loop primitives (the model call + tool dispatch + a trace
 /// observer) used by both the single-shot typed agent loop and the long-lived
@@ -65,6 +66,7 @@ pub use credentials::{EnvCredentials, ProviderCredential, ProviderCredentials, S
 pub use embed::{AiEmbedder, DynEmbedder, EmbedderRegistry};
 pub use flow::{AiFlowContext, Flow, FlowDef, FlowHandler, FlowRegistry, RetrieveBuilder};
 pub use generate::{Ai, AiStructured};
+pub use http::http_client_builder;
 pub use identity::{AuthUser, AuthenticationRequired, Permission, Principal, Role};
 pub use model::{Model, ModelInfo, PriceTier, Pricing, ThinkingStyle};
 pub use model_registry::{

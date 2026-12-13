@@ -150,7 +150,7 @@ impl OpenAiProvider {
             // endpoint fails fast. The request timeout covers the response
             // headers for SSE and the whole request for non-streaming calls.
             // Use `with_http_client` for finer transport control.
-            http: reqwest::Client::builder()
+            http: agk::server::http_client_builder()
                 .connect_timeout(Duration::from_secs(15))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()

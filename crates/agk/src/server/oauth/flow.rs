@@ -206,7 +206,10 @@ async fn post_token(config: &OAuthConfig, form: &[(&str, String)]) -> OAuthResul
     // JSON, but GitHub's token endpoint defaults to `application/x-www-form-
     // urlencoded` and only returns JSON when `Accept: application/json` is sent —
     // without this, `.json()` below fails with "error decoding response body".
-    let response = reqwest::Client::new()
+    let client = crate::server::http_client_builder()
+        .build()
+        .map_err(|err| OAuthError::Config(format!("could not initialize HTTP: {err}")))?;
+    let response = client
         .post(&config.token_url)
         .header(reqwest::header::ACCEPT, "application/json")
         .form(form)
@@ -253,7 +256,7 @@ impl TokenResponse {
 /// URL-safe random token for a PKCE verifier or CSRF state.
 fn random_url_token(len: usize) -> OAuthResult<String> {
     let mut bytes = vec![0u8; len];
-    getrandom::getrandom(&mut bytes)
+    getrandom::fill(&mut bytes)
         .map_err(|err| OAuthError::Config(format!("no secure RNG available: {err}")))?;
     Ok(agk_primitives::base64url_encode(&bytes))
 }

@@ -147,7 +147,7 @@ impl ChatRequest {
         let use_strict = request
             .json_schema
             .as_ref()
-            .is_some_and(|schema| strict_schema && !has_tools && is_strict_compatible(schema));
+            .is_some_and(|schema| strict_schema && !has_tools && strict_form(schema).is_some());
 
         let mut messages = Vec::new();
         let mut system = request.system.clone();
@@ -282,9 +282,10 @@ fn response_format(
     // output forces the model to emit the schema, which suppresses tool calls
     // (the agent loop sends both). In every other case fall back to JSON-object
     // mode (the model still returns a JSON object; the runtime validates it).
-    if strict_schema && !has_tools && is_strict_compatible(schema) {
-        let mut strict = schema.clone();
-        make_strict(&mut strict);
+    if strict_schema
+        && !has_tools
+        && let Some(strict) = strict_form(schema)
+    {
         Some(ResponseFormat::JsonSchema {
             json_schema: JsonSchemaSpec {
                 name: "agenkit_output".to_string(),
@@ -294,6 +295,77 @@ fn response_format(
         })
     } else {
         Some(ResponseFormat::JsonObject)
+    }
+}
+
+/// The schema as strict mode receives it, or `None` when OpenAI's strict subset
+/// can't express it.
+fn strict_form(schema: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut strict = schema.clone();
+    inline_described_refs(&mut strict);
+    if !is_strict_compatible(&strict) {
+        return None;
+    }
+    make_strict(&mut strict);
+    Some(strict)
+}
+
+/// Strict mode takes a `$ref` only on its own. schemars 1 puts a field's doc
+/// comment beside the reference (`{"$ref": ..., "description": ...}`), so such
+/// a node gets the definition copied in and keeps its own keys, as OpenAI's own
+/// SDK does. A type that reaches itself this way keeps the bare reference at
+/// the repeat and loses the keys beside it there, so the copying ends.
+fn inline_described_refs(schema: &mut serde_json::Value) {
+    let defs = match schema.get("$defs") {
+        Some(serde_json::Value::Object(defs)) => defs.clone(),
+        _ => serde_json::Map::new(),
+    };
+    inline_refs_in(schema, &defs, &mut Vec::new());
+}
+
+fn inline_refs_in(
+    node: &mut serde_json::Value,
+    defs: &serde_json::Map<String, serde_json::Value>,
+    inlining: &mut Vec<String>,
+) {
+    match node {
+        serde_json::Value::Object(map) => {
+            let reference = map
+                .get("$ref")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            if let Some(reference) = reference
+                && map.len() > 1
+            {
+                let name = reference.strip_prefix("#/$defs/").unwrap_or_default();
+                match defs.get(name) {
+                    Some(serde_json::Value::Object(def))
+                        if !inlining.iter().any(|open| open == name) =>
+                    {
+                        map.remove("$ref");
+                        for (key, value) in def {
+                            map.entry(key.clone()).or_insert_with(|| value.clone());
+                        }
+                        inlining.push(name.to_owned());
+                        for value in map.values_mut() {
+                            inline_refs_in(value, defs, inlining);
+                        }
+                        inlining.pop();
+                    }
+                    _ => map.retain(|key, _| key == "$ref"),
+                }
+                return;
+            }
+            for value in map.values_mut() {
+                inline_refs_in(value, defs, inlining);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for value in items {
+                inline_refs_in(value, defs, inlining);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -309,9 +381,9 @@ fn is_strict_compatible(schema: &serde_json::Value) -> bool {
 /// 400: a schema-valued `additionalProperties` (an open map like
 /// `HashMap<String, T>`), an `allOf`/`oneOf` combinator (strict supports only
 /// `anyOf`), or a draft-07 `definitions` block (strict expects `$defs`).
-/// schemars 0.8 emits these routinely — a doc-commented nested field wraps its
-/// `$ref` in `allOf`, a data-carrying enum becomes `oneOf` — so they must
-/// degrade to `json_object` instead of failing the request at the provider.
+/// schemars derives a data-carrying enum as `oneOf`, and older schemas wrap a
+/// documented reference in `allOf`, so these degrade to `json_object` instead
+/// of failing the request at the provider.
 fn contains_strict_incompatible(schema: &serde_json::Value) -> bool {
     match schema {
         serde_json::Value::Object(map) => {
@@ -1241,6 +1313,104 @@ mod tests {
         ));
     }
 
+    /// No node keeps a `$ref` with other keys beside it.
+    fn no_ref_has_company(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Object(map) => {
+                (!map.contains_key("$ref") || map.len() == 1)
+                    && map.values().all(no_ref_has_company)
+            }
+            serde_json::Value::Array(items) => items.iter().all(no_ref_has_company),
+            _ => true,
+        }
+    }
+
+    fn sent_strict_schema(schema: &serde_json::Value) -> serde_json::Value {
+        match response_format(Some(schema), true, false) {
+            Some(ResponseFormat::JsonSchema { json_schema }) => json_schema.schema,
+            _ => panic!("expected strict json_schema mode for {schema}"),
+        }
+    }
+
+    #[test]
+    fn a_documented_reference_is_copied_in_for_strict_mode() {
+        // schemars 1 shape: the field's doc comment sits beside its `$ref`.
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "answer": {"$ref": "#/$defs/Inner", "description": "the answer"}
+            },
+            "required": ["answer"],
+            "$defs": {"Inner": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}
+        });
+        let sent = sent_strict_schema(&schema);
+        assert!(no_ref_has_company(&sent), "{sent}");
+        let answer = &sent["properties"]["answer"];
+        assert_eq!(answer["description"], "the answer");
+        assert_eq!(answer["type"], "object");
+        assert_eq!(answer["additionalProperties"], false);
+        assert_eq!(answer["required"], serde_json::json!(["text"]));
+    }
+
+    #[test]
+    fn a_type_that_reaches_itself_is_copied_in_once() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"head": {"$ref": "#/$defs/Node", "description": "first"}},
+            "required": ["head"],
+            "$defs": {"Node": {
+                "type": "object",
+                "properties": {
+                    "label": {"type": "string"},
+                    "next": {"$ref": "#/$defs/Node", "description": "the one after"}
+                },
+                "required": ["label", "next"]
+            }}
+        });
+        let sent = sent_strict_schema(&schema);
+        assert!(no_ref_has_company(&sent), "{sent}");
+        assert_eq!(sent["properties"]["head"]["description"], "first");
+        assert_eq!(
+            sent["properties"]["head"]["properties"]["next"],
+            serde_json::json!({"$ref": "#/$defs/Node"})
+        );
+    }
+
+    #[test]
+    fn a_derived_schema_with_a_documented_field_reaches_strict_mode_whole() {
+        #[derive(Debug, PartialEq, serde::Deserialize, schemars::JsonSchema)]
+        struct Finding {
+            text: String,
+        }
+        #[derive(Debug, PartialEq, serde::Deserialize, schemars::JsonSchema)]
+        struct Review {
+            /// What the reviewer found.
+            finding: Finding,
+            note: Option<String>,
+            score: u32,
+        }
+        let schema = serde_json::to_value(schemars::schema_for!(Review)).unwrap();
+        let sent = sent_strict_schema(&schema);
+        assert!(no_ref_has_company(&sent), "{sent}");
+        assert_eq!(
+            sent["properties"]["finding"]["description"],
+            "What the reviewer found."
+        );
+        // An answer the strict schema allows (every field present, `note`
+        // null) reads back as the type.
+        let answer = serde_json::json!({"finding": {"text": "ok"}, "note": null, "score": 3});
+        assert_eq!(
+            serde_json::from_value::<Review>(answer).unwrap(),
+            Review {
+                finding: Finding {
+                    text: "ok".to_owned()
+                },
+                note: None,
+                score: 3
+            }
+        );
+    }
+
     #[test]
     fn tools_force_json_object_over_strict_schema() {
         // Strict json_schema would suppress tool calling, so a request that
@@ -1270,9 +1440,9 @@ mod tests {
 
     #[test]
     fn all_of_wrapped_ref_falls_back_to_json_object() {
-        // schemars 0.8 wraps a doc-commented nested struct field in
-        // `allOf: [{$ref}]`; strict mode rejects `allOf` with a 400, so the
-        // request must degrade instead.
+        // Older schemas (schemars 0.8 among them) wrap a doc-commented nested
+        // field in `allOf: [{$ref}]`; strict mode rejects `allOf` with a 400,
+        // so the request must degrade instead.
         let schema = serde_json::json!({
             "type": "object",
             "properties": {

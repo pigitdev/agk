@@ -36,6 +36,14 @@ pub const PLAN_RUN_TRANSCRIPT_REQUEST: &str = "_agk/plan/run_transcript";
 /// stands: agk drafted it here, or the person started it after reading it.
 pub const PLAN_TRUST_REQUEST: &str = "_agk/plan/trust";
 
+/// ACP extension method to stop a running plan now: its agents stop where
+/// they are, and the plan can carry on later.
+pub const PLAN_RUN_STOP_REQUEST: &str = "_agk/plan/run_stop";
+
+/// ACP extension method to delete a plan that isn't running: its files and
+/// worktrees go, and its branches stay where they hold work.
+pub const PLAN_DELETE_REQUEST: &str = "_agk/plan/delete";
+
 /// The JSON-RPC error code of a start refused because the plan came from
 /// elsewhere. Starting it again with `"trust": true` trusts it.
 pub const PLAN_UNTRUSTED_ERROR: i32 = -32011;

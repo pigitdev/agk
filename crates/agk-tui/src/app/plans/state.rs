@@ -70,6 +70,10 @@ pub(crate) enum PlanKeyAction {
     /// Start a plan from elsewhere, which the person held `s` to trust.
     StartTrusted(String),
     PauseRun(String),
+    /// Stop the run now: its agents stop where they are.
+    StopRun(String),
+    /// Delete the plan, its worktrees and its branches with no work.
+    DeletePlan(String),
     /// Answer a run's card; choices count from 1.
     AnswerCard {
         slug: String,
@@ -81,6 +85,14 @@ pub(crate) enum PlanKeyAction {
         slug: String,
         thread: String,
     },
+}
+
+/// A key pressed once that does something hard to undo, waiting for the
+/// same key again. Any other key lets it go.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Confirm {
+    Stop(String),
+    Delete(String),
 }
 
 /// State of the side pane holding the plan list, drafting view, and open plan tabs.
@@ -96,8 +108,13 @@ pub(crate) struct PlanPane {
     pub draft_actions: Vec<u64>,
     /// The last state agk sent of each of this workspace's plan runs.
     pub runs: HashMap<String, PlanRunStatus>,
-    /// Requests to start, pause or answer a run, whose failure is shown.
+    /// Requests to start, pause, stop or answer a run, whose failure is
+    /// shown.
     pub run_requests: Vec<(u64, String)>,
+    /// Requests to delete a plan, by the plan they delete.
+    pub delete_requests: Vec<(u64, String)>,
+    /// A key that waits to be pressed again.
+    pub confirm: Option<Confirm>,
     /// A plan that began waiting on the person while they were elsewhere:
     /// `^/` shows its Run view.
     pub waiting: Option<String>,
@@ -250,6 +267,32 @@ impl PlanPane {
 
     /// Close the active tab. Closing the last tab hides the pane and returns
     /// focus to the main conversation without stopping any plan.
+    /// The plan `slug` is deleted: its tabs close and the list forgets it.
+    pub(crate) fn deleted(&mut self, workspace: &Path, slug: &str) {
+        self.runs.remove(slug);
+        self.trust.remove(slug);
+        let active = self.tabs.get(self.active_tab).cloned();
+        self.tabs
+            .retain(|tab| !matches!(tab, PaneTab::Plan { slug: open, .. } if open == slug));
+        if self.agent.as_ref().is_some_and(|agent| agent.slug == slug) {
+            self.agent = None;
+        }
+        self.active_tab = active
+            .and_then(|active| {
+                self.tabs.iter().position(|tab| match (tab, &active) {
+                    (PaneTab::List { .. }, PaneTab::List { .. }) => true,
+                    (PaneTab::Plan { slug: a, .. }, PaneTab::Plan { slug: b, .. }) => a == b,
+                    _ => false,
+                })
+            })
+            .unwrap_or(0);
+        if self.tabs.is_empty() {
+            self.open_list(workspace);
+        } else {
+            self.refresh(workspace);
+        }
+    }
+
     pub(crate) fn close_active_tab(&mut self) {
         if self.tabs.is_empty() {
             self.open = false;
@@ -321,6 +364,8 @@ impl PlanPane {
             return PlanKeyAction::FocusMain;
         }
         let plain = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
+        // A key waiting to be pressed again goes with any other key.
+        let armed = self.confirm.take();
         if plain && key.code == KeyCode::Char('z') {
             self.toggle_zoom();
             return PlanKeyAction::None;
@@ -369,6 +414,32 @@ impl PlanPane {
                     self.focused = false;
                     self.zoomed = false;
                     PlanKeyAction::NewPlan
+                }
+                KeyCode::Char('d') if plain => {
+                    let Some(entry) = selected
+                        .checked_sub(1)
+                        .and_then(|index| self.entries.get(index))
+                    else {
+                        return PlanKeyAction::None;
+                    };
+                    let slug = entry.slug.clone();
+                    let title = entry.title.clone();
+                    if matches!(
+                        self.runs.get(&slug).map(|run| run.state),
+                        Some(RunState::Running | RunState::Pausing)
+                    ) {
+                        return PlanKeyAction::Flash(
+                            "This plan is running · stop it first with S in Run".to_owned(),
+                        );
+                    }
+                    if armed == Some(Confirm::Delete(slug.clone())) {
+                        return PlanKeyAction::DeletePlan(slug);
+                    }
+                    self.confirm = Some(Confirm::Delete(slug));
+                    PlanKeyAction::Flash(format!(
+                        "d again deletes {title} · its files and worktrees go; branches with \
+                         work stay"
+                    ))
                 }
                 KeyCode::Char('x') if plain => {
                     self.close_active_tab();
@@ -485,6 +556,24 @@ impl PlanPane {
                         }
                         None => PlanKeyAction::Flash("Press s in Doc to start it".to_owned()),
                     }
+                }
+                KeyCode::Char('S') if plain && *view == PlanViewTab::Run => {
+                    let slug = slug.clone();
+                    if !matches!(
+                        self.runs.get(&slug).map(|run| run.state),
+                        Some(RunState::Running | RunState::Pausing)
+                    ) {
+                        return PlanKeyAction::Flash("This plan isn't running".to_owned());
+                    }
+                    if armed == Some(Confirm::Stop(slug.clone())) {
+                        return PlanKeyAction::StopRun(slug);
+                    }
+                    self.confirm = Some(Confirm::Stop(slug));
+                    PlanKeyAction::Flash(
+                        "S again stops it now · its agents stop where they are, and p carries \
+                         it on"
+                            .to_owned(),
+                    )
                 }
                 KeyCode::Tab if key.modifiers.is_empty() => {
                     *view = view.next();

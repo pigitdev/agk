@@ -13,4 +13,4 @@ pub(crate) use drafts::{
     DraftRecord, DraftStore, EVENT_KEY, PlanDrafts, draft_dir, now_ms, valid_id,
 };
 pub(crate) use run::PlanRuns;
-pub(crate) use trust::PlanTrust;
+pub use trust::PlanTrust;

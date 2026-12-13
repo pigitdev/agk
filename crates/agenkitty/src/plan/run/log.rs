@@ -6,7 +6,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use agenkitty_core::ToolProfile;
-use agenkitty_core::plan::{TaskMark, TaskRunState};
+use agenkitty_core::plan::{PlanEffort, TaskMark, TaskRunState};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +47,29 @@ pub(super) enum RunEvent {
         /// can't hold without the person: it waits on a card, with no retry.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         blocked: bool,
+        /// Its agent never started, so the same turn again can't help.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unstarted: bool,
+    },
+    /// The plan's coordinator looked at a task that kept failing, and it
+    /// runs again from a fresh thread with this brief, model and effort.
+    Recovered {
+        task: u32,
+        brief: Vec<String>,
+        model: String,
+        effort: PlanEffort,
+        why: String,
+    },
+    /// The coordinator rewrote the plan's tasks and script after a task
+    /// failed. Tasks not yet done start again from nothing.
+    Replanned {
+        task: u32,
+        /// The failure that led to it.
+        after: String,
+        why: String,
+        /// The person reads the new plan before the run carries on.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        waits: bool,
     },
     /// A failed check's output went to an agent to fix.
     CheckFixed {
@@ -176,6 +199,15 @@ impl TaskProgress {
     }
 }
 
+/// How the coordinator changed a task that kept failing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TaskRecovery {
+    pub brief: Vec<String>,
+    pub model: String,
+    pub effort: PlanEffort,
+    pub why: String,
+}
+
 /// Where a task got to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct TaskProgress {
@@ -187,7 +219,13 @@ pub(super) struct TaskProgress {
     pub failed: bool,
     /// That failure was a block, which waits on a card.
     pub blocked: bool,
+    /// That failure came before its agent started.
+    pub unstarted: bool,
     pub last_error: Option<String>,
+    /// Every failure since the plan last changed, oldest first.
+    pub errors: Vec<String>,
+    /// The coordinator's change to it, once it kept failing.
+    pub recovery: Option<TaskRecovery>,
     /// Its work's commit, once its agent finished: `Some(None)` when it
     /// changed nothing.
     pub finished: Option<Option<String>>,
@@ -233,6 +271,10 @@ pub(super) struct Progress {
     pub last_card: u64,
     /// The thread of the agent that fixed each check, by step.
     pub fixers: HashMap<usize, String>,
+    /// The failure behind each replan, oldest first.
+    pub replans: Vec<String>,
+    /// Why the run waits on the person before it carries on.
+    pub note: Option<String>,
 }
 
 impl Progress {
@@ -284,6 +326,7 @@ impl Progress {
             RunEvent::Resumed => {
                 self.ended = None;
                 self.error = None;
+                self.note = None;
             }
             RunEvent::Paused => self.ended = Some(Ended::Paused),
             RunEvent::Stopped => self.ended = Some(Ended::Stopped),
@@ -298,6 +341,7 @@ impl Progress {
                 task.runs += 1;
                 task.failed = false;
                 task.blocked = false;
+                task.unstarted = false;
                 task.started_at_ms.get_or_insert(at_ms);
                 task.mark(at_ms, TaskRunState::Working);
             }
@@ -312,13 +356,59 @@ impl Progress {
                 task,
                 error,
                 blocked,
+                unstarted,
             } => {
                 let task = self.tasks.entry(task).or_default();
                 task.failures += 1;
                 task.failed = true;
                 task.blocked = blocked;
+                task.unstarted = unstarted;
+                task.errors.push(error.clone());
                 task.last_error = Some(error);
                 task.mark(at_ms, TaskRunState::Failed);
+            }
+            RunEvent::Recovered {
+                task,
+                brief,
+                model,
+                effort,
+                why,
+            } => {
+                let task = self.tasks.entry(task).or_default();
+                task.recovery = Some(TaskRecovery {
+                    brief,
+                    model,
+                    effort,
+                    why,
+                });
+                task.failed = false;
+                task.blocked = false;
+                task.unstarted = false;
+                task.thread = None;
+                task.mark(at_ms, TaskRunState::Waiting);
+            }
+            RunEvent::Replanned {
+                task,
+                after,
+                why,
+                waits,
+            } => {
+                for progress in self.tasks.values_mut() {
+                    if progress.finished.is_none() && !progress.dropped {
+                        let marks = std::mem::take(&mut progress.marks);
+                        *progress = TaskProgress {
+                            marks,
+                            ..TaskProgress::default()
+                        };
+                        progress.mark(at_ms, TaskRunState::Waiting);
+                    }
+                }
+                self.replans.push(after);
+                if waits {
+                    self.note = Some(format!(
+                        "Replanned after task {task} failed: {why} Read the plan, then carry on."
+                    ));
+                }
             }
             RunEvent::CheckFixed { step, thread, .. } => {
                 if let Some(thread) = thread {
@@ -389,6 +479,7 @@ mod tests {
                 task: 1,
                 error: "it broke".to_owned(),
                 blocked: false,
+                unstarted: false,
             },
             RunEvent::TaskStarted {
                 task: 1,
@@ -443,6 +534,77 @@ mod tests {
         assert!(progress.checks_failed.is_empty());
         assert_eq!(progress.last_card, 4);
         assert_eq!(progress.ended, Some(Ended::Paused));
+    }
+
+    #[test]
+    fn a_changed_task_and_a_new_plan_start_their_tasks_again() {
+        let failed = |task: u32, error: &str| RunEvent::TaskFailed {
+            task,
+            error: error.to_owned(),
+            blocked: false,
+            unstarted: task == 2,
+        };
+        let mut progress = Progress::from_events(vec![
+            (1, failed(1, "locked")),
+            (2, failed(1, "still locked")),
+            (3, failed(2, "no such model")),
+            (
+                4,
+                RunEvent::TaskFinished {
+                    task: 3,
+                    commit: None,
+                },
+            ),
+        ]);
+        let two = &progress.tasks[&2];
+        assert!(two.unstarted && two.failed);
+        assert_eq!(progress.tasks[&1].errors, ["locked", "still locked"]);
+
+        progress.apply(
+            5,
+            RunEvent::Recovered {
+                task: 1,
+                brief: vec!["Done when it's copied.".to_owned()],
+                model: "local/other".to_owned(),
+                effort: PlanEffort::High,
+                why: "It was locked.".to_owned(),
+            },
+        );
+        let one = &progress.tasks[&1];
+        assert!(!one.failed);
+        assert_eq!(
+            one.recovery
+                .as_ref()
+                .map(|recovery| recovery.model.as_str()),
+            Some("local/other")
+        );
+        assert_eq!(one.failures, 2, "its failures still count");
+
+        progress.apply(
+            6,
+            RunEvent::Replanned {
+                task: 1,
+                after: "still locked".to_owned(),
+                why: "Task 1 copies instead.".to_owned(),
+                waits: true,
+            },
+        );
+        let one = &progress.tasks[&1];
+        assert!(one.recovery.is_none() && one.errors.is_empty() && one.failures == 0);
+        assert!(
+            !progress.tasks[&2].unstarted,
+            "every unfinished task starts again"
+        );
+        assert!(progress.tasks[&3].finished.is_some(), "finished work stays");
+        assert_eq!(progress.replans, ["still locked"]);
+        assert_eq!(
+            progress.note.as_deref(),
+            Some(
+                "Replanned after task 1 failed: Task 1 copies instead. Read the plan, then carry on."
+            )
+        );
+        progress.apply(7, RunEvent::Resumed);
+        assert_eq!(progress.note, None);
     }
 
     #[test]

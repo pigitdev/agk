@@ -1236,6 +1236,16 @@ impl<'a> App<'a> {
             }
             if let Some(index) = self
                 .plans
+                .delete_requests
+                .iter()
+                .position(|(id, _)| *id == request)
+            {
+                let (_, slug) = self.plans.delete_requests.remove(index);
+                self.plan_deleted(&slug, frame);
+                return;
+            }
+            if let Some(index) = self
+                .plans
                 .run_requests
                 .iter()
                 .position(|(id, _)| *id == request)

@@ -66,6 +66,7 @@ fn run(workspace: &std::path::Path, state: RunState, cards: Vec<RunCard>) -> Pla
         tasks: vec![task(1, TaskRunState::Working)],
         cards,
         error: None,
+        note: None,
     }
 }
 
@@ -486,4 +487,105 @@ fn a_plan_from_elsewhere_opens_with_start_held_and_a_refusal_comes_back_to_it() 
     }));
     assert!(app.plans.came_from_elsewhere("docs-for-plan"));
     assert_eq!(view_of(&app.plans), PlanViewTab::Doc);
+}
+
+#[test]
+fn stop_and_delete_wait_for_their_key_again() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    write_plan_file(dir.path(), "docs-for-plan.md", PLAIN_PLAN_MD);
+    let mut pane = PlanPane::default();
+    pane.open_plan(dir.path(), "docs-for-plan");
+    pane.run_status(dir.path(), run(dir.path(), RunState::Running, Vec::new()));
+    press(&mut pane, KeyCode::Tab, dir.path());
+
+    let stop = |pane: &mut PlanPane| press(pane, KeyCode::Char('S'), dir.path());
+    assert!(matches!(stop(&mut pane), PlanKeyAction::Flash(why) if why.starts_with("S again")));
+    assert_eq!(
+        stop(&mut pane),
+        PlanKeyAction::StopRun("docs-for-plan".to_owned())
+    );
+    // Any other key in between lets it go.
+    stop(&mut pane);
+    press(&mut pane, KeyCode::Char('j'), dir.path());
+    assert!(matches!(stop(&mut pane), PlanKeyAction::Flash(_)));
+
+    // A running plan isn't deleted; a stopped one is, on a second d.
+    pane.open_list(dir.path());
+    let delete = |pane: &mut PlanPane| press(pane, KeyCode::Char('d'), dir.path());
+    assert_eq!(
+        delete(&mut pane),
+        PlanKeyAction::Flash("This plan is running · stop it first with S in Run".to_owned())
+    );
+    pane.run_status(dir.path(), run(dir.path(), RunState::Stopped, Vec::new()));
+    assert!(
+        matches!(delete(&mut pane), PlanKeyAction::Flash(why) if why.starts_with("d again deletes Docs for /plan"))
+    );
+    assert_eq!(
+        delete(&mut pane),
+        PlanKeyAction::DeletePlan("docs-for-plan".to_owned())
+    );
+}
+
+#[test]
+fn a_deleted_plan_closes_its_tabs_and_leaves_the_list() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    write_plan_file(dir.path(), "docs-for-plan.md", PLAIN_PLAN_MD);
+    let mut app = app_in(dir.path());
+    app.plans.open_plan(dir.path(), "docs-for-plan");
+    app.plans.open_list(dir.path());
+    app.plans.open_plan(dir.path(), "docs-for-plan");
+    app.plans
+        .delete_requests
+        .push((21, "docs-for-plan".to_owned()));
+    std::fs::remove_dir_all(dir.path().join(".agenkitty")).expect("agk deletes the files");
+    app.receive(&json!({
+        "jsonrpc": "2.0", "id": 21,
+        "result": {"slug": "docs-for-plan", "kept": ["plan/docs-for-plan"]}
+    }));
+    assert!(matches!(app.plans.active(), Some(PaneTab::List { .. })));
+    assert_eq!(app.plans.tabs.len(), 1);
+    assert!(app.plans.entries.is_empty());
+    let (rows, _) = render_text(&mut app, 120, 30);
+    let screen = rows.join("\n");
+    assert!(
+        screen.contains("Deleted docs-for-plan · kept plan/docs-for-plan with its work"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn a_rewritten_plan_says_so_in_run_and_running_offers_stop() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    write_plan_file(dir.path(), "docs-for-plan.md", PLAIN_PLAN_MD);
+    let mut app = app_in(dir.path());
+    app.plans.open_plan(dir.path(), "docs-for-plan");
+    app.receive(&json!({
+        "jsonrpc": "2.0",
+        "method": PLAN_RUN_STATUS_EVENT,
+        "params": run(dir.path(), RunState::Running, Vec::new()),
+    }));
+    press(&mut app.plans, KeyCode::Tab, dir.path());
+    let (rows, _) = render_text(&mut app, 120, 30);
+    assert!(rows.join("\n").contains("S stop"), "{rows:#?}");
+
+    let mut paused = run(dir.path(), RunState::Paused, Vec::new());
+    paused.note = Some(
+        "Replanned after task 1 failed: the docs move to docs/plans. Read the plan, then carry on."
+            .to_owned(),
+    );
+    app.receive(&json!({
+        "jsonrpc": "2.0",
+        "method": PLAN_RUN_STATUS_EVENT,
+        "params": paused,
+    }));
+    let (rows, _) = render_text(&mut app, 120, 30);
+    let screen = rows.join("\n");
+    for wanted in [
+        "THE PLAN CHANGED",
+        "Replanned after task 1 failed:",
+        "p resume",
+    ] {
+        assert!(screen.contains(wanted), "{wanted:?} in\n{screen}");
+    }
+    assert!(!screen.contains("S stop"), "{screen}");
 }

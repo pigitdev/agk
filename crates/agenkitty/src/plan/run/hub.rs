@@ -1,6 +1,6 @@
 //! The plan runs going in this agk. They run apart from any connection:
-//! each connection hears how all of them go, and any can pause one or
-//! answer its cards.
+//! each connection hears how all of them go, and any can pause or stop one,
+//! answer its cards, or delete a plan that isn't running.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,7 @@ use agenkitty_core::plan::{PLANS_DIR, PlanRunStatus};
 use anyhow::{Result, bail};
 use tokio::sync::mpsc;
 
+use super::delete::{self, Deleted};
 use super::engine::{PlanRun, RunControl, RunHost, RunLock, RunRequest};
 use super::harness::RunWatcher;
 
@@ -94,6 +95,24 @@ impl PlanRuns {
             hub.held.insert(key, lock);
         });
         Ok(())
+    }
+
+    /// Delete the plan `slug` of `workspace`, unless a run has it.
+    pub(crate) async fn delete(&self, workspace: &Path, slug: &str) -> Result<Deleted> {
+        let key = key(workspace, slug);
+        let lock = {
+            let mut hub = self.hub();
+            if hub.running.contains_key(&key) {
+                bail!("This plan is running; stop it first");
+            }
+            match hub.held.remove(&key) {
+                Some(lock) => lock,
+                None => RunLock::take(workspace, slug)?,
+            }
+        };
+        let deleted = delete::delete(workspace, slug, lock).await?;
+        self.hub().statuses.remove(&key);
+        Ok(deleted)
     }
 
     fn tell(&self, key: &Path, status: &PlanRunStatus) {

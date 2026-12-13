@@ -144,8 +144,9 @@ Script rules:
 
 ## Choosing a model and an effort
 
-- **Use only allowed models:** those in `workers.models`, at no more than
-  `workers.effort`.
+- **Use only allowed models:** those listed for this session, written exactly
+  as listed, and in `workers.models`, at no more than `workers.effort`. A
+  name that isn't on the list can't run, so agk sends the draft back.
 - **Reading, searching, copying a pattern:** a fast, cheap model at low effort.
 - **Edits with an exact brief:** a mid model at medium effort.
 - **Judgement:** layout, API shape and naming need a strong model at high effort.
@@ -161,8 +162,17 @@ Your part ends with the draft: agk runs the script. Plan for what it does.
   commits its work; when every task in a group is done, agk merges them and
   runs the checks after the group.
 - A task that fails runs once more with its error, one effort level higher
-  within the plan's limit. A second failure, or a worker blocked by
-  something outside its task, waits for the user on a card.
+  within the plan's limit.
+- A second failure, a worker blocked by something outside its task, or an
+  agent that couldn't start goes to the coordinator. It reads the errors
+  and the task's work, then gives the task a new brief, model or effort
+  within the plan's limits, and the task starts again from a fresh thread.
+  It can ask for a new plan instead, or for the user.
+- When the changed task fails too, the coordinator rewrites the tasks the
+  plan has left. Groups already taken stay as they are, and new tasks get
+  numbers above any used. Unless `answers` is `all`, the run then pauses
+  for the user to read the new plan. A task that fails the same way after
+  a new plan, or is blocked after its change, waits on a card.
 - A failed check goes to an agent, on the coordinator's model, with all of
   its output; the check runs again after the fix. If it fails again, or the
   fix can't be made, the user decides on a card.

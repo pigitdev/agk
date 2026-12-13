@@ -1,12 +1,12 @@
-//! Plan runs as the conversation sees them: starting, pausing and
-//! answering a run, and what a run's news means here.
+//! Plan runs as the conversation sees them: starting, pausing, stopping
+//! and answering a run, deleting a plan, and what a run's news means here.
 
 use anyhow::Result;
 use serde_json::{Value, json};
 
 use agenkitty_core::plan::{
-    PLAN_RUN_ANSWER_REQUEST, PLAN_RUN_PAUSE_REQUEST, PLAN_RUN_REQUEST, PLAN_RUN_TRANSCRIPT_REQUEST,
-    PLAN_TRUST_REQUEST, PlanRunStatus,
+    PLAN_DELETE_REQUEST, PLAN_RUN_ANSWER_REQUEST, PLAN_RUN_PAUSE_REQUEST, PLAN_RUN_REQUEST,
+    PLAN_RUN_STOP_REQUEST, PLAN_RUN_TRANSCRIPT_REQUEST, PLAN_TRUST_REQUEST, PlanRunStatus,
 };
 
 use super::App;
@@ -123,6 +123,45 @@ impl App<'_> {
     pub(super) async fn pause_plan_run(&mut self, slug: &str) -> Result<()> {
         self.plan_run_request(PLAN_RUN_PAUSE_REQUEST, slug, Value::Null)
             .await
+    }
+
+    pub(super) async fn stop_plan_run(&mut self, slug: &str) -> Result<()> {
+        self.plan_run_request(PLAN_RUN_STOP_REQUEST, slug, Value::Null)
+            .await
+    }
+
+    /// Ask agk to delete the plan `slug`.
+    pub(super) async fn delete_plan(&mut self, slug: &str) -> Result<()> {
+        let Some(client) = self.client.as_mut() else {
+            self.flash("Open a session from /accounts to delete a plan");
+            return Ok(());
+        };
+        let id = client
+            .plan_run(PLAN_DELETE_REQUEST, json!({"slug": slug}))
+            .await?;
+        self.plans.delete_requests.push((id, slug.to_owned()));
+        Ok(())
+    }
+
+    /// agk's answer to deleting the plan `slug`.
+    pub(super) fn plan_deleted(&mut self, slug: &str, frame: &Value) {
+        if let Some(error) = frame["error"]["message"].as_str() {
+            self.show_notice(Notice::error(error));
+            return;
+        }
+        self.plans.deleted(&self.options.workspace, slug);
+        let kept: Vec<&str> = frame["result"]["kept"]
+            .as_array()
+            .map(|kept| kept.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if kept.is_empty() {
+            self.flash(format!("Deleted {slug}"));
+        } else {
+            self.flash(format!(
+                "Deleted {slug} · kept {} with its work",
+                kept.join(", ")
+            ));
+        }
     }
 
     pub(super) async fn answer_plan_card(

@@ -1429,3 +1429,52 @@ async fn a_plan_from_elsewhere_waits_for_trust_and_only_its_own_agents_are_read(
         .unwrap();
     assert!(answer(wire)["error"].is_object());
 }
+
+#[tokio::test]
+async fn stop_needs_a_running_plan_and_delete_takes_a_plans_files() {
+    use agenkitty_core::plan::{PLAN_DELETE_REQUEST, PLAN_RUN_STOP_REQUEST, PLANS_DIR};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let plans = root.join(PLANS_DIR);
+    std::fs::create_dir_all(&plans).unwrap();
+    for file in ["gone.md", "gone.js", "gone.log.jsonl"] {
+        std::fs::write(plans.join(file), "").unwrap();
+    }
+    std::fs::write(plans.join("other.md"), "").unwrap();
+    let (mut agent, id) = tool_agent(&root).await;
+    let mut ask = async |method: &str, slug: &str| -> Value {
+        let mut wire = Vec::new();
+        agent
+            .handle(
+                Request {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(1)),
+                    method: method.into(),
+                    params: json!({"sessionId": id, "slug": slug}),
+                },
+                &mut wire,
+            )
+            .await
+            .unwrap();
+        serde_json::from_str(String::from_utf8(wire).unwrap().lines().last().unwrap()).unwrap()
+    };
+
+    let stopped = ask(PLAN_RUN_STOP_REQUEST, "gone").await;
+    assert_eq!(stopped["error"]["message"], "That plan isn't running");
+
+    // A name that isn't a plan's never reaches the files.
+    let refused = ask(PLAN_DELETE_REQUEST, "../other").await;
+    assert_eq!(refused["error"]["message"], "A plan name is required");
+
+    let deleted = ask(PLAN_DELETE_REQUEST, "gone").await;
+    assert_eq!(deleted["result"]["kept"], json!([]), "{deleted}");
+    let left: Vec<_> = std::fs::read_dir(&plans)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(left, ["other.md"]);
+
+    let again = ask(PLAN_DELETE_REQUEST, "gone").await;
+    assert_eq!(again["error"]["message"], "There is no plan by that name");
+}

@@ -105,6 +105,8 @@ pub(super) struct Job {
     pub why: Why,
     /// How to tell it's done, which its worker's turn works toward.
     pub goal: Option<String>,
+    /// Why the coordinator changed the task after it kept failing.
+    pub recovered: Option<String>,
 }
 
 /// Do `job` and commit its work on the task's branch. Returns the commit,
@@ -231,6 +233,12 @@ fn prompt(crew: &Crew, job: &Job) -> String {
                 prompt.push_str(line);
                 prompt.push('\n');
             }
+            if let Some(why) = &job.recovered {
+                prompt.push_str(&format!(
+                    "\nEarlier attempts at this task failed, so its brief changed: {why}\n\
+                     Your worktree may hold their changes. Keep what helps and undo the rest.\n"
+                ));
+            }
             prompt
         }
         Why::Retry(error) => format!(
@@ -246,7 +254,7 @@ fn prompt(crew: &Crew, job: &Job) -> String {
     }
 }
 
-fn thinking(effort: PlanEffort) -> ThinkingLevel {
+pub(super) fn thinking(effort: PlanEffort) -> ThinkingLevel {
     match effort {
         PlanEffort::Off => ThinkingLevel::Off,
         PlanEffort::Minimal => ThinkingLevel::Minimal,

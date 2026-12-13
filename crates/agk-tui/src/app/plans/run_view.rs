@@ -208,6 +208,15 @@ pub(super) fn build_run_lines(
             lines.push(Line::styled(wrapped, surface::fault()));
         }
     }
+    // Why the run waits on the person, such as a plan its coordinator
+    // rewrote.
+    if let Some(note) = &run.note {
+        lines.push(Line::default());
+        lines.push(Line::styled("THE PLAN CHANGED", surface::accent_plain()));
+        for wrapped in wrap_text(&safe_text(note), w) {
+            lines.push(Line::styled(wrapped, surface::foreground()));
+        }
+    }
     if !run.cards.is_empty() {
         lines.push(Line::default());
         lines.push(Line::styled("NEEDS YOU", surface::accent_plain()));

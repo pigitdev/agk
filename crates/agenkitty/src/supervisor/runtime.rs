@@ -582,6 +582,14 @@ impl FrameworkRunner {
             .map(|settings| settings.workspace.as_path())
     }
 
+    /// The models a session of this runner can use. Empty without session
+    /// settings.
+    pub(crate) fn session_models(&self) -> &[String] {
+        self.settings
+            .as_ref()
+            .map_or(&[], |settings| settings.models.as_slice())
+    }
+
     pub(crate) fn model_registry(&self) -> &Arc<agk::server::ModelRegistry> {
         self.agenkit.model_registry()
     }

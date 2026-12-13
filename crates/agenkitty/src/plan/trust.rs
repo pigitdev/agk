@@ -20,24 +20,38 @@ use super::draft::plans_dir_inside;
 
 /// The plans this user trusts, in one file of their own.
 #[derive(Clone, Debug)]
-pub(crate) struct PlanTrust {
+pub struct PlanTrust {
     path: PathBuf,
 }
 
 impl PlanTrust {
-    pub(crate) fn new(path: PathBuf) -> Self {
+    pub fn new(path: PathBuf) -> Self {
         Self { path }
     }
 
     /// Whether the plan `slug` of `workspace` is trusted as it stands now.
-    pub(crate) fn is_trusted(&self, workspace: &Path, slug: &str) -> Result<bool> {
+    pub fn is_trusted(&self, workspace: &Path, slug: &str) -> Result<bool> {
         let fingerprint = fingerprint(workspace, slug)?;
         Ok(self.read()?.get(&key(workspace, slug)) == Some(&fingerprint))
     }
 
     /// Trust the plan `slug` of `workspace` as it stands now.
-    pub(crate) fn trust(&self, workspace: &Path, slug: &str) -> Result<()> {
+    pub fn trust(&self, workspace: &Path, slug: &str) -> Result<()> {
         let fingerprint = fingerprint(workspace, slug)?;
+        self.change(|trusted| {
+            trusted.insert(key(workspace, slug), fingerprint);
+        })
+    }
+
+    /// Stop trusting the plan `slug` of `workspace`, once it is deleted: a
+    /// new plan by its name asks again.
+    pub fn forget(&self, workspace: &Path, slug: &str) -> Result<()> {
+        self.change(|trusted| {
+            trusted.remove(&key(workspace, slug));
+        })
+    }
+
+    fn change(&self, change: impl FnOnce(&mut BTreeMap<String, String>)) -> Result<()> {
         let parent = self
             .path
             .parent()
@@ -52,7 +66,7 @@ impl PlanTrust {
             .context("Could not open the plan trust lock")?;
         lock.lock().context("Could not lock the plan trust file")?;
         let mut trusted = self.read()?;
-        trusted.insert(key(workspace, slug), fingerprint);
+        change(&mut trusted);
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
         file.write_all(&serde_json::to_vec_pretty(&trusted)?)?;
         file.persist(&self.path).map_err(|error| error.error)?;
@@ -158,5 +172,18 @@ mod tests {
         let script = dir.path().join(PLANS_DIR).join("one.js");
         std::fs::write(&script, SCRIPT.replace("low", "high")).expect("a new script");
         assert!(!trust.is_trusted(dir.path(), "one").expect("it reads"));
+    }
+
+    #[test]
+    fn a_deleted_plan_is_trusted_no_more() {
+        let dir = workspace();
+        let state = tempfile::tempdir().expect("a state folder");
+        let trust = PlanTrust::new(state.path().join("plan-trust.json"));
+        trust.trust(dir.path(), "one").expect("it is trusted");
+        trust.forget(dir.path(), "one").expect("it is forgotten");
+        assert!(!trust.is_trusted(dir.path(), "one").expect("it reads"));
+        trust
+            .forget(dir.path(), "two")
+            .expect("forgetting a stranger is fine");
     }
 }

@@ -5,9 +5,9 @@ use std::task::Poll;
 use std::time::Duration;
 
 use agenkitty_core::plan::{
-    PLAN_DRAFT_DISMISS_REQUEST, PLAN_DRAFT_REQUEST, PLAN_DRAFT_RETRY_REQUEST,
-    PLAN_RUN_ANSWER_REQUEST, PLAN_RUN_PAUSE_REQUEST, PLAN_RUN_REQUEST, PLAN_RUN_TRANSCRIPT_REQUEST,
-    PLAN_TRUST_REQUEST,
+    PLAN_DELETE_REQUEST, PLAN_DRAFT_DISMISS_REQUEST, PLAN_DRAFT_REQUEST, PLAN_DRAFT_RETRY_REQUEST,
+    PLAN_RUN_ANSWER_REQUEST, PLAN_RUN_PAUSE_REQUEST, PLAN_RUN_REQUEST, PLAN_RUN_STOP_REQUEST,
+    PLAN_RUN_TRANSCRIPT_REQUEST, PLAN_TRUST_REQUEST,
 };
 use agk_core::ThinkingLevel;
 use agk_core::stream::{
@@ -561,7 +561,8 @@ impl Agent {
         Ok(plan_drafts::start(&self.options, runner, request, id))
     }
 
-    /// Start, pause or carry on a plan run, or answer one of its cards.
+    /// Start, pause, stop or carry on a plan run, answer one of its cards,
+    /// or delete a plan.
     async fn plan_run_action(&self, method: &str, id: Value, params: &Value) -> Value {
         let Some(session_id) = params["sessionId"].as_str() else {
             return error(id, -32602, "A session ID is required");
@@ -577,6 +578,8 @@ impl Agent {
             PLAN_RUN_PAUSE_REQUEST => {
                 plan_runs::pause(options, runner, &session.options, session_id, id, params).await
             }
+            PLAN_RUN_STOP_REQUEST => plan_runs::stop(options, runner, id, params),
+            PLAN_DELETE_REQUEST => plan_runs::delete(options, runner, id, params).await,
             _ => plan_runs::answer(options, runner, id, params).await,
         }
     }
@@ -674,9 +677,11 @@ impl Agent {
             "_io.github.pigitdev.agk/session/fork" => self.session_action(id, &params, true).await,
             "_io.github.pigitdev.agk/session/export" => self.export_session(id, &params).await,
             PLAN_DRAFT_RETRY_REQUEST => self.plan_draft_action(id, &params, true),
-            PLAN_RUN_REQUEST | PLAN_RUN_PAUSE_REQUEST | PLAN_RUN_ANSWER_REQUEST => {
-                self.plan_run_action(&request.method, id, &params).await
-            }
+            PLAN_RUN_REQUEST
+            | PLAN_RUN_PAUSE_REQUEST
+            | PLAN_RUN_STOP_REQUEST
+            | PLAN_RUN_ANSWER_REQUEST
+            | PLAN_DELETE_REQUEST => self.plan_run_action(&request.method, id, &params).await,
             PLAN_DRAFT_DISMISS_REQUEST => self.plan_draft_action(id, &params, false),
             PLAN_RUN_TRANSCRIPT_REQUEST => self.plan_run_transcript(id, &params).await,
             PLAN_TRUST_REQUEST => match params["sessionId"]

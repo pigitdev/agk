@@ -72,6 +72,8 @@ struct Fixture {
     _dir: tempfile::TempDir,
     repo: PathBuf,
     worktrees: PathBuf,
+    /// Where agk keeps the plans it trusts.
+    trust: PathBuf,
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -110,6 +112,7 @@ fn fixture() -> Fixture {
     Fixture {
         _dir: dir,
         worktrees: root.join("data/worktrees"),
+        trust: root.join("data/plan-trust.json"),
         repo,
     }
 }
@@ -238,6 +241,7 @@ async fn run_to_end(
         checker,
         watcher: Arc::new(Statuses(sender)),
         worktrees: Some(fixture.worktrees.clone()),
+        trust: Some(crate::plan::PlanTrust::new(fixture.trust.clone())),
     };
     let (run, control): (PlanRun, RunControl) =
         PlanRun::new(request, host, lock).expect("the run is set up");
@@ -357,9 +361,10 @@ async fn a_three_group_plan_runs_to_done_on_its_own_branch() {
 }
 
 #[tokio::test]
-async fn a_task_that_fails_twice_waits_on_a_card_and_can_be_dropped() {
+async fn a_task_the_coordinator_cant_help_waits_on_a_card_and_can_be_dropped() {
     let fixture = fixture();
     let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");
+    // The mock coordinator only ever says "Done.", which isn't an answer.
     let (status, cards, _) = run_to_end(
         &fixture,
         request(&fixture, ToolProfile::Auto),
@@ -367,9 +372,15 @@ async fn a_task_that_fails_twice_waits_on_a_card_and_can_be_dropped() {
         Arc::new(SandboxChecker),
         lock,
         |card| {
-            if card.title == "Task 2 failed twice" {
-                assert_eq!(card.detail.as_deref(), Some("still locked"));
-                Reply::Choose(1)
+            if card.title == "Task 2 needs you" {
+                let detail = card.detail.as_deref().unwrap_or_default();
+                assert!(detail.starts_with("still locked\n\n"), "{detail}");
+                assert!(detail.contains("couldn't look into it"), "{detail}");
+                assert_eq!(
+                    card.choices,
+                    ["Run it again", "Replan", "Drop it", "Stop the plan"]
+                );
+                Reply::Choose(2)
             } else {
                 allow_everything(card)
             }
@@ -377,7 +388,7 @@ async fn a_task_that_fails_twice_waits_on_a_card_and_can_be_dropped() {
     )
     .await;
     assert_eq!(status.state, RunState::Done, "{status:#?}");
-    assert!(cards.iter().any(|card| card.title == "Task 2 failed twice"));
+    assert!(cards.iter().any(|card| card.title == "Task 2 needs you"));
     let two = status
         .tasks
         .iter()
@@ -460,6 +471,10 @@ async fn a_blocked_task_waits_on_a_card_without_running_again() {
     let mut provider = MockProvider::new("local")
         .default_text("Done.")
         .on_prompt_text(
+            "keeps failing",
+            "```json\n{\"action\": \"ask\", \"why\": \"Only you can mount the disk.\"}\n```",
+        )
+        .on_prompt_text(
             "Your task, 2:",
             "BLOCKED: two.txt is on a disk that isn't mounted",
         );
@@ -482,12 +497,12 @@ async fn a_blocked_task_waits_on_a_card_without_running_again() {
         Arc::new(SandboxChecker),
         lock,
         |card| {
-            if card.title == "Task 2 is blocked" {
+            if card.title == "Task 2 needs you" {
                 assert_eq!(
                     card.detail.as_deref(),
-                    Some("two.txt is on a disk that isn't mounted")
+                    Some("two.txt is on a disk that isn't mounted\n\nOnly you can mount the disk.")
                 );
-                Reply::Choose(1)
+                Reply::Choose(2)
             } else {
                 allow_everything(card)
             }
@@ -495,7 +510,7 @@ async fn a_blocked_task_waits_on_a_card_without_running_again() {
     )
     .await;
     assert_eq!(status.state, RunState::Done, "{status:#?}");
-    assert!(cards.iter().any(|card| card.title == "Task 2 is blocked"));
+    assert!(cards.iter().any(|card| card.title == "Task 2 needs you"));
     assert_eq!(task_starts(&fixture, 2), 1, "a block isn't retried");
 }
 
@@ -710,8 +725,8 @@ async fn an_agent_that_ends_saying_and_changing_nothing_did_not_do_its_task() {
         Arc::new(FlakyChecker(AtomicUsize::new(1))),
         lock,
         |card| {
-            if card.title == "Task 2 failed twice" {
-                Reply::Choose(1)
+            if card.title == "Task 2 needs you" {
+                Reply::Choose(2)
             } else {
                 allow_everything(card)
             }
@@ -720,10 +735,280 @@ async fn an_agent_that_ends_saying_and_changing_nothing_did_not_do_its_task() {
     .await;
     let card = cards
         .iter()
-        .find(|card| card.title == "Task 2 failed twice")
+        .find(|card| card.title == "Task 2 needs you")
         .expect("task 2 waits on the person");
-    assert_eq!(
-        card.detail.as_deref(),
-        Some("Its agent ended with no reply and no changes")
+    assert!(
+        card.detail.as_deref().is_some_and(
+            |detail| detail.starts_with("Its agent ended with no reply and no changes")
+        ),
+        "{card:?}"
     );
+}
+
+/// Task 2 fails until its brief says to copy one.txt; tasks 1, 3 and 4
+/// write their files. `rules` come first, so they answer before task 2's
+/// failure does.
+fn provider_with(rules: &[(&str, &str)]) -> MockProvider {
+    // The coordinator's briefs say when a task is done, so its goal is
+    // checked. The check quotes the task, so it answers first.
+    let mut provider = MockProvider::new("local")
+        .default_text("Done.")
+        .on_prompt_structured(
+            "\n\nConversation:\n",
+            json!({"verdict": "met", "reason": "two.txt is there"}),
+        );
+    for (prompt, reply) in rules {
+        provider = provider.on_prompt_text(*prompt, *reply);
+    }
+    provider = provider
+        .on_prompt_tool(
+            "Copy one.txt to two.txt.",
+            "fs.write",
+            json!({"path": "two.txt", "content": "two\n"}),
+        )
+        .on_prompt_text("Your task, 2:", "FAILED: two.txt is locked")
+        .on_prompt_text("attempt at task 2", "FAILED: still locked");
+    for (number, name) in [(1, "one"), (3, "three"), (4, "four")] {
+        provider = provider.on_prompt_tool(
+            format!("Your task, {number}:"),
+            "fs.write",
+            json!({"path": format!("{name}.txt"), "content": format!("{name}\n")}),
+        );
+    }
+    provider
+}
+
+fn harness_with(fixture: &Fixture, provider: MockProvider) -> Arc<dyn AgentHarness> {
+    Arc::new(AgkHarness::new(Arc::new(MockRunners {
+        provider,
+        sessions: fixture.repo.join(".agenkitty/sessions"),
+    })))
+}
+
+fn events(fixture: &Fixture) -> Vec<RunEvent> {
+    RunLog::new(fixture.repo.join(".agenkitty/plans/three.log.jsonl"))
+        .read()
+        .expect("the log reads")
+        .into_iter()
+        .map(|(_, event)| event)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_task_that_keeps_failing_runs_again_as_the_coordinator_changes_it() {
+    let fixture = fixture();
+    let retry = "Its file is locked.\n```json\n{\"action\": \"retry\", \"why\": \"two.txt is \
+                 locked, so copy one.txt instead.\", \"model\": \"local/default\", \"effort\": \
+                 \"low\", \"brief\": [\"Copy one.txt to two.txt.\", \"Done when two.txt is \
+                 there.\"]}\n```";
+    let harness = harness_with(&fixture, provider_with(&[("keeps failing", retry)]));
+    let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");
+    let (status, cards, _) = run_to_end(
+        &fixture,
+        request(&fixture, ToolProfile::Auto),
+        harness,
+        Arc::new(SandboxChecker),
+        lock,
+        allow_everything,
+    )
+    .await;
+    assert_eq!(status.state, RunState::Done, "{status:#?}");
+    assert!(cards.is_empty(), "nothing waited on the person: {cards:?}");
+    assert_eq!(
+        task_starts(&fixture, 2),
+        3,
+        "a retry, then the changed task"
+    );
+    assert!(events(&fixture).iter().any(|event| matches!(
+        event,
+        RunEvent::Recovered { task: 2, model, .. } if model == "local/default"
+    )));
+    assert_eq!(
+        git(&fixture.repo, &["show", "plan/three:two.txt"]),
+        "two",
+        "the changed task's work is taken"
+    );
+    assert!(
+        plan_text(&fixture).contains("Learned: task 2 kept failing"),
+        "{}",
+        plan_text(&fixture)
+    );
+}
+
+#[tokio::test]
+async fn a_task_the_coordinator_cant_fix_gets_a_new_plan_to_read_before_it_carries_on() {
+    let fixture = fixture();
+    let replanned = PLAN.replace(
+        "- [ ] 2 Write two\n",
+        "- [ ] 2 Write two\n  Copy one.txt to two.txt.\n  Done when two.txt is there.\n",
+    );
+    let answer = format!(
+        "Why: Task 2 copies one.txt, which isn't locked.\n```markdown\n{replanned}```\n```js\n{SCRIPT}```"
+    );
+    let rules = [
+        ("Rewrite the plan's tasks", answer.as_str()),
+        (
+            "keeps failing",
+            "{\"action\": \"replan\", \"why\": \"Writing two.txt can't work.\"}",
+        ),
+    ];
+    let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");
+    let (status, cards, lock) = run_to_end(
+        &fixture,
+        request(&fixture, ToolProfile::Auto),
+        harness_with(&fixture, provider_with(&rules)),
+        Arc::new(SandboxChecker),
+        lock,
+        allow_everything,
+    )
+    .await;
+    // The plan answers only what isn't critical, so the person reads the
+    // new plan first.
+    assert_eq!(status.state, RunState::Paused, "{status:#?}");
+    assert!(cards.is_empty(), "{cards:?}");
+    let note = status.note.clone().unwrap_or_default();
+    assert!(note.starts_with("Replanned after task 2 failed"), "{note}");
+    let text = plan_text(&fixture);
+    assert!(text.contains("  Copy one.txt to two.txt."), "{text}");
+    assert!(
+        text.contains("Learned: task 2 failed, so the plan's tasks changed"),
+        "{text}"
+    );
+    assert!(
+        crate::plan::PlanTrust::new(fixture.trust.clone())
+            .is_trusted(&fixture.repo, "three")
+            .expect("the trust store reads"),
+        "the coordinator's plan stays trusted"
+    );
+    // While it waits, the state says why, from the log alone.
+    let idle = super::idle_status(&fixture.repo, "three")
+        .expect("the log reads")
+        .expect("the plan ran");
+    assert_eq!(idle.note, status.note);
+
+    let (status, _, _) = run_to_end(
+        &fixture,
+        request(&fixture, ToolProfile::Auto),
+        harness_with(&fixture, provider_with(&rules)),
+        Arc::new(SandboxChecker),
+        lock,
+        allow_everything,
+    )
+    .await;
+    assert_eq!(status.state, RunState::Done, "{status:#?}");
+    assert_eq!(status.note, None);
+    assert_eq!(git(&fixture.repo, &["show", "plan/three:two.txt"]), "two");
+    assert_eq!(task_starts(&fixture, 1), 1, "finished work stays");
+}
+
+/// Says when each turn starts, and never finishes it.
+struct Hanging(mpsc::UnboundedSender<()>);
+
+impl AgentHarness for Hanging {
+    fn run<'a>(
+        &'a self,
+        _turn: AgentTurn,
+        _events: Arc<dyn TurnEvents>,
+    ) -> BoxFuture<'a, Result<AgentReply>> {
+        Box::pin(async move {
+            let _ = self.0.send(());
+            futures::future::pending().await
+        })
+    }
+}
+
+/// Start the plan on agents that never finish, and stop it once group A's
+/// two agents work.
+async fn stopped_run(fixture: &Fixture) -> (PlanRunStatus, RunLock) {
+    let (sender, _statuses) = mpsc::unbounded_channel();
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let host = RunHost {
+        harness: Arc::new(Hanging(started)),
+        checker: Arc::new(SandboxChecker),
+        watcher: Arc::new(Statuses(sender)),
+        worktrees: Some(fixture.worktrees.clone()),
+        trust: None,
+    };
+    let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");
+    let (run, control) =
+        PlanRun::new(request(fixture, ToolProfile::Auto), host, lock).expect("the run is set up");
+    let running = tokio::spawn(run.run());
+    for _ in 0..2 {
+        starts.recv().await.expect("an agent starts");
+    }
+    control.stop();
+    running.await.expect("the run ends")
+}
+
+#[tokio::test]
+async fn stop_ends_a_run_now_and_the_plan_carries_on_later() {
+    let fixture = fixture();
+    let (status, lock) = stopped_run(&fixture).await;
+    assert_eq!(status.state, RunState::Stopped, "{status:#?}");
+    assert!(plan_text(&fixture).contains("state: stopped"));
+    assert!(matches!(events(&fixture).last(), Some(RunEvent::Stopped)));
+
+    let (status, _, _) = run_to_end(
+        &fixture,
+        request(&fixture, ToolProfile::Auto),
+        harness(&fixture, false),
+        Arc::new(SandboxChecker),
+        lock,
+        allow_everything,
+    )
+    .await;
+    assert_eq!(status.state, RunState::Done, "{status:#?}");
+}
+
+fn branches(fixture: &Fixture) -> String {
+    git(
+        &fixture.repo,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+    )
+}
+
+#[tokio::test]
+async fn deleting_a_plan_takes_its_files_worktrees_and_branches_without_work() {
+    let fixture = fixture();
+    let (_, lock) = stopped_run(&fixture).await;
+    assert!(branches(&fixture).contains("plan/three.t1"));
+    let deleted = super::delete::delete(&fixture.repo, "three", lock)
+        .await
+        .expect("the plan is deleted");
+    assert!(deleted.kept.is_empty(), "{deleted:?}");
+    assert_eq!(branches(&fixture), "main");
+    let plans = fixture.repo.join(".agenkitty/plans");
+    assert_eq!(
+        std::fs::read_dir(&plans).expect("the folder reads").count(),
+        0,
+        "every file of the plan is gone"
+    );
+    assert!(
+        !git(&fixture.repo, &["worktree", "list"]).contains("data/worktrees"),
+        "its worktrees are gone"
+    );
+    // Its name is free for a new plan.
+    RunLock::take(&fixture.repo, "three").expect("the name is free");
+}
+
+#[tokio::test]
+async fn deleting_a_plan_keeps_a_branch_with_its_work() {
+    let fixture = fixture();
+    let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");
+    let (status, _, lock) = run_to_end(
+        &fixture,
+        request(&fixture, ToolProfile::Auto),
+        harness(&fixture, false),
+        Arc::new(SandboxChecker),
+        lock,
+        allow_everything,
+    )
+    .await;
+    assert_eq!(status.state, RunState::Done, "{status:#?}");
+    let deleted = super::delete::delete(&fixture.repo, "three", lock)
+        .await
+        .expect("the plan is deleted");
+    assert_eq!(deleted.kept, ["plan/three"]);
+    assert_eq!(branches(&fixture), "main\nplan/three");
+    assert!(!fixture.repo.join(".agenkitty/plans/three.md").exists());
 }

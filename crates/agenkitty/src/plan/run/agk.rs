@@ -16,7 +16,9 @@ use crate::supervisor::{AgentRunOptions, FrameworkRunner};
 use crate::tools::default_fs_read_only_tool_ids;
 use crate::tools::session::redact_text;
 
-use super::harness::{AgentHarness, AgentReply, AgentTurn, GoalOutcome, Question, TurnEvents};
+use super::harness::{
+    AgentHarness, AgentReply, AgentTurn, GoalOutcome, Question, TurnEvents, Unstarted,
+};
 
 /// Files of the project's own settings that a worktree gets a copy of, so an
 /// agent there runs under the same rules as the session.
@@ -52,6 +54,14 @@ impl AgentHarness for AgkHarness {
                 copy_settings(&turn.workspace, &turn.root)?;
             }
             let (runner, base) = self.runners.runner(&turn.root).await?;
+            let offered = runner.session_models();
+            if !offered.is_empty() && !offered.contains(&turn.model) {
+                return Err(Unstarted(format!(
+                    "{} isn't among the models this account offers",
+                    turn.model
+                ))
+                .into());
+            }
             let effort = effort_for(&runner, &turn.model, turn.effort);
             let runner = runner
                 .with_configuration_overrides(ConfigChange {
@@ -86,7 +96,12 @@ impl AgentHarness for AgkHarness {
                 None => runner
                     .create_session_under(&options, turn.session.as_deref())
                     .await
-                    .context("Could not start the agent's thread")?,
+                    .map_err(|error| {
+                        Unstarted(format!(
+                            "Could not start the agent's thread: {}",
+                            redact_text(&format!("{error:#}"))
+                        ))
+                    })?,
             };
             events.started(&thread);
             options.thread_id = Some(thread.clone());
@@ -110,6 +125,18 @@ impl AgentHarness for AgkHarness {
                 text: crate::plan::draft::final_assistant_text(&report),
                 goal: goal_outcome(&report),
             })
+        })
+    }
+
+    fn models<'a>(&'a self, workspace: &'a Path) -> BoxFuture<'a, Vec<String>> {
+        Box::pin(async move {
+            match self.runners.runner(workspace).await {
+                Ok((runner, _)) => runner.session_models().to_vec(),
+                Err(error) => {
+                    tracing::warn!(%error, "could not list the models for a plan");
+                    Vec::new()
+                }
+            }
         })
     }
 }

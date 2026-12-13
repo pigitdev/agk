@@ -13,7 +13,8 @@ groups that take turns, a model and effort for each task, the machine each task
 runs on, and the checks that must pass between groups. The plan opens in a side
 pane beside the conversation and nothing runs until the user starts it. While it
 runs, agk follows the plan's script in order. The coordinator steps in only to
-answer questions, retry a task once, or move a task. `/plan` alone lists every
+answer questions, change a task that keeps failing, rewrite the tasks left when
+that fails too, or move a task. `/plan` alone lists every
 plan in the repository. `/machines` lists the computers, reached over SSH, that
 a plan may build or run on.
 
@@ -84,6 +85,7 @@ Keys:
 | --- | --- | --- | ------ |
 | `s` | start | — | start |
 | `p` | — | pause / resume | — |
+| `S` `S` | — | stop now | — |
 | `1`–`9` | answer the open question | answer the card | — |
 | `⏎` | — | open the agent's transcript | — |
 | `e` | edit the plan in `$EDITOR` | — | edit the script |
@@ -96,6 +98,10 @@ Keys:
 - a square coloured by state;
 - the plan's name;
 - a state word on the right.
+
+`d` pressed twice deletes the chosen plan, unless it is running: its files,
+its worktrees, and the plan's branches whose commits are all on another
+branch. A branch with work of its own stays, and agk says which.
 
 Plans that need the user come first. `n` or the **+ New plan** row at the top
 starts a new one.
@@ -258,6 +264,8 @@ A script that fails validation is shown with the reason and cannot be started.
 - **Pausing and resuming:** pausing waits for running agents to reach a stopping
   point, then holds the script. Resuming continues from the event log; finished
   tasks are not run again.
+- **Stopping:** stopping ends the run at once. Agents stop where they are,
+  their worktrees stay, and resuming carries the plan on from its log.
 - **Changes while paused:** an edited script is validated again before it
   resumes. A task already taken cannot be moved into a later group.
 
@@ -327,9 +335,13 @@ write files.
 What it cannot do:
 
 - raise a limit;
-- add a task or a group;
-- change the script;
+- add a task or a group, or change the script, except in a replan after a
+  task failed;
 - answer a question the `answers` limit keeps for the user.
+
+When a task keeps failing, agk also asks the coordinator in a read-only turn of
+its own, apart from these tools: to change the task, or to rewrite the tasks
+left (see Recovery and Replanning under Execution).
 
 ### Question routing
 
@@ -362,12 +374,26 @@ Each answer becomes a line under Decisions.
   it and sends back what is missing, until it holds or the checker finds the
   worker stuck. `/goal` gives the main session a goal the same way.
 - **Failures:** a failed task gets one retry, one effort level higher within the
-  plan's `workers.effort`. A second failure stops that task and asks the user.
-  Its group waits; other agents keep working. A worker ending with no reply and
-  no changes has failed.
+  plan's `workers.effort`. Its group waits; other agents keep working. A worker
+  ending with no reply and no changes has failed.
 - **Blocks:** a worker blocked by something outside its task answers
   `BLOCKED: <why>`, and so does one whose goal the checker finds stuck. A block
-  asks the user at once, with no retry.
+  gets no retry.
+- **Recovery:** a second failure, a block, or an agent that couldn't start,
+  such as one on a model the account doesn't offer, goes to the coordinator
+  in a read-only turn. It answers `retry` with a new brief, model and effort,
+  which agk checks against the limits and the models the account offers; the
+  task starts again from a fresh thread, and a progress note records why. It
+  can answer `replan` or `ask` instead.
+- **Replanning:** when a changed task fails, or the coordinator calls for it,
+  the coordinator rewrites the tasks left once the running agents end. agk
+  checks the new plan as it checks a draft, and refuses one that moves a
+  taken task or reuses a task number. It writes both files at once, keeps
+  the plan trusted, and starts every unfinished task again from nothing.
+  With `answers: all` the run carries on; otherwise it pauses for the user
+  to read the new plan. A changed task that is blocked, or a failure that
+  comes back the same way after a new plan, asks the user. The card for a
+  failed task offers run it again, replan, drop it, or stop the plan.
 - **Failed checks:** a failed check goes to an agent on the coordinator's model
   and effort, with all of the check's output. Its fix is committed on the plan's
   branch and the check runs again. A second failure, or no fix, asks the user.
@@ -476,8 +502,10 @@ Defaults:
 - **Unset fields:** no `budget` means no budget, and no `machines` means `here`
   only.
 - **Nothing hidden:** agk adds no timeout, size, retry-count or concurrency limit
-  of its own. The one built-in rule is "retry once, then ask". It is a behaviour,
-  not a cap, and the skill states it.
+  of its own. The built-in rule is "retry once, then the coordinator changes the
+  task, then it replans, then ask". It is a behaviour, not a cap, and the skill
+  states it. Each step that asks the coordinator again stops when its answer
+  fails the same way twice.
 
 ## Security
 

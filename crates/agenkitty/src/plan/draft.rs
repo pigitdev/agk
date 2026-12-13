@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use agenkitty_core::plan::{
     PLANS_DIR, Plan, PlanState, is_valid_slug, parse, plan_markdown_rel_path, plan_script_rel_path,
@@ -186,9 +188,23 @@ pub(crate) async fn run_draft(
     let mut text = final_assistant_text(&report);
     let thread_id = report.thread_id;
     let mut seen_errors: Vec<String> = Vec::new();
+    // A script that never ends stops being read once drafting does.
+    let stop = StopOnDrop(Arc::new(AtomicBool::new(false)));
     let parsed_output = loop {
         let error = match validate_draft_response(&text) {
-            Ok(output) => break output,
+            // The plan runs as it is written, so its script must read and
+            // its models be ones the account offers.
+            Ok((plan, script)) => match crate::plan::run::check_runnable(
+                &plan,
+                &script,
+                &request.available_models,
+                stop.0.clone(),
+            )
+            .await
+            {
+                Ok(()) => break (plan, script),
+                Err(error) => error,
+            },
             Err(error) => error,
         };
         let message = format!("{error:#}");
@@ -270,6 +286,15 @@ pub(crate) async fn run_draft(
         plan,
         script: normalized_script,
     })
+}
+
+/// Stops a script being read once the drafting that reads it is dropped.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 fn validate_draft_response(response: &str) -> Result<(Plan, String)> {
@@ -493,7 +518,11 @@ fn build_coordinator_system(
     let _ = writeln!(system, "- Coordinator model: `{}`", request.model);
     let _ = writeln!(system, "- Coordinator effort: `{effort_name}`");
     if !request.available_models.is_empty() {
-        let _ = writeln!(system, "- Available models in this session:");
+        let _ = writeln!(
+            system,
+            "- Available models in this session. The coordinator and every task use one of \
+             these, written exactly as here; a name not on this list can't run:"
+        );
         let registry = runner.model_registry();
         for model in &request.available_models {
             let meta = registry.lookup(&ModelRef::new(model.as_str()));

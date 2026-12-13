@@ -87,13 +87,35 @@ pub trait TurnEvents: Send + Sync {
     fn ask(&self, question: Question) -> BoxFuture<'static, Option<usize>>;
 }
 
-/// Runs agent turns. A turn that fails returns an error saying why.
+/// A turn that never started, such as one on a model its host doesn't
+/// offer: the same turn again would fail the same way.
+#[derive(Debug)]
+pub struct Unstarted(pub String);
+
+impl std::fmt::Display for Unstarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unstarted {}
+
+/// Runs agent turns. A turn that fails returns an error saying why: an
+/// [`Unstarted`] one when the agent never ran.
 pub trait AgentHarness: Send + Sync {
     fn run<'a>(
         &'a self,
         turn: AgentTurn,
         events: Arc<dyn TurnEvents>,
     ) -> BoxFuture<'a, Result<AgentReply>>;
+
+    /// The models a turn for `workspace` can run on, so a plan picks only
+    /// from those. Empty when the harness can't say, and then any model the
+    /// plan allows is tried.
+    fn models<'a>(&'a self, workspace: &'a Path) -> BoxFuture<'a, Vec<String>> {
+        let _ = workspace;
+        Box::pin(async { Vec::new() })
+    }
 }
 
 /// One check to run.

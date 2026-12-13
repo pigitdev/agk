@@ -313,3 +313,46 @@ async fn a_draft_that_fails_the_same_way_again_stops() {
     );
     assert!(!dir.path().join(".agenkitty/plans").exists());
 }
+
+#[tokio::test]
+async fn a_draft_with_a_model_the_account_lacks_goes_back_with_the_models_it_has() {
+    let dir = tempfile::tempdir().unwrap();
+    // The first answer names a worker model the account doesn't offer; the
+    // repair names one it does.
+    let guessed = VALID_RESPONSE.replace(
+        "task(2, \"local/default\", \"medium\")",
+        "task(2, \"local/default-flash\", \"medium\")",
+    );
+    let runner = runner_with(
+        dir.path(),
+        MockProvider::new("local")
+            .on_prompt_text("local/default-flash, which isn't one", VALID_RESPONSE)
+            .default_text(guessed),
+    );
+    let drafted = draft_plan(runner, request_in(dir.path()))
+        .await
+        .expect("the repaired plan is written");
+    assert!(
+        !drafted.script.contains("default-flash"),
+        "{}",
+        drafted.script
+    );
+
+    // A planner that keeps guessing stops, saying which models there are.
+    let dir = tempfile::tempdir().unwrap();
+    let runner = runner_with(
+        dir.path(),
+        MockProvider::new("local").default_text(VALID_RESPONSE.replace(
+            "  model: local/default\n  effort: medium",
+            "  model: local/big\n  effort: medium",
+        )),
+    );
+    let error = draft_plan(runner, request_in(dir.path()))
+        .await
+        .expect_err("a coordinator the account lacks is refused");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("The coordinator uses local/big") && message.contains("local/default"),
+        "{message}"
+    );
+}

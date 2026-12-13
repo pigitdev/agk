@@ -8,22 +8,26 @@
 
 mod agk;
 mod check;
+mod delete;
 mod engine;
 mod git;
 mod harness;
 mod hub;
 mod log;
+mod recover;
 mod script;
 mod task;
 
 pub(crate) use agk::{AgkHarness, Runners};
 pub(crate) use check::SandboxChecker;
+pub use delete::Deleted;
 pub use engine::{PlanRun, RunControl, RunHost, RunLock, RunRequest, idle_status};
 pub use harness::{
     AgentHarness, AgentReply, AgentTurn, CheckJob, CheckRun, Checker, GoalOutcome, Question,
     RunWatcher, TurnEvents,
 };
 pub(crate) use hub::PlanRuns;
+pub(crate) use recover::check_runnable;
 pub use task::WORKER;
 
 #[cfg(test)]

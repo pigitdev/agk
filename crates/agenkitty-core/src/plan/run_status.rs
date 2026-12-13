@@ -154,6 +154,10 @@ pub struct PlanRunStatus {
     pub cards: Vec<RunCard>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Why the run waits on the person, such as a new plan to read before
+    /// it carries on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 impl PlanRunStatus {

@@ -263,6 +263,10 @@ pub(crate) fn render(
                     agents: run
                         .as_ref()
                         .is_some_and(|run| run.tasks.iter().any(|task| task.thread.is_some())),
+                    stops: view == PlanViewTab::Run
+                        && run.as_ref().is_some_and(|run| {
+                            matches!(run.state, RunState::Running | RunState::Pausing)
+                        }),
                     from_elsewhere,
                 },
                 pane.zoomed,
@@ -1037,6 +1041,8 @@ enum FooterMode {
         run: Option<(&'static str, &'static str)>,
         /// Whether an agent has started, for `⏎` in Run.
         agents: bool,
+        /// Whether `S` stops the run here.
+        stops: bool,
         /// The plan came from elsewhere, so `s` is held to start it.
         from_elsewhere: bool,
     },
@@ -1084,6 +1090,7 @@ fn render_footer(
             ("↑↓", "choose"),
             ("⏎", "open"),
             ("n", "new"),
+            ("d", "delete"),
             ("^/", switch_label),
         ],
         FooterMode::Drafting {
@@ -1114,6 +1121,7 @@ fn render_footer(
             answers,
             run,
             agents,
+            stops,
             from_elsewhere,
         } => {
             let mut keys = Vec::new();
@@ -1124,6 +1132,9 @@ fn render_footer(
                 "s" if from_elsewhere => ("hold s", label),
                 _ => (key, label),
             }));
+            if stops {
+                keys.push(("S", "stop"));
+            }
             if agents && view == PlanViewTab::Run {
                 keys.push(("⏎", "agent"));
             }

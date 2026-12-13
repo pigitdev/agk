@@ -1,6 +1,7 @@
 //! The ACP side of plan runs: starting a plan or carrying it on, pausing
-//! it, answering its cards, telling clients how runs go, and carrying on
-//! the runs that were going when agk last stopped.
+//! or stopping it, answering its cards, deleting a plan, telling clients
+//! how runs go, and carrying on the runs that were going when agk last
+//! stopped.
 
 use std::path::Path;
 
@@ -109,6 +110,56 @@ pub(super) async fn pause(
             success(id, json!({"slug":slug,"state":"pausing"}))
         }
         None => start(options, runner, run_options, session, id, params).await,
+    }
+}
+
+/// Stop a running plan now: its agents stop where they are, and it can
+/// carry on later.
+pub(super) fn stop(
+    options: &SessionOptions,
+    runner: &FrameworkRunner,
+    id: Value,
+    params: &Value,
+) -> Value {
+    let Some(slug) = slug_of(params) else {
+        return error(id, -32602, "A plan name is required");
+    };
+    let Some(workspace) = runner.session_workspace() else {
+        return error(id, -32602, "Running a plan needs an open workspace");
+    };
+    match options.plan_runs().control(workspace, slug) {
+        Some(control) => {
+            control.stop();
+            success(id, json!({"slug":slug,"state":"stopping"}))
+        }
+        None => error(id, -32010, "That plan isn't running"),
+    }
+}
+
+/// Delete a plan that isn't running: its files, its worktrees, and the
+/// branches with no work of their own. Answers with the branches kept.
+pub(super) async fn delete(
+    options: &SessionOptions,
+    runner: &FrameworkRunner,
+    id: Value,
+    params: &Value,
+) -> Value {
+    let Some(slug) = slug_of(params) else {
+        return error(id, -32602, "A plan name is required");
+    };
+    let Some(workspace) = runner.session_workspace() else {
+        return error(id, -32602, "Deleting a plan needs an open workspace");
+    };
+    match options.plan_runs().delete(workspace, slug).await {
+        Ok(deleted) => {
+            if let Some(trust) = options.plan_trust()
+                && let Err(err) = trust.forget(workspace, slug)
+            {
+                tracing::warn!(error = %err, "could not forget a deleted plan's trust");
+            }
+            success(id, json!({"slug":slug,"kept":deleted.kept}))
+        }
+        Err(err) => error(id, -32010, &redact_text(&format!("{err:#}"))),
     }
 }
 

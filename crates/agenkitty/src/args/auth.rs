@@ -53,6 +53,14 @@ impl Scope {
         )))
     }
 
+    /// The key of an account added in the terminal, under its own id, so two
+    /// accounts on one endpoint keep separate keys.
+    pub(super) fn account(id: &str) -> Option<Self> {
+        let hex = id.strip_prefix("acc_")?;
+        (!hex.is_empty() && hex.len() <= 32 && hex.chars().all(|ch| ch.is_ascii_hexdigit()))
+            .then(|| Self(format!("account:{id}")))
+    }
+
     fn entry(&self) -> Result<Entry> {
         Entry::new(SERVICE, &self.0).map_err(|_| anyhow::anyhow!(UNAVAILABLE))
     }
@@ -82,7 +90,7 @@ impl Scope {
             .map_err(|_| anyhow::anyhow!(UNAVAILABLE))
     }
 
-    fn remove(&self) -> Result<bool> {
+    pub(super) fn remove(&self) -> Result<bool> {
         match self.entry()?.delete_credential() {
             Ok(()) => Ok(true),
             Err(Error::NoEntry) => Ok(false),

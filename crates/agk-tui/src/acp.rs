@@ -6,11 +6,9 @@ use agk_core::{SessionContextUsage, SessionUsage};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use tokio::io::{
-    AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf,
-    split,
+    AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf, split,
 };
 
-const FRAME_LIMIT: usize = 1024 * 1024;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const USAGE_CAPABILITY: &str = "io.github.pigitdev.agk/usage";
 const USAGE_NOTIFICATION: &str = "_io.github.pigitdev.agk/session/usage";
@@ -28,11 +26,60 @@ pub(crate) struct Client {
     pub title: Option<String>,
     pub model: String,
     pub usage: Option<SessionUsage>,
+    /// Each turn finished while this client was open, oldest first.
+    pub turns: Vec<TurnRecord>,
+    /// Total tokens at the last snapshot that ended a turn, or at the first
+    /// snapshot. Snapshots sent during a turn do not move it.
+    recorded_total: Option<u64>,
+    pub opened: std::time::Instant,
     pub supports_steering: bool,
     config: Vec<Value>,
 }
 
+/// What one finished turn used, kept by the client for the usage panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct TurnRecord {
+    pub usage: agk_core::Usage,
+    pub cost: Option<f64>,
+}
+
+const TURN_HISTORY: usize = 240;
+
 impl Client {
+    /// A client for view tests: it shows `model` and is connected to nothing.
+    #[cfg(test)]
+    pub(crate) fn detached(model: &str) -> Self {
+        let (transport, _) = tokio::io::duplex(1);
+        let (reader, writer) = split(transport);
+        Self {
+            reader: BufReader::new(reader),
+            writer,
+            frame: Vec::new(),
+            next_id: 1,
+            session: String::new(),
+            title: None,
+            model: model.to_owned(),
+            usage: None,
+            turns: Vec::new(),
+            recorded_total: None,
+            opened: std::time::Instant::now(),
+            supports_steering: false,
+            config: Vec::new(),
+        }
+    }
+
+    /// A detached client whose model reads images, or does not.
+    #[cfg(test)]
+    pub(crate) fn detached_with_vision(model: &str, vision: bool) -> Self {
+        let mut client = Self::detached(model);
+        client.config = vec![json!({
+            "id": "model",
+            "currentValue": model,
+            "options": [{"value": model, "name": model, "_meta": {(crate::app::attachments::VISION_META): vision}}],
+        })];
+        client
+    }
+
     pub async fn open(
         transport: DuplexStream,
         workspace: &Path,
@@ -50,6 +97,9 @@ impl Client {
                 title: None,
                 model: String::new(),
                 usage: None,
+                turns: Vec::new(),
+                recorded_total: None,
+                opened: std::time::Instant::now(),
                 supports_steering: false,
                 config: Vec::new(),
             };
@@ -85,6 +135,12 @@ impl Client {
                 .context("AGK did not return a session ID")?
                 .to_owned();
             client.update_config(&result);
+            if thread.is_none() {
+                // A new session starts its turn history from nothing and
+                // carries its opening measurement in the response.
+                client.recorded_total = Some(0);
+                client.update_config_usage(&result);
+            }
             client.title = result["_meta"][SESSION_TITLE_META].as_str().map(str::to_owned);
             Ok(client)
         })
@@ -123,17 +179,20 @@ impl Client {
     pub async fn prompt(
         &mut self,
         parts: &[crate::app::attachments::PromptPart<'_>],
-        files: &[crate::app::attachments::FileMention],
+        tray: &crate::app::attachments::Tray,
     ) -> Result<u64> {
-        let blocks: Vec<_> = parts
+        let blocks = parts
             .iter()
             .map(crate::app::attachments::PromptPart::block)
             .chain(
-                files
+                tray.items
                     .iter()
-                    .map(crate::app::attachments::FileMention::block),
+                    .filter(|attachment| {
+                        matches!(attachment, crate::app::attachments::Attachment::File(_))
+                    })
+                    .map(crate::app::attachments::Attachment::block),
             )
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         self.request(
             "session/prompt",
             json!({"sessionId": self.session, "prompt":blocks}),
@@ -188,22 +247,16 @@ impl Client {
 
     async fn send(&mut self, frame: Value) -> Result<()> {
         let mut bytes = serde_json::to_vec(&frame)?;
-        ensure!(bytes.len() < FRAME_LIMIT, "ACP request is too large");
         bytes.push(b'\n');
         self.writer.write_all(&bytes).await?;
         Ok(())
     }
 
     pub async fn receive(&mut self) -> Result<Value> {
-        let count = (&mut self.reader)
-            .take((FRAME_LIMIT + 1 - self.frame.len()) as u64)
-            .read_until(b'\n', &mut self.frame)
-            .await?;
+        // No size cap: a replayed session can hold large images.
+        let count = self.reader.read_until(b'\n', &mut self.frame).await?;
         ensure!(count > 0, "AGK session disconnected");
-        ensure!(
-            self.frame.len() <= FRAME_LIMIT && self.frame.ends_with(b"\n"),
-            "Invalid ACP frame"
-        );
+        ensure!(self.frame.ends_with(b"\n"), "Invalid ACP frame");
         let frame = serde_json::from_slice(&self.frame).context("Invalid ACP response");
         self.frame.clear();
         frame
@@ -255,8 +308,56 @@ impl Client {
     }
 
     pub fn update_usage(&mut self, frame: &Value) {
-        if let Some(usage) = read_usage(frame) {
+        if let Some(mut usage) = read_usage(frame) {
+            self.record_turn(&usage);
+            // A snapshot sent on open or during a turn has no turn of its
+            // own, so the last finished turn stays on show.
+            if usage.last_turn.is_none() {
+                usage.last_turn = self
+                    .usage
+                    .as_ref()
+                    .and_then(|usage| usage.last_turn.clone());
+            }
             self.usage = Some(usage);
+        }
+    }
+
+    /// Keep a finished turn when its snapshot adds usage to the last turn
+    /// kept. The first snapshot is the replayed or opening total, so it starts
+    /// the history. A snapshot sent during a turn has no `last_turn` and waits
+    /// for the one that ends it.
+    fn record_turn(&mut self, usage: &SessionUsage) {
+        let total = usage.turns.merge(usage.compaction).total();
+        let Some(before) = self.recorded_total else {
+            self.recorded_total = Some(total);
+            return;
+        };
+        let Some(turn) = &usage.last_turn else {
+            return;
+        };
+        self.recorded_total = Some(total);
+        if total <= before {
+            return;
+        }
+        if self.turns.len() == TURN_HISTORY {
+            self.turns.remove(0);
+        }
+        self.turns.push(TurnRecord {
+            usage: turn.generation.merge(turn.compaction),
+            cost: turn.cost.as_ref().map(|cost| cost.amount),
+        });
+    }
+
+    /// A settings change can carry the context measured for the new model.
+    pub fn update_config_usage(&mut self, result: &Value) {
+        let Ok(fresh) =
+            serde_json::from_value::<SessionUsage>(result["_meta"][USAGE_CAPABILITY].clone())
+        else {
+            return;
+        };
+        match self.usage.as_mut() {
+            Some(usage) => usage.context = fresh.context,
+            None => self.usage = Some(fresh),
         }
     }
 
@@ -333,7 +434,7 @@ fn read_usage(frame: &Value) -> Option<SessionUsage> {
             let size = u32::try_from(update["size"].as_u64()?).ok()?;
             usage.context = Some(SessionContextUsage {
                 used: update["used"].as_u64()?,
-                size,
+                size: Some(size),
             });
             usage.cost = update
                 .get("cost")

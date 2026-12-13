@@ -120,13 +120,22 @@ async fn http_sources_map_live_fields_and_retain_data_after_failures() {
             &format!("{base}/compatible"),
             Some(SecretString::new(&key)),
         )
+        .and_then(|source| source.with_timeouts(Duration::from_secs(5), Duration::from_secs(1)))
         .unwrap(),
     );
     let router = Arc::new(
         OpenRouterModelSource::new(&format!("{base}/router"), Some(SecretString::new(&key)))
+            .and_then(|source| source.with_timeouts(Duration::from_secs(5), Duration::from_secs(1)))
             .unwrap(),
     );
-    let community = Arc::new(ModelsDev::with_url(&format!("{base}/community")).unwrap());
+    let community = Arc::new(
+        ModelsDev::with_url_and_timeouts(
+            &format!("{base}/community"),
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+        )
+        .unwrap(),
+    );
     let row = &compatible.list().await.unwrap()[0];
     assert_eq!(row.created_at, Some(1_700_000_000));
     assert_eq!(row.context_window, None);
@@ -149,9 +158,10 @@ async fn http_sources_map_live_fields_and_retain_data_after_failures() {
     assert_eq!(community_entry.created_at, Some(1_700_000_000));
     assert_eq!(community_entry.context_window, Some(32_000));
     assert_eq!(community_entry.pdf_input, Some(true));
+    // Effort levels mean adaptive thinking, even beside budgets.
     assert_eq!(
         community_entry.thinking_style,
-        Some(agk::server::ThinkingStyle::Budget)
+        Some(agk::server::ThinkingStyle::Adaptive)
     );
     assert_eq!(community_entry.effort_levels, Some(vec!["high".into()]));
     assert_eq!(community_entry.thinking_can_disable, Some(true));
@@ -527,4 +537,231 @@ async fn runtime_rejects_pdf_for_a_registered_model_in_both_generate_paths() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("does not accept PDF"));
+}
+
+#[derive(Clone, Default)]
+struct Catalogue {
+    requests: Arc<AtomicUsize>,
+    revalidated: Arc<AtomicUsize>,
+    failing: Arc<AtomicU8>,
+    /// Milliseconds to wait before answering.
+    delay: Arc<AtomicUsize>,
+}
+
+async fn catalogue(State(catalogue): State<Catalogue>, headers: HeaderMap) -> Response {
+    catalogue.requests.fetch_add(1, Ordering::Relaxed);
+    let delay = catalogue.delay.load(Ordering::Relaxed) as u64;
+    tokio::time::sleep(Duration::from_millis(delay)).await;
+    if catalogue.failing.load(Ordering::Relaxed) == 1 {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    if headers
+        .get("if-none-match")
+        .is_some_and(|value| value == "\"v1\"")
+    {
+        catalogue.revalidated.fetch_add(1, Ordering::Relaxed);
+        return StatusCode::NOT_MODIFIED.into_response();
+    }
+    let body = json!({
+        "anthropic":{"models":{
+            "listed":{"release_date":"2026-01-01","tool_call":true,
+                "limit":{"context":1_000_000,"input":900_000,"output":128_000},
+                "reasoning":true,"reasoning_options":[{"type":"effort","values":["low","high"]}],
+                "cost":{"input":5,"output":25,"cache_read":0.5,"cache_write":6.25,
+                    "tiers":[
+                        {"input":20,"output":50,"tier":{"type":"context","size":500_000}},
+                        {"input":10,"output":40,"tier":{"type":"context","size":200_000}}
+                    ]}},
+            "toggled":{"limit":{"context":200_000,"output":64_000},"reasoning":true,
+                "reasoning_options":[{"type":"toggle"},{"type":"budget_tokens","min":1024}]}
+        }}
+    });
+    ([("etag", "\"v1\"")], Json(body)).into_response()
+}
+
+async fn catalogue_server(state: Catalogue) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route("/api.json", get(catalogue))
+        .with_state(state);
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("{base}/api.json"), server)
+}
+
+#[tokio::test]
+async fn catalogue_is_cached_revalidated_and_read_once_per_refresh() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("models.dev").join("api.json");
+    let state = Catalogue::default();
+    let (url, server) = catalogue_server(state.clone()).await;
+    let source = || Arc::new(ModelsDev::with_url(&url).unwrap().with_cache_file(&file));
+    let community = source();
+    let registry = ModelRegistry::builder()
+        .model_source(community.clone())
+        .price_source(community)
+        .build();
+
+    let report = registry.refresh().await;
+    assert!(report.failures.is_empty());
+    // The model list and the prices share one request.
+    assert_eq!(state.requests.load(Ordering::Relaxed), 1);
+    assert!(file.is_file());
+    let etag = directory.path().join("models.dev").join("api.json.etag");
+    assert_eq!(std::fs::read_to_string(&etag).unwrap(), "\"v1\"");
+
+    let listed = registry.lookup(&"anthropic/listed".into()).unwrap();
+    assert_eq!(listed.context_window, Some(1_000_000));
+    assert_eq!(listed.max_input, Some(900_000));
+    assert_eq!(listed.max_output, Some(128_000));
+    assert_eq!(
+        listed.thinking_style,
+        Some(agk::server::ThinkingStyle::Adaptive)
+    );
+    // Options without a toggle: the model always reasons.
+    assert_eq!(listed.thinking_can_disable, Some(false));
+    let tiers = &listed.pricing.as_ref().unwrap().tiers;
+    assert_eq!(tiers.len(), 3);
+    assert_eq!(
+        (tiers[0].up_to_prompt_tokens, tiers[0].input),
+        (Some(200_000), Some(5.0))
+    );
+    assert_eq!(
+        (tiers[1].up_to_prompt_tokens, tiers[1].input),
+        (Some(500_000), Some(10.0))
+    );
+    assert_eq!(
+        (tiers[2].up_to_prompt_tokens, tiers[2].input),
+        (None, Some(20.0))
+    );
+    let toggled = registry.lookup(&"anthropic/toggled".into()).unwrap();
+    assert_eq!(
+        toggled.thinking_style,
+        Some(agk::server::ThinkingStyle::Budget)
+    );
+    assert_eq!(toggled.thinking_can_disable, Some(true));
+
+    // An unchanged catalogue is revalidated, not downloaded again.
+    let report = registry.refresh().await;
+    assert!(report.failures.is_empty());
+    assert_eq!(state.revalidated.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        registry
+            .lookup(&"anthropic/listed".into())
+            .unwrap()
+            .max_output,
+        Some(128_000)
+    );
+
+    // A new process that cannot reach the catalogue starts from the copy on
+    // disk, then reports later failures.
+    state.failing.store(1, Ordering::Relaxed);
+    let offline = source();
+    let registry = ModelRegistry::builder().model_source(offline).build();
+    assert!(registry.refresh().await.failures.is_empty());
+    assert_eq!(
+        registry
+            .lookup(&"anthropic/listed".into())
+            .unwrap()
+            .context_window,
+        Some(1_000_000)
+    );
+    assert_eq!(registry.refresh().await.failures.len(), 1);
+    assert!(registry.lookup(&"anthropic/listed".into()).is_some());
+    server.abort();
+}
+
+#[tokio::test]
+async fn processes_sharing_the_catalogue_file_download_it_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("api.json");
+    let state = Catalogue::default();
+    state.delay.store(300, Ordering::Relaxed);
+    let (url, server) = catalogue_server(state.clone()).await;
+    // Two sources stand in for two processes: each keeps its own copy in
+    // memory, and they share only the file. The one that waits for the other
+    // reads the copy it stored.
+    let first = ModelsDev::with_url(&url).unwrap().with_cache_file(&file);
+    let second = ModelsDev::with_url(&url).unwrap().with_cache_file(&file);
+    let (first, second) = tokio::join!(first.list(), second.list());
+    assert_eq!(first.unwrap().len(), 2);
+    assert_eq!(second.unwrap().len(), 2);
+    assert_eq!(state.requests.load(Ordering::Relaxed), 1);
+    assert!(directory.path().join("api.json.lock").is_file());
+    server.abort();
+}
+
+#[tokio::test]
+async fn catalogue_first_takes_limits_from_the_catalogue_and_shapes_from_the_provider() {
+    let provider_row = |id: &str| ModelInfo {
+        context_window: Some(100),
+        max_output: Some(10),
+        thinking_style: Some(agk::server::ThinkingStyle::Budget),
+        ..ModelInfo::new(id)
+    };
+    let provider = Arc::new(Listing::new(
+        "anthropic",
+        vec![
+            provider_row("anthropic/both"),
+            provider_row("anthropic/provider-only"),
+        ],
+    ));
+    let community = Arc::new(Listing {
+        fallback: true,
+        ..Listing::new(
+            "models.dev",
+            vec![
+                ModelInfo {
+                    context_window: Some(1_000_000),
+                    max_output: Some(128_000),
+                    thinking_style: Some(agk::server::ThinkingStyle::Adaptive),
+                    ..ModelInfo::new("anthropic/both")
+                },
+                ModelInfo {
+                    context_window: Some(5),
+                    ..ModelInfo::new("anthropic/catalogue-only")
+                },
+            ],
+        )
+    });
+    let build = |limits: bool| {
+        let builder = ModelRegistry::builder()
+            .model_source(community.clone())
+            .model_source(provider.clone())
+            .catalogue_first();
+        if limits {
+            builder.provider_limits().build()
+        } else {
+            builder.build()
+        }
+    };
+
+    let registry = build(false);
+    assert!(registry.refresh().await.failures.is_empty());
+    let both = registry.lookup(&"anthropic/both".into()).unwrap();
+    assert_eq!(both.context_window, Some(1_000_000));
+    assert_eq!(both.max_output, Some(128_000));
+    // The provider's API says which request shape it accepts.
+    assert_eq!(
+        both.thinking_style,
+        Some(agk::server::ThinkingStyle::Budget)
+    );
+    let provider_only = registry.lookup(&"anthropic/provider-only".into()).unwrap();
+    assert_eq!(provider_only.context_window, None);
+    assert_eq!(provider_only.max_output, None);
+    // Only the provider's list says which models it serves.
+    let served: Vec<_> = registry
+        .provider_models("anthropic")
+        .iter()
+        .map(|model| model.id.to_string())
+        .collect();
+    assert_eq!(served, ["anthropic/both", "anthropic/provider-only"]);
+
+    let registry = build(true);
+    assert!(registry.refresh().await.failures.is_empty());
+    let both = registry.lookup(&"anthropic/both".into()).unwrap();
+    assert_eq!(both.context_window, Some(1_000_000));
+    let provider_only = registry.lookup(&"anthropic/provider-only".into()).unwrap();
+    assert_eq!(provider_only.context_window, Some(100));
+    assert_eq!(provider_only.max_output, Some(10));
 }

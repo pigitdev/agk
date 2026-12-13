@@ -2,7 +2,7 @@
 
 ## Rust checks
 
-Run the checks in [README.md](README.md#development). Add `[lints] workspace = true` to each new Rust workspace member. Keep ast-grep examples in `lints/tests/` and include valid and invalid cases for each rule.
+Run the checks in [README.md](README.md#development); `just check` runs them all. Add `[lints] workspace = true` to each new Rust workspace member. Keep ast-grep examples in `lints/tests/` and include valid and invalid cases for each rule. Shared ast-grep helpers, such as `rust-test-code`, live in `lints/utils/`.
 
 Keep `mod.rs` files limited to out-of-line module declarations, imports, re-exports, documentation, and attributes. Put definitions, implementations, macros, and tests in named Rust files. The `rust-mod-declarations-only` ast-grep rule checks this in CI.
 

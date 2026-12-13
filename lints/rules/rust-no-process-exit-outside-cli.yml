@@ -1,0 +1,15 @@
+id: rust-no-process-exit-outside-cli
+language: Rust
+severity: error
+message: Only the CLI entry point exits the process.
+note: std::process::exit skips destructors, so the TUI's terminal restore, session writes and temporary-file cleanup never run. Return an error or an exit code to the caller.
+ignores:
+  - '**/tests/**'
+  - '**/tests.rs'
+  - '**/examples/**'
+  - '**/main.rs'
+  - 'crates/agenkitty/src/args.rs'
+rule:
+  any:
+    - pattern: std::process::exit($$$)
+    - pattern: process::exit($$$)

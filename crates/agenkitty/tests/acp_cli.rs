@@ -13,6 +13,24 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const USAGE_CAPABILITY: &str = "io.github.pigitdev.agk/usage";
 const USAGE_NOTIFICATION: &str = "_io.github.pigitdev.agk/session/usage";
 
+/// The host under test, with a model cache and config directory of its own
+/// and Models.dev turned off, so a run neither writes to the developer's
+/// cache or list of session stores nor reaches the network for metadata.
+fn agk() -> Command {
+    let mut command = Command::new(AGK);
+    command
+        .env(
+            "AGK_CACHE_DIR",
+            std::env::temp_dir().join("agk-acp-cli-model-cache"),
+        )
+        .env(
+            "AGK_CONFIG_DIR",
+            std::env::temp_dir().join("agk-acp-cli-config"),
+        )
+        .env("AGK_MODELS_DEV", "0");
+    command
+}
+
 struct Client {
     process: Child,
     input: ChildStdin,
@@ -31,7 +49,7 @@ impl Client {
         args: &[&str],
         timeout: Duration,
     ) -> Self {
-        let mut command = Command::new(AGK);
+        let mut command = agk();
         command.arg("acp").args(args).current_dir(cwd);
         if let Some(session_root) = session_root {
             command.arg("--session-root").arg(session_root);
@@ -169,7 +187,7 @@ async fn live_provider_smoke_runs_acp_and_headless() {
     );
     acp.shutdown().await;
 
-    let mut command = Command::new(AGK);
+    let mut command = agk();
     command
         .kill_on_drop(true)
         .arg("run")
@@ -324,7 +342,7 @@ async fn gemini_unindexed_tool_calls_keep_arguments_and_private_signatures_acros
     assert_input(&replayed);
     client.shutdown().await;
 
-    let run = Command::new(AGK)
+    let run = agk()
         .arg("run")
         .args(args)
         .args(["--thread-id", &id, "--format", "stream-jsonl", "--path"])
@@ -393,6 +411,251 @@ async fn gemini_unindexed_tool_calls_keep_arguments_and_private_signatures_acros
     }
 }
 
+/// A model that runs `source` in Code Mode once, then ends the turn with the
+/// cell's result as its reply.
+async fn code_mode_model(source: &'static str) -> wiremock::MockServer {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(move |request: &Request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let results: Vec<_> = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "tool")
+                .collect();
+            let delta = match results.first() {
+                None => json!({"tool_calls":[{"index":0,"id":"cell","type":"function",
+                    "function":{"name":"code_run","arguments":json!({"source":source}).to_string()}}]}),
+                Some(result) => json!({"content": result["content"]}),
+            };
+            let event = json!({"choices":[{"delta":delta}]});
+            ResponseTemplate::new(200)
+                .set_body_raw(format!("data: {event}\n\ndata: [DONE]\n\n"), "text/event-stream")
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+async fn launch_with_model(cwd: &Path, server: &wiremock::MockServer, extra: &[&str]) -> Client {
+    let env_file = cwd.join("gemini.env");
+    std::fs::write(&env_file, format!("GEMINI_API_KEY=fixture-key\nGEMINI_MODEL=gemini-4-hydrogen\nGEMINI_BASE_URL={}/v1beta/openai\n", server.uri())).unwrap();
+    let mut args = vec![
+        "--provider",
+        "gemini",
+        "--env-file",
+        env_file.to_str().unwrap(),
+    ];
+    args.extend_from_slice(extra);
+    Client::launch_with_args(cwd, None, &args, TIMEOUT).await
+}
+
+#[tokio::test]
+async fn code_mode_scripts_edit_files_and_run_commands_through_the_normal_approval() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().canonicalize().unwrap();
+    let server = code_mode_model(
+        r#"
+        await tools['fs.write']({path: 'allowed.txt', content: 'written by a cell'});
+        let refusal = null;
+        try {
+            await tools['fs.write']({path: 'denied.txt', content: 'never written'});
+        } catch (error) {
+            refusal = error.message;
+        }
+        const read = await tools['fs.read']({path: 'allowed.txt'});
+        const shell = await tools['process.run']({command: ['cat', 'allowed.txt']});
+        return {text: read.lines.map(line => line.text).join(''), refusal,
+                shell: shell.stdout.text, exit: shell.exit_code};
+        "#,
+    )
+    .await;
+    // Manual asks before every write and command, so each one in the script
+    // asks too.
+    let mut client = launch_with_model(
+        &cwd,
+        &server,
+        &[
+            "--tools",
+            "code.run,fs.read,fs.write,process.run",
+            "--tool-profile",
+            "manual",
+        ],
+    )
+    .await;
+    let id = client.open(&cwd).await;
+    client
+        .send(
+            json!(2),
+            "session/prompt",
+            json!({"sessionId":id,"prompt":[{"type":"text","text":"Write the files"}]}),
+        )
+        .await;
+    // Each write in the script asks the client, as a direct write would.
+    let mut updates = Vec::new();
+    let mut asked = Vec::new();
+    let response = loop {
+        let message = client.read().await;
+        if message["id"] == 2 {
+            break message;
+        }
+        if message["method"] == "session/request_permission" {
+            let input = &message["params"]["toolCall"]["rawInput"];
+            let asked_for = input.get("path").unwrap_or(&input["command"]).clone();
+            let option = if asked_for == "denied.txt" {
+                "reject-once"
+            } else {
+                "allow-once"
+            };
+            asked.push(asked_for);
+            let mut frame = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":message["id"],
+                "result":{"outcome":{"outcome":"selected","optionId":option}}}))
+            .unwrap();
+            frame.push(b'\n');
+            client.input.write_all(&frame).await.unwrap();
+            continue;
+        }
+        updates.push(message);
+    };
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    assert_eq!(
+        asked,
+        [
+            json!("allowed.txt"),
+            json!("denied.txt"),
+            json!(["cat", "allowed.txt"])
+        ]
+    );
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("allowed.txt")).unwrap(),
+        "written by a cell"
+    );
+    assert!(!cwd.join("denied.txt").exists());
+
+    // The cell's result reached the model: the text it read back, and the
+    // reason its second write was refused.
+    let reply: String = updates
+        .iter()
+        .map(|frame| &frame["params"]["update"])
+        .filter(|update| update["sessionUpdate"] == "agent_message_chunk")
+        .filter_map(|update| update["content"]["text"].as_str())
+        .collect();
+    let output: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(output["text"], "written by a cell");
+    assert_eq!(output["shell"], "written by a cell", "{output}");
+    assert_eq!(output["exit"], 0);
+    assert!(
+        output["refusal"]
+            .as_str()
+            .unwrap()
+            .starts_with("tool policy error:"),
+        "{output}"
+    );
+
+    // The writes show under the cell, each with its own status.
+    let calls: Vec<_> = updates
+        .iter()
+        .map(|frame| &frame["params"]["update"])
+        .filter(|update| update["sessionUpdate"] == "tool_call")
+        .collect();
+    let cell = calls
+        .iter()
+        .find(|call| call["title"] == "code.run")
+        .unwrap();
+    // A call that waited on the prompt is titled with why, as a direct one is.
+    let writes: Vec<_> = calls
+        .iter()
+        .filter(|call| call["title"].as_str().unwrap().starts_with("fs.write"))
+        .collect();
+    assert_eq!(writes.len(), 2);
+    // Each write is placed under the cell. A prompt can reach the client
+    // before the call's start, so the parent may come on a later update.
+    for write in &writes {
+        assert!(
+            updates
+                .iter()
+                .map(|frame| &frame["params"]["update"])
+                .any(|update| update["toolCallId"] == write["toolCallId"]
+                    && update["_meta"][agk_core::stream::TOOL_PARENT_META] == cell["toolCallId"]),
+            "{write}"
+        );
+    }
+    // The allowed write's diff shows, as a direct write's does.
+    assert!(
+        updates
+            .iter()
+            .map(|frame| &frame["params"]["update"])
+            .any(|update| {
+                update["toolCallId"] == writes[0]["toolCallId"]
+                    && update["content"][0]["type"] == "diff"
+            })
+    );
+    client.shutdown().await;
+}
+
+/// The Code Mode cells the agk process `parent` is running now.
+#[cfg(target_os = "linux")]
+fn running_cells(parent: u32) -> Vec<u32> {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            // The parent pid is the second field after the command name.
+            let ppid = stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+                .and_then(|ppid| ppid.parse::<u32>().ok());
+            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            ppid == Some(parent)
+                && cmdline
+                    .split(|byte| *byte == 0)
+                    .any(|arg| arg == b"__code-cell")
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancelling_a_code_mode_turn_kills_its_cell() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().canonicalize().unwrap();
+    let server = code_mode_model("while (true) {}").await;
+    let mut client = launch_with_model(&cwd, &server, &["--tools", "code.run,fs.read"]).await;
+    let agk = client.process.id().unwrap();
+    let id = client.open(&cwd).await;
+    client
+        .send(
+            json!(2),
+            "session/prompt",
+            json!({"sessionId":id,"prompt":[{"type":"text","text":"Spin"}]}),
+        )
+        .await;
+    let started = std::time::Instant::now();
+    while running_cells(agk).is_empty() {
+        assert!(started.elapsed() < TIMEOUT, "the cell never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut frame = serde_json::to_vec(
+        &json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}}),
+    )
+    .unwrap();
+    frame.push(b'\n');
+    client.input.write_all(&frame).await.unwrap();
+    let (_, response) = client.collect_until(2).await;
+    assert_eq!(response["result"]["stopReason"], "cancelled", "{response}");
+    let cancelled = std::time::Instant::now();
+    while !running_cells(agk).is_empty() {
+        assert!(cancelled.elapsed() < TIMEOUT, "the cell outlived its turn");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    client.shutdown().await;
+}
+
 #[tokio::test]
 async fn code_mode_is_default_and_keeps_nested_calls_visible_across_replay() {
     use wiremock::matchers::method;
@@ -427,7 +690,13 @@ async fn code_mode_is_default_and_keeps_nested_calls_visible_across_replay() {
                     assert_eq!(tool_messages.len(), 1);
                     assert_eq!(tool_messages[0]["tool_call_id"], "fixture-code");
                     let output: Value = serde_json::from_str(tool_messages[0]["content"].as_str().unwrap()).unwrap();
-                    assert_eq!(output, json!({"names":["fs.list","fs.read","fs.search"],"values":[13,29]}));
+                    // Every tool of this read-only session is in the cell.
+                    assert_eq!(output["values"], json!([13, 29]));
+                    let names = output["names"].as_array().unwrap();
+                    for name in ["fs.list", "fs.read", "fs.search", "web.search"] {
+                        assert!(names.contains(&json!(name)), "{names:?}");
+                    }
+                    assert!(!names.contains(&json!("code.run")), "{names:?}");
                 }
                 json!({"content":"Fixture complete"})
             };
@@ -529,7 +798,7 @@ async fn code_mode_is_default_and_keeps_nested_calls_visible_across_replay() {
 }
 
 #[tokio::test]
-async fn invalid_stream_batches_reach_acp_with_typed_errors_and_no_tool_calls() {
+async fn invalid_stream_batches_reach_acp_with_typed_errors() {
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -539,26 +808,33 @@ async fn invalid_stream_batches_reach_acp_with_typed_errors_and_no_tool_calls() 
     let both = json!({"choices":[{"delta":{"tool_calls":[valid, malformed]}}]});
     let interrupted = json!({"error":{"type":"server_error","message":"fixture details"}});
     let length = json!({"choices":[{"delta":{},"finish_reason":"length"}]});
-    for (data, kind, retryable) in [
+    // A batch with malformed arguments runs its valid call and answers the
+    // broken one with an error; a model that sends it broken again ends the
+    // turn, on its second request. The other faults end the turn at once.
+    for (data, kind, retryable, requests) in [
         (
             format!("data: {both}\n\ndata: [DONE]\n\n"),
             "invalid_tool_arguments",
             false,
+            2,
         ),
         (
             format!("data: {valid_only}\n\ndata: {interrupted}\n\n"),
             "unavailable",
             true,
+            1,
         ),
         (
             format!("data: {valid_only}\n\ndata: {length}\n\ndata: [DONE]\n\n"),
             "output_limit",
             false,
+            1,
         ),
         (
             format!("data: {valid_only}\n\n"),
             "stream_interrupted",
             true,
+            1,
         ),
     ] {
         let root = tempfile::tempdir().unwrap();
@@ -591,11 +867,26 @@ async fn invalid_stream_batches_reach_acp_with_typed_errors_and_no_tool_calls() 
             json!({"kind":kind,"retryable":retryable})
         );
         assert!(!result.to_string().contains("fixture details"));
-        assert!(
-            updates
-                .iter()
-                .all(|frame| frame["params"]["update"]["sessionUpdate"] != "tool_call")
-        );
+        assert!(!result.to_string().contains("\\\"path\\\":"));
+        let calls: Vec<_> = updates
+            .iter()
+            .map(|frame| &frame["params"]["update"])
+            .filter(|update| update["sessionUpdate"] == "tool_call")
+            .collect();
+        if requests == 1 {
+            assert!(calls.is_empty(), "{calls:?}");
+        } else {
+            // Only the valid call ran: the broken one shows as blocked.
+            assert!(
+                calls.iter().any(|call| call["title"] == "fs.list"),
+                "{calls:?}"
+            );
+            assert!(
+                !calls
+                    .iter()
+                    .any(|call| call["status"] == "completed" && call["title"] == "fs.read")
+            );
+        }
         assert_eq!(
             server
                 .received_requests()
@@ -604,7 +895,7 @@ async fn invalid_stream_batches_reach_acp_with_typed_errors_and_no_tool_calls() 
                 .iter()
                 .filter(|request| request.method.as_str() == "POST")
                 .count(),
-            1
+            requests
         );
         client.shutdown().await;
     }
@@ -938,7 +1229,7 @@ async fn native_acp_and_headless_cli_share_a_durable_thread() {
     assert_eq!(export["identity"]["thread_id"], id);
     assert!(export["total_events"].as_u64().unwrap() > 0);
 
-    let run = Command::new(AGK)
+    let run = agk()
         .args([
             "run",
             "--format",
@@ -970,7 +1261,7 @@ async fn native_acp_and_headless_cli_share_a_durable_thread() {
     );
     assert_eq!(events.last().unwrap()["event"], "stopped");
 
-    let mut command = Command::new(AGK);
+    let mut command = agk();
     command.arg("acp").current_dir(&cwd);
     let mut restarted = Client::launch_with_capabilities(
         command,
@@ -978,9 +1269,12 @@ async fn native_acp_and_headless_cli_share_a_durable_thread() {
         json!({"_meta": {(USAGE_CAPABILITY): true}}),
     )
     .await;
+    // Snapshots sent during the turn have no `last_turn`; one ends the turn.
     let usage: Vec<_> = events
         .iter()
-        .filter(|event| event["event"] == "session_usage")
+        .filter(|event| {
+            event["event"] == "session_usage" && event["usage"].get("last_turn").is_some()
+        })
         .collect();
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0]["usage"]["turns"]["output_tokens"], 16);
@@ -1011,9 +1305,16 @@ async fn native_acp_and_headless_cli_share_a_durable_thread() {
         .filter(|message| message["method"] == USAGE_NOTIFICATION)
         .map(|message| &message["params"])
         .collect();
+    // The replay ends with the saved snapshot, then the context is measured
+    // again for the reopened session, keeping the totals.
+    let mut measured = usage[0]["usage"].clone();
+    measured.as_object_mut().unwrap().remove("last_turn");
     assert_eq!(
         replayed_usage,
-        vec![&json!({"sessionId": id, "usage": usage[0]["usage"]})]
+        vec![
+            &json!({"sessionId": id, "usage": usage[0]["usage"]}),
+            &json!({"sessionId": id, "usage": measured}),
+        ]
     );
     let messages: Vec<_> = history
         .iter()
@@ -1047,7 +1348,14 @@ async fn native_acp_and_headless_cli_share_a_durable_thread() {
         )
         .await;
     let (history, response) = restarted.collect_until(10).await;
-    assert!(history.is_empty(), "resume must not replay the transcript");
+    // Resume measures the context again but doesn't replay the transcript.
+    assert!(
+        history
+            .iter()
+            .all(|message| message["method"] == USAGE_NOTIFICATION),
+        "resume must not replay the transcript"
+    );
+    assert_eq!(history.len(), 1);
     assert!(response["result"]["configOptions"].is_array());
     restarted
         .send(
@@ -1064,7 +1372,7 @@ async fn native_acp_and_headless_cli_share_a_durable_thread() {
 }
 
 async fn session_command(cwd: &Path, session_root: Option<&Path>, args: &[&str]) -> Value {
-    let mut command = Command::new(AGK);
+    let mut command = agk();
     command.arg("session").args(args).arg("--path").arg(cwd);
     if let Some(session_root) = session_root {
         command.arg("--session-root").arg(session_root);
@@ -1210,7 +1518,7 @@ async fn model_and_tool_settings_follow_the_thread_between_acp_and_headless_turn
     assert_eq!(record["configuration"]["tool_ids"], json!(["fs.read"]));
 
     let run = |overrides: &[&str]| {
-        let mut command = Command::new(AGK);
+        let mut command = agk();
         command
             .arg("run")
             .args(args)
@@ -1278,7 +1586,7 @@ async fn tool_profiles_respect_current_workspace_policy_and_the_saved_ceiling() 
         .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({"data":[]})))
         .mount(&discovery)
         .await;
-    let model_list = Command::new(AGK)
+    let model_list = agk()
         .args([
             "models",
             "--provider",
@@ -1300,7 +1608,7 @@ async fn tool_profiles_respect_current_workspace_policy_and_the_saved_ceiling() 
     assert!(models[0]["metadata"].is_null());
     assert_eq!(models[1]["id"], "qwen/qwen-plus");
 
-    let tool_list = Command::new(AGK)
+    let tool_list = agk()
         .arg("tools")
         .args(files)
         .arg("--path")
@@ -1390,7 +1698,7 @@ async fn a_shared_store_keeps_workspace_sessions_separate() {
     assert_eq!(sessions.as_array().unwrap().len(), 1);
     assert_eq!(sessions[0]["identity"]["thread_id"], first_id);
     for action in ["show", "export"] {
-        let result = Command::new(AGK)
+        let result = agk()
             .args(["session", action, &first_id, "--path"])
             .arg(&second)
             .arg("--session-root")
@@ -1401,7 +1709,7 @@ async fn a_shared_store_keeps_workspace_sessions_separate() {
         assert!(!result.status.success());
         assert!(result.stdout.is_empty());
     }
-    let run = Command::new(AGK)
+    let run = agk()
         .args(["run", "--thread-id", &first_id, "--path"])
         .arg(&second)
         .arg("--session-root")
@@ -1481,7 +1789,7 @@ async fn invalid_requests_do_not_create_or_replace_sessions() {
     assert_eq!(client.read().await["error"]["code"], -32602);
     client.shutdown().await;
 
-    let missing = Command::new(AGK)
+    let missing = agk()
         .args([
             "run",
             "--format",
@@ -1574,7 +1882,7 @@ async fn native_mcp_uses_only_host_approved_session_servers() {
         assert_eq!(entries[0]["id"], expected_id);
     }
     let read_tools = || async {
-        let output = Command::new(AGK)
+        let output = agk()
             .current_dir(&root)
             .args(["session", "show", id])
             .output()
@@ -1608,7 +1916,7 @@ async fn native_mcp_uses_only_host_approved_session_servers() {
     client.shutdown().await;
 
     std::fs::write(config, host_config.to_string()).unwrap();
-    let headless = Command::new(AGK)
+    let headless = agk()
         .current_dir(&root)
         .args([
             "run",
@@ -1645,7 +1953,7 @@ async fn native_mcp_resolves_an_operator_credential_into_the_selected_child() {
     std::fs::write(&config, file.to_string()).unwrap();
     const SOURCE: &str = "AGK_MCP_FIXTURE_TOKEN";
     const FIXTURE_VALUE: &str = "synthetic-docs-credential-81fac2";
-    let mut acp = Command::new(AGK);
+    let mut acp = agk();
     acp.current_dir(&root)
         .arg("acp")
         .arg("--mcp-config")
@@ -1656,7 +1964,7 @@ async fn native_mcp_resolves_an_operator_credential_into_the_selected_child() {
     client.shutdown().await;
 
     let run = || {
-        let mut cmd = Command::new(AGK);
+        let mut cmd = agk();
         cmd.current_dir(&root)
             .arg("run")
             .arg("--mcp-config")
@@ -1678,7 +1986,7 @@ async fn native_mcp_resolves_an_operator_credential_into_the_selected_child() {
     );
     let missing_credential = run().env_remove(SOURCE).output().await.unwrap();
     assert!(!missing_credential.status.success());
-    let export = Command::new(AGK)
+    let export = agk()
         .current_dir(&root)
         .args(["session", "export", &id])
         .output()
@@ -1756,7 +2064,7 @@ async fn headless_workspace_image_survives_acp_restart() {
     let root = workspace.path().canonicalize().unwrap();
     std::fs::write(root.join("pixel.png"), base64_decode(PNG).unwrap()).unwrap();
     let model = "local/claude-sonnet-4-6";
-    let run = Command::new(AGK)
+    let run = agk()
         .current_dir(&root)
         .args([
             "run",
@@ -1802,6 +2110,57 @@ async fn headless_workspace_image_survives_acp_restart() {
 }
 
 #[tokio::test]
+async fn a_large_named_image_sent_inline_is_kept_and_replayed_with_its_name() {
+    use agk_primitives::{base64_decode, base64_encode};
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a2+kAAAAASUVORK5CYII=";
+    // Larger than the old 512 KB image cap and 1 MiB frame cap, as a
+    // full-width screenshot from outside the workspace is.
+    let mut bytes = base64_decode(PNG).unwrap();
+    bytes.resize(1_200_000, 0);
+    let data = base64_encode(&bytes);
+    let work = tempfile::tempdir().unwrap();
+    let cwd = work.path().canonicalize().unwrap();
+    let mut client = Client::launch(&cwd, None).await;
+    let id = client.open(&cwd).await;
+    let name = "08 · Add a machine (before 03).png";
+    client
+        .send(
+            json!(2),
+            "session/prompt",
+            json!({"sessionId":id,"prompt":[
+                {"type":"text","text":"See "},
+                {"type":"image","mimeType":"image/png","data":data,
+                 "_meta":{"io.github.pigitdev.agk/attachmentName":name}}
+            ]}),
+        )
+        .await;
+    assert_eq!(
+        client.collect_until(2).await.1["result"]["stopReason"],
+        "end_turn"
+    );
+    client.shutdown().await;
+
+    let mut client = Client::launch(&cwd, None).await;
+    client
+        .send(json!(3), "session/load", json!({"sessionId":id,"cwd":cwd}))
+        .await;
+    let (updates, response) = client.collect_until(3).await;
+    assert!(response["result"].is_object(), "{response}");
+    let image = updates
+        .iter()
+        .map(|frame| &frame["params"]["update"])
+        .find(|update| update["content"]["type"] == "image")
+        .expect("the image is replayed");
+    assert_eq!(image["content"]["data"], data);
+    assert_eq!(
+        image["_meta"]["io.github.pigitdev.agk/attachmentName"],
+        name
+    );
+    client.shutdown().await;
+}
+
+#[tokio::test]
 async fn native_file_and_embedded_context_replay_and_reject_outside_workspace() {
     let work = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
@@ -1818,7 +2177,6 @@ async fn native_file_and_embedded_context_replay_and_reject_outside_workspace() 
     let mut rejected = vec![
         json!({"type":"resource_link", "uri":uri(&outside_file), "name":"outside"}),
         json!({"type":"resource_link", "uri":uri(&cwd.join(".env")), "name":"secret"}),
-        json!({"type":"resource_link", "uri":uri(&cwd.join("big.txt")), "name":"oversized"}),
         json!({"type":"resource_link", "uri":"https://example.test/distant.txt", "name":"remote"}),
         json!({"type":"resource", "resource":{"uri":uri(&outside_file),"text":"out-of-scope text"}}),
         json!({"type":"resource", "resource":{"uri":"memory://context/input","mimeType":"application/octet-stream","text":"bad media"}}),
@@ -1843,6 +2201,8 @@ async fn native_file_and_embedded_context_replay_and_reject_outside_workspace() 
     client.send(json!(3),"session/prompt",json!({"sessionId":id,"prompt":[
         {"type":"text","text":"Work on included context"},
         {"type":"resource_link","uri":uri(&file),"name":"included"},
+        // Larger than the old 64 KB cap, which is gone.
+        {"type":"resource_link","uri":uri(&cwd.join("big.txt")),"name":"large"},
         {"type":"resource","resource":{"uri":uri(&cwd.join("unsaved.txt")),"mimeType":"text/plain","text":"unsaved buffer body"}}
     ]})).await;
     assert_eq!(
@@ -1850,7 +2210,7 @@ async fn native_file_and_embedded_context_replay_and_reject_outside_workspace() 
         "end_turn"
     );
 
-    let run = Command::new(AGK)
+    let run = agk()
         .arg("run")
         .args(["--thread-id", &id, "--file", "included file.txt", "--path"])
         .arg(&cwd)

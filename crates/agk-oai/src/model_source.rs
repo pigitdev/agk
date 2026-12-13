@@ -24,6 +24,18 @@ impl GeminiModelSource {
             key,
         })
     }
+
+    /// Stop a request that takes longer than `connect` to connect or
+    /// receives nothing for `idle`, in place of the defaults. Neither limits
+    /// how long a listing that keeps arriving may take.
+    pub fn with_timeouts(
+        mut self,
+        connect: std::time::Duration,
+        idle: std::time::Duration,
+    ) -> AgenkitResult<Self> {
+        self.http = self.http.with_timeouts(connect, idle)?;
+        Ok(self)
+    }
 }
 
 #[async_trait]
@@ -34,7 +46,6 @@ impl ModelSource for GeminiModelSource {
 
     async fn list(&self) -> AgenkitResult<Vec<ModelInfo>> {
         let mut models = Vec::new();
-        let mut loaded = 0;
         let mut seen = HashSet::new();
         let mut cursor = None::<String>;
         loop {
@@ -46,8 +57,7 @@ impl ModelSource for GeminiModelSource {
                 .http
                 .get(None, &query, Some(("x-goog-api-key", &self.key)), None)
                 .await?;
-            let rows = model_rows(&doc, "models", loaded)?;
-            loaded += rows.len();
+            let rows = model_rows(&doc, "models")?;
             models.extend(rows.iter().filter_map(|row| {
                 let id = row["name"].as_str()?.strip_prefix("models/")?;
                 Some(ModelInfo {
@@ -67,7 +77,7 @@ impl ModelSource for GeminiModelSource {
             else {
                 return Ok(models);
             };
-            if !seen.insert(token.to_owned()) || seen.len() >= 100 {
+            if !seen.insert(token.to_owned()) {
                 return Err(AgenkitError::provider("invalid Gemini model pagination"));
             }
             cursor = Some(token.to_owned());

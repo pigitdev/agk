@@ -4,9 +4,8 @@ use agk_core::{SessionUsage, ToolFileChange};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
-const FRAME_LIMIT: usize = 1024 * 1024;
 pub(super) const TEXT_PREVIEW_BYTES: usize = 4096;
 
 #[derive(Deserialize)]
@@ -33,15 +32,12 @@ pub(super) async fn read_frame(
     frame: &mut Vec<u8>,
 ) -> Result<bool> {
     // read_until keeps bytes already read in frame if select! handles an event
-    // before this future completes. Bound the remaining bytes on every poll.
-    let read = input
-        .take((FRAME_LIMIT + 1 - frame.len()) as u64)
-        .read_until(b'\n', frame)
-        .await?;
+    // before this future completes. A frame has no size cap: a prompt can
+    // carry images as large as the provider takes.
+    let read = input.read_until(b'\n', frame).await?;
     if read == 0 && frame.is_empty() {
         return Ok(false);
     }
-    ensure!(frame.len() <= FRAME_LIMIT, "ACP request exceeds 1 MiB");
     ensure!(frame.ends_with(b"\n"), "ACP request ended mid-frame");
     Ok(true)
 }
@@ -80,9 +76,13 @@ pub(super) fn usage_frame(
     usage: &SessionUsage,
     extension: bool,
 ) -> Option<Value> {
-    if let Some(context) = usage.context {
+    // ACP's usage update needs a window size; a usage notification carries
+    // an estimate whose window is unknown.
+    if let Some(context) = usage.context
+        && let Some(size) = context.size
+    {
         let mut payload = json!({
-            "sessionUpdate": "usage_update", "used": context.used, "size":context.size,
+            "sessionUpdate": "usage_update", "used": context.used, "size":size,
             "_meta": { (USAGE_CAPABILITY): {"turns":usage.turns,"compaction":usage.compaction} },
         });
         if let Some(turn) = &usage.last_turn {

@@ -1,0 +1,11 @@
+id: rust-no-blocking-sleep-in-async
+valid:
+  - 'fn f() { std::thread::sleep(Duration::from_millis(10)); }'
+  - 'async fn f() { tokio::time::sleep(Duration::from_millis(10)).await; }'
+  - 'async fn f() { tokio::task::spawn_blocking(|| std::thread::sleep(DELAY)).await; }'
+  - 'async fn f() { std::thread::spawn(move || thread::sleep(DELAY)); }'
+invalid:
+  - 'async fn f() { std::thread::sleep(Duration::from_millis(10)); }'
+  - 'pub async fn f() { thread::sleep(DELAY); }'
+  - 'fn f() { let task = async { std::thread::sleep(DELAY); }; }'
+  - 'fn f() { let task = async move || { thread::sleep(DELAY); }; }'

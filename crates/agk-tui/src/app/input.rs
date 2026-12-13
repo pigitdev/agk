@@ -6,23 +6,16 @@ use crossterm::event::{
 };
 use ratatui::layout::Position;
 use serde_json::json;
-use zeroize::Zeroizing;
 
-use crate::{
-    accounts::{AccountAccess, KeyEntry},
-    bindings::Action,
-    theme::Theme,
-    transcript::pager::PagerView,
-};
+use crate::{bindings::Action, theme::Theme, transcript::pager::PagerView};
 
 use super::attachments::AttachmentAction;
-use super::choice_panels::{Accounts, Commands, QueueAction};
+use super::choice_panels::QueueAction;
 use super::permission::Decision;
 use super::picker::{Input as PickerInput, Picker};
 use super::sessions::SessionEdit;
-use super::{
-    App, MenuClick, Panel, PickerPanel, RequestKind, TranscriptClick, account_rows, confirm_quit,
-};
+use super::tray::complete_path;
+use super::{App, MenuClick, Panel, PickerPanel, RequestKind, TranscriptClick, confirm_quit};
 
 impl App<'_> {
     pub(super) async fn event(&mut self, event: Event) -> Result<bool> {
@@ -61,7 +54,9 @@ impl App<'_> {
                 self.menu_pointer.reset();
                 if self.permissions.is_empty() {
                     if matches!(self.panel, Panel::Compose) {
-                        self.composer.explicit_paste(&text);
+                        if !self.paste_attachment(&text) {
+                            self.composer.explicit_paste(&text);
+                        }
                         self.slash_hidden = false;
                         self.slash_selected = 0;
                     } else {
@@ -118,6 +113,7 @@ impl App<'_> {
             self.transcript_pointer.reset();
             self.menu_pointer.reset();
             self.transcript.clear_activity_focus();
+            self.tray_focus = None;
             self.composer.click(
                 usize::from(event.row - self.composer_area.y),
                 usize::from(event.column - self.composer_area.x),
@@ -191,14 +187,27 @@ impl App<'_> {
     }
 
     async fn respond_to_permission(&mut self, decision: Decision) -> Result<()> {
-        if let Some(permission) = self.permissions.pop_front()
-            && let Some(client) = self.client.as_mut()
-        {
+        if decision == Decision::Cancel {
+            // Esc stops the turn: every waiting request is answered as
+            // cancelled before the turn itself is cancelled.
+            while !self.permissions.is_empty() {
+                self.answer_permission(Decision::Cancel).await?;
+            }
+            return self.interrupt_turn().await;
+        }
+        self.answer_permission(decision).await
+    }
+
+    async fn answer_permission(&mut self, decision: Decision) -> Result<()> {
+        let Some(permission) = self.permissions.pop_front() else {
+            return Ok(());
+        };
+        if let Some(client) = self.client.as_mut() {
             let option = permission.option(decision);
             client.respond(permission.id, option).await?;
             let status = match decision {
                 Decision::Allow | Decision::AllowAlways => "in_progress",
-                Decision::Deny | Decision::DenyAlways => "denied",
+                Decision::Deny => "denied",
                 Decision::Cancel => "cancelled",
             };
             self.transcript
@@ -301,8 +310,7 @@ impl App<'_> {
                 && !self.has_attachments()
                 && let Some(retry) = self.retry_prompt.take()
             {
-                self.images = retry.images;
-                self.files = retry.files;
+                self.tray = retry.tray;
                 return self.submit(retry.text).await;
             }
             if self.scroll.key(key) {
@@ -330,19 +338,20 @@ impl App<'_> {
             self.interrupt_turn().await?;
             return Ok(false);
         }
-        if key.code == KeyCode::Esc
-            && matches!(self.panel, Panel::Compose)
-            && !self.slash_open()
-            && self.notice.take().is_some()
-        {
-            return Ok(false);
+        if key.code == KeyCode::Esc && matches!(self.panel, Panel::Compose) && !self.slash_open() {
+            if self.tray_focus.take().is_some() {
+                return Ok(false);
+            }
+            if self.notice.take().is_some() {
+                return Ok(false);
+            }
         }
 
         if Action::Palette.matches(key)
             && key.kind == KeyEventKind::Press
             && matches!(self.panel, Panel::Compose)
         {
-            self.panel = Panel::Commands(Commands::default());
+            self.open_command_list();
             return Ok(false);
         }
         if Action::Permissions.matches(key)
@@ -368,20 +377,6 @@ impl App<'_> {
                 }
                 _ => {}
             },
-            Panel::Commands(panel) => {
-                let (input, rows) = panel.key(key);
-                match input {
-                    PickerInput::Close => self.panel = Panel::Compose,
-                    PickerInput::Activate(index) => {
-                        let command = rows[index];
-                        if !self.command_waits(command) {
-                            self.panel = Panel::Compose;
-                            return self.run_command(command, "").await;
-                        }
-                    }
-                    _ => {}
-                }
-            }
             Panel::Resume(input) => match input.key(key) {
                 super::text_panel::Input::Close => self.panel = Panel::Compose,
                 super::text_panel::Input::Submit(thread) => {
@@ -391,6 +386,14 @@ impl App<'_> {
                 super::text_panel::Input::None => {}
             },
             Panel::Sessions(panel) => {
+                // Letters go to the filter, so rename and delete use Ctrl
+                // keys; F2 and Del work too.
+                let control = key.modifiers == KeyModifiers::CONTROL;
+                let plain = key.modifiers.is_empty();
+                let delete_key = (control && key.code == KeyCode::Char('d'))
+                    || (plain && key.code == KeyCode::Delete);
+                let rename_key = (control && key.code == KeyCode::Char('r'))
+                    || (plain && key.code == KeyCode::F(2));
                 if let Some(edit) = &mut panel.edit {
                     let change = match edit {
                         SessionEdit::Rename { id, input } => match input.key(key) {
@@ -403,16 +406,17 @@ impl App<'_> {
                             }
                             _ => None,
                         },
-                        SessionEdit::Delete { id, .. } => match key.code {
-                            KeyCode::Esc => {
+                        // A second ^D deletes; any other key keeps the session.
+                        SessionEdit::Delete { id } => {
+                            if key.kind != KeyEventKind::Press {
+                                return Ok(false);
+                            }
+                            if !delete_key {
                                 panel.edit = None;
                                 return Ok(false);
                             }
-                            KeyCode::Enter if key.kind == KeyEventKind::Press => {
-                                Some((id.clone(), None))
-                            }
-                            _ => None,
-                        },
+                            Some((id.clone(), None))
+                        }
                     };
                     if let Some((id, title)) = change {
                         panel.edit = None;
@@ -431,110 +435,83 @@ impl App<'_> {
                     self.request = Some((id, RequestKind::SessionList));
                     return Ok(false);
                 }
-                let rows = panel.matching();
-                let count = rows.len() + 1;
+                if key.kind == KeyEventKind::Press && Action::KillStart.matches(key) {
+                    panel.picker = Picker::default();
+                    return Ok(false);
+                }
+                let current = self
+                    .client
+                    .as_ref()
+                    .map(|client| client.session.clone())
+                    .unwrap_or_default();
+                let rows = panel.matching(&current);
                 if key.kind == KeyEventKind::Press
                     && self.request.is_none()
-                    && key.modifiers.is_empty()
+                    && (rename_key || delete_key)
                     && let Some(target) = rows.get(panel.picker.selected)
                 {
-                    match key.code {
-                        KeyCode::F(2) => {
-                            panel.edit = Some(SessionEdit::Rename {
-                                id: target.id.clone(),
-                                input: super::text_panel::TextPanel::with_text(
-                                    target.title.clone().unwrap_or_default(),
-                                ),
-                            });
-                            return Ok(false);
+                    panel.edit = Some(if rename_key {
+                        SessionEdit::Rename {
+                            id: target.id.clone(),
+                            input: super::text_panel::TextPanel::with_text(
+                                target.title.clone().unwrap_or_default(),
+                            ),
                         }
-                        KeyCode::Delete => {
-                            if self
-                                .client
-                                .as_ref()
-                                .is_some_and(|client| client.session == target.id)
-                            {
-                                self.flash("Switch away from this session before deleting it");
-                            } else {
-                                panel.edit = Some(SessionEdit::Delete {
-                                    id: target.id.clone(),
-                                    title: target
-                                        .title
-                                        .clone()
-                                        .unwrap_or_else(|| target.id.clone()),
-                                });
-                            }
-                            return Ok(false);
+                    } else {
+                        SessionEdit::Delete {
+                            id: target.id.clone(),
                         }
-                        _ => {}
-                    }
+                    });
+                    return Ok(false);
                 }
                 let selection = rows
                     .get(panel.picker.selected)
                     .map(|thread| (thread.id.clone(), thread.model.clone()));
+                // A typed or pasted ID with no row of its own opens directly.
+                let typed = rows
+                    .is_empty()
+                    .then(|| panel.typed_id().map(str::to_owned))
+                    .flatten();
+                let count = rows.len().max(usize::from(typed.is_some()));
                 match panel.picker.key(key, count, true) {
                     PickerInput::Close => self.panel = Panel::Compose,
                     PickerInput::Activate(_) if self.request.is_none() => {
                         if let Some((id, model)) = selection {
                             self.open_saved_session(&id, &model).await;
-                        } else {
-                            self.panel = Panel::Resume(super::text_panel::TextPanel::default());
+                        } else if let Some(id) = typed {
+                            self.panel = Panel::Compose;
+                            self.open(self.active, Some(&id), None).await;
                         }
                     }
                     _ => {}
                 }
             }
-            Panel::Attach(panel) => match panel.key(key, self.images.len()) {
-                AttachmentAction::Close => self.panel = Panel::Compose,
-                AttachmentAction::Remove(index) => {
-                    self.images.remove(index);
-                }
-                AttachmentAction::Add(path) if self.add_image(&path) => self.panel = Panel::Compose,
-                _ => {}
-            },
-            Panel::Accounts(panel) => {
-                let rows = account_rows(&self.options);
-                let (input, enter_key) = panel.key(key, rows.len());
-                match input {
-                    PickerInput::Close => self.panel = Panel::Compose,
-                    PickerInput::Activate(index) => {
-                        let (account, model) = rows[index];
-                        if self.options.accounts[account].key_variable.is_some()
-                            && (enter_key
-                                || (self.keys[account].is_none()
-                                    && self.options.accounts[account].access
-                                        == AccountAccess::MissingKey))
-                        {
-                            self.panel = Panel::Key(KeyEntry::new(account, model));
-                        } else if !enter_key {
-                            self.select_account(account, model, None).await?;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Panel::Key(input) => match key.code {
-                KeyCode::Esc => self.panel = Panel::Accounts(Accounts::at(self.account_cursor())),
-                KeyCode::Backspace => input.backspace(),
-                KeyCode::Char(ch)
-                    if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) =>
+            Panel::Attach(panel) => {
+                let action = panel.key(key, self.tray.items.len());
+                // ⇥ completes the typed path from the workspace, and the rest
+                // of the matching path is offered as a ghost while typing.
+                let typed = panel.input.draft().trim().to_owned();
+                panel.completion = complete_path(&self.options.workspace, &typed);
+                if matches!(action, AttachmentAction::Complete)
+                    && let Some(completion) = panel.completion.take()
                 {
-                    let mut buffer = Zeroizing::new([0; 4]);
-                    input.insert(ch.encode_utf8(buffer.as_mut()));
+                    panel.input.paste(&completion[typed.len()..]);
                 }
-                KeyCode::Enter => {
-                    let cursor = self.account_cursor();
-                    if let Panel::Key(input) =
-                        std::mem::replace(&mut self.panel, Panel::Accounts(Accounts::at(cursor)))
-                    {
-                        let (account, model) = (input.account, input.model);
-                        if let Some(key) = input.finish() {
-                            self.select_account(account, model, Some(key)).await?;
-                        }
+                match action {
+                    AttachmentAction::Close => self.panel = Panel::Compose,
+                    AttachmentAction::Remove(index) => self.remove_attachment(index),
+                    AttachmentAction::Add(path) if self.add_attachment(&path) => {
+                        self.panel = Panel::Compose;
+                        self.tray_focus = None;
                     }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
+            Panel::Accounts(_) => self.accounts_key(key).await?,
+            Panel::Region(_) => self.regions_key(key),
+            Panel::Key(_) => self.key_entry_key(key).await?,
+            Panel::AddAccount(_) => self.add_provider_key(key),
+            Panel::AccountForm(_) => self.account_form_key(key).await?,
             Panel::Models(panel) => match panel.picker.key(key, panel.row_count, true) {
                 PickerInput::Activate(index) => self.activate_model_row(index).await?,
                 PickerInput::Close if !panel.picker.query.is_empty() => {
@@ -561,11 +538,15 @@ impl App<'_> {
                     _ => {}
                 }
             }
-            Panel::Usage | Panel::Status => {
-                if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
-                    self.panel = Panel::Compose;
+            Panel::Usage(_) => self.usage_key(key.code).await?,
+            Panel::Status => match key.code {
+                KeyCode::Esc | KeyCode::Enter => self.panel = Panel::Compose,
+                KeyCode::Char('y') => {
+                    let id = self.client.as_ref().map(|client| client.session.clone());
+                    self.copy_text(id.as_deref());
                 }
-            }
+                _ => {}
+            },
             Panel::Statusline(panel) => match panel.key(key) {
                 super::workflows::StatusLineAction::Close => self.panel = Panel::Compose,
                 super::workflows::StatusLineAction::Save(fields) => {
@@ -609,6 +590,13 @@ impl App<'_> {
                 }
                 QueueAction::None => {}
             },
+            Panel::Preview { .. } => {
+                if key.kind == KeyEventKind::Press
+                    && matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q'))
+                {
+                    self.panel = Panel::Compose;
+                }
+            }
             Panel::Compose => return self.compose_key(key).await,
             Panel::Pager { .. } | Panel::Help(_) => {}
         }
@@ -620,7 +608,7 @@ impl Panel {
     fn paste(&mut self, text: &str) {
         match self {
             Self::Key(input) => input.insert(text.trim()),
-            Self::Commands(panel) => panel.picker.paste(text),
+            Self::AccountForm(form) => form.paste(text),
             Self::Catalog(panel) => panel.picker.paste(text),
             Self::Sessions(panel) => panel.paste(text),
             Self::Models(panel) => {

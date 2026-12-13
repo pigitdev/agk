@@ -41,6 +41,18 @@ impl AnthropicModelSource {
         })
     }
 
+    /// Stop a request that takes longer than `connect` to connect or
+    /// receives nothing for `idle`, in place of the defaults. Neither limits
+    /// how long a listing that keeps arriving may take.
+    pub fn with_timeouts(
+        mut self,
+        connect: std::time::Duration,
+        idle: std::time::Duration,
+    ) -> AgenkitResult<Self> {
+        self.http = self.http.with_timeouts(connect, idle)?;
+        Ok(self)
+    }
+
     pub async fn get(&self, id: &str) -> AgenkitResult<ModelInfo> {
         let row = self.request(Some(id), &[]).await?;
         self.parse(&row)
@@ -122,7 +134,6 @@ impl ModelSource for AnthropicModelSource {
 
     async fn list(&self) -> AgenkitResult<Vec<ModelInfo>> {
         let mut models = Vec::new();
-        let mut loaded = 0;
         let mut seen = HashSet::new();
         let mut cursor = None::<String>;
         loop {
@@ -131,8 +142,7 @@ impl ModelSource for AnthropicModelSource {
                 query.push(("after_id", cursor));
             }
             let doc = self.request(None, &query).await?;
-            let rows = model_rows(&doc, "data", loaded)?;
-            loaded += rows.len();
+            let rows = model_rows(&doc, "data")?;
             models.extend(rows.iter().filter_map(|row| self.parse(row)));
             if doc["has_more"].as_bool() != Some(true) {
                 return Ok(models);
@@ -142,7 +152,7 @@ impl ModelSource for AnthropicModelSource {
                 .filter(|cursor| !cursor.is_empty())
                 .map(str::to_owned)
                 .filter(|cursor| seen.insert(cursor.clone()));
-            if cursor.is_none() || seen.len() >= 100 {
+            if cursor.is_none() {
                 return Err(AgenkitError::provider("invalid Anthropic model pagination"));
             }
         }

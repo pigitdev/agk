@@ -50,10 +50,10 @@ impl OpenAiProvider {
                 ));
             }
         };
-        let post = decision_http()?
-            .post(url)
-            .timeout(self.request_timeout)
-            .json(&body);
+        let mut post = decision_http()?.post(url).json(&body);
+        if let Some(timeout) = self.request_timeout {
+            post = post.timeout(timeout);
+        }
         let post = if format == DecisionFormat::Gemini {
             let mut value = reqwest::header::HeaderValue::from_str(key.expose())
                 .map_err(|_| AgenkitError::config("invalid Gemini API key header"))?;

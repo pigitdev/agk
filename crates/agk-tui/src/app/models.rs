@@ -43,6 +43,11 @@ struct ModelUse {
 }
 
 impl ModelHistory {
+    /// Models used, the most recent first.
+    pub fn recent(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|used| used.model.as_str())
+    }
+
     pub fn record(&mut self, model: &str, activity: ModelActivity) {
         let mut used = self
             .0

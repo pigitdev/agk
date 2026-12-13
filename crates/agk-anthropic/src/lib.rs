@@ -29,6 +29,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+mod learned;
 mod model_source;
 pub use model_source::AnthropicModelSource;
 mod wire;
@@ -59,12 +60,10 @@ pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com/v1";
 /// The Anthropic API version sent in the `anthropic-version` header.
 pub const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
 
-/// Default `max_tokens` when the neutral request omits one (Anthropic requires
-/// the field). Sized for a typical completion; raise via `with_default_max_tokens`.
-const DEFAULT_MAX_TOKENS: u32 = 4096;
-
-/// Default total timeout for a non-streaming request (streaming is uncapped).
-const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// `max_tokens` for a request that omits one, for a model whose output limit
+/// the model list does not give (Anthropic requires the field). A known model
+/// gets its own limit. Change it with `with_default_max_tokens`.
+const DEFAULT_MAX_TOKENS: u32 = 32_000;
 
 /// Default retries on transient failures (429 / 5xx / network).
 const DEFAULT_MAX_RETRIES: u32 = 2;
@@ -108,10 +107,11 @@ pub struct AnthropicProvider {
     base_url: String,
     version: String,
     default_max_tokens: u32,
-    request_timeout: Duration,
+    request_timeout: Option<Duration>,
     max_retries: u32,
     prompt_caching: PromptCaching,
     prefix_mismatch: Option<PrefixMismatch>,
+    learned: learned::Learned,
     http: reqwest::Client,
 }
 
@@ -140,13 +140,14 @@ impl AnthropicProvider {
             base_url: DEFAULT_BASE_URL.to_string(),
             version: DEFAULT_ANTHROPIC_VERSION.to_string(),
             default_max_tokens: DEFAULT_MAX_TOKENS,
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            request_timeout: None,
             max_retries: DEFAULT_MAX_RETRIES,
             prompt_caching: PromptCaching::default(),
             prefix_mismatch: None,
-            // Connect timeout only on the shared client; the total-request
-            // timeout is applied per-call (non-streaming) so a long-lived SSE
-            // stream is never cut. Use `with_http_client` for finer control.
+            learned: learned::Learned::default(),
+            // Connect timeout only on the shared client; a long reply, streamed
+            // or not, is never cut off. `with_request_timeout` caps a
+            // non-streaming request; `with_http_client` gives finer control.
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(15))
                 .redirect(reqwest::redirect::Policy::none())
@@ -179,15 +180,27 @@ impl AnthropicProvider {
         self
     }
 
-    /// Set the `max_tokens` used when a request omits one.
+    /// Keep what models were found to refuse in `file`. When Anthropic
+    /// refuses part of a request (adaptive thinking, `display`, `effort`),
+    /// the provider sends it again without that part, and later requests to
+    /// that model leave it out from the start, in this process and in later
+    /// ones that use the same file.
+    pub fn with_learned_file(mut self, file: impl Into<std::path::PathBuf>) -> Self {
+        self.learned = learned::Learned::from_file(file.into());
+        self
+    }
+
+    /// Set the `max_tokens` used when a request omits one and the model list
+    /// gives no output limit for the model.
     pub fn with_default_max_tokens(mut self, max_tokens: u32) -> Self {
         self.default_max_tokens = max_tokens.max(1);
         self
     }
 
-    /// Total timeout for a non-streaming request (streaming is never capped).
+    /// Cap the total time of a non-streaming request. Unset, a request may
+    /// take as long as the model needs; streaming is never capped.
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
-        self.request_timeout = timeout;
+        self.request_timeout = Some(timeout);
         self
     }
 
@@ -263,14 +276,53 @@ impl AnthropicProvider {
         builder
     }
 
+    /// Send `request`, and when Anthropic refuses part of it with a 400,
+    /// send it again without that part and remember the lesson for the model.
+    async fn send_adapting(
+        &self,
+        request: &GenerateRequest,
+        stream: bool,
+        timeout: Option<Duration>,
+    ) -> AgenkitResult<reqwest::Response> {
+        let model = request.model.as_str();
+        let mut refused = self.learned.get(model);
+        loop {
+            let wire = MessagesRequest::from_agenkit_with_binding(
+                request,
+                stream,
+                self.default_max_tokens,
+                self.prefix_mismatch,
+                refused,
+            )?
+            .with_cache(self.prompt_caching);
+            match self.send_with_retry(&wire, timeout).await {
+                Ok(response) => return Ok(response),
+                Err((error, message)) => {
+                    let Some(next) = message.and_then(|message| wire.adapt(refused, &message))
+                    else {
+                        return Err(error);
+                    };
+                    tracing::info!(
+                        model,
+                        ?next,
+                        "Anthropic refused part of a request; sending it again without it"
+                    );
+                    self.learned.remember(model, next);
+                    refused = next;
+                }
+            }
+        }
+    }
+
     /// POST with retry on transient failures (429 / 5xx / network errors).
     /// `timeout` caps each attempt (non-streaming only). On a terminal non-2xx
-    /// the error carries only the status/type, never the body message (§D10).
+    /// the error carries only the status/type, never the body message (§D10);
+    /// a 400's message comes back beside it, for [`Self::send_adapting`] only.
     async fn send_with_retry(
         &self,
         wire: &MessagesRequest,
         timeout: Option<Duration>,
-    ) -> AgenkitResult<reqwest::Response> {
+    ) -> Result<reqwest::Response, (AgenkitError, Option<String>)> {
         let mut attempt: u32 = 0;
         loop {
             match self.post(wire, timeout).send().await {
@@ -284,9 +336,15 @@ impl AnthropicProvider {
                         continue;
                     }
                     let body = response.text().await.unwrap_or_default();
-                    return Err(AgenkitError::classified_provider(
-                        ProviderFailure::from_http_status(status),
-                        anthropic_error_message(status, &body),
+                    let message = (status == 400)
+                        .then(|| anthropic_error_detail(&body))
+                        .flatten();
+                    return Err((
+                        AgenkitError::classified_provider(
+                            ProviderFailure::from_http_status(status),
+                            anthropic_error_message(status, &body),
+                        ),
+                        message,
                     ));
                 }
                 Err(err) => {
@@ -303,7 +361,7 @@ impl AnthropicProvider {
                         tokio::time::sleep(delay).await;
                         continue;
                     }
-                    return Err(AgenkitError::provider_failure(failure));
+                    return Err((AgenkitError::provider_failure(failure), None));
                 }
             }
         }
@@ -311,15 +369,8 @@ impl AnthropicProvider {
 
     async fn message(&self, request: GenerateRequest) -> AgenkitResult<GenerateResponse> {
         let names = ToolNameMap::from_descriptors(&request.tools);
-        let wire = MessagesRequest::from_agenkit_with_binding(
-            &request,
-            false,
-            self.default_max_tokens,
-            self.prefix_mismatch,
-        )?
-        .with_cache(self.prompt_caching);
         let response = self
-            .send_with_retry(&wire, Some(self.request_timeout))
+            .send_adapting(&request, false, self.request_timeout)
             .await?;
         let body = response.text().await.map_err(|err| {
             AgenkitError::provider(format!("reading response body failed: {err}"))
@@ -345,15 +396,8 @@ impl AnthropicProvider {
         tx: UnboundedSender<AgenkitResult<StreamChunk>>,
     ) -> AgenkitResult<()> {
         let names = ToolNameMap::from_descriptors(&request.tools);
-        let wire = MessagesRequest::from_agenkit_with_binding(
-            &request,
-            true,
-            self.default_max_tokens,
-            self.prefix_mismatch,
-        )?
-        .with_cache(self.prompt_caching);
         // No total timeout on a stream; retry only the connect/status handshake.
-        let response = self.send_with_retry(&wire, None).await?;
+        let response = self.send_adapting(&request, true, None).await?;
 
         // `SseFraming` buffers raw bytes and yields whole events; the decoder
         // applies each and holds the cross-event tool/usage state.
@@ -698,15 +742,31 @@ impl<'a> SseDecoder<'a> {
         let args = if acc.json.trim().is_empty() {
             initial.unwrap_or_else(|| serde_json::json!({}))
         } else {
-            let args = serde_json::from_str(&acc.json).map_err(|_| {
-                AgenkitError::provider_failure(ProviderFailure::InvalidToolArguments)
-            })?;
-            if initial.is_some_and(|value| value != serde_json::json!({}) && value != args) {
-                return Err(AgenkitError::provider_failure(
-                    ProviderFailure::InvalidToolArguments,
-                ));
+            match serde_json::from_str(&acc.json) {
+                Ok(args) => {
+                    if initial.is_some_and(|value| value != serde_json::json!({}) && value != args)
+                    {
+                        return Err(AgenkitError::provider_failure(
+                            ProviderFailure::InvalidToolArguments,
+                        ));
+                    }
+                    args
+                }
+                // The model's own JSON did not parse: answer the call with
+                // an error so the model can send it again. The parser's
+                // message names a position, never the text.
+                Err(error) if !acc.structured => {
+                    let name = self.name_map.resolve(&acc.name);
+                    self.completed
+                        .insert(index, ToolCall::malformed(acc.id, name, error.to_string()));
+                    return Ok(());
+                }
+                Err(_) => {
+                    return Err(AgenkitError::provider_failure(
+                        ProviderFailure::InvalidToolArguments,
+                    ));
+                }
             }
-            args
         };
         if acc.structured {
             if acc.json.trim().is_empty() {
@@ -781,6 +841,16 @@ fn log_input_transformations(transformations: &serde_json::Value) {
                 "Anthropic transformed saved thinking");
         }
     }
+}
+
+/// The `error.message` of an Anthropic error body. Read only to adapt the
+/// request; it never reaches an error, a log or the model (§D10).
+fn anthropic_error_detail(body: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()?
+        .pointer("/error/message")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// Build a client-safe error string using known error types and fixed hints.

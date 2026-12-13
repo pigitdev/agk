@@ -1,0 +1,13 @@
+{
+  "name": "agenkitty-models-mirror",
+  "private": true,
+  "description": "Mirrors the Models.dev catalogue for AGK at models.agenkitty.com.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "check": "wrangler deploy --dry-run --outdir dist"
+  },
+  "devDependencies": {
+    "wrangler": "4.173.1"
+  }
+}

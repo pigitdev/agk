@@ -13,12 +13,6 @@ use serde_json::{Value, json};
 
 use crate::supervisor::AgentRunOptions;
 
-pub(crate) const CODE_MODE_READ_TOOLS: [&str; 3] = [
-    crate::tools::FS_SEARCH_TOOL_ID,
-    crate::tools::FS_READ_TOOL_ID,
-    crate::tools::FS_LIST_TOOL_ID,
-];
-
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ConfigChange {
     pub model: Option<String>,
@@ -152,7 +146,7 @@ impl SessionSettings {
             "id":"tools", "name":"Permission mode", "type":"select", "category":"mode",
             "currentValue":config.tool_profile,
             "options":[
-                {"value":ToolProfile::Auto,"name":"Auto","description":"Allow ordinary workspace edits and known read-only commands. Ask about higher-risk actions."},
+                {"value":ToolProfile::Auto,"name":"Auto","description":"Allow ordinary workspace edits, known read-only commands, and web searches. Ask about higher-risk actions."},
                 {"value":ToolProfile::Configured,"name":"Manual","description":"Review actions that require approval under workspace rules."},
                 {"value":ToolProfile::ReadOnly,"name":"Read only","description":"Inspect the workspace with read-only tools."},
                 {"value":ToolProfile::None,"name":"No tools"}
@@ -197,8 +191,13 @@ pub(crate) fn session_tool_decision(
         && policy
             .spec(&call.tool_id)
             .is_some_and(|spec| policy.explicit_mode(spec).is_none())
-        && let Some(workspace) = workspace
     {
+        if crate::tools::provider_web::is_auto_allowed(&call.tool_id) {
+            return PolicyDecision::Allow;
+        }
+        let Some(workspace) = workspace else {
+            return decision;
+        };
         if crate::tools::fs::is_auto_edit(workspace, call)
             || crate::tools::patch::is_auto_patch(workspace, call)
         {
@@ -346,6 +345,33 @@ mod tests {
                 policy.evaluate_call(&write)
             );
         }
+    }
+
+    #[test]
+    fn auto_searches_the_web_without_asking_unless_network_policy_says_otherwise() {
+        let call = |id| ToolCall::new("fixture-call", id, json!({"query":"rust"}));
+        let decide = |network_mode, profile, id| {
+            let policy = PolicyEvaluator::new(
+                PolicyConfigSection {
+                    network_mode,
+                    ..Default::default()
+                },
+                crate::tools::builtin_tool_specs(),
+            );
+            session_tool_decision(&policy, Some(profile), None, &call(id))
+        };
+        let asks = |decision| matches!(decision, PolicyDecision::Ask { .. });
+        for id in ["web.search", "research.status"] {
+            assert_eq!(decide(None, ToolProfile::Auto, id), PolicyDecision::Allow);
+            assert!(asks(decide(None, ToolProfile::Configured, id)));
+            assert!(asks(decide(Some(ToolMode::Ask), ToolProfile::Auto, id)));
+            assert!(matches!(
+                decide(Some(ToolMode::Deny), ToolProfile::Auto, id),
+                PolicyDecision::Deny { .. }
+            ));
+        }
+        // Deep Research is a long job the provider charges for.
+        assert!(asks(decide(None, ToolProfile::Auto, "research.start")));
     }
 
     #[cfg(target_os = "linux")]

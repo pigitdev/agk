@@ -15,6 +15,13 @@ pub(super) struct Match {
     positions: Vec<Range<usize>>,
 }
 
+impl Match {
+    /// Where the match begins in the candidate, in bytes.
+    pub fn start(&self) -> Option<usize> {
+        self.positions.first().map(|range| range.start)
+    }
+}
+
 impl Query {
     pub fn new(text: &str) -> Self {
         let text = text.trim().to_lowercase();
@@ -23,6 +30,16 @@ impl Query {
     }
 
     pub fn find(&self, candidate: &str) -> Option<Match> {
+        self.search(candidate, true)
+    }
+
+    /// Like [`Query::find`], but only where the query appears whole, as for
+    /// long text where scattered letters would match almost anything.
+    pub fn find_whole(&self, candidate: &str) -> Option<Match> {
+        self.search(candidate, false)
+    }
+
+    fn search(&self, candidate: &str, scattered: bool) -> Option<Match> {
         if self.characters.is_empty() {
             return Some(Match {
                 score: 0,
@@ -49,6 +66,9 @@ impl Query {
                 score: tier - start.min(500),
                 positions,
             });
+        }
+        if !scattered {
+            return None;
         }
 
         let mut positions = Vec::with_capacity(self.characters.len());

@@ -1,0 +1,24 @@
+id: rust-no-print-outside-cli
+language: Rust
+severity: error
+message: Only the CLI's output code prints to stdout or stderr.
+note: stdout carries ACP's JSON-RPC frames and the TUI owns the terminal, so a stray print corrupts both. Return the text to the caller, or use `tracing`.
+ignores:
+  - '**/tests/**'
+  - '**/tests.rs'
+  - '**/examples/**'
+  - '**/benches/**'
+  - 'crates/agenkitty/src/main.rs'
+  - 'crates/agenkitty/src/args.rs'
+  - 'crates/agenkitty/src/args/**'
+  - 'crates/agenkitty/src/events/human.rs'
+  - 'crates/agenkitty/src/skills/cli.rs'
+  # The egress shim runs as its own process, wrapping a sandboxed command.
+  - 'crates/agenkitty/src/tools/process/egress_shim.rs'
+rule:
+  kind: macro_invocation
+  has:
+    field: macro
+    regex: '^(?:(?:::)?std\s*::\s*)?(?:print|println|eprint|eprintln)$'
+  not:
+    matches: rust-test-code

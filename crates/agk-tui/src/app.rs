@@ -12,7 +12,7 @@ use ratatui::layout::Rect;
 use serde_json::{Value, json};
 use tokio::io::DuplexStream;
 
-use crate::accounts::{Account, AccountAccess, KeyEntry};
+use crate::accounts::{Account, AccountAccess, AccountStore, KeyChecker, KeyEntry, ProviderKind};
 use crate::acp::{Client, STEER_NOTIFICATION};
 use crate::bindings::Action;
 use crate::composer::{Composer, paste_burst::PasteBurst};
@@ -21,8 +21,9 @@ use crate::text::safe_text;
 use crate::theme::Theme;
 use crate::transcript::{Transcript, pager::PagerView, viewport::Viewport};
 
-use self::attachments::{FileMention, Image};
-use self::choice_panels::{Accounts, Catalog, Commands, CopyReply, Queue, Settings, Themes};
+use self::account_panels::Accounts;
+use self::attachments::{FileMention, Image, Tray};
+use self::choice_panels::{Catalog, CopyReply, Queue, Settings, Themes};
 use self::commands::{BuiltIn, slash_query};
 use self::followups::{FollowUps, PromptDraft};
 use self::models::{ModelActivity, ModelChoice, ModelHistory, ModelPicker, ModelRow};
@@ -30,12 +31,18 @@ use self::notice::{Flash, Notice};
 use self::permission::Permission;
 use self::picker::Picker;
 use self::sessions::Sessions;
+use self::tray::TrayAction;
 
+mod account_form;
+mod account_panels;
+mod analytics;
 pub(crate) mod attachments;
 mod choice_panels;
+mod command_list;
 mod commands;
 mod followups;
 mod footer_hint;
+mod header;
 mod input;
 mod layout;
 mod mentions;
@@ -47,7 +54,11 @@ mod pointer;
 mod search;
 pub(crate) mod sessions;
 pub(crate) mod status;
+mod status_line;
+mod status_panel;
 mod text_panel;
+mod tray;
+mod usage_panel;
 pub(crate) mod view;
 pub(crate) mod workflows;
 
@@ -57,6 +68,10 @@ pub struct Options {
     pub thread: Option<String>,
     pub accounts: Vec<Account>,
     pub initial_account: usize,
+    /// Asks a provider whether it accepts a key before AGK saves it.
+    pub check_key: Option<Box<KeyChecker>>,
+    /// The APIs `/accounts` can add accounts for. Empty hides adding.
+    pub providers: Vec<ProviderKind>,
 }
 
 type Connector<'a> = dyn Fn(usize, Option<SecretString>) -> Result<DuplexStream> + 'a;
@@ -80,6 +95,10 @@ pub struct AppearancePreferences<'a> {
     /// Ring the terminal bell when AGK needs attention while unfocused.
     pub notify_when_unfocused: bool,
     pub prompt_history: PromptHistory<'a>,
+    /// Commands run before, so the command list can lead with the ones used most.
+    pub command_history: CommandHistory<'a>,
+    /// Saves accounts added, edited or removed in `/accounts`.
+    pub account_store: Option<&'a dyn AccountStore>,
     /// Optional host notice for the selected model and the models offered by the picker.
     pub model_notice: Option<&'a ModelNotice<'a>>,
 }
@@ -94,6 +113,41 @@ pub struct PromptHistory<'a> {
 }
 
 pub type PromptHistoryStore<'a> = dyn Fn(&str) -> Result<()> + 'a;
+
+/// How often each command was run, kept by the host across sessions.
+#[derive(Default)]
+pub struct CommandHistory<'a> {
+    /// Least recently used first.
+    pub entries: Vec<CommandUse>,
+    /// Called with a command's name, such as `/model`, each time it runs.
+    pub record: Option<&'a CommandHistoryStore<'a>>,
+}
+
+/// One command and the number of times it was run.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CommandUse {
+    pub name: String,
+    pub count: u32,
+}
+
+impl CommandUse {
+    /// Count one more run of `name` and move it to the end, keeping at most
+    /// `limit` commands.
+    pub fn record(entries: &mut Vec<Self>, name: &str, limit: usize) {
+        let count = entries
+            .iter()
+            .position(|entry| entry.name == name)
+            .map_or(0, |index| entries.remove(index).count);
+        entries.push(Self {
+            name: name.to_owned(),
+            count: count.saturating_add(1),
+        });
+        let extra = entries.len().saturating_sub(limit);
+        entries.drain(..extra);
+    }
+}
+
+pub type CommandHistoryStore<'a> = dyn Fn(&str) -> Result<()> + 'a;
 
 /// Run the terminal using an ACP connection supplied by the host for each account.
 /// Keys entered in the terminal are process-local and go only to the connector.
@@ -232,11 +286,14 @@ async fn run_observed(
     app.save_theme = appearance.save_theme;
     app.composer.load_history(appearance.prompt_history.entries);
     app.record_prompt = appearance.prompt_history.record;
+    app.command_uses = appearance.command_history.entries;
+    app.account_store = appearance.account_store;
+    app.record_command = appearance.command_history.record;
     app.notify_when_unfocused = appearance.notify_when_unfocused;
     screen.draw_linked(|frame, links| view::draw(frame, &mut app, links))?;
 
     if app.options.accounts[app.active].access == AccountAccess::MissingKey {
-        app.panel = Panel::Accounts(Accounts::at(app.account_cursor()));
+        app.open_accounts();
         app.status = "Select a configured account or enter an API key".to_owned();
     } else {
         let thread = app.options.thread.clone();
@@ -341,6 +398,10 @@ async fn run_observed(
                 }
             },
             () = tokio::time::sleep(status::frame_interval()), if working => {},
+            // Turns the tab title's glyph when nothing else wakes the loop,
+            // such as with a panel open or colour off.
+            () = tokio::time::sleep(status::TITLE_FRAME),
+                if app.is_turn() && app.permissions.is_empty() => {},
             () = tokio::time::sleep_until(welcome_deadline.into()), if app.transcript.is_empty() => {
                 app.welcome_tip = app.welcome_tip.wrapping_add(1);
                 app.welcome_next_tip = Instant::now() + Duration::from_secs(9);
@@ -374,23 +435,33 @@ async fn run_observed(
 enum Panel {
     Compose,
     Accounts(Accounts),
+    Region(account_panels::Regions),
+    AddAccount(account_form::AddProvider),
+    AccountForm(Box<account_form::AccountForm>),
     Key(KeyEntry),
     Settings(Settings),
     Models(ModelPicker),
-    Usage,
+    Usage(usage_panel::UsagePanel),
     Status,
     Theme(Themes),
     Statusline(workflows::StatusLinePanel),
     TextCommand(text_panel::TextCommand),
     Copy(CopyReply),
     Queue(Queue),
-    Commands(Commands),
     Catalog(Catalog),
     Resume(text_panel::TextPanel),
     Sessions(Sessions),
     Attach(attachments::AttachmentPanel),
+    /// An attachment opened from the tray with ⏎, read in the pager.
+    Preview {
+        title: String,
+        body: Vec<String>,
+    },
     Help(PagerView),
-    Pager { view: PagerView, diffs_only: bool },
+    Pager {
+        view: PagerView,
+        diffs_only: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -509,8 +580,9 @@ enum TranscriptClick {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PickerPanel {
-    Command,
     Account,
+    Region,
+    Provider,
     Setting,
     Catalog,
     Session,
@@ -537,12 +609,13 @@ impl MenuClick {
 impl Panel {
     fn picker(&mut self, kind: PickerPanel) -> Option<&mut Picker> {
         match (self, kind) {
-            (Self::Commands(panel), PickerPanel::Command) => Some(&mut panel.picker),
             (Self::Catalog(panel), PickerPanel::Catalog) => Some(&mut panel.picker),
             (Self::Settings(panel), PickerPanel::Setting) => Some(&mut panel.picker),
             (Self::Sessions(panel), PickerPanel::Session) => Some(&mut panel.picker),
             (Self::Copy(panel), PickerPanel::Copy) => Some(&mut panel.picker),
             (Self::Accounts(panel), PickerPanel::Account) => Some(&mut panel.picker),
+            (Self::Region(panel), PickerPanel::Region) => Some(&mut panel.picker),
+            (Self::AddAccount(panel), PickerPanel::Provider) => Some(&mut panel.picker),
             (Self::Theme(panel), PickerPanel::Theme) => Some(&mut panel.picker),
             (Self::Queue(panel), PickerPanel::Queue) => Some(&mut panel.picker),
             _ => None,
@@ -562,11 +635,19 @@ struct App<'a> {
     theme: Theme,
     save_theme: Option<&'a dyn Fn(Theme) -> Result<()>>,
     record_prompt: Option<&'a PromptHistoryStore<'a>>,
+    command_uses: Vec<CommandUse>,
+    record_command: Option<&'a CommandHistoryStore<'a>>,
+    account_store: Option<&'a dyn AccountStore>,
     client: Option<Client>,
     composer: Composer,
     mentions: mentions::Mentions,
-    images: Vec<Image>,
-    files: Vec<FileMention>,
+    /// The draft's attachments, numbered in the order they were added.
+    tray: Tray,
+    /// Set while the tray has focus and the draft is dimmed.
+    tray_focus: Option<tray::TrayFocus>,
+    /// What blocked the last send, so the footer says "Nothing sent" only
+    /// after a send was refused, and only while the same attachments block.
+    refused_send: Option<Vec<(usize, attachments::Blocked)>>,
     sent_prompt: Option<SentPrompt>,
     retry_prompt: Option<PromptDraft>,
     followups: FollowUps,
@@ -580,7 +661,9 @@ struct App<'a> {
     welcome_tip: usize,
     welcome_next_tip: Instant,
     turn_started_at: Option<std::time::Instant>,
-    turn_token_baseline: u64,
+    turn_usage_baseline: agk_core::Usage,
+    branch: Option<String>,
+    workspace_label: String,
     summary: status::LiveSummary,
     status: String,
     flash: Option<Flash>,
@@ -600,6 +683,9 @@ struct App<'a> {
     menu_pointer: pointer::Pointer<MenuClick>,
     slash_selected: usize,
     slash_hidden: bool,
+    /// The draft Ctrl+P set aside to open the command list; it comes back
+    /// when the list closes.
+    stashed_draft: Option<String>,
 }
 
 const QUIT_CONFIRMATION: Duration = Duration::from_secs(1);
@@ -621,6 +707,37 @@ fn confirm_quit(deadline: &mut Option<Instant>, now: Instant) -> bool {
         .is_some_and(|previous| now < previous)
 }
 
+/// Why a send was blocked, as the footer says it.
+#[derive(Debug)]
+struct BlockedSend(String);
+
+impl std::fmt::Display for BlockedSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BlockedSend {}
+
+fn nothing_sent_message(blocked: usize) -> String {
+    let noun = if blocked == 1 {
+        "attachment"
+    } else {
+        "attachments"
+    };
+    format!("Nothing sent: {blocked} {noun} can’t go")
+}
+
+/// What went with a sent message, as the transcript lists it under the text.
+fn attachment_names(draft: &PromptDraft) -> Vec<String> {
+    draft
+        .tray
+        .items
+        .iter()
+        .map(|attachment| attachment.name().to_owned())
+        .collect()
+}
+
 impl<'a> App<'a> {
     fn new(
         options: Options,
@@ -632,20 +749,26 @@ impl<'a> App<'a> {
         Self {
             active: options.initial_account,
             keys: vec![None; options.accounts.len()],
+            branch: header::branch(&options.workspace),
+            workspace_label: header::workspace_label(&options.workspace),
             save_key,
             models,
             status_line: workflows::StatusLinePreferences::default(),
             theme: Theme::default(),
             save_theme: None,
             record_prompt: None,
+            command_uses: Vec::new(),
+            record_command: None,
+            account_store: None,
             options,
             connect,
             on_config,
             client: None,
             composer: Composer::default(),
             mentions: mentions::Mentions::default(),
-            images: Vec::new(),
-            files: Vec::new(),
+            tray: Tray::default(),
+            tray_focus: None,
+            refused_send: None,
             sent_prompt: None,
             retry_prompt: None,
             followups: FollowUps::default(),
@@ -659,7 +782,7 @@ impl<'a> App<'a> {
             welcome_tip: 0,
             welcome_next_tip: Instant::now() + Duration::from_secs(9),
             turn_started_at: None,
-            turn_token_baseline: 0,
+            turn_usage_baseline: agk_core::Usage::default(),
             summary: status::LiveSummary::default(),
             status: "Opening session…".to_owned(),
             flash: None,
@@ -679,6 +802,7 @@ impl<'a> App<'a> {
             menu_pointer: pointer::Pointer::default(),
             slash_selected: 0,
             slash_hidden: false,
+            stashed_draft: None,
         }
     }
 
@@ -793,8 +917,21 @@ impl<'a> App<'a> {
         self.attention_pending |= self.notify_when_unfocused && !self.focused;
     }
 
+    /// The terminal tab's title. Its state leads, as a narrow tab cuts the
+    /// end: a turning glyph while a turn runs, △ while an approval waits.
     fn terminal_title(&self) -> String {
-        let mut title = "AGK".to_owned();
+        let mut title = String::new();
+        if !self.permissions.is_empty() {
+            title.push_str("△ ");
+        } else if self.is_turn() {
+            let elapsed = self
+                .turn_started_at
+                .map(|started| started.elapsed())
+                .unwrap_or_default();
+            title.push(status::title_spinner(elapsed));
+            title.push(' ');
+        }
+        title.push_str("AGK");
         if let Some(client) = &self.client {
             let name = client.title.as_deref().unwrap_or(&client.session);
             title.push_str(" · ");
@@ -804,9 +941,7 @@ impl<'a> App<'a> {
             ));
         }
         if !self.permissions.is_empty() {
-            title.push_str(" · △ Approval needed");
-        } else if self.is_turn() {
-            title.push_str(" · Working…");
+            title.push_str(" · Approval needed");
         }
         title
     }
@@ -815,6 +950,7 @@ impl<'a> App<'a> {
         if let Some(client) = self.client.as_mut() {
             let previous = client.selected("tools").cloned();
             client.update_config(configuration);
+            client.update_config_usage(configuration);
             if previous.as_ref() != client.selected("tools") {
                 self.mode_flash = Some(Instant::now() + Duration::from_millis(700));
             }
@@ -829,12 +965,13 @@ impl<'a> App<'a> {
             return;
         };
         match FileMention::new(&self.options.workspace, path) {
-            Ok(file) if self.files.contains(&file) => self.composer.remove_file_mention(range),
-            Ok(file) if self.files.len() < attachments::MAX_FILES => {
-                self.files.push(file);
+            Ok(file) if self.tray.items.iter().any(|held| matches!(held, attachments::Attachment::File(existing) if existing == &file)) => {
+                self.composer.remove_file_mention(range)
+            }
+            Ok(file) => {
+                self.attach_file(file);
                 self.composer.remove_file_mention(range);
             }
-            Ok(_) => self.show_notice(Notice::error("The draft already has eight files")),
             Err(error) => self.show_notice(Notice::error(&error.to_string())),
         }
         self.mentions.dismiss();
@@ -917,25 +1054,51 @@ impl<'a> App<'a> {
         self.client = None;
     }
 
-    fn session_tokens(&self) -> u64 {
+    fn session_usage(&self) -> agk_core::Usage {
         self.client
             .as_ref()
             .and_then(|client| client.usage.as_ref())
-            .map_or(0, |usage| usage.turns.merge(usage.compaction).total())
+            .map_or_else(agk_core::Usage::default, |usage| {
+                usage.turns.merge(usage.compaction)
+            })
+    }
+
+    /// Tokens sent and received since the current turn began.
+    fn turn_tokens(&self) -> (u64, u64) {
+        let now = self.session_usage();
+        let before = self.turn_usage_baseline;
+        let sent = |usage: agk_core::Usage| {
+            usage
+                .input_tokens
+                .saturating_add(usage.cache_read_tokens)
+                .saturating_add(usage.cache_creation_tokens)
+        };
+        (
+            sent(now).saturating_sub(sent(before)),
+            now.output_tokens.saturating_sub(before.output_tokens),
+        )
     }
 
     fn summarize_turn(&mut self) {
         if let Some(started) = self.turn_started_at.take() {
             let elapsed = status::fmt_elapsed_compact(started.elapsed().as_secs());
             let tokens = self
-                .session_tokens()
-                .saturating_sub(self.turn_token_baseline);
+                .session_usage()
+                .total()
+                .saturating_sub(self.turn_usage_baseline.total());
             let tokens = (tokens > 0).then(|| view::compact_count(tokens));
             self.transcript.summarize_turn(&elapsed, tokens.as_deref());
         }
     }
 
     fn receive(&mut self, frame: &Value) {
+        if let Panel::Usage(panel) = &mut self.panel
+            && panel.analytics.request_id().is_some()
+            && frame["id"].as_u64() == panel.analytics.request_id()
+        {
+            panel.analytics.receive(frame);
+            return;
+        }
         if self.welcome_request.is_some() && frame["id"].as_u64() == self.welcome_request {
             self.welcome_request = None;
             self.welcome_sessions.update(&frame["result"]);
@@ -1179,10 +1342,96 @@ impl<'a> App<'a> {
         !self.slash_hidden && slash_query(self.composer.text())
     }
 
+    fn command_menu(&self) -> command_list::CommandMenu {
+        command_list::menu(self.composer.text(), &self.command_uses)
+    }
+
+    /// Ctrl+P: the command list in the composer, keeping any draft aside.
+    fn open_command_list(&mut self) {
+        if !slash_query(self.composer.text()) {
+            let draft = self.composer.text().to_owned();
+            if !draft.is_empty() {
+                self.stashed_draft = Some(draft);
+            }
+            self.composer.replace("/");
+        }
+        self.slash_hidden = false;
+        self.slash_selected = 0;
+    }
+
+    fn restore_draft(&mut self) {
+        if let Some(draft) = self.stashed_draft.take() {
+            self.composer.replace(&draft);
+            self.slash_hidden = true;
+        }
+    }
+
+    /// Run a command typed or picked in the composer, and count it so the
+    /// list can lead with the ones used most.
+    async fn run_typed_command(&mut self, command: BuiltIn, args: &str) -> Result<bool> {
+        CommandUse::record(&mut self.command_uses, command.name(), BuiltIn::ALL.len());
+        if let Some(record) = self.record_command
+            && let Err(error) = record(command.name())
+        {
+            self.show_notice(Notice::warning(&format!(
+                "Could not save command history: {error}"
+            )));
+        }
+        let quit = self.run_command(command, args).await?;
+        self.restore_draft();
+        Ok(quit)
+    }
+
     async fn compose_key(&mut self, key: KeyEvent) -> Result<bool> {
         self.composer.tick();
+        // With the tray focused, its keys act on the chosen attachment.
+        if self.tray_focus.is_some() && key.kind == KeyEventKind::Press {
+            match self.tray_key(key) {
+                TrayAction::Leave => return Ok(false),
+                TrayAction::Remove(name) => {
+                    self.flash(format!(
+                        "Removed {name} and its mark in the draft   ^Z put back"
+                    ));
+                    return Ok(false);
+                }
+                TrayAction::Restore(name) => {
+                    self.flash(format!("Put back {name}   ^Z put back"));
+                    return Ok(false);
+                }
+                TrayAction::Preview(index) => {
+                    self.preview_attachment(index);
+                    return Ok(false);
+                }
+                TrayAction::None => {}
+            }
+        }
+        // ^Z after a removal puts the attachment back; the composer's own undo
+        // puts its mark back where it was.
+        if self
+            .tray
+            .removed
+            .as_ref()
+            .is_some_and(|removed| removed.undo_depth == self.composer.undo_depth())
+            && Action::Undo.matches(key)
+            && key.kind == KeyEventKind::Press
+            && !self.slash_open()
+            && let Some(name) = self.restore_attachment(false)
+        {
+            self.flash(format!("Put back {name}"));
+            // The composer's own undo, below, puts the mark back where it was.
+        }
+        // ↑ from the draft's first line walks into the tray.
+        if key.kind == KeyEventKind::Press
+            && key.code == KeyCode::Up
+            && key.modifiers.is_empty()
+            && !self.slash_open()
+            && self.mentions.query.is_none()
+            && self.tray_up_from_draft()
+        {
+            return Ok(false);
+        }
         if self.slash_open() && key.modifiers.is_empty() {
-            let commands = BuiltIn::matching(self.composer.text(), false);
+            let commands = self.command_menu().commands().to_vec();
             match key.code {
                 KeyCode::Up => {
                     self.slash_selected = self.slash_selected.saturating_sub(1);
@@ -1215,13 +1464,14 @@ impl<'a> App<'a> {
                             return Ok(false);
                         }
                         self.composer.replace("");
-                        return self.run_command(command, "").await;
+                        return self.run_typed_command(command, "").await;
                     }
                     self.flash("No matching command");
                     return Ok(false);
                 }
                 KeyCode::Esc => {
                     self.slash_hidden = true;
+                    self.restore_draft();
                     return Ok(false);
                 }
                 _ => {}
@@ -1234,7 +1484,7 @@ impl<'a> App<'a> {
         }
         if Action::Queue.matches(key)
             && key.kind == KeyEventKind::Press
-            && !self.images.is_empty()
+            && !self.tray.items.is_empty()
             && self.request.is_none()
         {
             self.panel = Panel::Attach(attachments::AttachmentPanel::default());
@@ -1251,7 +1501,7 @@ impl<'a> App<'a> {
                 return Ok(false);
             }
             self.composer.replace("");
-            return self.run_command(command, &args).await;
+            return self.run_typed_command(command, &args).await;
         }
         // Leaving the menu with Esc keeps the typed draft. Editing it reopens the matches.
         if matches!(
@@ -1280,73 +1530,65 @@ impl<'a> App<'a> {
         Ok(false)
     }
 
-    async fn select_account(
-        &mut self,
-        account: usize,
-        model: usize,
-        key: Option<SecretString>,
-    ) -> Result<()> {
-        let entered_key = key.is_some();
-        if entered_key || self.client.is_none() || account != self.active {
+    /// Switch to an account that already has what it needs to connect.
+    async fn select_account(&mut self, account: usize) -> Result<()> {
+        if self.client.is_none() || account != self.active {
             let thread = self
                 .options
                 .thread
                 .clone()
                 .filter(|_| self.active == account);
-            if !self.open(account, thread.as_deref(), key).await {
+            if !self.open(account, thread.as_deref(), None).await {
                 return Ok(());
             }
         } else {
             self.panel = Panel::Compose;
         }
-        if let Some(client) = self.client.as_mut()
-            && self.active == account
-            && let Some(selected) = self.options.accounts[account].models.get(model)
-            && client.model != *selected
-        {
-            let id = client.configure("model", json!(selected)).await?;
-            self.request = Some((id, RequestKind::Configuration));
-        } else {
-            self.remember_config();
-        }
-        if entered_key {
-            self.options.accounts[account].access = AccountAccess::Session;
-            if let (Some(save), Some(key)) = (self.save_key, self.keys[account].as_ref()) {
-                if save(account, key).is_ok() {
-                    self.options.accounts[account].access = AccountAccess::Keyring;
-                    self.flash("API key saved in the system keyring");
-                } else {
-                    self.show_notice(Notice::warning(
-                        "Could not save to the system keyring. Key kept for this AGK process.",
-                    ));
-                }
-            }
-        }
+        self.remember_config();
+        self.remember_account(account);
         Ok(())
+    }
+
+    /// Start with `account` the next time AGK starts.
+    fn remember_account(&mut self, account: usize) {
+        if let Some(store) = self.account_store
+            && let Err(error) = store.select(account)
+        {
+            self.show_notice(Notice::warning(&error.to_string()));
+        }
     }
 
     async fn submit(&mut self, prompt: String) -> Result<bool> {
         if let Some((command, args)) = BuiltIn::parse(&prompt) {
-            return self.run_command(command, args).await;
+            let args = args.to_owned();
+            return self.run_typed_command(command, &args).await;
         }
         if self.client.is_some() {
             let draft = PromptDraft {
                 text: prompt,
-                images: std::mem::take(&mut self.images),
-                files: std::mem::take(&mut self.files),
+                tray: std::mem::take(&mut self.tray),
             };
             if let Err((draft, error)) = self.send_prompt(draft, PromptSource::Composer).await {
                 self.composer.replace(&draft.text);
-                self.images = draft.images;
-                self.files = draft.files;
-                self.show_notice(Notice::error(&error.to_string()));
+                self.tray = draft.tray;
+                self.report_send_error(error);
             }
         } else {
             self.composer.replace(&prompt);
             self.flash("Select an account to start a session");
-            self.panel = Panel::Accounts(Accounts::at(self.account_cursor()));
+            self.open_accounts();
         }
         Ok(false)
+    }
+
+    /// A blocked send keeps the draft and says why in the footer, beside the
+    /// tray's red chips; any other failure is a notice.
+    fn report_send_error(&mut self, error: anyhow::Error) {
+        if error.is::<BlockedSend>() {
+            self.notice = None;
+            return;
+        }
+        self.show_notice(Notice::error(&error.to_string()));
     }
 
     async fn send_prompt(
@@ -1354,24 +1596,27 @@ impl<'a> App<'a> {
         draft: PromptDraft,
         source: PromptSource,
     ) -> std::result::Result<(), (PromptDraft, anyhow::Error)> {
+        // Nothing leaves half-attached: every attachment is checked first.
+        let blocked = attachments::blocked(&draft.tray, self.accepts_images());
+        if let Some(number) = attachments::dangling_mark(&draft.tray.items, &draft.text) {
+            return Err((
+                draft,
+                anyhow::anyhow!("[image {number}] names no image in the tray · ↑ attachments"),
+            ));
+        }
+        if !blocked.is_empty() {
+            let message = nothing_sent_message(blocked.len());
+            self.refused_send = Some(blocked);
+            return Err((draft, anyhow::Error::new(BlockedSend(message))));
+        }
         let sent = async {
             let client = self
                 .client
                 .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("Open a session to send a prompt"))?;
-            ensure!(
-                draft.images.is_empty() || client.accepts_images(),
-                "This model cannot receive images · /model Choose or /attach Remove"
-            );
-            let parts = attachments::prompt_parts(&draft.text, &draft.images)?;
-            let mut label = attachments::prompt_label(&parts);
-            for file in &draft.files {
-                if !label.is_empty() {
-                    label.push(' ');
-                }
-                label.push_str(&format!("[File: {}]", file.name));
-            }
-            Ok((client.prompt(&parts, &draft.files).await?, label))
+            let parts = attachments::prompt_parts(&draft.text, &draft.tray)?;
+            let label = attachments::prompt_label(&parts);
+            Ok((client.prompt(&parts, &draft.tray).await?, label))
         }
         .await;
         let (id, label) = match sent {
@@ -1380,11 +1625,12 @@ impl<'a> App<'a> {
         };
         self.request = Some((id, RequestKind::Prompt));
         self.turn_started_at = Some(Instant::now());
-        self.turn_token_baseline = self.session_tokens();
+        self.turn_usage_baseline = self.session_usage();
         self.status.clear();
         self.notice = None;
         self.remember_prompt(&draft.text);
-        self.transcript.submit(&label);
+        self.transcript
+            .submit_with(&label, &attachment_names(&draft));
         self.transcript.begin_turn();
         if let Some(client) = self.client.as_mut()
             && client.title.is_none()
@@ -1393,6 +1639,7 @@ impl<'a> App<'a> {
         }
         self.sent_prompt = Some(SentPrompt { draft, source });
         self.retry_prompt = None;
+        self.tray.removed = None;
         if source == PromptSource::Composer {
             self.scroll.latest();
         }
@@ -1416,33 +1663,47 @@ impl<'a> App<'a> {
             self.followups.paused = true;
         } else if frame["error"]["data"]["retryable"] == true {
             self.retry_prompt = Some(prompt);
-        } else if (!prompt.images.is_empty() || !prompt.files.is_empty())
-            && frame["error"]["code"] == -32602
-        {
+        } else if !prompt.tray.items.is_empty() && frame["error"]["code"] == -32602 {
             self.transcript.remove_unsent();
             if self.composer.text().is_empty() && !self.has_attachments() {
                 self.composer.replace(&prompt.text);
-                self.images = prompt.images;
-                self.files = prompt.files;
+                self.tray = prompt.tray;
             } else {
                 self.retry_prompt = Some(prompt);
             }
         }
     }
 
-    fn add_image(&mut self, path: &str) -> bool {
+    /// `/attach <path>` and a path added from the panel: an image joins the
+    /// tray with a mark at the caret; any other workspace file goes after the text.
+    fn add_attachment(&mut self, path: &str) -> bool {
+        // A file dropped into the panel arrives quoted or as an address, and
+        // several files can arrive at once; anything else is one path.
+        let paths = attachments::dropped_paths(path, &self.options.workspace)
+            .and_then(|paths| {
+                paths
+                    .iter()
+                    .map(|path| path.to_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .unwrap_or_else(|| vec![path.to_owned()]);
         let pending = (|| -> Result<()> {
-            ensure!(
-                self.client.as_ref().is_some_and(Client::accepts_images),
-                "Choose a model that accepts images with /model"
-            );
-            ensure!(
-                self.images.len() < attachments::MAX_IMAGES,
-                "A draft can contain up to four images"
-            );
-            let image = Image::new(&self.options.workspace, path)?;
-            if !self.images.iter().any(|existing| existing.matches(&image)) {
-                self.images.push(image);
+            for path in &paths {
+                match Image::new(&self.options.workspace, path) {
+                    Ok(image) => self
+                        .attach_image_at_caret(image)
+                        .map(|_| ())
+                        .ok_or_else(|| anyhow::anyhow!("That image is already in the tray"))?,
+                    // An image path says what is wrong with the image, not
+                    // that it is no workspace file.
+                    Err(error) if attachments::image_mime(std::path::Path::new(path)).is_some() => {
+                        return Err(error);
+                    }
+                    Err(_) => self
+                        .attach_file(FileMention::new(&self.options.workspace, path)?)
+                        .then_some(())
+                        .ok_or_else(|| anyhow::anyhow!("That file is already in the tray"))?,
+                }
             }
             Ok(())
         })();
@@ -1454,7 +1715,7 @@ impl<'a> App<'a> {
     }
 
     fn has_attachments(&self) -> bool {
-        !self.images.is_empty() || !self.files.is_empty()
+        !self.tray.items.is_empty()
     }
 
     async fn run_command(&mut self, command: BuiltIn, args: &str) -> Result<bool> {
@@ -1468,11 +1729,13 @@ impl<'a> App<'a> {
         self.status.clear();
         match command {
             BuiltIn::Quit => return Ok(true),
-            BuiltIn::Accounts => self.panel = Panel::Accounts(Accounts::at(self.account_cursor())),
+            BuiltIn::Accounts => self.open_accounts(),
             BuiltIn::Model => self.open_model_picker(),
             BuiltIn::Permissions => self.open_setting(Setting::Permissions),
             BuiltIn::Effort => self.open_setting(Setting::Effort),
-            BuiltIn::Usage => self.panel = Panel::Usage,
+            BuiltIn::Usage => {
+                self.panel = Panel::Usage(usage_panel::UsagePanel::new(usage_panel::Tab::Usage))
+            }
             BuiltIn::Status => self.panel = Panel::Status,
             BuiltIn::Theme if args.is_empty() => {
                 let selected = Theme::ALL
@@ -1517,7 +1780,7 @@ impl<'a> App<'a> {
                 self.panel = Panel::Attach(attachments::AttachmentPanel::default())
             }
             BuiltIn::Attach => {
-                self.add_image(args);
+                self.add_attachment(args);
             }
             BuiltIn::Mention => self.mention_file(args),
             BuiltIn::Help => self.panel = Panel::Help(PagerView::new(false)),
@@ -1530,8 +1793,8 @@ impl<'a> App<'a> {
             BuiltIn::New | BuiltIn::Clear => {
                 if self.open(self.active, None, None).await && command == BuiltIn::Clear {
                     self.composer.replace("");
-                    self.images.clear();
-                    self.files.clear();
+                    self.tray = Tray::default();
+                    self.tray_focus = None;
                     self.slash_selected = 0;
                     self.slash_hidden = false;
                     self.clear_screen = true;
@@ -1635,21 +1898,19 @@ impl<'a> App<'a> {
         Ok(())
     }
 
-    fn account_cursor(&self) -> usize {
-        let rows = account_rows(&self.options);
-        rows.iter()
-            .position(|&(account, model)| {
-                self.active == account
-                    && self.client.as_ref().is_none_or(|client| {
-                        self.options.accounts[account].models.get(model) == Some(&client.model)
-                    })
-            })
-            .or_else(|| rows.iter().position(|&(account, _)| account == self.active))
-            .unwrap_or(0)
-    }
-
     fn account_for_model(&self, model: &str) -> Option<usize> {
         let (provider, _) = model.split_once('/')?;
+        let serves = |account: &Account| {
+            account.models.iter().any(|model| {
+                model
+                    .split_once('/')
+                    .is_some_and(|(prefix, _)| prefix == provider)
+            })
+        };
+        // A provider with several endpoints keeps the one in use.
+        if serves(&self.options.accounts[self.active]) {
+            return Some(self.active);
+        }
         self.options.accounts.iter().position(|account| {
             account.models.iter().any(|model| {
                 model
@@ -1658,17 +1919,6 @@ impl<'a> App<'a> {
             })
         })
     }
-}
-
-fn account_rows(options: &Options) -> Vec<(usize, usize)> {
-    options
-        .accounts
-        .iter()
-        .enumerate()
-        .flat_map(|(account, details)| {
-            (0..details.models.len().max(1)).map(move |model| (account, model))
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -1688,23 +1938,49 @@ mod tests {
     }
 
     fn test_app() -> App<'static> {
+        test_app_with(vec![Account {
+            name: "Mock".to_owned(),
+            kind: "mock".to_owned(),
+            provider: "Mock".to_owned(),
+            access: AccountAccess::NoKeyRequired,
+            key_variable: None,
+            models: vec!["local/default".to_owned()],
+            base_url: None,
+            endpoint: None,
+            listed: true,
+            key_help: None,
+            saved: false,
+        }])
+    }
+
+    pub(super) fn test_app_with(accounts: Vec<Account>) -> App<'static> {
         App::new(
             Options {
                 workspace: PathBuf::new(),
                 thread: None,
-                accounts: vec![Account {
-                    name: "Mock".to_owned(),
-                    access: AccountAccess::NoKeyRequired,
-                    key_variable: None,
-                    models: vec!["local/default".to_owned()],
-                }],
+                accounts,
                 initial_account: 0,
+                check_key: None,
+                providers: Vec::new(),
             },
             &|_, _| unreachable!(),
             &|_| Ok(()),
             None,
             ModelPreferences::default(),
         )
+    }
+
+    #[test]
+    fn the_tab_title_leads_with_a_turning_glyph_during_a_turn() {
+        let mut app = test_app();
+        assert_eq!(app.terminal_title(), "AGK");
+        app.request = Some((17, RequestKind::Prompt));
+        app.turn_started_at = Some(Instant::now());
+        assert_eq!(app.terminal_title(), "◐ AGK");
+        app.turn_started_at = Instant::now().checked_sub(status::TITLE_FRAME * 2);
+        assert_eq!(app.terminal_title(), "◑ AGK");
+        app.request = None;
+        assert_eq!(app.terminal_title(), "AGK");
     }
 
     #[tokio::test]
@@ -1763,7 +2039,7 @@ mod tests {
         assert!(!app.slash_open());
         app.composer.replace("/usage");
         app.key(enter).await.unwrap();
-        assert!(matches!(app.panel, Panel::Usage));
+        assert!(matches!(app.panel, Panel::Usage(_)));
         assert!(matches!(app.request, Some((17, RequestKind::Prompt))));
     }
 

@@ -1,0 +1,14 @@
+id: rust-no-bare-unwrap
+language: Rust
+severity: error
+message: Production code doesn't call bare unwrap().
+note: Return the error with `?`, or use `expect("…")` to name the invariant that makes the value present. Tests may unwrap.
+ignores:
+  - '**/tests/**'
+  - '**/tests.rs'
+  - '**/examples/**'
+  - '**/benches/**'
+rule:
+  pattern: $VALUE.unwrap()
+  not:
+    matches: rust-test-code

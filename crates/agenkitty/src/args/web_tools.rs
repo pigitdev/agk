@@ -1,4 +1,7 @@
-use agk::server::AgenkitBuilder;
+use std::sync::Arc;
+
+use agenkitty_core::config::WebConfigSection;
+use agk::server::{AgenkitBuilder, ModelRegistry};
 use agk_core::ModelRef;
 use anyhow::Result;
 
@@ -7,6 +10,7 @@ use crate::tools::provider_web::{
     ProviderWeb, RESEARCH_START, RESEARCH_STATUS, ResearchStatusTool, SearchTool,
     StartResearchTool, WEB_SEARCH, WebApi,
 };
+use crate::tools::web_search_lessons::SearchLessons;
 
 pub(super) struct WebTools {
     client: Option<ProviderWeb>,
@@ -38,6 +42,8 @@ pub(super) fn provider_tools(
     env: &ProviderEnvFile,
     model: &str,
     tools: &[String],
+    limits: WebConfigSection,
+    registry: &Arc<ModelRegistry>,
 ) -> Result<WebTools> {
     let choices = tools
         .iter()
@@ -48,7 +54,7 @@ pub(super) fn provider_tools(
     let search = selected(WEB_SEARCH);
     let research =
         provider == ProviderArg::Gemini && (selected(RESEARCH_START) || selected(RESEARCH_STATUS));
-    if provider == ProviderArg::Mock
+    if matches!(provider, ProviderArg::Mock | ProviderArg::Compatible)
         || choices.iter().any(|id| id.eq_ignore_ascii_case("none"))
         || !(search || research)
     {
@@ -58,29 +64,39 @@ pub(super) fn provider_tools(
             research: false,
         });
     }
-    let model = ModelRef::new(model);
     // Tool endpoints are selected by the host, never by tool arguments.
-    // Gemini and Qwen can chat with models that lack provider-native search;
-    // use their documented Flash search models for the explicit tool calls.
-    let (api, default_base, search_model) = match provider {
-        ProviderArg::Gemini => (WebApi::Gemini, agk_oai::GEMINI_BASE_URL, "gemini-3.8-flash"),
-        ProviderArg::Anthropic => (
-            WebApi::Anthropic,
-            agk_anthropic::DEFAULT_BASE_URL,
-            model.model(),
-        ),
-        ProviderArg::OpenAi => (WebApi::OpenAi, agk_oai::DEFAULT_BASE_URL, "gpt-5.4-mini"),
-        ProviderArg::OpenRouter => (
-            WebApi::OpenRouter,
-            model_catalogue::OPENROUTER_BASE_URL,
-            model.model(),
-        ),
-        ProviderArg::Qwen => (WebApi::Qwen, "", "qwen3.8-flash"),
-        ProviderArg::Mock => unreachable!("mock exposes no provider web tools"),
+    let (api, default_base) = match provider {
+        ProviderArg::Gemini => (WebApi::Gemini, agk_oai::GEMINI_BASE_URL),
+        ProviderArg::Anthropic => (WebApi::Anthropic, agk_anthropic::DEFAULT_BASE_URL),
+        ProviderArg::OpenAi => (WebApi::OpenAi, agk_oai::DEFAULT_BASE_URL),
+        ProviderArg::OpenRouter => (WebApi::OpenRouter, model_catalogue::OPENROUTER_BASE_URL),
+        ProviderArg::Qwen => (WebApi::Qwen, ""),
+        ProviderArg::Mock | ProviderArg::Compatible => {
+            unreachable!("mock and compatible servers expose no provider web tools")
+        }
+    };
+    // `[web] search_model` names one of the provider's models; unset, the
+    // session's chat model searches.
+    let namespace = provider.model_namespace();
+    let model = match limits.search_model.as_deref() {
+        Some(search) if search.starts_with(&format!("{namespace}/")) => ModelRef::new(search),
+        Some(search) => ModelRef::new(format!("{namespace}/{search}")),
+        None => ModelRef::new(model),
     };
     let configured = provider.configured_base_url(env);
     let base = configured.as_deref().unwrap_or(default_base);
-    let client = ProviderWeb::new(api, base, search_model, env.key(provider)?)?;
+    let chosen = limits.search_model.is_some();
+    let mut client = ProviderWeb::new(api, base, model.model(), env.key(provider)?)?
+        .with_limits(limits)
+        .with_models(Arc::clone(registry), model.clone());
+    // Unless `[web]` chose the model, a session model that does not search
+    // hands the search to another model of the plan, learned per endpoint.
+    if !chosen {
+        let lessons = model_catalogue::web_search_path(base)
+            .map(SearchLessons::from_file)
+            .unwrap_or_default();
+        client = client.with_search_lessons(lessons);
+    }
     Ok(WebTools {
         client: Some(client),
         search,

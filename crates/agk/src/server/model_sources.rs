@@ -7,14 +7,16 @@ use reqwest::{Client, Url, header::HeaderValue};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::model_registry::{MAX_MODELS, MAX_RESPONSE_BYTES, SOURCE_TIMEOUT};
+use super::catalogue_cache::{CONNECT_TIMEOUT, IDLE_TIMEOUT};
 use super::{ModelInfo, ModelSource, PriceSource, PriceTier, Pricing, SecretString, ThinkingStyle};
 
-/// Shared bounded HTTP transport for provider model discovery.
+/// Shared HTTP transport for provider model discovery. It stops a request
+/// whose connection goes quiet, never one that is still receiving data.
 #[doc(hidden)]
 pub struct ModelDiscoveryHttp {
     client: Client,
     endpoint: Url,
+    byte_limit: Option<usize>,
 }
 
 impl ModelDiscoveryHttp {
@@ -35,12 +37,29 @@ impl ModelDiscoveryHttp {
                 .pop_if_empty()
                 .push("models");
         }
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(SOURCE_TIMEOUT)
-            .build()
-            .map_err(|_| error("could not initialize HTTP"))?;
-        Ok(Self { client, endpoint })
+        Ok(Self {
+            client: discovery_client(CONNECT_TIMEOUT, IDLE_TIMEOUT)?,
+            endpoint,
+            byte_limit: None,
+        })
+    }
+
+    /// Stop a request that takes longer than `connect` to connect or
+    /// receives nothing for `idle`, in place of the defaults.
+    pub fn with_timeouts(
+        mut self,
+        connect: std::time::Duration,
+        idle: std::time::Duration,
+    ) -> AgenkitResult<Self> {
+        self.client = discovery_client(connect, idle)?;
+        Ok(self)
+    }
+
+    /// Refuse a response larger than `limit` bytes. Responses are not
+    /// limited unless this is set.
+    pub fn with_byte_limit(mut self, limit: usize) -> Self {
+        self.byte_limit = Some(limit);
+        self
     }
 
     pub async fn get(
@@ -85,7 +104,10 @@ impl ModelDiscoveryHttp {
         }
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(discovery_http_error)? {
-            if chunk.len() > MAX_RESPONSE_BYTES.saturating_sub(body.len()) {
+            if self
+                .byte_limit
+                .is_some_and(|limit| chunk.len() > limit.saturating_sub(body.len()))
+            {
                 return Err(error("response exceeds byte limit"));
             }
             body.extend(chunk);
@@ -99,6 +121,18 @@ impl ModelDiscoveryHttp {
         }
         Ok(data)
     }
+}
+
+fn discovery_client(
+    connect: std::time::Duration,
+    idle: std::time::Duration,
+) -> AgenkitResult<Client> {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect)
+        .read_timeout(idle)
+        .build()
+        .map_err(|_| error("could not initialize HTTP"))
 }
 
 fn contains_secret(value: &Value, secret: &str) -> bool {
@@ -125,18 +159,11 @@ fn error(message: impl std::fmt::Display) -> AgenkitError {
 }
 
 #[doc(hidden)]
-pub fn model_rows<'a>(
-    document: &'a Value,
-    field: &str,
-    already_loaded: usize,
-) -> AgenkitResult<&'a [Value]> {
-    let rows = document[field]
+pub fn model_rows<'a>(document: &'a Value, field: &str) -> AgenkitResult<&'a [Value]> {
+    document[field]
         .as_array()
-        .ok_or_else(|| error("missing model list"))?;
-    if rows.len() > MAX_MODELS.saturating_sub(already_loaded) {
-        return Err(error("response exceeds model limit"));
-    }
-    Ok(rows)
+        .map(Vec::as_slice)
+        .ok_or_else(|| error("missing model list"))
 }
 
 #[doc(hidden)]
@@ -180,6 +207,18 @@ impl OpenAiModelSource {
             key,
         })
     }
+
+    /// Stop a request that takes longer than `connect` to connect or
+    /// receives nothing for `idle`, in place of the defaults. Neither limits
+    /// how long a listing that keeps arriving may take.
+    pub fn with_timeouts(
+        mut self,
+        connect: std::time::Duration,
+        idle: std::time::Duration,
+    ) -> AgenkitResult<Self> {
+        self.http = self.http.with_timeouts(connect, idle)?;
+        Ok(self)
+    }
 }
 
 #[async_trait]
@@ -197,7 +236,7 @@ impl ModelSource for OpenAiModelSource {
                 None,
             )
             .await?;
-        Ok(model_rows(&doc, "data", 0)?
+        Ok(model_rows(&doc, "data")?
             .iter()
             .filter_map(|row| {
                 let id = row["id"].as_str()?;
@@ -235,6 +274,18 @@ impl OpenRouterModelSource {
         })
     }
 
+    /// Stop a request that takes longer than `connect` to connect or
+    /// receives nothing for `idle`, in place of the defaults. Neither limits
+    /// how long a listing that keeps arriving may take.
+    pub fn with_timeouts(
+        mut self,
+        connect: std::time::Duration,
+        idle: std::time::Duration,
+    ) -> AgenkitResult<Self> {
+        self.http = self.http.with_timeouts(connect, idle)?;
+        Ok(self)
+    }
+
     async fn rows(&self) -> AgenkitResult<Vec<Value>> {
         let mut rows = Vec::new();
         loop {
@@ -253,7 +304,7 @@ impl OpenRouterModelSource {
                     None,
                 )
                 .await?;
-            let page = model_rows(&doc, "data", rows.len())?;
+            let page = model_rows(&doc, "data")?;
             if page.is_empty() && !rows.is_empty() {
                 return Err(error("incomplete OpenRouter model pagination"));
             }
@@ -264,7 +315,7 @@ impl OpenRouterModelSource {
             {
                 return Ok(rows);
             }
-            if page.is_empty() || rows.len() >= MAX_MODELS {
+            if page.is_empty() {
                 return Err(error("invalid OpenRouter model pagination"));
             }
         }
@@ -316,6 +367,7 @@ impl ModelSource for OpenRouterModelSource {
                     audio_input: has(inputs, &["audio"]),
                     image_output: has(outputs, &["image"]),
                     audio_output: has(outputs, &["audio"]),
+                    video_output: has(outputs, &["video"]),
                     chat: has(outputs, &["text"]),
                     deprecated: row["expiration_date"]
                         .as_str()
@@ -374,24 +426,73 @@ impl PriceSource for OpenRouterModelSource {
     }
 }
 
-/// Opt-in community metadata and prices. Always lower precedence than other sources.
+/// Community metadata and prices from the Models.dev catalogue. A registry
+/// ranks it below other sources unless built with
+/// [`ModelRegistryBuilder::catalogue_first`](super::ModelRegistryBuilder::catalogue_first).
 pub struct ModelsDev {
-    http: ModelDiscoveryHttp,
+    catalogue: super::catalogue_cache::CatalogueCache,
+    providers: Option<Vec<String>>,
 }
+
+/// Where Models.dev serves its whole catalogue.
+pub const MODELS_DEV_URL: &str = "https://models.dev/api.json";
 
 impl ModelsDev {
     pub fn new() -> AgenkitResult<Self> {
-        Self::with_url("https://models.dev/api.json")
+        Self::with_url(MODELS_DEV_URL)
     }
 
     pub fn with_url(url: &str) -> AgenkitResult<Self> {
         Ok(Self {
-            http: ModelDiscoveryHttp::new(url, false)?,
+            catalogue: super::catalogue_cache::CatalogueCache::new(url)?,
+            providers: None,
         })
     }
 
+    /// The catalogue at `url`, with liveness checks in place of the default
+    /// ones: `connect` to open a connection and `idle` of silence while
+    /// waiting for data. Neither limits how long a download that keeps
+    /// arriving may take.
+    pub fn with_url_and_timeouts(
+        url: &str,
+        connect: std::time::Duration,
+        idle: std::time::Duration,
+    ) -> AgenkitResult<Self> {
+        Ok(Self {
+            catalogue: super::catalogue_cache::CatalogueCache::with_timeouts(url, connect, idle)?,
+            providers: None,
+        })
+    }
+
+    /// Keep the whole catalogue in `file`, with its `ETag` beside it. Each
+    /// refresh asks only whether it changed; an unchanged catalogue costs no
+    /// download, and a failed refresh keeps serving the copy on disk.
+    pub fn with_cache_file(mut self, file: impl Into<PathBuf>) -> Self {
+        self.catalogue = self.catalogue.with_file(file.into());
+        self
+    }
+
+    /// Refuse a catalogue larger than `limit` bytes, downloaded or on disk.
+    /// The catalogue is not limited unless this is set.
+    pub fn with_byte_limit(mut self, limit: usize) -> Self {
+        self.catalogue = self.catalogue.with_byte_limit(limit);
+        self
+    }
+
+    /// Keep only the rows for these model namespaces, such as `qwen` for
+    /// Models.dev's Alibaba entries. A host reads one provider's models, so
+    /// the rest of the catalogue would only fill its cache.
+    pub fn only<I, S>(mut self, namespaces: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.providers = Some(namespaces.into_iter().map(Into::into).collect());
+        self
+    }
+
     async fn rows(&self) -> AgenkitResult<Vec<(String, Value)>> {
-        let doc = self.http.get(None, &[], None, None).await?;
+        let doc = self.catalogue.document().await?;
         let providers = doc
             .as_object()
             .ok_or_else(|| error("missing provider list"))?;
@@ -400,14 +501,18 @@ impl ModelsDev {
             let Some(models) = entry["models"].as_object() else {
                 continue;
             };
-            if models.len() > MAX_MODELS.saturating_sub(rows.len()) {
-                return Err(error("response exceeds model limit"));
-            }
             let provider = match provider.as_str() {
                 "google" => "gemini",
                 "alibaba" | "alibaba-cn" => "qwen",
                 other => other,
             };
+            if self
+                .providers
+                .as_ref()
+                .is_some_and(|wanted| !wanted.iter().any(|name| name == provider))
+            {
+                continue;
+            }
             rows.extend(
                 models
                     .iter()
@@ -444,12 +549,14 @@ impl ModelSource for ModelsDev {
                     family: row["family"].as_str().map(str::to_owned),
                     created_at: model_time(&row["release_date"]),
                     context_window: model_limit(&row["limit"]["context"]),
+                    max_input: model_limit(&row["limit"]["input"]),
                     max_output: model_limit(&row["limit"]["output"]),
                     vision: has(inputs, &["image"]),
                     pdf_input: has(inputs, &["pdf"]),
                     audio_input: has(inputs, &["audio"]),
                     image_output: has(outputs, &["image"]),
                     audio_output: has(outputs, &["audio"]),
+                    video_output: has(outputs, &["video"]),
                     chat: has(outputs, &["text"]),
                     deprecated: row["status"]
                         .as_str()
@@ -457,8 +564,19 @@ impl ModelSource for ModelsDev {
                     tools: row["tool_call"].as_bool(),
                     structured_output: row["structured_output"].as_bool(),
                     reasoning: row["reasoning"].as_bool(),
-                    thinking_style: option("budget_tokens").map(|_| ThinkingStyle::Budget),
-                    thinking_can_disable: option("toggle").map(|_| true),
+                    // A model that takes an effort level is asked adaptively,
+                    // even when it also lists budgets; one that rejects that
+                    // shape is corrected by the provider at run time.
+                    thinking_style: if option("effort").is_some() {
+                        Some(ThinkingStyle::Adaptive)
+                    } else {
+                        option("budget_tokens").map(|_| ThinkingStyle::Budget)
+                    },
+                    // Listed options without a toggle: the model always reasons.
+                    thinking_can_disable: match reasoning {
+                        Some(options) if !options.is_empty() => Some(option("toggle").is_some()),
+                        _ => option("toggle").map(|_| true),
+                    },
                     effort_levels: option("effort")
                         .and_then(|option| option["values"].as_array())
                         .map(|values| {
@@ -490,19 +608,45 @@ impl PriceSource for ModelsDev {
                 Some((
                     ModelRef::new(id),
                     Pricing {
-                        tiers: vec![PriceTier {
-                            input: Some(price["input"].as_f64()?),
-                            output: Some(price["output"].as_f64()?),
-                            cache_read: price["cache_read"].as_f64(),
-                            cache_write_5m: price["cache_write"].as_f64(),
-                            ..PriceTier::default()
-                        }],
+                        tiers: price_tiers(price)?,
                         web_search_per_1k: None,
                     },
                 ))
             })
             .collect())
     }
+}
+
+/// The base price and any long-context prices. Models.dev lists each higher
+/// price with the prompt size it starts above; a tier here holds the largest
+/// prompt it covers.
+fn price_tiers(price: &Value) -> Option<Vec<PriceTier>> {
+    let tier = |price: &Value| {
+        Some(PriceTier {
+            input: Some(price["input"].as_f64()?),
+            output: Some(price["output"].as_f64()?),
+            cache_read: price["cache_read"].as_f64(),
+            cache_write_5m: price["cache_write"].as_f64(),
+            ..PriceTier::default()
+        })
+    };
+    let mut above: Vec<(u64, PriceTier)> = price["tiers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["tier"]["type"].as_str() == Some("context"))
+        .filter_map(|row| Some((row["tier"]["size"].as_u64()?, tier(row)?)))
+        .collect();
+    above.sort_by_key(|(size, _)| *size);
+    above.dedup_by_key(|(size, _)| *size);
+    let mut tiers = vec![tier(price)?];
+    for (size, next) in above {
+        if let Some(last) = tiers.last_mut() {
+            last.up_to_prompt_tokens = Some(size);
+        }
+        tiers.push(next);
+    }
+    Some(tiers)
 }
 
 /// Reads a host-owned JSON or TOML document on each refresh.
@@ -529,12 +673,9 @@ impl FilePrices {
         let file =
             std::fs::File::open(&self.path).map_err(|_| error("could not open price file"))?;
         let mut bytes = Vec::new();
-        file.take(MAX_RESPONSE_BYTES as u64 + 1)
+        (&file)
             .read_to_end(&mut bytes)
             .map_err(|_| error("could not read price file"))?;
-        if bytes.len() > MAX_RESPONSE_BYTES {
-            return Err(error("price file exceeds byte limit"));
-        }
         let parsed: Option<PriceFile> = if self.path.extension().is_some_and(|ext| ext == "toml") {
             std::str::from_utf8(&bytes)
                 .ok()
@@ -543,9 +684,6 @@ impl FilePrices {
             serde_json::from_slice(&bytes).ok()
         };
         let parsed = parsed.ok_or_else(|| error("invalid price file"))?;
-        if parsed.models.len() > MAX_MODELS {
-            return Err(error("price file exceeds model limit"));
-        }
         Ok(parsed
             .models
             .into_iter()

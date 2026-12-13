@@ -1,33 +1,73 @@
-//! A bounded JavaScript cell with access only to its host-provided tool broker.
+//! Code Mode: the model writes a JavaScript cell that calls the session's
+//! tools, and only the cell's result enters the conversation.
+//!
+//! Each cell runs in a process of its own, started from a [`CodeCellHost`],
+//! with an empty environment. The script can reach nothing but its `tools`
+//! object. Every call it makes comes back to this process and runs through
+//! the session's normal dispatch, with the same policy, hooks and approvals
+//! as a call the model makes directly.
+//!
+//! The cell sets no limits of its own on time, memory, tool calls,
+//! concurrency or sizes. Cancelling the turn kills it. If the system kills
+//! it, for example for running out of memory, the model is told and the
+//! agent carries on. The cell's final result is cut to the room the
+//! conversation has left before it compacts, so the model reads it first.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-};
-use std::time::{Duration, Instant};
+mod cell;
+mod launch;
+mod protocol;
+mod serve;
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use agk_core::{AgenkitError, AgenkitResult, ToolDescriptor};
-use rquickjs::{AsyncContext, AsyncRuntime, Function, Promise, function::Async};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{AiTool, AiToolContext, BoxFuture};
 
-const MAX_CALLS: usize = 24;
-const MAX_SOURCE_BYTES: usize = 64 * 1024;
-const MAX_ARGUMENT_BYTES: usize = 32 * 1024;
-const MAX_RESULT_BYTES: usize = 64 * 1024;
-const CELL_MEMORY: usize = 32 * 1024 * 1024;
-const CELL_TIME: Duration = Duration::from_secs(20);
+pub use serve::serve_code_cell;
 
-/// Registered identifier for the bounded script tool.
+/// Registered identifier for the script tool.
 pub const CODE_MODE_TOOL_ID: &str = "code.run";
 
-/// A single JavaScript cell. The host chooses its callable tools on the session
-/// configuration. Only read-only tools in that session's allowlist can be exposed.
-pub struct CodeModeTool;
+/// The program that runs Code Mode cells: started once per cell, it must call
+/// [`serve_code_cell`] and exit.
+#[derive(Clone, Debug)]
+pub struct CodeCellHost {
+    program: PathBuf,
+    args: Vec<OsString>,
+}
+
+impl CodeCellHost {
+    /// Run cells with `program` and `args`.
+    pub fn new(
+        program: impl Into<PathBuf>,
+        args: impl IntoIterator<Item = impl Into<OsString>>,
+    ) -> Self {
+        Self {
+            program: program.into(),
+            args: args.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// The Code Mode tool. The host chooses its callable tools on the session
+/// configuration, from that session's allowlist.
+pub struct CodeModeTool {
+    host: CodeCellHost,
+}
+
+impl CodeModeTool {
+    /// Code Mode whose cells run in processes started from `host`.
+    pub fn new(host: CodeCellHost) -> Self {
+        Self { host }
+    }
+}
 
 #[derive(Deserialize, JsonSchema)]
 pub struct CodeModeInput {
@@ -38,26 +78,36 @@ pub struct CodeModeInput {
 #[derive(Clone)]
 pub(crate) struct CodeModeBroker {
     pub names: Arc<[String]>,
-    pub sender: mpsc::Sender<NestedCall>,
+    pub sender: mpsc::UnboundedSender<NestedCall>,
+    /// Tokens the cell's result may fill before the conversation compacts;
+    /// `None` when the model's window is unknown.
+    pub room: Option<u64>,
 }
 
 impl CodeModeBroker {
-    pub fn channel(names: Vec<String>) -> (Self, mpsc::Receiver<NestedCall>) {
-        let (sender, receiver) = mpsc::channel(MAX_CALLS);
+    pub fn channel(
+        names: Vec<String>,
+        room: Option<u64>,
+    ) -> (Self, mpsc::UnboundedReceiver<NestedCall>) {
+        let (sender, receiver) = mpsc::unbounded_channel();
         (
             Self {
                 names: names.into(),
                 sender,
+                room,
             },
             receiver,
         )
     }
 }
 
+/// One tool call from a cell. The reply is the call's value, or the message
+/// that tells the script why it failed, which is the same text the model
+/// would see for a direct call.
 pub(crate) struct NestedCall {
     pub tool: String,
     pub args: Value,
-    pub reply: oneshot::Sender<AgenkitResult<Value>>,
+    pub reply: oneshot::Sender<Result<Value, String>>,
 }
 
 impl AiTool for CodeModeTool {
@@ -68,261 +118,78 @@ impl AiTool for CodeModeTool {
     fn descriptor() -> ToolDescriptor {
         ToolDescriptor::new(
             Self::ID,
-            "Run a bounded JavaScript cell for dependent read-only tool calls. \
-             The tools object contains the session's permitted script tools. \
-             Call await tools[\"fs.search\"]({query: \"text\"}) or inspect Object.keys(tools). \
-             Use Promise.all for independent reads, and return a compact JSON value. \
-             Prefer this tool for search followed by several reads or filtering large results.",
+            "Run a JavaScript cell that calls the session's tools. \
+             The tools object holds them by name: await tools[\"fs.search\"]({query: \"text\"}), \
+             or inspect Object.keys(tools). Each call takes the same arguments as the tool \
+             itself and goes through the same permission checks and approvals. \
+             Use Promise.all for independent calls, and return a compact JSON value. \
+             Prefer this tool for several dependent calls, such as a search followed by reads \
+             and edits, or for filtering large results before they reach the conversation.",
         )
     }
 
     fn call(&self, input: Self::Input, ctx: AiToolContext) -> BoxFuture<'_, AgenkitResult<Value>> {
         Box::pin(async move {
-            if input.source.len() > MAX_SOURCE_BYTES {
-                return Err(AgenkitError::validation("Code Mode source exceeds 64 KiB"));
-            }
             let broker = ctx.code_mode_broker().ok_or_else(|| {
                 AgenkitError::tool_policy("Code Mode has no permitted tools in this session")
             })?;
-            let (cancel_worker, worker_cancelled) = oneshot::channel();
-            let cancellation = CancelCell {
-                interrupted: Arc::new(AtomicBool::new(false)),
-                signal: Some(cancel_worker),
-            };
-            let interrupted = cancellation.interrupted.clone();
-            let deadline = Instant::now() + CELL_TIME;
-            let handle = tokio::runtime::Handle::current();
-            let worker = tokio::task::spawn_blocking(move || {
-                handle.block_on(evaluate(
-                    input.source,
-                    broker,
-                    interrupted,
-                    worker_cancelled,
-                    deadline,
-                ))
-            });
-            tokio::select! {
+            let cell = launch::run_cell(&self.host, input.source, &broker);
+            // Dropping the cell on cancel kills its process.
+            let output = tokio::select! {
                 biased;
-                () = ctx.cancelled() => Err(AgenkitError::Cancelled),
-                result = tokio::time::timeout(CELL_TIME, worker) => match result {
-                    Ok(Ok(result)) => result,
-                    Ok(Err(_)) => Err(AgenkitError::internal("Code Mode worker stopped")),
-                    Err(_) => Err(time_limit()),
-                }
-            }
+                () = ctx.cancelled() => return Err(AgenkitError::Cancelled),
+                output = cell => output?,
+            };
+            fit_result(output, broker.room)
         })
     }
 }
 
-struct CancelCell {
-    interrupted: Arc<AtomicBool>,
-    signal: Option<oneshot::Sender<()>>,
-}
-
-impl Drop for CancelCell {
-    fn drop(&mut self) {
-        self.interrupted.store(true, Ordering::Release);
-        if let Some(signal) = self.signal.take() {
-            let _ = signal.send(());
-        }
-    }
-}
-
-fn time_limit() -> AgenkitError {
-    AgenkitError::budget_exhausted("Code Mode exceeded its time limit")
-}
-
-// The interpreter has no module loader or OS APIs. The native callback still
-// verifies each request independently of the JavaScript wrapper.
-const BOOTSTRAP: &str = r#"
-    async (invoke, names, source) => {
-        const parse = JSON.parse.bind(JSON);
-        const encode = JSON.stringify.bind(JSON);
-        const tools = Object.create(null);
-        for (const name of names) {
-            tools[name] = async (input = {}) => {
-                const result = parse(await invoke(name, encode(input)));
-                if (!result.ok) throw new Error(result.error);
-                return result.value;
-            };
-        }
-        Object.freeze(tools);
-        const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-        const script = new AsyncFunction("tools", '"use strict";\n' + source);
-        return encode(await script(tools)) ?? "null";
-    }
-"#;
-
-async fn evaluate(
-    source: String,
-    broker: CodeModeBroker,
-    cancelled: Arc<AtomicBool>,
-    cancellation: oneshot::Receiver<()>,
-    deadline: Instant,
-) -> AgenkitResult<Value> {
-    let setup_error = |_| AgenkitError::internal("Code Mode could not start its interpreter");
-    let runtime = AsyncRuntime::new().map_err(setup_error)?;
-    runtime.set_memory_limit(CELL_MEMORY).await;
-    runtime.set_max_stack_size(256 * 1024).await;
-    let interrupted = cancelled.clone();
-    runtime
-        .set_interrupt_handler(Some(Box::new(move || {
-            interrupted.load(Ordering::Acquire) || Instant::now() >= deadline
-        })))
-        .await;
-    let realm = AsyncContext::full(&runtime).await.map_err(setup_error)?;
-    let names = serde_json::to_string(broker.names.as_ref())
-        .map_err(|_| AgenkitError::internal("Code Mode could not encode its tool catalog"))?;
-    let requests = Arc::new(AtomicUsize::new(0));
-    let script = realm.async_with(async move |ctx| {
-        let invoke = Function::new(
-            ctx.clone(),
-            Async(move |name: String, args: String| {
-                invoke_tool(broker.clone(), requests.clone(), name, args)
-            }),
-        )?;
-        let script: Function = ctx.eval(BOOTSTRAP)?;
-        let names = ctx.json_parse(names)?;
-        let promise: Promise = script.call((invoke, names, source))?;
-        promise.into_future::<String>().await
-    });
-    let result = tokio::select! {
-        biased;
-        _ = cancellation => return Err(AgenkitError::Cancelled),
-        result = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), script) => {
-            result.map_err(|_| time_limit())?
-        }
+/// The cell's JSON result, cut from the middle when it would not fit in the
+/// `room` (tokens) the conversation has left before it compacts.
+fn fit_result(output: String, room: Option<u64>) -> AgenkitResult<Value> {
+    // The compaction check's own estimate: about four bytes a token.
+    let Some(room) = room.filter(|room| output.len() as u64 / 4 > *room) else {
+        return serde_json::from_str(&output)
+            .map_err(|_| AgenkitError::validation("Code Mode did not return valid JSON"));
     };
-    if Instant::now() >= deadline {
-        return Err(time_limit());
-    }
-    if cancelled.load(Ordering::Acquire) {
-        return Err(AgenkitError::Cancelled);
-    }
-    let output = result.ok().and_then(Result::ok).ok_or_else(|| {
-        AgenkitError::validation(
-            "Code Mode script failed; return a JSON value and await tool calls",
+    let note = |cut: usize| {
+        format!(
+            "\n[Code Mode cut {cut} bytes from the middle of this result so it fits in the \
+             conversation. Return less, or filter it in the script.]\n"
         )
-    })?;
-    if output.len() > MAX_RESULT_BYTES {
-        return Err(AgenkitError::validation("Code Mode result exceeds 64 KiB"));
-    }
-    serde_json::from_str(&output)
-        .map_err(|_| AgenkitError::validation("Code Mode did not return valid JSON"))
-}
-
-async fn invoke_tool(
-    broker: CodeModeBroker,
-    requests: Arc<AtomicUsize>,
-    tool: String,
-    args: String,
-) -> String {
-    let failure = |error| json!({"ok":false,"error":error}).to_string();
-    if requests.fetch_add(1, Ordering::Relaxed) >= MAX_CALLS {
-        return failure("Code Mode reached its tool-call limit");
-    }
-    if !broker.names.contains(&tool) {
-        return failure("This tool is unavailable in Code Mode");
-    }
-    if args.len() > MAX_ARGUMENT_BYTES {
-        return failure("Code Mode tool arguments exceed 32 KiB");
-    }
-    let Ok(args) = serde_json::from_str(&args) else {
-        return failure("Code Mode tool arguments must be JSON");
     };
-    let (reply, result) = oneshot::channel();
-    if broker
-        .sender
-        .send(NestedCall { tool, args, reply })
-        .await
-        .is_err()
-    {
-        return failure("Code Mode session ended");
-    }
-    match result.await {
-        Ok(Ok(value)) => {
-            let output = json!({"ok":true,"value":value}).to_string();
-            if output.len() > MAX_RESULT_BYTES {
-                return failure("Tool result exceeds 64 KiB; request fewer results");
-            }
-            output
-        }
-        Ok(Err(error)) => failure(error.kind()),
-        Err(_) => failure("Code Mode session ended"),
-    }
+    let budget = usize::try_from(room.saturating_mul(4)).unwrap_or(usize::MAX);
+    let keep = budget.saturating_sub(note(output.len()).len());
+    let head = output.floor_char_boundary(keep / 2);
+    let tail = output.ceil_char_boundary(output.len() - (keep - keep / 2));
+    Ok(Value::String(format!(
+        "{}{}{}",
+        &output[..head],
+        note(tail - head),
+        &output[tail..]
+    )))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    async fn run_cell(source: &str, time: Duration) -> AgenkitResult<Value> {
-        let (broker, _requests) = CodeModeBroker::channel(vec![]);
-        let (_cancel, cancelled) = oneshot::channel();
-        evaluate(
-            source.to_owned(),
-            broker,
-            Arc::new(AtomicBool::new(false)),
-            cancelled,
-            Instant::now() + time,
-        )
-        .await
-    }
-
-    #[tokio::test]
-    async fn isolates_globals_and_bounds_output() {
-        let value = run_cell(
-            "return [typeof process, typeof require, typeof fetch, typeof std, Object.keys(tools)];",
-            CELL_TIME,
-        )
-        .await
-        .unwrap();
+    #[test]
+    fn a_result_that_does_not_fit_is_cut_from_the_middle() {
+        let output = format!("\"{}{}\"", "a".repeat(4000), "z".repeat(4000));
         assert_eq!(
-            value,
-            json!(["undefined", "undefined", "undefined", "undefined", []])
+            fit_result(output.clone(), None).unwrap(),
+            serde_json::from_str::<Value>(&output).unwrap()
         );
-        let error = run_cell("return 'x'.repeat(65537);", CELL_TIME)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("result exceeds 64 KiB"));
-    }
-
-    #[tokio::test]
-    async fn stops_cpu_loops_and_pending_promises_at_the_deadline() {
-        for source in ["while (true) {}", "await new Promise(() => {});"] {
-            let error = run_cell(source, Duration::from_millis(100))
-                .await
-                .unwrap_err();
-            assert!(error.to_string().contains("time limit"));
-        }
-    }
-
-    #[tokio::test]
-    async fn cancellation_stops_a_worker_awaiting_a_tool() {
-        let (broker, mut calls) = CodeModeBroker::channel(vec!["fs.read".to_owned()]);
-        let (cancel, cancelled) = oneshot::channel();
-        let interrupted = Arc::new(AtomicBool::new(false));
-        let cancellation = CancelCell {
-            interrupted: interrupted.clone(),
-            signal: Some(cancel),
-        };
-        let cell = evaluate(
-            "return await tools['fs.read']({path: 'fixture.txt'});".to_owned(),
-            broker,
-            interrupted,
-            cancelled,
-            Instant::now() + CELL_TIME,
+        assert_eq!(
+            fit_result(output.clone(), Some(4000)).unwrap(),
+            serde_json::from_str::<Value>(&output).unwrap()
         );
-        let host = async {
-            let mut call = calls.recv().await.unwrap();
-            assert_eq!(call.args, json!({"path": "fixture.txt"}));
-            drop(cancellation);
-            call.reply.closed().await;
-        };
-        let (result, ()) =
-            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(cell, host) })
-                .await
-                .unwrap();
-        assert!(matches!(result, Err(AgenkitError::Cancelled)));
+        let cut = fit_result(output, Some(500)).unwrap();
+        let cut = cut.as_str().unwrap();
+        assert!(cut.len() <= 2000, "{}", cut.len());
+        assert!(cut.starts_with("\"aaa") && cut.ends_with("zzz\""), "{cut}");
+        assert!(cut.contains("bytes from the middle"), "{cut}");
     }
 }

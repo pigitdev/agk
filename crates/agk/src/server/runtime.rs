@@ -277,8 +277,9 @@ impl AgentConfig {
         self
     }
 
-    /// Allow the registered Code Mode tool to broker the listed read-only tools.
-    /// The session's ordinary allowlist and per-call policy also apply.
+    /// Allow the registered Code Mode tool to broker the listed tools. Each
+    /// call a cell makes runs through the session's ordinary allowlist, hooks
+    /// and approvals, as a direct call would.
     pub fn code_mode_tools(mut self, ids: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.code_mode_tools = Some(ids.into_iter().map(Into::into).collect());
         self
@@ -1063,6 +1064,10 @@ impl AgentLoop {
             // Whether the last step ran a tool batch, so steers queued meanwhile
             // are read before the next model call.
             let mut after_tools = false;
+            // Set while the model's last reply had arguments that were not
+            // valid JSON: it gets one reply to correct them, so a model that
+            // repeats a broken call cannot loop on paid requests.
+            let mut correcting_arguments = false;
             let mut remaining_steps = self.config.max_steps_per_turn;
             while remaining_steps != Some(0) {
                 // Check cancellation before starting another step.
@@ -1152,6 +1157,34 @@ impl AgentLoop {
                     }
                 }
 
+                let malformed = response
+                    .tool_calls
+                    .iter()
+                    .any(|call| call.malformed_arguments().is_some());
+                if malformed && correcting_arguments {
+                    return Err(AgenkitError::provider_failure(
+                        ProviderFailure::InvalidToolArguments,
+                    ));
+                }
+                correcting_arguments = malformed;
+
+                // The room a Code Mode result may fill: what the conversation
+                // can still take, after this step's tool requests, before it
+                // compacts.
+                let code_mode_room = window
+                    .filter(|_| self.config.code_mode_tools.is_some())
+                    .and_then(|model| {
+                        let requests = Message::assistant_tool_calls(
+                            response.content.clone(),
+                            response.tool_calls.clone(),
+                        );
+                        super::overflow::room_before_compaction(model, messages, fixed, reserve)
+                            .map(|room| {
+                                room.saturating_sub(super::overflow::estimate_input_tokens(
+                                    std::slice::from_ref(&requests),
+                                ))
+                            })
+                    });
                 // Run the tool batch via the shared dispatcher; a tool failure is
                 // fed back to the model, and the `before_tool_call` hook can
                 // block or replace each call.
@@ -1171,6 +1204,7 @@ impl AgentLoop {
                             invocation_ids: controls.hooks.invocation_ids.as_deref(),
                             capture_file_changes: controls.hooks.capture_file_changes,
                             code_mode_tools: self.config.code_mode_tools.as_deref(),
+                            code_mode_room,
                             parent: None,
                         },
                     )
@@ -1575,24 +1609,23 @@ impl AgentSession {
             .model
             .as_ref()
             .or(self.inner.default_model.as_ref());
-        if let Some(window) = model
+        let window = model
             .and_then(|model| self.inner.models.lookup(model))
-            .and_then(|model| model.context_window)
-        {
-            let tools: Vec<_> = self
-                .config
-                .tool_ids
-                .iter()
-                .filter_map(|id| self.inner.tools.get(id).map(|tool| tool.descriptor()))
-                .collect();
-            let fixed =
-                super::overflow::estimate_fixed_tokens(self.config.system.as_deref(), &tools);
-            let messages = self.thread.active_history().await?;
-            usage.context = Some(SessionContextUsage {
-                used: super::overflow::estimate_input_tokens(&messages).saturating_add(fixed),
-                size: window,
-            });
-        }
+            .and_then(|model| model.context_window);
+        let tools: Vec<_> = self
+            .config
+            .tool_ids
+            .iter()
+            .filter_map(|id| self.inner.tools.get(id).map(|tool| tool.descriptor()))
+            .collect();
+        let fixed = super::overflow::estimate_fixed_tokens(self.config.system.as_deref(), &tools);
+        let messages = self.thread.active_history().await?;
+        // The estimate is kept even when the window is unknown, so a client
+        // can still show how much the conversation holds.
+        usage.context = Some(SessionContextUsage {
+            used: super::overflow::estimate_input_tokens(&messages).saturating_add(fixed),
+            size: window,
+        });
         Ok(usage)
     }
 
@@ -4032,7 +4065,7 @@ mod tests {
         let snapshot = session.usage_snapshot().await.unwrap();
         assert_eq!(snapshot.turns, use_per_call.merge(use_per_call));
         assert_eq!(snapshot.compaction, use_per_call);
-        assert!(snapshot.context.unwrap().size > 0);
+        assert!(snapshot.context.unwrap().size.is_some_and(|size| size > 0));
         assert_eq!(snapshot.cost, session.cost().await.unwrap());
         let reopened = AgentSession::builder(&agenkit)
             .open_existing(session.id().clone())

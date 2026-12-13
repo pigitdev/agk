@@ -12,13 +12,11 @@ use tokio::time::Instant;
 
 use super::{Model, ModelInfo, Pricing};
 
-pub const DEFAULT_MODEL_REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
-pub(crate) const MAX_MODELS: usize = 20_000;
-pub(crate) const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-pub(crate) const SOURCE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often a host refreshes in the background. Cheap: an unchanged
+/// catalogue answers a conditional request without a download.
+pub const DEFAULT_MODEL_REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const MISS_WAIT: Duration = Duration::from_secs(2);
 const MISS_INTERVAL: Duration = Duration::from_secs(600);
-const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 #[async_trait]
 pub trait ModelSource: Send + Sync {
@@ -82,7 +80,6 @@ pub enum RefreshSourceKind {
 pub enum RefreshFailureReason {
     Timeout,
     SourceError,
-    TooManyEntries,
     InvalidEntry,
     CacheWrite,
 }
@@ -94,7 +91,14 @@ pub struct ModelRegistryBuilder {
     cache_file: Option<PathBuf>,
     exclude_cached_fallbacks: bool,
     credential: Option<SecretString>,
-    source_timeout: Option<Duration>,
+    merge: Merge,
+}
+
+/// Which source a merged model takes each field from.
+#[derive(Clone, Copy, Default)]
+struct Merge {
+    catalogue_first: bool,
+    provider_limits: bool,
 }
 
 impl ModelRegistryBuilder {
@@ -113,9 +117,21 @@ impl ModelRegistryBuilder {
         self
     }
 
-    /// Override the total deadline for a source, including all its pages.
-    pub fn source_timeout(mut self, timeout: Duration) -> Self {
-        self.source_timeout = Some(timeout);
+    /// Take limits and model facts from community catalogue sources, such as
+    /// [`ModelsDev`](super::ModelsDev), ahead of the providers' own lists. A
+    /// provider's list still says which models exist, and what its API
+    /// reports about request shapes (thinking style, effort levels, web
+    /// search) still wins. Its context, input and output limits are not used
+    /// unless [`Self::provider_limits`] is also set.
+    pub fn catalogue_first(mut self) -> Self {
+        self.merge.catalogue_first = true;
+        self
+    }
+
+    /// With [`Self::catalogue_first`], fill limits the catalogue lacks from the
+    /// provider's own list.
+    pub fn provider_limits(mut self) -> Self {
+        self.merge.provider_limits = true;
         self
     }
 
@@ -160,6 +176,7 @@ impl ModelRegistryBuilder {
         }
         let state = State {
             saved,
+            merge: self.merge,
             ..State::default()
         };
         ModelRegistry {
@@ -231,6 +248,7 @@ struct Saved {
 struct State {
     saved: Saved,
     manual: BTreeMap<String, Model>,
+    merge: Merge,
 }
 
 #[derive(Default)]
@@ -243,10 +261,36 @@ impl State {
     fn snapshot(&self) -> Arc<Snapshot> {
         let mut models = BTreeMap::<String, Model>::new();
         let mut bare_names = BTreeMap::new();
-        for info in self.saved.models.values().flatten() {
+        // Keys start `0:` for provider sources and `1:` for community ones, so
+        // map order already puts providers first.
+        let mut rows: Vec<(bool, &ModelInfo)> = self
+            .saved
+            .models
+            .iter()
+            .flat_map(|(key, rows)| rows.iter().map(move |row| (key.starts_with("1:"), row)))
+            .collect();
+        if self.merge.catalogue_first {
+            rows.sort_by_key(|(community, _)| !community);
+        }
+        for (community, info) in rows {
             bare_names
                 .entry(info.id.model().to_owned())
                 .or_insert_with(|| info.id.to_string());
+            if self.merge.catalogue_first && !community {
+                let mut provider = info.clone();
+                if !self.merge.provider_limits {
+                    provider.context_window = None;
+                    provider.max_input = None;
+                    provider.max_output = None;
+                }
+                match models.get_mut(info.id.as_str()) {
+                    Some(model) => merge_provider(&mut model.info, &provider),
+                    None => {
+                        models.insert(info.id.to_string(), provider.into());
+                    }
+                }
+                continue;
+            }
             let model = models
                 .entry(info.id.to_string())
                 .or_insert_with(|| info.clone().into());
@@ -310,6 +354,24 @@ impl State {
     }
 }
 
+/// A provider's row over a catalogue row: what the provider's API reports it
+/// accepts wins, and the rest only fills gaps.
+fn merge_provider(primary: &mut ModelInfo, provider: &ModelInfo) {
+    if provider.thinking_style.is_some() {
+        primary.thinking_style = provider.thinking_style;
+    }
+    if provider.thinking_can_disable.is_some() {
+        primary.thinking_can_disable = provider.thinking_can_disable;
+    }
+    if provider.effort_levels.is_some() {
+        primary.effort_levels.clone_from(&provider.effort_levels);
+    }
+    if provider.web_search.is_some() {
+        primary.web_search = provider.web_search;
+    }
+    merge_info(primary, provider);
+}
+
 fn merge_info(primary: &mut ModelInfo, fallback: &ModelInfo) {
     macro_rules! fill {
         ($($field:ident),* $(,)?) => {
@@ -321,6 +383,7 @@ fn merge_info(primary: &mut ModelInfo, fallback: &ModelInfo) {
         family,
         created_at,
         context_window,
+        max_input,
         max_output,
         vision,
         pdf_input,
@@ -334,6 +397,7 @@ fn merge_info(primary: &mut ModelInfo, fallback: &ModelInfo) {
         image_output,
         audio_input,
         audio_output,
+        video_output,
         chat,
         deprecated
     );
@@ -411,6 +475,18 @@ impl ModelRegistry {
             .snapshot
             .write()
             .unwrap_or_else(PoisonError::into_inner) = snapshot;
+    }
+
+    /// Whether the cache already holds a listing from a lower-precedence
+    /// source, such as Models.dev, even an empty one.
+    pub fn has_fallback_listing(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .saved
+            .models
+            .keys()
+            .any(|key| key.starts_with("1:"))
     }
 
     pub fn register(&self, model: impl Into<Model>) -> AgenkitResult<()> {
@@ -510,9 +586,6 @@ impl ModelRegistry {
             if let Some(miss) = misses.get(&key) {
                 miss.completion.clone()
             } else {
-                if misses.len() >= MAX_MODELS {
-                    return None;
-                }
                 let (done, completion) = tokio::sync::watch::channel(false);
                 let registry = Arc::clone(self);
                 let provider = provider.to_owned();
@@ -559,7 +632,6 @@ impl ModelRegistry {
 
     async fn refresh_matching(&self, provider: Option<&str>) -> RefreshReport {
         let guard = self.refresh_lock.clone().lock_owned().await;
-        let timeout = self.sources.source_timeout.unwrap_or(SOURCE_TIMEOUT);
         let models = self
             .sources
             .models
@@ -569,12 +641,11 @@ impl ModelRegistry {
                 provider.is_none_or(|p| p == source.provider() || source.fallback())
             })
             .map(|(index, source)| async move {
-                let rows = bounded(timeout, source.list(), |row| {
+                let rows = checked(source.list().await, |row| {
                     valid_id(&row.id)
                         && self.sources.safe_model(row)
                         && (source.fallback() || row.id.provider() == Some(source.provider()))
-                })
-                .await;
+                });
                 (index, self.sources.model_key(index), rows)
             });
         let prices = self
@@ -587,10 +658,9 @@ impl ModelRegistry {
                     .is_none_or(|provider| source.provider().is_none_or(|name| name == provider))
             })
             .map(|(index, source)| async move {
-                let rows = bounded(timeout, source.prices(), |(id, _)| {
+                let rows = checked(source.prices().await, |(id, _)| {
                     valid_id(id) && self.sources.safe_text(id.as_str())
-                })
-                .await;
+                });
                 (index, self.sources.price_key(index), rows)
             });
         let (models, prices) = futures::join!(
@@ -710,24 +780,20 @@ fn source_key(fallback: bool, index: usize, provider: &str) -> String {
     format!("{:01}:{index:020}:{provider}", u8::from(fallback))
 }
 
-async fn bounded<T>(
-    timeout: Duration,
-    future: impl Future<Output = AgenkitResult<Vec<T>>>,
+/// A source's rows, or why they were refused. A source bounds its own
+/// requests: HTTP sources stop a connection that goes quiet, so a slow but
+/// live download is never cut off.
+fn checked<T>(
+    rows: AgenkitResult<Vec<T>>,
     valid: impl Fn(&T) -> bool,
 ) -> Result<Vec<T>, RefreshFailureReason> {
-    let rows = tokio::time::timeout(timeout, future)
-        .await
-        .map_err(|_| RefreshFailureReason::Timeout)?
-        .map_err(|error| {
-            if error.failure() == Some(ProviderFailure::RequestTimedOut) {
-                RefreshFailureReason::Timeout
-            } else {
-                RefreshFailureReason::SourceError
-            }
-        })?;
-    if rows.len() > MAX_MODELS {
-        return Err(RefreshFailureReason::TooManyEntries);
-    }
+    let rows = rows.map_err(|error| {
+        if error.failure() == Some(ProviderFailure::RequestTimedOut) {
+            RefreshFailureReason::Timeout
+        } else {
+            RefreshFailureReason::SourceError
+        }
+    })?;
     if !rows.iter().all(valid) {
         return Err(RefreshFailureReason::InvalidEntry);
     }
@@ -774,19 +840,16 @@ fn load_cache(path: &Path) -> Option<Saved> {
         }
     };
     let mut bytes = Vec::new();
-    if file
-        .take(MAX_CACHE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .is_ok()
-        && bytes.len() <= MAX_CACHE_BYTES
+    if (&file).read_to_end(&mut bytes).is_ok()
         && let Ok(saved) = serde_json::from_slice::<Saved>(&bytes)
-        && saved.models.values().all(|models| {
-            models.len() <= MAX_MODELS && models.iter().all(|model| valid_id(&model.id))
-        })
+        && saved
+            .models
+            .values()
+            .all(|models| models.iter().all(|model| valid_id(&model.id)))
         && saved
             .prices
             .values()
-            .all(|prices| prices.len() <= MAX_MODELS && prices.iter().all(|(id, _)| valid_id(id)))
+            .all(|prices| prices.iter().all(|(id, _)| valid_id(id)))
     {
         return Some(saved);
     }
@@ -800,9 +863,6 @@ fn write_cache(path: &Path, saved: &Saved) -> Option<()> {
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let bytes = serde_json::to_vec(saved).ok()?;
-    if bytes.len() > MAX_CACHE_BYTES {
-        return None;
-    }
     let mut file = tempfile::NamedTempFile::new_in(parent).ok()?;
     file.write_all(&bytes).ok()?;
     file.as_file().sync_all().ok()?;

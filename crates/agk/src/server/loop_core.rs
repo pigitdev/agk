@@ -19,7 +19,7 @@ use tracing::Instrument as _;
 
 use agk_core::{
     AgenkitError, AgenkitResult, Content, ContentPart, Message, ModelRef, StepId, StepKind,
-    StepStatus, ToolCall, ToolFileChange, ToolSideEffectPolicy, Usage, events,
+    StepStatus, ToolCall, ToolFileChange, Usage, events,
 };
 use futures::StreamExt;
 use futures::future::BoxFuture;
@@ -80,6 +80,9 @@ pub(crate) struct ToolDispatchControls<'a> {
     pub invocation_ids: Option<&'a ToolInvocationIds>,
     pub capture_file_changes: bool,
     pub code_mode_tools: Option<&'a [String]>,
+    /// Tokens a Code Mode result may fill before the conversation compacts;
+    /// `None` when the model's window is unknown.
+    pub code_mode_room: Option<u64>,
     pub parent: Option<ToolParent<'a>>,
 }
 
@@ -372,6 +375,30 @@ pub(crate) async fn dispatch_tool_calls(
                 call.tool_id
             ))
         };
+        // Arguments that were not valid JSON: the call never runs. A chat run
+        // tells the model what was wrong so it can send the call again.
+        if let Some(fault) = provider_call.malformed_arguments() {
+            match error_mode {
+                ToolErrorMode::Propagate => {
+                    return Err(AgenkitError::provider_failure(
+                        agk_core::ProviderFailure::InvalidToolArguments,
+                    ));
+                }
+                ToolErrorMode::FeedBack => {
+                    let reason = format!("the arguments were not valid JSON ({fault})");
+                    observer.tool_blocked(call, &reason);
+                    out.push(Message::tool_result(
+                        provider_call.id.clone(),
+                        serde_json::json!({
+                            "error": reason,
+                            "hint": "Send the call again with its arguments as one JSON object.",
+                        })
+                        .to_string(),
+                    ));
+                    continue;
+                }
+            }
+        }
         if let Some(reason) = refusal {
             match error_mode {
                 ToolErrorMode::Propagate => return Err(AgenkitError::tool_policy(reason)),
@@ -477,19 +504,20 @@ pub(crate) async fn dispatch_tool_calls(
                     if call.tool_id == CODE_MODE_TOOL_ID
                         && let Some(allowed) = controls.code_mode_tools
                     {
+                        // Every tool of the session but Code Mode itself. A
+                        // nested call runs through this same dispatch, so the
+                        // policy, hooks and approvals apply to it unchanged.
                         let names = allowed
                             .iter()
                             .filter(|id| {
                                 id.as_str() != CODE_MODE_TOOL_ID
                                     && allowlist.contains(id)
-                                    && inner.tools.get(id).is_some_and(|tool| {
-                                        tool.descriptor().side_effect
-                                            == ToolSideEffectPolicy::ReadOnly
-                                    })
+                                    && inner.tools.get(id).is_some()
                             })
                             .cloned()
                             .collect::<Vec<_>>();
-                        let (broker, requests) = CodeModeBroker::channel(names.clone());
+                        let (broker, requests) =
+                            CodeModeBroker::channel(names.clone(), controls.code_mode_room);
                         return run_code_mode(
                             tool.call_json(args, call_ctx.with_code_mode_broker(broker)),
                             requests,
@@ -503,7 +531,7 @@ pub(crate) async fn dispatch_tool_calls(
                                     step: step.as_ref(),
                                 }),
                                 code_mode_tools: None,
-                                capture_file_changes: false,
+                                code_mode_room: None,
                                 ..controls
                             },
                         )
@@ -579,7 +607,7 @@ impl Drop for NestedLifecycle<'_> {
 
 async fn run_code_mode(
     cell: BoxFuture<'_, AgenkitResult<Value>>,
-    mut requests: tokio::sync::mpsc::Receiver<super::code_mode::NestedCall>,
+    mut requests: tokio::sync::mpsc::UnboundedReceiver<super::code_mode::NestedCall>,
     names: Vec<String>,
     inner: &Arc<AgenkitInner>,
     ctx: &AiContext,
@@ -594,7 +622,7 @@ async fn run_code_mode(
         tokio::select! {
             biased;
             result = &mut cell => return result,
-            request = requests.recv(), if accepting && pending.len() < 4 => {
+            request = requests.recv(), if accepting => {
                 if let Some(request) = request {
                     let id = controls.parent.map_or_else(String::new, |parent| format!("{}-{}", parent.call_id, next));
                     next += 1;
@@ -638,7 +666,9 @@ async fn dispatch_nested(
             .get(1)
             .ok_or_else(|| AgenkitError::internal("Missing Code Mode tool result"))?;
         serde_json::from_str(&output.text()).map_err(AgenkitError::from)
-    });
+    })
+    // The same text the model would see for this call made directly.
+    .map_err(|error| error.to_string());
     let _ = request.reply.send(result);
 }
 

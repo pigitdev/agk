@@ -85,4 +85,23 @@ mod tests {
         assert_eq!(rows.cursor(text, "\t👩‍👩".len()), (0, 3));
         assert_eq!(rows.cursor(text, text.len()), (1, 0));
     }
+
+    #[test]
+    fn an_image_mark_never_breaks_across_rows() {
+        let text = "Here is the run [image 12]. Why?";
+        // The mark is 11 cells; at 12 it moves whole to the next row rather than
+        // splitting between `image` and `12]`.
+        let rows = VisualRows::new(text, 12);
+        let display = rows.display(text, 0, 10);
+        assert!(
+            display.iter().all(|row| !row.ends_with("[image")),
+            "{display:?}"
+        );
+        assert!(
+            display.iter().any(|row| row.contains("[image 12]")),
+            "{display:?}"
+        );
+        let (row, _) = rows.cursor(text, text.find("12]").unwrap() + 3);
+        assert!(rows.display(text, row, 1)[0].contains("[image 12]"));
+    }
 }

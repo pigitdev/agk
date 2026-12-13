@@ -933,6 +933,8 @@ mod tests {
             thread_id: "thread-1".to_string(),
             title: None,
             preview: None,
+            latest_prompt: None,
+            prompt_count: 0,
             agent_id: "agent".to_string(),
             model: "local/default".to_string(),
             run_id: None,

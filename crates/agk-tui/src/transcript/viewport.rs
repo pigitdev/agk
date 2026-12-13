@@ -70,12 +70,17 @@ impl Viewport {
                         .filter(|block| block.entry >= anchor.entry)
                 })
                 .map_or(self.bottom, |block| {
-                    let row = if block.entry == anchor.entry {
-                        (block.start + anchor.offset).min(block.end.saturating_sub(1))
-                    } else {
-                        block.start
-                    };
-                    row.min(self.bottom)
+                    if block.entry != anchor.entry {
+                        // The anchored entry is gone (evicted at the entry cap, or
+                        // the live block settled into a different entry). The
+                        // reader's position no longer refers to anything, so keep
+                        // following the tail rather than snapping to the first
+                        // surviving row, which would strand the view at the top.
+                        return self.bottom;
+                    }
+                    (block.start + anchor.offset)
+                        .min(block.end.saturating_sub(1))
+                        .min(self.bottom)
                 })
         });
         if let Some(focused) = focused {
@@ -209,6 +214,24 @@ mod tests {
     }
 
     #[test]
+    fn viewport_follows_the_tail_again_once_its_anchor_is_evicted() {
+        let mut view = Viewport::default();
+        let (first, len) = blocks(&[4, 5, 8]);
+        view.show(first, len, 5, None);
+        view.scroll(-2);
+        assert_eq!(view.top, 10);
+        assert!(view.is_away());
+        // Entries 0 and 1 are evicted; only entry 2 survives, now at row 0.
+        let retained = [RowBlock {
+            entry: 2,
+            start: 0,
+            end: 8,
+        }];
+        assert_eq!(view.show(Arc::from(retained), 8, 5, None), 3..8);
+        assert!(!view.is_away());
+    }
+
+    #[test]
     fn viewport_recovers_after_its_anchor_is_evicted() {
         let mut view = Viewport::default();
         let (first, len) = blocks(&[4, 5]);
@@ -219,6 +242,7 @@ mod tests {
             start: 0,
             end: 5,
         }];
+        // The reader was at the very top, so the fallback still lands there.
         assert_eq!(view.show(Arc::from(retained), 5, 3, None), 0..3);
     }
 

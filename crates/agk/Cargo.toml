@@ -28,7 +28,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # Provider runtime + bounded parallel branches (JoinSet/abort) + timeouts;
 # `fs`/`io-util` back the durable JSONL session store (W7).
-tokio = { version = "1", features = ["macros", "rt", "time", "sync", "fs", "io-util"] }
+tokio = { version = "1", features = ["macros", "rt", "time", "sync", "fs", "io-util", "io-std", "process"] }
 # Type-driven JSON Schemas for robust structured output (§D10).
 schemars = "0.8"
 futures = "0.3"

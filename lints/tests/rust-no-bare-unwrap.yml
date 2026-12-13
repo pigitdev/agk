@@ -1,0 +1,27 @@
+id: rust-no-bare-unwrap
+valid:
+  - 'fn f() -> Result<()> { let n = parse(text)?; Ok(()) }'
+  - 'fn f() { let out = child.stdout.take().expect("spawned with piped stdout"); }'
+  - 'fn f() { let n = value.unwrap_or_default(); }'
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn helper() { parse("1").unwrap(); }
+    }
+  - |
+    #[test]
+    fn parses() { parse("1").unwrap(); }
+  - |
+    #[tokio::test]
+    #[ignore]
+    async fn live() { call().await.unwrap(); }
+invalid:
+  - 'fn f() { let out = child.stdout.take().unwrap(); }'
+  - 'fn f() { let n: u32 = text.parse().unwrap(); }'
+  - |
+    #[cfg(not(test))]
+    fn f() { value.unwrap(); }
+  - |
+    #[test]
+    fn parses() {}
+    fn helper() { value.unwrap(); }

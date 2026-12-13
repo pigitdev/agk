@@ -54,9 +54,10 @@ async fn maps_text_and_sends_anthropic_headers_with_required_max_tokens() {
         .and(header("anthropic-version", "2023-06-01"))
         .respond_with(|req: &Request| {
             let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
-            // The provider namespace is stripped and max_tokens is always set.
+            // The provider namespace is stripped and max_tokens is always set:
+            // to the provider default for a model the model list does not know.
             assert_eq!(body["model"], "claude-opus-4-8");
-            assert_eq!(body["max_tokens"], 4096);
+            assert_eq!(body["max_tokens"], 32_000);
             // Cached by default: the system prompt is one marked text block.
             assert_eq!(
                 body["system"],
@@ -623,9 +624,10 @@ fn debug_redacts_the_api_key() {
 
 #[tokio::test]
 async fn thinking_request_enables_budget_for_reasoning_model() {
-    // A model that takes a thinking budget (haiku-4-5) with `ThinkingLevel::High`
-    // sends an `enabled` thinking block and bumps `max_tokens` above the budget
-    // so the model still has output room (Anthropic requires max_tokens >
+    // A model the model list says takes a thinking budget (haiku-4-5), with
+    // `ThinkingLevel::High`, sends an `enabled` thinking block whose budget is
+    // a quarter of the model's output limit, and `max_tokens` is the whole
+    // output limit, which holds the budget (Anthropic requires max_tokens >
     // budget_tokens).
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -633,8 +635,8 @@ async fn thinking_request_enables_budget_for_reasoning_model() {
         .respond_with(|req: &Request| {
             let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
             assert_eq!(body["thinking"]["type"], "enabled");
-            assert_eq!(body["thinking"]["budget_tokens"], 16384);
-            assert_eq!(body["max_tokens"], 16384 + 4096);
+            assert_eq!(body["thinking"]["budget_tokens"], 16_000);
+            assert_eq!(body["max_tokens"], 64_000);
             ResponseTemplate::new(200).set_body_json(json!({
                 "content": [{"type": "text", "text": "ok"}],
                 "stop_reason": "end_turn"
@@ -645,6 +647,16 @@ async fn thinking_request_enables_budget_for_reasoning_model() {
 
     let request = GenerateRequest {
         model: "anthropic/claude-haiku-4-5".into(),
+        model_info: Some(std::sync::Arc::new(
+            agk::server::ModelInfo {
+                reasoning: Some(true),
+                thinking_style: Some(agk::server::ThinkingStyle::Budget),
+                thinking_can_disable: Some(true),
+                max_output: Some(64_000),
+                ..agk::server::ModelInfo::new("anthropic/claude-haiku-4-5")
+            }
+            .into(),
+        )),
         thinking: ThinkingLevel::High,
         ..text_request("think hard")
     };
@@ -658,14 +670,15 @@ async fn thinking_request_enables_budget_for_reasoning_model() {
 #[tokio::test]
 async fn thinking_adds_its_budget_on_top_of_an_explicit_max_tokens() {
     // A caller's explicit `max_tokens` is their OUTPUT budget; thinking is added
-    // on top, not overriding it (review #12): 500 output + 16384 thinking. On
-    // opus-4-8 that is adaptive thinking at high effort, with the same room.
+    // on top, not overriding it (review #12): 500 output + room for thinking.
+    // With no output limit listed, High's room is a quarter of the provider's
+    // 32,000-token default.
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
         .respond_with(|req: &Request| {
             let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
-            assert_eq!(body["max_tokens"], 500 + 16384);
+            assert_eq!(body["max_tokens"], 500 + 8_000);
             ResponseTemplate::new(200).set_body_json(json!({
                 "content": [{"type": "text", "text": "ok"}],
                 "stop_reason": "end_turn"
@@ -687,8 +700,8 @@ async fn thinking_adds_its_budget_on_top_of_an_explicit_max_tokens() {
 
 #[tokio::test]
 async fn thinking_request_omitted_for_non_reasoning_model() {
-    // A non-reasoning model ignores the thinking level entirely: no `thinking`
-    // block, and `max_tokens` keeps its default (not bumped).
+    // A model the model list says does not reason ignores the thinking level
+    // entirely: no `thinking` block, and `max_tokens` is its output limit.
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
@@ -709,6 +722,14 @@ async fn thinking_request_omitted_for_non_reasoning_model() {
 
     let request = GenerateRequest {
         model: "anthropic/claude-3-haiku-20240307".into(),
+        model_info: Some(std::sync::Arc::new(
+            agk::server::ModelInfo {
+                reasoning: Some(false),
+                max_output: Some(4096),
+                ..agk::server::ModelInfo::new("anthropic/claude-3-haiku-20240307")
+            }
+            .into(),
+        )),
         thinking: ThinkingLevel::High,
         ..text_request("hi")
     };
@@ -1160,4 +1181,60 @@ async fn prompt_caching_off_sends_no_markers() {
         .await
         .unwrap();
     assert_eq!(response.text_output(), "ok");
+}
+
+#[tokio::test]
+async fn a_refused_thinking_shape_is_sent_again_and_remembered() {
+    // An unknown model is asked adaptively; one that refuses adaptive thinking
+    // is asked again with a budget, and later requests, even from a new
+    // provider sharing the file, start with the budget.
+    let server = MockServer::start().await;
+    let shapes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = shapes.clone();
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(move |req: &Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            let shape = body["thinking"]["type"].as_str().unwrap_or("none").to_owned();
+            seen.lock().unwrap().push(shape.clone());
+            if shape == "adaptive" {
+                return ResponseTemplate::new(400).set_body_json(json!({
+                    "type": "error",
+                    "error": {"type": "invalid_request_error",
+                        "message": "thinking.type: Input tag 'adaptive' does not match any of the expected tags"}
+                }));
+            }
+            ResponseTemplate::new(200).set_body_json(json!({
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn"
+            }))
+        })
+        .mount(&server)
+        .await;
+    let directory =
+        std::env::temp_dir().join(format!("agk-anthropic-refused-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let file = directory.join("learned.json");
+    let request = || GenerateRequest {
+        model: "anthropic/claude-new-model".into(),
+        thinking: ThinkingLevel::High,
+        ..text_request("think")
+    };
+
+    let first = provider(&server).with_learned_file(&file);
+    let response = first
+        .generate(request(), &ProviderContext::default())
+        .await
+        .unwrap();
+    assert_eq!(response.text_output(), "ok");
+    assert_eq!(*shapes.lock().unwrap(), ["adaptive", "enabled"]);
+
+    let later = provider(&server).with_learned_file(&file);
+    // The reply is not a stream; only the request shape matters here.
+    let _ = later
+        .generate_stream(request(), &ProviderContext::default())
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(*shapes.lock().unwrap(), ["adaptive", "enabled", "enabled"]);
+    let _ = std::fs::remove_dir_all(&directory);
 }

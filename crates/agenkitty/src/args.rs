@@ -11,11 +11,11 @@ use agk::server::{
 use agk_anthropic::AnthropicProvider;
 use agk_core::{AgenkitResult, Content, DecisionRequest, ModelRef, Redactor, ThinkingLevel};
 use agk_oai::{DecisionFormat, MaxTokensParam, OpenAiProvider};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 
 use crate::attachments::{PromptContent, UnsupportedImageModel, has_images, model_accepts_images};
-use crate::events::{render_human, render_jsonl};
+use crate::events::{HumanStream, render_jsonl};
 use crate::policy::{AutoApprover, ToolApprover, TtyApprover};
 use crate::project::{ProjectContext, load_project_config};
 use crate::sessions::{SessionExportOptions, SessionHost, SessionListFilter};
@@ -27,6 +27,7 @@ use crate::tools::{
     LocalJsonlSessionMetadataStore, builtin_tool_specs, resolve_tool_ids_with_extra,
 };
 
+mod accounts_file;
 mod auth;
 mod launcher;
 mod mcp;
@@ -36,9 +37,12 @@ mod preferences;
 mod tui;
 mod web_tools;
 
+/// The hidden command that runs one Code Mode cell.
+const CODE_CELL_COMMAND: &str = "__code-cell";
+
 /// AGK command-line interface.
 #[derive(Debug, Parser)]
-#[command(name = "agk")]
+#[command(name = "agk", version)]
 #[command(about = "Open agent framework on top of AGK")]
 pub struct Cli {
     #[command(subcommand)]
@@ -70,6 +74,9 @@ enum Command {
     /// Internal worker that can finish saving after a short-lived invocation exits.
     #[command(name = "__refresh-model-cache", hide = true)]
     RefreshModelCache(ProviderOptions),
+    /// Internal: runs one Code Mode cell on stdin and stdout for its parent.
+    #[command(name = CODE_CELL_COMMAND, hide = true)]
+    CodeCell,
     /// List available local tools and their effective workspace policy as JSON.
     Tools(ToolsArgs),
     /// Inspect, validate, and render Agent Skills (RFC-121) without a run.
@@ -126,6 +133,11 @@ struct RunArgs {
     /// Include a workspace PNG, JPEG, GIF, or WebP image in a vision-capable turn.
     #[arg(long, value_name = "PATH")]
     image: Vec<PathBuf>,
+    /// Connect with an account added in the TUI's `/accounts`, named by its id
+    /// or its name. It uses the account's endpoint, model and saved key; a
+    /// `--model` replaces only the model.
+    #[arg(long, value_name = "NAME OR ID", conflicts_with_all = ["provider", "env_file"])]
+    account: Option<String>,
     /// Prompt to send to the agent.
     prompt: String,
 }
@@ -183,6 +195,10 @@ pub(crate) struct SessionOptions {
     mcp_servers: Arc<[crate::tools::mcp::McpServerConfig]>,
     #[arg(skip)]
     interactive_tools: bool,
+    /// The user's list of session stores. A session's store is added to it,
+    /// and usage across workspaces reads every store on it.
+    #[arg(skip)]
+    session_stores: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -222,9 +238,20 @@ struct ProviderOptions {
     env_snapshot: Option<ProviderEnvFile>,
     #[arg(skip)]
     registry: Option<Arc<agk::server::ModelRegistry>>,
-    /// Supplement provider metadata with Models.dev (also AGK_MODELS_DEV=1).
+    /// Leave out Models.dev, the community catalogue that fills in context
+    /// sizes and reasoning levels a provider's model list does not report
+    /// (also AGK_MODELS_DEV=0).
     #[arg(long)]
-    models_dev: bool,
+    no_models_dev: bool,
+    /// Fetch the model catalogue from this URL instead of Agenkitty's mirror
+    /// of Models.dev, such as https://models.dev/api.json. It must serve the
+    /// Models.dev format (also AGK_MODELS_URL).
+    #[arg(long, value_name = "URL")]
+    models_url: Option<String>,
+    /// Use the context and output limits a provider's own model list reports
+    /// when the catalogue has none for a model (also AGK_PROVIDER_LIMITS=1).
+    #[arg(long)]
+    provider_limits: bool,
     /// Token prices. Overrides AGK_MODEL_PRICES and config prices.toml or prices.json.
     #[arg(long, value_name = "PATH")]
     model_prices: Option<PathBuf>,
@@ -234,7 +261,8 @@ struct ProviderOptions {
 struct ToolOptions {
     /// Comma-separated tool IDs to expose to the agent. Use `none` to disable
     /// tools. Without this option, native sessions include workspace read tools,
-    /// skill tools, and Code Mode.
+    /// skill tools, and Code Mode; `agk run` and the TUI add the edit tools and
+    /// `process.run`.
     #[arg(long, value_delimiter = ',')]
     tools: Vec<String>,
     /// Select auto, manual, read-only, or none from the host tool list.
@@ -272,6 +300,9 @@ enum ProviderArg {
     OpenAi,
     #[value(name = "openrouter")]
     OpenRouter,
+    /// Any server that speaks the Chat Completions API at its base URL.
+    #[value(name = "openai-compatible")]
+    Compatible,
 }
 
 impl ProviderArg {
@@ -283,6 +314,7 @@ impl ProviderArg {
             Self::Gemini => "gemini",
             Self::OpenAi => "openai",
             Self::OpenRouter => "openrouter",
+            Self::Compatible => "compatible",
         }
     }
 
@@ -294,6 +326,7 @@ impl ProviderArg {
             Self::Gemini => "Gemini",
             Self::OpenAi => "OpenAI",
             Self::OpenRouter => "OpenRouter",
+            Self::Compatible => "OpenAI-compatible",
         }
     }
 
@@ -305,27 +338,35 @@ impl ProviderArg {
             Self::Gemini => Some("GEMINI_"),
             Self::OpenAi => Some("OPENAI_"),
             Self::OpenRouter => Some("OPENROUTER_"),
+            Self::Compatible => Some("OPENAI_COMPATIBLE_"),
         }
     }
 
-    fn default_model(self) -> &'static str {
-        match self {
-            Self::Mock => "default",
-            Self::Qwen => "qwen-plus",
-            Self::Anthropic => "claude-sonnet-4-6",
-            Self::Gemini => "gemini-4-hydrogen",
-            Self::OpenAi => "gpt-5-mini",
-            Self::OpenRouter => "openai/gpt-5-mini",
-        }
+    /// The server may not ask for a key, as with a local vLLM or Ollama.
+    fn key_optional(self) -> bool {
+        matches!(self, Self::Mock | Self::Compatible)
     }
 
     fn key_variable(self) -> Option<String> {
         self.env_prefix().map(|prefix| format!("{prefix}API_KEY"))
     }
 
+    /// Another variable that provider's own tools read for the same key.
+    fn fallback_key_variable(self) -> Option<&'static str> {
+        match self {
+            Self::Qwen => Some("DASHSCOPE_API_KEY"),
+            Self::Gemini => Some("GOOGLE_API_KEY"),
+            _ => None,
+        }
+    }
+
     fn environment_key(self) -> Option<SecretString> {
-        let key = std::env::var(self.key_variable()?).ok()?;
-        nonblank_key(SecretString::new(key))
+        let read = |variable: &str| {
+            std::env::var(variable)
+                .ok()
+                .and_then(|key| nonblank_key(SecretString::new(key)))
+        };
+        read(&self.key_variable()?).or_else(|| read(self.fallback_key_variable()?))
     }
 
     fn configured_base_url(self, env: &ProviderEnvFile) -> Option<String> {
@@ -338,11 +379,17 @@ impl ProviderArg {
                     .ok()
                     .filter(|url| !url.trim().is_empty())
             })
+            .or_else(|| {
+                (self == Self::Qwen)
+                    .then(|| std::env::var("DASHSCOPE_BASE_URL").ok())
+                    .flatten()
+                    .filter(|url| !url.trim().is_empty())
+            })
     }
 
     fn default_base_url(self) -> Option<&'static str> {
         match self {
-            Self::Mock | Self::Qwen => None,
+            Self::Mock | Self::Qwen | Self::Compatible => None,
             Self::Anthropic => Some(agk_anthropic::DEFAULT_BASE_URL),
             Self::Gemini => Some(agk_oai::GEMINI_BASE_URL),
             Self::OpenAi => Some(agk_oai::DEFAULT_BASE_URL),
@@ -354,6 +401,41 @@ impl ProviderArg {
 impl ProviderOptions {
     fn provider(&self) -> ProviderArg {
         self.provider.unwrap_or(ProviderArg::Mock)
+    }
+
+    /// With no model chosen: the one last used with this provider, else the
+    /// newest the key can use, by catalogue release date.
+    fn default_model(&self, env: &ProviderEnvFile) -> Result<String> {
+        let selection = self.provider();
+        if selection == ProviderArg::Mock {
+            return Ok("default".to_owned());
+        }
+        let namespace = selection.model_namespace();
+        let registry = model_catalogue::registry(self, env);
+        let served = registry.provider_models(namespace);
+        let history = preferences::config_directory()
+            .map(|root| preferences::load_model_history(&root.join("model-history.json")))
+            .unwrap_or_default();
+        let last_used = history.recent().find(|id| {
+            id.split_once('/')
+                .is_some_and(|(prefix, rest)| prefix == namespace && !rest.is_empty())
+                // A model the provider no longer lists is not offered again.
+                && (served.is_empty() || served.iter().any(|model| model.id.as_str() == *id))
+        });
+        if let Some(model) = last_used {
+            return Ok(model.to_owned());
+        }
+        model_catalogue::newest(&served).with_context(|| {
+            format!(
+                "No {} model is chosen and its model list has not loaded. \
+                 Pass --model{}",
+                selection.display_name(),
+                selection
+                    .env_prefix()
+                    .map(|prefix| format!(" or set {prefix}MODEL"))
+                    .unwrap_or_default()
+            )
+        })
     }
 
     fn read_env_file(&self) -> Result<ProviderEnvFile> {
@@ -382,8 +464,11 @@ impl ProviderOptions {
                 selection
                     .env_prefix()
                     .and_then(|prefix| std::env::var(format!("{prefix}MODEL")).ok())
-            })
-            .unwrap_or_else(|| selection.default_model().to_owned());
+            });
+        let model = match model {
+            Some(model) => model,
+            None => self.default_model(env)?,
+        };
         let provider = selection.model_namespace();
         let mut models = Vec::new();
         for model in std::iter::once(model).chain(self.allow_model.iter().cloned()) {
@@ -438,11 +523,14 @@ pub async fn run() -> Result<()> {
         Command::Doctor(args) => doctor(args).await,
         Command::Run(args) => run_prompt(args).await,
         Command::Decide(args) => decide(args).await,
-        Command::Acp(options) => crate::acp::run(options.with_host_mcp()?).await,
+        Command::Acp(options) => {
+            crate::acp::run(options.with_session_stores().with_host_mcp()?).await
+        }
         Command::Auth(args) => auth::run(args).await,
         Command::Session(args) => inspect_session(args).await,
         Command::Models(args) => models::run(args).await,
         Command::RefreshModelCache(options) => model_catalogue::refresh_cache(options).await,
+        Command::CodeCell => Ok(agk::server::serve_code_cell().await?),
         Command::Tools(args) => list_tools(args),
         Command::Skills(args) => {
             // The skills CLI carries its own 0/1/2 exit-code contract
@@ -668,6 +756,15 @@ async fn doctor(args: DoctorArgs) -> Result<()> {
 }
 
 impl SessionOptions {
+    /// Keeps this user's list of session stores, for the TUI, ACP and
+    /// `agk run`. Tests build options without it, so they never touch the
+    /// user's config.
+    fn with_session_stores(mut self) -> Self {
+        self.session_stores = preferences::config_directory()
+            .map(|directory| directory.join(crate::sessions::stores::FILE));
+        self
+    }
+
     fn with_host_mcp(self) -> Result<Self> {
         #[cfg(unix)]
         if let Some(path) = &self.mcp_config {
@@ -706,6 +803,40 @@ impl SessionOptions {
         session_host(workspace, self.session_root.as_deref())
     }
 
+    /// The workspace's own session store, then every other store on the
+    /// user's list, each once. A listed store that cannot be opened is left
+    /// out rather than failing the rest.
+    pub(crate) fn usage_hosts(&self, workspace: &Path) -> Result<Vec<SessionHost>> {
+        let own = resolve_session_root(workspace, self.session_root.as_deref()).join("metadata");
+        let mut roots = Vec::new();
+        let mut hosts = Vec::new();
+        if own.try_exists()? {
+            let store = LocalJsonlSessionMetadataStore::open(&own)?;
+            roots.push(store.root().to_path_buf());
+            hosts.push(SessionHost::new(Arc::new(store)));
+        }
+        let listed = self
+            .session_stores
+            .as_deref()
+            .map(crate::sessions::stores::known)
+            .unwrap_or_default();
+        for root in listed {
+            if roots.contains(&root) {
+                continue;
+            }
+            if let Ok(store) = LocalJsonlSessionMetadataStore::open(&root) {
+                roots.push(store.root().to_path_buf());
+                hosts.push(SessionHost::new(Arc::new(store)));
+            }
+        }
+        Ok(hosts)
+    }
+
+    /// Where the workspace's session transcripts are kept.
+    pub(crate) fn thread_root(&self, workspace: &Path) -> PathBuf {
+        resolve_session_root(workspace, self.session_root.as_deref()).join("threads")
+    }
+
     pub(crate) fn supports_mcp_http(&self) -> bool {
         #[cfg(unix)]
         {
@@ -737,7 +868,7 @@ impl SessionOptions {
         model_catalogue::initialize_short(&mut provider).await;
         let provider_env = provider.read_env_file()?;
         let registry = model_catalogue::registry(&provider, &provider_env);
-        let models = self.provider.models(&provider_env)?;
+        let models = provider.models(&provider_env)?;
         let model = models[0].clone();
         let session_root = resolve_session_root(&project.root, self.session_root.as_deref());
         let selection = self.provider.provider();
@@ -747,12 +878,17 @@ impl SessionOptions {
                 &provider_env,
                 &model,
                 &self.tool_options.tools,
+                load_project_config(&project.root)?.web,
+                &registry,
             )?;
             let builder = match selection {
                 ProviderArg::Mock => mock_builder(),
                 ProviderArg::Qwen => qwen_provider(model.clone(), provider_env)?,
                 ProviderArg::Anthropic => anthropic_provider(model.clone(), provider_env)?,
-                ProviderArg::Gemini | ProviderArg::OpenAi | ProviderArg::OpenRouter => {
+                ProviderArg::Gemini
+                | ProviderArg::OpenAi
+                | ProviderArg::OpenRouter
+                | ProviderArg::Compatible => {
                     compatible_provider(selection, model.clone(), provider_env)?
                 }
             };
@@ -762,7 +898,11 @@ impl SessionOptions {
         let builder = if self.no_code_mode {
             builder
         } else {
-            builder.tool(agk::server::CodeModeTool)
+            // Each cell runs in a process of this same binary.
+            let program = std::env::current_exe().context("find the agk binary for Code Mode")?;
+            builder.tool(agk::server::CodeModeTool::new(
+                agk::server::CodeCellHost::new(program, [CODE_CELL_COMMAND]),
+            ))
         };
         let build_local = |builder| {
             FrameworkRunner::from_builder_with_repo_tools_and_session_root(
@@ -789,6 +929,15 @@ impl SessionOptions {
         };
         #[cfg(not(unix))]
         let (runner, mut imported) = (build_local(builder)?, Vec::new());
+        // Usage across workspaces finds this store through the user's list.
+        // A session runs without it, so a list that cannot be written only
+        // leaves this store out of that view.
+        if let Some(list) = &self.session_stores
+            && let Err(error) =
+                crate::sessions::stores::remember(list, &session_root.join("metadata"))
+        {
+            tracing::warn!(%error, "could not add this session store to the user's list");
+        }
         imported.extend(web);
         if !self.no_code_mode {
             imported.push(agk::server::CODE_MODE_TOOL_ID.to_owned());
@@ -834,7 +983,13 @@ impl SessionOptions {
 }
 
 async fn run_prompt(args: RunArgs) -> Result<()> {
-    let session = args.session.with_host_mcp()?;
+    let mut session = args.session.with_session_stores().with_host_mcp()?;
+    // Edits and commands as in the TUI. Their Ask-gated calls still need
+    // `--yes` or a terminal to answer them, and fail closed otherwise.
+    session.interactive_tools = true;
+    if let Some(account) = &args.account {
+        session.provider = tui::saved_account_options(&session.provider, account)?;
+    }
     let (runner, mut options) = session.prepare(&args.path, &[]).await?;
     let runner = runner.with_configuration_overrides(ConfigChange {
         model: session
@@ -871,23 +1026,23 @@ async fn run_prompt(args: RunArgs) -> Result<()> {
         Some(approver) => runner.with_approver(approver),
         None => runner,
     };
-    if matches!(args.format, OutputFormat::StreamJsonl) {
-        let result = stream_prompt(&runner, options, content).await;
+    // Plain output and the JSON stream are written while the turn runs; only
+    // `jsonl` waits for the whole report.
+    let live = match args.format {
+        OutputFormat::Human => Some(Live::Human(Box::default())),
+        OutputFormat::StreamJsonl => Some(Live::Jsonl),
+        OutputFormat::Jsonl => None,
+    };
+    if let Some(live) = live {
+        let result = stream_prompt(&runner, options, content, live).await;
         runner.close_tools().await;
         return result;
     }
     let report = runner.run_prompt_content(options, content).await;
     runner.close_tools().await;
     let report = report?;
-
-    match args.format {
-        OutputFormat::Human => render_human(&report.events),
-        OutputFormat::Jsonl => {
-            for line in render_jsonl(&report.events)? {
-                println!("{line}");
-            }
-        }
-        OutputFormat::StreamJsonl => unreachable!("streaming output handled before running"),
+    for line in render_jsonl(&report.events)? {
+        println!("{line}");
     }
 
     if report.failed() {
@@ -896,10 +1051,19 @@ async fn run_prompt(args: RunArgs) -> Result<()> {
     Ok(())
 }
 
+/// How `agk run` writes a turn while it runs.
+enum Live {
+    /// Each event as one JSON line on stdout.
+    Jsonl,
+    /// The answer on stdout and what the agent does on stderr.
+    Human(Box<HumanStream>),
+}
+
 async fn stream_prompt(
     runner: &FrameworkRunner,
     mut options: AgentRunOptions,
     content: Content,
+    mut live: Live,
 ) -> Result<()> {
     let thread_id = match options.thread_id.take() {
         Some(id) => id,
@@ -918,12 +1082,29 @@ async fn stream_prompt(
         Redactor::new().secret_classifier(agenkitty_core::looks_like_secret),
     );
     while let Some(event) = run.next_event().await {
-        if matches!(event, AgentEvent::Started) {
-            write_jsonl(&serde_json::json!({"event": "session_opened", "thread_id": thread_id}))?;
+        let Some(wire) = redactor.redact(&event) else {
+            continue;
+        };
+        match &mut live {
+            Live::Jsonl => {
+                if matches!(event, AgentEvent::Started) {
+                    write_jsonl(
+                        &serde_json::json!({"event": "session_opened", "thread_id": thread_id}),
+                    )?;
+                }
+                write_jsonl(&wire)?;
+            }
+            Live::Human(stream) => {
+                stream.write(&mut io::stdout().lock(), &mut io::stderr().lock(), &wire)?;
+            }
         }
-        if let Some(event) = redactor.redact(&event) {
-            write_jsonl(&event)?;
-        }
+    }
+    if let Live::Human(stream) = &mut live {
+        stream.finish(
+            &mut io::stdout().lock(),
+            &mut io::stderr().lock(),
+            &thread_id,
+        )?;
     }
     if run.finish().await?.failed() {
         bail!("agent run failed");
@@ -967,9 +1148,13 @@ fn qwen_provider(model: String, env_file: ProviderEnvFile) -> Result<AgenkitBuil
 fn anthropic_provider(model: String, env_file: ProviderEnvFile) -> Result<AgenkitBuilder> {
     let api_key = env_file.key(ProviderArg::Anthropic)?;
     let mut provider = AnthropicProvider::new("anthropic", api_key.expose());
-    if let Some(base_url) = ProviderArg::Anthropic.configured_base_url(&env_file) {
-        provider = provider.with_base_url(base_url);
+    let base_url = ProviderArg::Anthropic
+        .configured_base_url(&env_file)
+        .unwrap_or_else(|| agk_anthropic::DEFAULT_BASE_URL.to_owned());
+    if let Some(file) = model_catalogue::learned_path(&base_url) {
+        provider = provider.with_learned_file(file);
     }
+    provider = provider.with_base_url(base_url);
     Ok(Agenkit::builder()
         .provider(provider)
         .credentials(Arc::new(UseConfiguredCredential))
@@ -988,6 +1173,12 @@ fn compatible_provider(
             .with_max_tokens_param(MaxTokensParam::MaxCompletionTokens),
         ProviderArg::OpenRouter => OpenAiProvider::new("openrouter", api_key.expose())
             .with_base_url(model_catalogue::OPENROUTER_BASE_URL),
+        ProviderArg::Compatible => {
+            let base_url = selection
+                .configured_base_url(&env_file)
+                .context("OPENAI_COMPATIBLE_BASE_URL is not set")?;
+            OpenAiProvider::new("compatible", api_key.expose()).with_base_url(base_url)
+        }
         _ => bail!("The selected provider is not a Chat Completions preset"),
     };
     if let Some(base_url) = selection.configured_base_url(&env_file) {
@@ -1025,6 +1216,9 @@ struct ProviderEnvFile {
     api_key: Option<SecretString>,
     base_url: Option<String>,
     model: Option<String>,
+    /// An account added in the terminal: only its own key is used, never the
+    /// provider's environment variable or the key saved for its endpoint.
+    isolated: bool,
 }
 
 impl std::fmt::Debug for ProviderEnvFile {
@@ -1041,23 +1235,32 @@ impl ProviderEnvFile {
     }
 
     fn key(&self, provider: ProviderArg) -> Result<SecretString> {
-        if let Some(key) = self
-            .file_key()
-            .cloned()
-            .or_else(|| provider.environment_key())
-        {
+        if let Some(key) = self.file_key() {
+            return Ok(key.clone());
+        }
+        if self.isolated {
+            ensure!(
+                provider.key_optional(),
+                "No key is saved for this account. Add one in /accounts."
+            );
+            return Ok(SecretString::new(String::new()));
+        }
+        if let Some(key) = provider.environment_key() {
             return Ok(key);
         }
-        auth::Scope::configured(provider, self)
+        let saved = auth::Scope::configured(provider, self)
             .map(|scope| scope.load())
             .transpose()?
-            .flatten()
-            .with_context(|| {
-                format!(
-                    "{} is not set and no key is saved for this provider endpoint",
-                    provider.key_variable().as_deref().unwrap_or("API key")
-                )
-            })
+            .flatten();
+        if saved.is_none() && provider.key_optional() {
+            return Ok(SecretString::new(String::new()));
+        }
+        saved.with_context(|| {
+            format!(
+                "{} is not set and no key is saved for this provider endpoint",
+                provider.key_variable().as_deref().unwrap_or("API key")
+            )
+        })
     }
 }
 
@@ -1135,7 +1338,9 @@ mod tests {
         let env = parse_provider_env_file("QWEN_MODEL=qwen-max", "QWEN_").unwrap();
         let mut provider = ProviderOptions {
             registry: None,
-            models_dev: false,
+            no_models_dev: false,
+            models_url: None,
+            provider_limits: false,
             model_prices: None,
             provider: Some(ProviderArg::Qwen),
             model: None,

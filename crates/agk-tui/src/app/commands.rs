@@ -1,7 +1,29 @@
 use super::search::Query;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// What a command acts on, for the sections of the command list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Group {
+    Session,
+    Model,
+    Tools,
+    View,
+}
+
+impl Group {
+    pub const ALL: [Self; 4] = [Self::Session, Self::Model, Self::Tools, Self::View];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Model => "model",
+            Self::Tools => "tools & context",
+            Self::View => "view",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum BuiltIn {
     Accounts,
     Permissions,
@@ -31,7 +53,7 @@ pub(super) enum BuiltIn {
 }
 
 impl BuiltIn {
-    const ALL: [Self; 25] = [
+    pub const ALL: [Self; 25] = [
         Self::Accounts,
         Self::Permissions,
         Self::Effort,
@@ -91,31 +113,104 @@ impl BuiltIn {
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::Accounts => "Switch model or enter an API key",
-            Self::Permissions => "Choose a permission mode",
-            Self::Effort => "Set model reasoning effort",
-            Self::Usage => "View token use and estimated cost",
+            Self::Accounts => "Providers and API keys",
+            Self::Permissions => "Auto, Manual or Read only",
+            Self::Effort => "Set reasoning effort",
+            Self::Usage => "Token use and estimated cost",
             Self::New => "Start a fresh session",
-            Self::Clear => "Clear the terminal and start a fresh session",
-            Self::Resume => "Open a session by ID",
-            Self::Rename => "Name the current session",
-            Self::Fork => "Branch the current conversation into a new session",
+            Self::Clear => "Clear the screen and start a fresh session",
+            Self::Resume => "Reopen an earlier conversation",
+            Self::Rename => "Name this session",
+            Self::Fork => "Branch this conversation into a new session",
             Self::Compact => "Summarize older context and keep recent turns",
             Self::Queue => "Manage queued follow-ups",
             Self::Help => "Show keyboard shortcuts",
             Self::Quit => "Exit the terminal UI",
-            Self::Diff => "Inspect file changes captured in this session",
+            Self::Diff => "Review file changes from this session",
             Self::Model => "Choose the model for this session",
-            Self::Skills => "Browse available skills and add one to your prompt",
+            Self::Skills => "Browse skills and add one to your prompt",
             Self::Mcp => "Browse MCP tools available to this session",
-            Self::Attach => "Add or remove a workspace image",
+            Self::Attach => "Add or remove a workspace image or file",
             Self::Mention => "Include a workspace file in the next prompt",
             Self::Status => "Show the active session and context",
             Self::Statusline => "Configure the terminal status line",
             Self::Theme => "Preview and choose a terminal theme",
-            Self::Copy => "Copy the latest response or a code block",
-            Self::Export => "Save the conversation as Markdown",
+            Self::Copy => "Copy the latest reply",
+            Self::Export => "Save the full transcript to a file",
             Self::Pwd => "Show the current workspace directory",
+        }
+    }
+
+    /// Every command in the order the list shows them, section by section.
+    pub const LISTED: [Self; 25] = [
+        Self::New,
+        Self::Resume,
+        Self::Rename,
+        Self::Fork,
+        Self::Queue,
+        Self::Copy,
+        Self::Export,
+        Self::Clear,
+        Self::Model,
+        Self::Effort,
+        Self::Accounts,
+        Self::Usage,
+        Self::Permissions,
+        Self::Skills,
+        Self::Mcp,
+        Self::Attach,
+        Self::Mention,
+        Self::Diff,
+        Self::Compact,
+        Self::Status,
+        Self::Theme,
+        Self::Statusline,
+        Self::Help,
+        Self::Pwd,
+        Self::Quit,
+    ];
+
+    /// The section a command sits in.
+    pub fn group(self) -> Group {
+        match self {
+            Self::New
+            | Self::Resume
+            | Self::Rename
+            | Self::Fork
+            | Self::Queue
+            | Self::Copy
+            | Self::Export
+            | Self::Clear => Group::Session,
+            Self::Model | Self::Effort | Self::Accounts | Self::Usage => Group::Model,
+            Self::Permissions
+            | Self::Skills
+            | Self::Mcp
+            | Self::Attach
+            | Self::Mention
+            | Self::Diff
+            | Self::Compact => Group::Tools,
+            Self::Status | Self::Theme | Self::Statusline | Self::Help | Self::Pwd | Self::Quit => {
+                Group::View
+            }
+        }
+    }
+
+    /// The argument a command takes, shown after its name.
+    pub fn argument(self) -> Option<&'static str> {
+        match self {
+            Self::Resume => Some("‹id›"),
+            Self::Rename => Some("‹title›"),
+            _ => None,
+        }
+    }
+
+    /// The key that does the same thing without the list.
+    pub fn shortcut(self) -> Option<crate::bindings::Action> {
+        use crate::bindings::Action;
+        match self {
+            Self::Permissions => Some(Action::Permissions),
+            Self::Copy => Some(Action::CopyReply),
+            _ => None,
         }
     }
 
@@ -285,5 +380,19 @@ mod tests {
         assert!(BuiltIn::matching("model", true).first() == Some(&BuiltIn::Model));
         assert!(BuiltIn::matching("/mode", false).first() == Some(&BuiltIn::Permissions));
         assert!(BuiltIn::matching("/ex", false) == vec![BuiltIn::Export, BuiltIn::Quit]);
+    }
+
+    #[test]
+    fn every_command_is_listed_once_in_its_section() {
+        let mut seen = BuiltIn::LISTED.to_vec();
+        seen.dedup();
+        assert_eq!(seen.len(), BuiltIn::ALL.len());
+        for command in BuiltIn::ALL {
+            assert!(BuiltIn::LISTED.contains(&command));
+        }
+        let groups: Vec<Group> = BuiltIn::LISTED.iter().map(|c| c.group()).collect();
+        let mut sorted = groups.clone();
+        sorted.sort_by_key(|group| Group::ALL.iter().position(|g| g == group));
+        assert_eq!(groups, sorted, "LISTED keeps each section together");
     }
 }

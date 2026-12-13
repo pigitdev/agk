@@ -16,6 +16,7 @@ mod selection;
 pub mod session;
 pub mod skills;
 pub mod specs;
+pub(crate) mod web_search_lessons;
 
 pub use agenkitty_core::tools::*;
 pub use artifacts::{

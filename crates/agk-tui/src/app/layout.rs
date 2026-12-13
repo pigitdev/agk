@@ -5,7 +5,7 @@
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Position, Rect},
-    style::{Style, Stylize},
+    style::Style,
     text::Line,
     widgets::{Block, Paragraph},
 };
@@ -40,23 +40,22 @@ pub(crate) fn max_editor_rows(screen: Rect, header: Header) -> usize {
 }
 
 pub(crate) fn show_welcome_kitty(screen: Rect, empty_transcript: bool) -> bool {
-    empty_transcript && screen.width >= kitty::WIDTH + 16 && screen.height >= kitty::HEIGHT + 8
+    empty_transcript && screen.width >= kitty::WIDTH + 32 && screen.height >= kitty::HEIGHT + 14
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Header {
+    /// Agenkitty's head over an empty transcript.
     Welcome,
-    Details,
-    Compact,
+    /// Nothing above the transcript.
+    Bare,
 }
 
 impl Header {
-    fn height(self, screen: Rect) -> u16 {
+    fn height(self, _screen: Rect) -> u16 {
         match self {
-            Self::Welcome => kitty::HEIGHT + 1,
-            Self::Details if screen.height >= 11 => 4,
-            Self::Compact if screen.height >= 7 => 1,
-            _ => 0,
+            Self::Welcome => kitty::HEIGHT + 2,
+            Self::Bare => 0,
         }
     }
 }
@@ -136,9 +135,6 @@ pub(crate) fn render_composer(
         editor_width(area.width) as u16,
         area.height.saturating_sub(2 * padding),
     );
-    frame
-        .buffer_mut()
-        .set_span(area.x, editor.y, &"›".bold(), 1);
     frame.render_widget(Paragraph::new(draft).style(surface_style), editor);
     if let Some(caret) = caret {
         frame.set_cursor_position(Position::new(
@@ -163,7 +159,7 @@ mod tests {
                     let welcome = if show_welcome_kitty(screen, empty) {
                         Header::Welcome
                     } else {
-                        Header::Details
+                        Header::Bare
                     };
                     let rows = max_editor_rows(screen, welcome) as u16;
                     let layout = ChatLayout::new(screen, rows, None, welcome);
@@ -173,7 +169,7 @@ mod tests {
                     assert_eq!(layout.command_popup(6).width, width);
                     assert_eq!(layout.footer.bottom(), height);
                     if welcome == Header::Welcome {
-                        assert_eq!(layout.header.height, kitty::HEIGHT + 1);
+                        assert_eq!(layout.header.height, kitty::HEIGHT + 2);
                     }
                 }
             }
@@ -186,7 +182,7 @@ mod tests {
         let style = Style::new().bg(Color::DarkGray);
         terminal
             .draw(|frame| {
-                let layout = ChatLayout::new(frame.area(), 1, None, Header::Details);
+                let layout = ChatLayout::new(frame.area(), 1, None, Header::Bare);
                 render_composer(
                     frame,
                     layout.composer,
@@ -199,6 +195,7 @@ mod tests {
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(179, 21)].bg, Color::DarkGray);
         assert_eq!(buffer[(0, 21)].symbol(), " ");
-        assert_eq!(buffer[(0, 20)].symbol(), "›");
+        assert_eq!(buffer[(0, 20)].symbol(), " ");
+        assert_eq!(buffer[(2, 20)].symbol(), "D");
     }
 }

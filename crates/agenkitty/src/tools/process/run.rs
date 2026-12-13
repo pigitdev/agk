@@ -285,6 +285,9 @@ impl ProcessRunTool {
                         .or_else(|| out.failure_tail(&secrets))
                 })
                 .flatten();
+        let sandbox_note = failure_tail
+            .as_deref()
+            .and_then(|tail| self.sandbox_note(tail));
         Ok(ProcessRunOutput {
             command: input.command,
             cwd: relative_cwd(&self.root, &resolved_cwd),
@@ -295,7 +298,55 @@ impl ProcessRunTool {
             stderr: finish_stream(&err.buf, err.overflow, DEFAULT_MAX_STDERR_BYTES, &secrets),
             duration_ms,
             failure_tail,
+            sandbox_note,
         })
+    }
+
+    /// When a failure looks like the sandbox refused it, say what the sandbox
+    /// allows and where to widen it, so the model can tell the user instead of
+    /// guessing.
+    fn sandbox_note(&self, tail: &str) -> Option<String> {
+        // strerror text, as both C tools and Rust's io::Error print it.
+        const REFUSALS: [&str; 3] = [
+            "Permission denied",
+            "Operation not permitted",
+            "Read-only file system",
+        ];
+        let policy = &self.sandbox;
+        let confined = policy.confine_filesystem || !policy.allow_network;
+        if !confined || !REFUSALS.iter().any(|refusal| tail.contains(refusal)) {
+            return None;
+        }
+        let writable = policy
+            .writable_roots
+            .iter()
+            .map(|root| {
+                if *root == self.root {
+                    "the workspace".to_owned()
+                } else {
+                    root.display().to_string()
+                }
+            })
+            .collect::<Vec<_>>();
+        let writable = match writable.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => writable.join(""),
+        };
+        let mut note = String::from("This may be the command sandbox. ");
+        if policy.confine_filesystem {
+            note.push_str(&format!("Commands can write only to {writable}. "));
+        }
+        note.push_str(if policy.allow_network {
+            "Network sockets are allowed. "
+        } else {
+            "Network sockets are blocked. "
+        });
+        note.push_str(
+            "To widen it, the user can add folders to `writable_roots` under [workspace], or set \
+             `network = true` under [sandbox], in .agenkitty/config.toml. Environment changes \
+             such as --target-dir do not move files that a tool's own config places elsewhere.",
+        );
+        Some(note)
     }
 
     async fn resolve_secret_env(
@@ -475,6 +526,9 @@ pub struct ProcessRunOutput {
     pub duration_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_tail: Option<String>,
+    /// Set when the failure looks like a sandbox refusal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_note: Option<String>,
 }
 
 impl AiTool for ProcessRunTool {
@@ -873,6 +927,7 @@ mod sandbox_tests {
             .unwrap();
         assert_eq!(allowed.exit_code, Some(0));
         assert!(writable.join("allowed.txt").exists());
+        assert_eq!(allowed.sandbox_note, None);
 
         // Denied: write to a path outside the writable roots.
         let denied_path = outside.path().canonicalize().unwrap().join("denied.txt");
@@ -882,6 +937,11 @@ mod sandbox_tests {
             .unwrap();
         assert_ne!(denied.exit_code, Some(0));
         assert!(!denied_path.exists());
+        // The model is told what the sandbox allows and where to widen it.
+        let note = denied.sandbox_note.unwrap();
+        assert!(note.contains("write only to the workspace"), "{note}");
+        assert!(note.contains("Network sockets are blocked"), "{note}");
+        assert!(note.contains("writable_roots"), "{note}");
     }
 
     /// seccomp denies `AF_INET` socket creation when network is off, and allows

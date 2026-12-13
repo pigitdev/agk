@@ -297,8 +297,14 @@ impl ProcessSpawnTool {
         let stdin = child.stdin.take();
         let stdout = Arc::new(Mutex::new(OutputRing::new(RING_CAP_BYTES)));
         let stderr = Arc::new(Mutex::new(OutputRing::new(RING_CAP_BYTES)));
-        let out_reader = spawn_reader(child.stdout.take().unwrap(), Arc::clone(&stdout));
-        let err_reader = spawn_reader(child.stderr.take().unwrap(), Arc::clone(&stderr));
+        let out_reader = spawn_reader(
+            child.stdout.take().expect("spawned with piped stdout"),
+            Arc::clone(&stdout),
+        );
+        let err_reader = spawn_reader(
+            child.stderr.take().expect("spawned with piped stderr"),
+            Arc::clone(&stderr),
+        );
 
         let cwd = relative_cwd(&self.root, &resolved_cwd);
         let entry = ProcessEntry {

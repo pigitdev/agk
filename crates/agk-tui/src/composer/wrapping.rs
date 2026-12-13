@@ -15,6 +15,9 @@ use unicode_segmentation::UnicodeSegmentation;
 struct WrappedWord {
     range: Range<usize>,
     width: usize,
+    /// An attachment mark, which moves to the next row whole rather than
+    /// following a break textwrap placed inside it.
+    whole: bool,
 }
 
 /// Classifies breakable whitespace; the three Unicode nonbreaking spaces stay in their word.
@@ -76,10 +79,32 @@ pub(crate) fn wrapped_lines(text: &str, width: u16) -> Vec<Range<usize>> {
             words.push(WrappedWord {
                 range: word_start..word_end,
                 width: display_width(word.word),
+                whole: false,
             });
             word_start = word_end + word.whitespace.len();
         }
         logical_start += logical_line.len() + 1;
+    }
+
+    // An attachment's `[image N]` mark is one unit: it never breaks across rows.
+    for mark in crate::app::attachments::marks(text) {
+        let Some(index) = words.iter().position(|word| word.range.start == mark.start) else {
+            continue;
+        };
+        let mut merged = WrappedWord {
+            range: mark.start..mark.end,
+            width: 0,
+            whole: true,
+        };
+        let count = words[index..]
+            .iter()
+            .take_while(|word| word.range.end <= mark.end)
+            .inspect(|word| merged.width += word.width)
+            .count();
+        words[index] = merged;
+        words.drain(index + 1..index + count);
+        // Only the boundaries inside the mark go; the ones around it stay.
+        breakpoints[mark.start + 1..mark.end].fill(false);
     }
 
     let mut lines = Vec::with_capacity(wrapped_lines.len());
@@ -145,7 +170,15 @@ pub(crate) fn wrapped_lines(text: &str, width: u16) -> Vec<Range<usize>> {
                 let word_end = words
                     .get(word_index)
                     .filter(|word| word.range.contains(&grapheme_start))
-                    .map_or(line_end, |word| word.range.end.min(line_end));
+                    .map_or(line_end, |word| {
+                        // A whole word is measured in full, even where textwrap
+                        // split it; others keep their fragment.
+                        if word.whole {
+                            word.range.end
+                        } else {
+                            word.range.end.min(line_end)
+                        }
+                    });
                 if line_width + display_width(&text[grapheme_start..word_end]) > width {
                     lines.push(line_start..grapheme_start + 1);
                     line_start = grapheme_start;

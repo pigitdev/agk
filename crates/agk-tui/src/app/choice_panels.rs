@@ -13,30 +13,13 @@ use std::collections::BTreeMap;
 use super::picker::{ListRows, list};
 use super::search::Query;
 use super::view::{dialog, menu, message, panel_at_bottom};
-use super::{App, MenuClick, PickerPanel, account_rows};
-use crate::{accounts::AccountAccess, acp::Client, surface, text::safe_text};
+use super::{MenuClick, PickerPanel};
+use crate::{acp::Client, surface, text::safe_text};
 
 use super::{
     CatalogItem, CatalogKind, Setting,
-    commands::BuiltIn,
     picker::{Input, Picker},
 };
-
-#[derive(Default)]
-pub(super) struct Commands {
-    pub picker: Picker,
-}
-
-impl Commands {
-    pub fn matching(&self) -> Vec<BuiltIn> {
-        BuiltIn::matching(&self.picker.query, true)
-    }
-
-    pub fn key(&mut self, event: KeyEvent) -> (Input, Vec<BuiltIn>) {
-        let rows = self.matching();
-        (self.picker.key(event, rows.len(), true), rows)
-    }
-}
 
 pub(super) struct Catalog {
     pub kind: CatalogKind,
@@ -64,28 +47,6 @@ pub(super) struct CopyReply {
 pub(super) struct Settings {
     pub setting: Setting,
     pub picker: Picker,
-}
-
-impl Commands {
-    pub fn render(&self, frame: &mut Frame<'_>) -> ListRows {
-        let area = panel_at_bottom(frame.area(), 14);
-        let inner = dialog(
-            frame,
-            area,
-            "Command palette",
-            "↑↓ Move · Enter Run · Esc Close",
-        );
-        let [search, results] =
-            Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).areas(inner);
-        self.picker.search_field(frame, search, "Search commands");
-        command_rows(
-            frame,
-            results,
-            self.matching(),
-            self.picker.selected,
-            &self.picker.query,
-        )
-    }
 }
 
 impl Catalog {
@@ -119,36 +80,6 @@ impl CopyReply {
             .collect();
         self.picker.render(frame, inner, rows)
     }
-}
-
-pub(super) fn command_rows(
-    frame: &mut Frame<'_>,
-    inner: Rect,
-    commands: Vec<BuiltIn>,
-    selected: usize,
-    query: &str,
-) -> ListRows {
-    if commands.is_empty() {
-        frame.render_widget(
-            Paragraph::new(" No matching commands").style(surface::quiet()),
-            inner,
-        );
-        return ListRows::default();
-    }
-    let matcher = Query::new(query.strip_prefix('/').unwrap_or(query));
-    let items = commands
-        .into_iter()
-        .map(|command| {
-            let mut row = matcher.spans(&format!("{:<16}", command.name()), Style::default());
-            let detail = surface::fit(
-                command.description(),
-                usize::from(inner.width.saturating_sub(18)),
-            );
-            row.extend(matcher.spans(&detail, surface::quiet()));
-            ListItem::new(Line::from(row))
-        })
-        .collect();
-    list(frame, inner, items, selected)
 }
 
 fn catalog(
@@ -381,86 +312,6 @@ impl Settings {
     }
 }
 
-impl Accounts {
-    pub fn render(&self, frame: &mut Frame<'_>, app: &App<'_>) -> ListRows {
-        let compact = frame.area().width < 64;
-        let items = account_rows(&app.options)
-            .into_iter()
-            .map(|(account, model)| {
-                let row = &app.options.accounts[account];
-                let model = row
-                    .models
-                    .get(model)
-                    .map_or("No configured model", String::as_str);
-                let status = match row.access {
-                    AccountAccess::NoKeyRequired => "Built in",
-                    AccountAccess::Environment => "Environment",
-                    AccountAccess::Configured => "Env file",
-                    AccountAccess::Keyring => "Keyring",
-                    AccountAccess::Session => "Session key",
-                    AccountAccess::MissingKey => "Add key",
-                };
-                let active = app.active == account
-                    && app
-                        .client
-                        .as_ref()
-                        .is_some_and(|client| client.model == model);
-                let label = format!("{:<12}", row.name);
-                let model = model.split_once('/').map_or(model, |(_, id)| id);
-                let marker = if active { "  ✓" } else { "" };
-                let contents = if compact {
-                    vec![
-                        Span::raw(label),
-                        Span::styled(status, surface::quiet()),
-                        Span::raw(marker),
-                        Span::raw(format!("  {}", safe_text(model))),
-                    ]
-                } else {
-                    vec![
-                        Span::raw(label),
-                        Span::raw(format!("{:<34}", surface::fit(&safe_text(model), 34))),
-                        Span::styled(status, surface::quiet()),
-                        Span::raw(marker),
-                    ]
-                };
-                ListItem::new(Line::from(contents))
-            })
-            .collect();
-        menu(
-            frame,
-            "Accounts and models",
-            items,
-            self.picker.selected,
-            "↑↓ Move · Enter Use · k Enter key · Esc Close",
-        )
-    }
-}
-
-pub(super) struct Accounts {
-    pub picker: Picker,
-}
-
-impl Accounts {
-    pub fn at(index: usize) -> Self {
-        Self {
-            picker: Picker::at(index),
-        }
-    }
-
-    pub fn key(&mut self, event: KeyEvent, count: usize) -> (Input, bool) {
-        let enter_key = event.code == KeyCode::Char('k')
-            && event.kind == KeyEventKind::Press
-            && event.modifiers.is_empty()
-            && count > 0;
-        let result = if enter_key {
-            Input::Activate(self.picker.selected.min(count - 1))
-        } else {
-            self.picker.key(event, count, false)
-        };
-        (result, enter_key)
-    }
-}
-
 pub(super) struct Themes {
     pub picker: Picker,
 }
@@ -578,7 +429,7 @@ impl Queue {
             .iter()
             .map(|draft| {
                 let text = safe_text(draft.text.trim()).replace(['\r', '\n', '\t'], " ");
-                let count = draft.images.len() + draft.files.len();
+                let count = draft.tray.items.len();
                 let text = if count == 0 {
                     text
                 } else {

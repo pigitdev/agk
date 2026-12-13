@@ -1,0 +1,26 @@
+id: rust-no-blocking-sleep-in-async
+language: Rust
+severity: error
+message: std::thread::sleep blocks the async runtime's thread.
+note: Use `tokio::time::sleep(…).await`, or move blocking work into `spawn_blocking`.
+rule:
+  any:
+    - pattern: std::thread::sleep($$$)
+    - pattern: thread::sleep($$$)
+  inside:
+    stopBy: end
+    any:
+      - kind: async_block
+      - kind: closure_expression
+        regex: '^async\b'
+      - kind: function_item
+        has:
+          kind: function_modifiers
+          regex: '\basync\b'
+  not:
+    inside:
+      stopBy: end
+      kind: call_expression
+      has:
+        field: function
+        regex: '(?:spawn_blocking|thread::spawn)$'

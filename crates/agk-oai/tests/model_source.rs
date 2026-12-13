@@ -83,8 +83,11 @@ async fn gemini_uses_native_paged_discovery_and_preserves_known_data() {
             key: key.clone(),
         });
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let source =
-        Arc::new(GeminiModelSource::with_base_url(&base, SecretString::new(&key)).unwrap());
+    let source = Arc::new(
+        GeminiModelSource::with_base_url(&base, SecretString::new(&key))
+            .and_then(|source| source.with_timeouts(Duration::from_secs(5), Duration::from_secs(1)))
+            .unwrap(),
+    );
     let registry = ModelRegistry::builder()
         .model_source(source.clone())
         .build();

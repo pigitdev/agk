@@ -18,6 +18,12 @@ pub struct AgenkittyConfig {
     pub policy: PolicyConfigSection,
     #[serde(default)]
     pub skills: SkillsConfigSection,
+    #[serde(default)]
+    pub sandbox: SandboxConfigSection,
+    #[serde(default)]
+    pub web: WebConfigSection,
+    #[serde(default)]
+    pub titles: TitlesConfigSection,
 }
 
 // `default`: a partial `[agent]` table (e.g. only `model`) fills its other
@@ -58,6 +64,9 @@ pub struct WorkspaceConfigSection {
     pub include: Vec<String>,
     #[serde(default = "default_excludes")]
     pub exclude: Vec<String>,
+    /// Folders that commands run by the process tools may write to, besides
+    /// the workspace and `/tmp`. Relative paths resolve against the project
+    /// root; a folder that does not exist is not granted.
     #[serde(default)]
     pub writable_roots: Vec<PathBuf>,
 }
@@ -71,6 +80,54 @@ impl Default for WorkspaceConfigSection {
             writable_roots: vec![PathBuf::from(".")],
         }
     }
+}
+
+/// How commands run by the process tools are confined.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxConfigSection {
+    /// Let commands open network sockets (`AF_INET`/`AF_INET6`). Off by
+    /// default. Turning it on also lets a command reach local servers that run
+    /// outside the sandbox, such as a compiler cache.
+    pub network: bool,
+}
+
+/// Settings for the provider web tools (`web.search`, `research.start`,
+/// `research.status`). Each limit is unset by default, which means no limit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebConfigSection {
+    /// The model `web.search` asks, from the session's provider. Unset, it
+    /// asks the session's chat model, which must support the provider's web
+    /// search.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search_model: Option<String>,
+    /// The Gemini Deep Research agent `research.start` runs. Unset, the
+    /// agent this release was tested with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub research_agent: Option<String>,
+    /// The largest provider reply, in bytes, a web tool reads before it fails.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_reply_bytes: Option<u64>,
+    /// Output tokens the provider may use for one search answer. Unset, the
+    /// field is left out of the request; Anthropic requires one, so it gets
+    /// the model's own output maximum from the model list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    /// Searches the provider may run for one `web.search` call. Only
+    /// Anthropic offers this.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_searches: Option<u32>,
+}
+
+/// How sessions are named.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TitlesConfigSection {
+    /// The model that names sessions, from the session's provider. Unset, the
+    /// session's own chat model names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// Per-class [`ToolMode`] overrides. `None` (the field absent from the config
@@ -206,5 +263,25 @@ mod tests {
 
         // Unknown keys inside a partial section still hard-error.
         assert!(toml::from_str::<AgenkittyConfig>("[agent]\nmdoel = \"x\"\n").is_err());
+    }
+
+    #[test]
+    fn commands_stay_off_the_network_unless_the_sandbox_section_says_so() {
+        assert!(!AgenkittyConfig::default().sandbox.network);
+        let config: AgenkittyConfig = toml::from_str("[sandbox]\nnetwork = true\n").unwrap();
+        assert!(config.sandbox.network);
+        assert!(toml::from_str::<AgenkittyConfig>("[sandbox]\nnetwrok = true\n").is_err());
+    }
+
+    #[test]
+    fn web_tools_have_no_limits_unless_the_web_section_sets_them() {
+        assert_eq!(AgenkittyConfig::default().web, WebConfigSection::default());
+        assert_eq!(AgenkittyConfig::default().web.max_reply_bytes, None);
+        let config: AgenkittyConfig =
+            toml::from_str("[web]\nmax_output_tokens = 4000\nmax_searches = 5\n").unwrap();
+        assert_eq!(config.web.max_output_tokens, Some(4000));
+        assert_eq!(config.web.max_searches, Some(5));
+        assert_eq!(config.web.max_reply_bytes, None);
+        assert!(toml::from_str::<AgenkittyConfig>("[web]\nmax_serches = 5\n").is_err());
     }
 }

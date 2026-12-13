@@ -11,13 +11,15 @@ use ratatui::{
 use syntect::{
     easy::HighlightLines,
     highlighting::{
-        Color as SyntaxColor, FontStyle, Highlighter, StyleModifier, Theme, ThemeItem, ThemeSet,
+        Color as SyntaxColor, FontStyle, Highlighter, StyleModifier, Theme, ThemeItem,
+        ThemeSettings,
     },
     parsing::{Scope, SyntaxSet},
     util::LinesWithEndings,
 };
 
 use crate::surface;
+use crate::theme::Palette;
 
 pub(crate) fn code_lines(source: &str, language: &str) -> Vec<Line<'static>> {
     highlighted(source, language).unwrap_or_else(|| {
@@ -80,42 +82,112 @@ fn highlighted(source: &str, language: &str) -> Option<Vec<Line<'static>>> {
 }
 
 pub(crate) fn current_theme() -> Option<&'static Theme> {
-    static THEMES: OnceLock<ThemeSet> = OnceLock::new();
+    static THEMES: OnceLock<Vec<(crate::theme::Theme, Theme)>> = OnceLock::new();
     let themes = THEMES.get_or_init(|| {
-        let mut themes = ThemeSet::load_defaults();
-        for (name, command, option, operator) in [
-            (
-                "base16-ocean.dark",
-                (142, 198, 249),
-                (237, 170, 197),
-                (237, 195, 123),
-            ),
-            ("InspiredGitHub", (0, 92, 114), (138, 48, 89), (143, 75, 8)),
-        ] {
-            if let Some(theme) = themes.themes.get_mut(name) {
-                for (selector, (r, g, b)) in [
-                    ("variable.function.shell", command),
-                    ("variable.parameter.option.shell", option),
-                    (
-                        "keyword.operator.logical.shell, keyword.operator.logical.pipe.shell",
-                        operator,
-                    ),
-                ] {
-                    if let Ok(scope) = selector.parse() {
-                        theme.scopes.push(ThemeItem {
-                            scope,
-                            style: StyleModifier {
-                                foreground: Some(SyntaxColor { r, g, b, a: 255 }),
-                                ..StyleModifier::default()
-                            },
-                        });
-                    }
-                }
-            }
-        }
-        themes
+        crate::theme::Theme::ALL
+            .into_iter()
+            .map(|theme| (theme, syntax_theme(&theme.palette())))
+            .collect()
     });
-    themes.themes.get(surface::resolved_theme().syntax())
+    let active = surface::resolved_theme();
+    themes
+        .iter()
+        .find(|(theme, _)| *theme == active)
+        .map(|(_, theme)| theme)
+}
+
+/// Build the syntax theme from the palette so code always matches the terminal.
+fn syntax_theme(palette: &Palette) -> Theme {
+    let color = |(r, g, b): (u8, u8, u8)| SyntaxColor { r, g, b, a: 255 };
+    let syntax = palette.syntax;
+    let rules: [(&str, (u8, u8, u8), FontStyle); 16] = [
+        (
+            "comment, punctuation.definition.comment",
+            syntax.comment,
+            FontStyle::ITALIC,
+        ),
+        (
+            "string, constant.character.escape, markup.raw",
+            syntax.string,
+            FontStyle::empty(),
+        ),
+        (
+            "constant.numeric, constant.language, constant.other, support.constant",
+            syntax.number,
+            FontStyle::empty(),
+        ),
+        (
+            "keyword, storage, keyword.control, keyword.operator.word, keyword.operator.logical.shell, keyword.operator.logical.pipe.shell",
+            syntax.keyword,
+            FontStyle::empty(),
+        ),
+        (
+            "keyword.operator, punctuation",
+            syntax.punctuation,
+            FontStyle::empty(),
+        ),
+        (
+            "entity.name.function, support.function, variable.function, meta.function-call",
+            syntax.function,
+            FontStyle::empty(),
+        ),
+        (
+            "entity.name.type, entity.name.class, entity.name.struct, entity.name.enum, entity.name.trait, support.type, support.class, storage.type",
+            syntax.kind,
+            FontStyle::empty(),
+        ),
+        (
+            "variable.parameter.option.shell, entity.other.attribute-name",
+            syntax.kind,
+            FontStyle::empty(),
+        ),
+        (
+            "entity.name.tag, entity.name.namespace",
+            syntax.keyword,
+            FontStyle::empty(),
+        ),
+        (
+            "entity.name.section, markup.heading",
+            syntax.function,
+            FontStyle::BOLD,
+        ),
+        ("markup.bold", palette.foreground, FontStyle::BOLD),
+        ("markup.italic", palette.foreground, FontStyle::ITALIC),
+        ("markup.inserted", palette.ok, FontStyle::empty()),
+        ("markup.deleted", palette.fault, FontStyle::empty()),
+        (
+            "meta.diff.range, meta.diff.header, meta.diff.index",
+            palette.beam,
+            FontStyle::empty(),
+        ),
+        (
+            "markup.underline.link, string.other.link",
+            palette.beam,
+            FontStyle::UNDERLINE,
+        ),
+    ];
+    Theme {
+        name: Some("AGK".to_owned()),
+        settings: ThemeSettings {
+            foreground: Some(color(palette.foreground)),
+            background: Some(color(palette.background)),
+            ..ThemeSettings::default()
+        },
+        scopes: rules
+            .into_iter()
+            .filter_map(|(selector, ink, font_style)| {
+                Some(ThemeItem {
+                    scope: selector.parse().ok()?,
+                    style: StyleModifier {
+                        foreground: Some(color(ink)),
+                        background: None,
+                        font_style: Some(font_style),
+                    },
+                })
+            })
+            .collect(),
+        ..Theme::default()
+    }
 }
 
 pub(crate) fn foreground_style_for_scopes(theme: Option<&Theme>, scopes: &[&str]) -> Option<Style> {

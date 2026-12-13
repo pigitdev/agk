@@ -1,0 +1,8 @@
+id: rust-no-unfinished-code
+valid:
+  - 'fn f() -> Result<()> { anyhow::bail!("Windows isn''t supported yet") }'
+  - 'fn f() { unreachable!("checked above") }'
+invalid:
+  - 'fn f() { todo!() }'
+  - 'fn f() { unimplemented!("streaming") }'
+  - 'fn f() { std::todo!() }'

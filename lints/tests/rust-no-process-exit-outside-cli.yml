@@ -1,0 +1,7 @@
+id: rust-no-process-exit-outside-cli
+valid:
+  - 'fn f() -> ExitCode { ExitCode::from(2) }'
+  - 'fn f() -> Result<()> { anyhow::bail!("stopped") }'
+invalid:
+  - 'fn f() { std::process::exit(1); }'
+  - 'fn f(code: i32) { process::exit(code) }'

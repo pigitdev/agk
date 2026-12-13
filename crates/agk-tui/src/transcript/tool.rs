@@ -4,6 +4,7 @@ use ratatui::{
 };
 use serde_json::Value;
 
+use super::fields::{self, ROW_FOLD};
 use super::{shell, wrap_rows};
 use crate::surface;
 use crate::text::{lines::prefix_lines, safe_text};
@@ -14,6 +15,8 @@ pub(super) struct Activity<'a> {
     pub arguments: Option<&'a Value>,
     pub command: &'a [Line<'static>],
     pub text: Option<&'a str>,
+    /// The ^T transcript: every line of every value, no folding.
+    pub detailed: bool,
     pub result: &'a ResultDetails,
 }
 
@@ -103,6 +106,13 @@ impl Activity<'_> {
                     | "fs.stat"
                     | "fs.exists"
                     | "fs.list"
+                    | "fs.mkdir"
+                    | "fs.copy"
+                    | "fs.move"
+                    | "fs.remove"
+                    | "patch.edit"
+                    | "patch.apply"
+                    | "net.fetch"
                     | "skill.read"
             ) {
                 surface::accent().underlined()
@@ -132,9 +142,11 @@ impl Activity<'_> {
                     Span::raw("    "),
                 ));
             }
-            if verb != self.tool {
-                rows.push(Line::styled(format!("    {}", self.tool), surface::quiet()));
-            }
+            // The tool's ID, then its arguments and result, read as one record
+            // of labelled fields: the ID under the `└`, the fields indented
+            // under it. The detailed transcript shows every line; a row folds
+            // long values and points at it.
+            let mut record: Vec<fields::Field> = Vec::new();
             if let Some(arguments) = self.arguments {
                 if self.tool == "code.run"
                     && let Some(source) = arguments["source"].as_str()
@@ -147,30 +159,56 @@ impl Activity<'_> {
                         Span::raw("    "),
                     ));
                 } else {
-                    let json = serde_json::to_string_pretty(arguments)
-                        .unwrap_or_else(|_| arguments.to_string());
-                    rows.extend(detail(
-                        &format!("Arguments: {json}"),
-                        width,
-                        surface::quiet(),
-                    ));
+                    record.extend(fields::all_fields(self.tool, arguments, ""));
                 }
             }
+            let failed = matches!(self.status, "failed" | "interrupted" | "denied");
             if let Some(text) = self.text {
-                let name = if matches!(self.status, "failed" | "interrupted" | "denied") {
-                    "Error"
+                let style = if failed {
+                    surface::fault()
                 } else {
-                    "Result"
+                    surface::foreground()
                 };
-                rows.extend(detail(&format!("{name}: {text}"), width, surface::quiet()));
+                record.push(fields::Field::rows(
+                    if failed { "error" } else { "result" },
+                    safe_text(text)
+                        .lines()
+                        .map(|line| Line::from(fields::linked(line, style)))
+                        .collect(),
+                ));
             }
             if let Some(tail) = self.result.failure_tail.as_deref()
                 && self.text.is_none_or(|text| !text.contains(tail))
             {
-                rows.extend(detail(
-                    &format!("Final output\n{tail}"),
-                    width,
-                    surface::quiet(),
+                record.push(fields::Field::rows(
+                    "final output",
+                    safe_text(tail)
+                        .lines()
+                        .map(|line| Line::styled(line.to_owned(), surface::foreground()))
+                        .collect(),
+                ));
+            }
+            if verb != self.tool || !record.is_empty() {
+                let mut block = Vec::new();
+                if verb != self.tool {
+                    block.push(Line::styled(self.tool.to_owned(), surface::quiet()));
+                }
+                if !record.is_empty() {
+                    let fold = (!self.detailed).then_some(ROW_FOLD);
+                    let note = if self.detailed { "" } else { "^T shows all" };
+                    block.extend(fields::field_lines(
+                        &record,
+                        width.saturating_sub(4).max(1),
+                        0,
+                        0,
+                        fold,
+                        note,
+                    ));
+                }
+                rows.extend(prefix_lines(
+                    block,
+                    Span::styled("  └ ", surface::quiet()),
+                    Span::raw("    "),
                 ));
             }
         } else if let Some(text) = self.result.failure_tail.as_deref().or(self.text)
@@ -253,6 +291,42 @@ impl Activity<'_> {
                 };
                 (verb, String::new(), input("cwd").unwrap_or_default())
             }
+            "fs.mkdir" => ("Create folder", path(), String::new()),
+            "fs.copy" | "fs.move" => (
+                if self.tool == "fs.copy" {
+                    "Copy"
+                } else {
+                    "Move"
+                },
+                format!(
+                    "{} → {}",
+                    input("source").unwrap_or_default(),
+                    input("destination").unwrap_or_default()
+                ),
+                String::new(),
+            ),
+            "fs.remove" => ("Remove", path(), String::new()),
+            "net.fetch" | "net.download" | "net.resolve" => {
+                let verb = if self.tool == "net.fetch" {
+                    "Fetch"
+                } else {
+                    "Download"
+                };
+                let rest = self.arguments.map(|args| without(args, "url"));
+                (
+                    verb,
+                    input("url").unwrap_or_default(),
+                    compact_arguments(self.tool, rest.as_ref()),
+                )
+            }
+            "secret.request" => {
+                let rest = self.arguments.map(|args| without(args, "secret_ref"));
+                (
+                    "Use secret",
+                    input("secret_ref").unwrap_or_default(),
+                    compact_arguments(self.tool, rest.as_ref()),
+                )
+            }
             "skill.use" => (
                 "Use skill",
                 input("name").unwrap_or_default(),
@@ -271,12 +345,15 @@ impl Activity<'_> {
                     input("server").unwrap_or_default(),
                     input("tool").unwrap_or_default()
                 ),
-                compact_arguments(self.arguments.and_then(|args| args.get("arguments"))),
+                compact_arguments(
+                    self.tool,
+                    self.arguments.and_then(|args| args.get("arguments")),
+                ),
             ),
             "mcp.tools" => (
                 "List MCP tools",
                 String::new(),
-                compact_arguments(self.arguments),
+                compact_arguments(self.tool, self.arguments),
             ),
             "mcp.servers" => ("List MCP servers", String::new(), String::new()),
             tool => match tool
@@ -286,9 +363,13 @@ impl Activity<'_> {
                 Some((server, name)) => (
                     "MCP",
                     format!("{server} › {name}"),
-                    compact_arguments(self.arguments),
+                    compact_arguments(self.tool, self.arguments),
                 ),
-                None => (tool, String::new(), compact_arguments(self.arguments)),
+                None => (
+                    tool,
+                    String::new(),
+                    compact_arguments(self.tool, self.arguments),
+                ),
             },
         };
         (label, subject, extra)
@@ -302,29 +383,32 @@ pub(super) fn is_exploration(tool: &str) -> bool {
     )
 }
 
-fn compact_arguments(arguments: Option<&Value>) -> String {
+/// The summary after a tool name in a transcript row: the same field
+/// names and values as the opened row, read as `name value` pairs (board
+/// note 5). Nested values show as `…`.
+fn compact_arguments(tool: &str, arguments: Option<&Value>) -> String {
     let Some(arguments) = arguments else {
         return String::new();
     };
-    let Some(fields) = arguments.as_object() else {
+    if arguments.as_object().is_none() {
         return one_line(&arguments.to_string());
-    };
-    let mut values = fields
-        .iter()
-        .take(3)
-        .map(|(key, value)| {
-            let preview = if value.is_array() || value.is_object() {
-                "…".to_owned()
-            } else {
-                surface::fit(&one_line(&value.to_string()), 48)
-            };
-            format!("{}={preview}", one_line(key))
-        })
-        .collect::<Vec<_>>();
-    if fields.len() > values.len() {
-        values.push("…".to_owned());
     }
-    values.join("  ")
+    let fields = fields::tool_fields(tool, arguments, "");
+    let (text, hidden) = fields::summary_of(fields.fields.iter().collect());
+    if hidden > 0 {
+        format!("{text} · …")
+    } else {
+        text
+    }
+}
+
+/// The arguments without one key, for a summary that names it in the subject.
+fn without(arguments: &Value, key: &str) -> Value {
+    let mut rest = arguments.clone();
+    if let Some(obj) = rest.as_object_mut() {
+        obj.remove(key);
+    }
+    rest
 }
 
 fn one_line(text: &str) -> String {

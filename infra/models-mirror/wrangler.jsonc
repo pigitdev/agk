@@ -1,0 +1,17 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "agenkitty-models-mirror",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-12",
+  "routes": [{ "pattern": "models.agenkitty.com", "custom_domain": true }],
+  // Ask Models.dev for changes every 15 minutes; an unchanged catalogue
+  // answers 304 and is not downloaded.
+  "triggers": { "crons": ["*/15 * * * *"] },
+  "kv_namespaces": [
+    { "binding": "CATALOGUE", "id": "51592ca8388a484b840168cca4971673" }
+  ],
+  "observability": {
+    "enabled": true,
+    "traces": { "enabled": true }
+  }
+}

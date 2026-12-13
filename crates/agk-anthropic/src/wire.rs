@@ -17,7 +17,7 @@
 
 use agk::server::{FinishReason, GenerateRequest, GenerateResponse};
 use agk_core::{
-    AgenkitError, AgenkitResult, Content, ContentPart, Message, ModelRef, ProviderFailure, Role,
+    AgenkitError, AgenkitResult, Content, ContentPart, Message, ProviderFailure, Role,
     ThinkingLevel, ToolCall, ToolDescriptor, ToolNameMap, Usage,
 };
 use serde::{Deserialize, Serialize, Serializer};
@@ -28,13 +28,25 @@ mod json_output;
 
 use json_output::json_output_schema;
 
+/// Parts of a request a model was found to refuse with a 400, so later
+/// requests leave them out. Learned per model and kept by the provider.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Refused {
+    /// Adaptive thinking: the model takes a thinking budget instead.
+    pub(crate) adaptive: bool,
+    /// `display` on the thinking block.
+    pub(crate) display: bool,
+    /// `output_config.effort`.
+    pub(crate) effort: bool,
+}
+
 /// Name of the synthetic tool used to coax schema-shaped structured output.
 /// Conforms to Anthropic's `^[a-zA-Z0-9_-]{1,64}$` tool-name rule.
 pub(crate) const STRUCTURED_TOOL_NAME: &str = "structured_output";
 
-/// How a Claude model is asked to reason, read from its id: the registry says
-/// whether a model reasons, not which request shape it accepts, and the
-/// shapes changed across generations.
+/// How a Claude model is asked to reason. The model list says which shape a
+/// model takes; [`Refused`] corrects it when Anthropic refuses that shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ThinkingStyle {
     /// `{"type":"enabled","budget_tokens":N}`: Claude 4.5 and earlier.
@@ -44,67 +56,12 @@ enum ThinkingStyle {
     /// a budget is refused with a 400).
     Adaptive {
         /// The model reasons when the request says nothing, and cannot be
-        /// told not to (the 5 generation, Fable, Mythos). A forced
-        /// `tool_choice` is refused while it reasons.
+        /// told not to. A forced `tool_choice` is refused while it reasons.
         by_default: bool,
-        /// The model returns reasoning text only with `display: "summarized"`
-        /// (Opus 4.7 on); Opus and Sonnet 4.6 return it unasked and predate
-        /// the field.
+        /// Ask for reasoning text with `display: "summarized"`, unless the
+        /// model was found to refuse the field.
         summarize: bool,
     },
-}
-
-/// The [`ThinkingStyle`] of a Claude model by its id, in any of the forms
-/// providers write it (`claude-opus-4-8`, `claude-3-7-sonnet-20250219`,
-/// `claude-opus-4-5@20251101`, `anthropic.claude-haiku-4-5-v1:0`). `None` for
-/// a model that does not reason, or an id this does not recognise.
-fn thinking_style(model: &ModelRef) -> Option<ThinkingStyle> {
-    let (family, at) = claude_version(model)?;
-    let adaptive = |by_default, summarize| {
-        Some(ThinkingStyle::Adaptive {
-            by_default,
-            summarize,
-        })
-    };
-    match family {
-        "fable" | "mythos" => adaptive(true, true),
-        "opus" | "sonnet" | "haiku" if at >= (5, 0) => adaptive(true, true),
-        "opus" | "sonnet" if at >= (4, 7) => adaptive(false, true),
-        "opus" | "sonnet" if at >= (4, 6) => adaptive(false, false),
-        "opus" | "sonnet" if at >= (4, 0) => Some(ThinkingStyle::Budget),
-        "sonnet" if at >= (3, 7) => Some(ThinkingStyle::Budget),
-        "haiku" if at >= (4, 5) => Some(ThinkingStyle::Budget),
-        _ => None,
-    }
-}
-
-/// A Claude model's family (`opus`, `sonnet`, `haiku`, `fable`, `mythos`) and
-/// `(major, minor)` version from its id, in any of the forms providers write
-/// it (see [`thinking_style`]). `None` for an id that names no Claude family.
-fn claude_version(model: &ModelRef) -> Option<(&str, (u32, u32))> {
-    let id = model.model();
-    let rest = &id[id.find("claude-")? + "claude-".len()..];
-    let mut family = None;
-    let mut version: Vec<u32> = Vec::new();
-    for token in rest.split(['-', '@', ':', '.']) {
-        match token {
-            "opus" | "sonnet" | "haiku" | "fable" | "mythos" if family.is_none() => {
-                family = Some(token);
-            }
-            // Version parts are short; a date (`20250514`) is not one.
-            t if t.len() <= 2 && version.len() < 2 => {
-                if let Ok(n) = t.parse() {
-                    version.push(n);
-                }
-            }
-            _ => {}
-        }
-    }
-    let at = (
-        version.first().copied().unwrap_or(0),
-        version.get(1).copied().unwrap_or(0),
-    );
-    Some((family?, at))
 }
 
 /// `output_config.effort` for a [`ThinkingLevel`] on an adaptive model.
@@ -119,18 +76,27 @@ fn reasoning_effort(level: ThinkingLevel) -> Option<&'static str> {
     }
 }
 
+/// The smallest `budget_tokens` the Messages API accepts.
+const MIN_BUDGET_TOKENS: u32 = 1_024;
+
 /// Map a [`ThinkingLevel`] to an Anthropic extended-thinking `budget_tokens`,
 /// also the output room added for an adaptive model's reasoning. `Off`
-/// requests no thinking. The minimum Anthropic accepts is 1024.
-fn reasoning_budget(level: ThinkingLevel) -> Option<u32> {
-    match level {
-        ThinkingLevel::Off => None,
-        ThinkingLevel::Minimal => Some(1_024),
-        ThinkingLevel::Low => Some(4_096),
-        ThinkingLevel::Medium => Some(8_192),
-        ThinkingLevel::High => Some(16_384),
-        ThinkingLevel::ExtraHigh | ThinkingLevel::Max => Some(24_576),
-    }
+/// requests no thinking. Each level is a share of `output_limit`, the
+/// model's output limit, so a model with more output room thinks longer at
+/// the same level: a sixteenth at `Low`, doubling at each level to half at
+/// `ExtraHigh`, and three quarters at `Max`. `Minimal` is the smallest budget
+/// the API accepts.
+fn reasoning_budget(level: ThinkingLevel, output_limit: u32) -> Option<u32> {
+    let share = match level {
+        ThinkingLevel::Off => return None,
+        ThinkingLevel::Minimal => 0,
+        ThinkingLevel::Low => output_limit / 16,
+        ThinkingLevel::Medium => output_limit / 8,
+        ThinkingLevel::High => output_limit / 4,
+        ThinkingLevel::ExtraHigh => output_limit / 2,
+        ThinkingLevel::Max => output_limit - output_limit / 4,
+    };
+    Some(share.max(MIN_BUDGET_TOKENS))
 }
 
 // Tool-name sanitization and the collision-safe reverse map live in
@@ -223,7 +189,13 @@ impl MessagesRequest {
         stream: bool,
         default_max_tokens: u32,
     ) -> AgenkitResult<Self> {
-        Self::from_agenkit_with_binding(request, stream, default_max_tokens, None)
+        Self::from_agenkit_with_binding(
+            request,
+            stream,
+            default_max_tokens,
+            None,
+            Refused::default(),
+        )
     }
 
     pub(crate) fn from_agenkit_with_binding(
@@ -231,6 +203,7 @@ impl MessagesRequest {
         stream: bool,
         default_max_tokens: u32,
         binding: Option<crate::PrefixMismatch>,
+        refused: Refused,
     ) -> AgenkitResult<Self> {
         request.ensure_media_support()?;
         request.ensure_tool_support()?;
@@ -266,15 +239,34 @@ impl MessagesRequest {
                 Some(agk::server::ThinkingStyle::Budget) => Some(ThinkingStyle::Budget),
                 None => None,
             },
-            None => thinking_style(&request.model),
+            // A model the model list does not know is asked in the current
+            // shape; one that refuses it gets a budget from then on.
+            None => Some(ThinkingStyle::Adaptive {
+                by_default: false,
+                summarize: true,
+            }),
+        };
+        let style = match style {
+            Some(ThinkingStyle::Adaptive { .. }) if refused.adaptive => Some(ThinkingStyle::Budget),
+            Some(ThinkingStyle::Adaptive { by_default, .. }) if refused.display => {
+                Some(ThinkingStyle::Adaptive {
+                    by_default,
+                    summarize: false,
+                })
+            }
+            style => style,
         };
         let block_binding = binding.map(|prefix_mismatch_behavior| BlockBinding {
             prefix_mismatch_behavior,
         });
         let level = request.thinking;
+        let limit = metadata.and_then(|model| model.max_output);
+        // Budgets scale with the model's output limit; a model the model list
+        // gives none for is scaled to the default output.
+        let budget = |level| reasoning_budget(level, limit.unwrap_or(default_max_tokens));
         // `(request block, effort, output room added for the reasoning)`.
         let (thinking, effort, thinking_room) = match style {
-            Some(ThinkingStyle::Budget) => match reasoning_budget(level) {
+            Some(ThinkingStyle::Budget) => match budget(level) {
                 Some(budget) => (
                     Some(ThinkingConfig {
                         block_binding: None,
@@ -290,7 +282,7 @@ impl MessagesRequest {
             Some(ThinkingStyle::Adaptive {
                 by_default,
                 summarize,
-            }) => match reasoning_budget(level) {
+            }) => match budget(level) {
                 Some(room) => (
                     Some(ThinkingConfig {
                         block_binding,
@@ -314,7 +306,7 @@ impl MessagesRequest {
                         block_binding: Some(binding),
                     }),
                     None,
-                    reasoning_budget(ThinkingLevel::Medium).unwrap_or(0),
+                    budget(ThinkingLevel::Medium).unwrap_or(0),
                 ),
                 None if metadata.and_then(|model| model.thinking_can_disable) == Some(true) => (
                     Some(ThinkingConfig {
@@ -398,19 +390,21 @@ impl MessagesRequest {
         // Anthropic counts thinking + visible output both against `max_tokens`.
         // The caller's `max_tokens` is their OUTPUT budget, so add the thinking
         // room ON TOP of it — rather than overriding the caller's explicit cap
-        // (which silently billed far more output than requested).
-        let max_tokens = request
-            .max_tokens
-            .unwrap_or(default_max_tokens)
-            .saturating_add(thinking_room);
+        // (which silently billed far more output than requested). Without
+        // one, a reply may use the model's whole output limit; only a model
+        // the model list gives no limit for gets the provider's default.
+        let max_tokens = match (request.max_tokens, limit) {
+            (Some(output), _) => output.saturating_add(thinking_room),
+            (None, Some(limit)) => limit,
+            (None, None) => default_max_tokens.saturating_add(thinking_room),
+        };
         let effort = effort.filter(|effort| {
-            metadata
-                .and_then(|model| model.effort_levels.as_ref())
-                .is_none_or(|levels| levels.iter().any(|level| level == *effort))
+            !refused.effort
+                && metadata
+                    .and_then(|model| model.effort_levels.as_ref())
+                    .is_none_or(|levels| levels.iter().any(|level| level == *effort))
         });
-        let max_tokens = metadata
-            .and_then(|model| model.max_output)
-            .map_or(max_tokens, |limit| max_tokens.min(limit));
+        let max_tokens = limit.map_or(max_tokens, |limit| max_tokens.min(limit));
         let output_config = (!callers_output_config && (effort.is_some() || format.is_some()))
             .then_some(OutputConfig { effort, format });
 
@@ -430,6 +424,46 @@ impl MessagesRequest {
 }
 
 impl MessagesRequest {
+    /// When a 400's `message` names a part of this request the model does not
+    /// take, `refused` with that part added: the request to send instead.
+    /// `None` when the message names nothing this request sent, or a part
+    /// already refused, so a request is adapted at most once per part.
+    pub(crate) fn adapt(&self, refused: Refused, message: &str) -> Option<Refused> {
+        let message = message.to_ascii_lowercase();
+        let thinking = self.thinking.as_ref();
+        if !refused.adaptive
+            && thinking.is_some_and(|thinking| thinking.kind == "adaptive")
+            && message.contains("adaptive")
+        {
+            return Some(Refused {
+                adaptive: true,
+                ..refused
+            });
+        }
+        if !refused.display
+            && thinking.is_some_and(|thinking| thinking.display.is_some())
+            && message.contains("display")
+        {
+            return Some(Refused {
+                display: true,
+                ..refused
+            });
+        }
+        if !refused.effort
+            && self
+                .output_config
+                .as_ref()
+                .is_some_and(|config| config.effort.is_some())
+            && message.contains("effort")
+        {
+            return Some(Refused {
+                effort: true,
+                ..refused
+            });
+        }
+        None
+    }
+
     /// Mark the request for Anthropic's prompt cache (at most 3 of the 4
     /// breakpoints a request may carry):
     ///
@@ -1079,6 +1113,16 @@ pub(crate) enum StreamDelta {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agk_core::ModelRef;
+
+    fn thinking_request(model: &str, level: ThinkingLevel) -> GenerateRequest {
+        GenerateRequest {
+            model: ModelRef::new(model),
+            messages: vec![Message::new(Role::User, "think")],
+            thinking: level,
+            ..GenerateRequest::default()
+        }
+    }
 
     use agk_core::Content;
 
@@ -1449,65 +1493,6 @@ mod tests {
     }
 
     #[test]
-    fn each_generation_gets_its_thinking_style() {
-        use ThinkingStyle::{Adaptive, Budget};
-        let style = |id: &str| thinking_style(&ModelRef::new(id));
-        let always = Some(Adaptive {
-            by_default: true,
-            summarize: true,
-        });
-        for id in [
-            "anthropic/claude-opus-5",
-            "anthropic/claude-opus-5-5",
-            "anthropic/claude-sonnet-5-5",
-            "anthropic/claude-haiku-5-5",
-            "anthropic/claude-fable-5-2",
-            "anthropic/claude-mythos-preview",
-        ] {
-            assert_eq!(style(id), always, "{id}");
-        }
-        let summarized = Some(Adaptive {
-            by_default: false,
-            summarize: true,
-        });
-        assert_eq!(style("anthropic/claude-opus-4-7-20260416"), summarized);
-        assert_eq!(style("anthropic/claude-opus-4-8"), summarized);
-        let plain = Some(Adaptive {
-            by_default: false,
-            summarize: false,
-        });
-        assert_eq!(style("anthropic/claude-opus-4-6"), plain);
-        assert_eq!(style("anthropic/claude-sonnet-4-6"), plain);
-        for id in [
-            "anthropic/claude-opus-4-5@20251101",
-            "anthropic/claude-sonnet-4-5-20250929",
-            "anthropic/claude-haiku-4-5",
-            "anthropic/claude-opus-4-20250514",
-            "anthropic/claude-4-sonnet-20250514",
-            "anthropic/claude-3-7-sonnet-20250219",
-            "bedrock/anthropic.claude-haiku-4-5-20251001-v1:0",
-        ] {
-            assert_eq!(style(id), Some(Budget), "{id}");
-        }
-        for id in [
-            "anthropic/claude-3-haiku-20240307",
-            "anthropic/claude-3-5-sonnet-20241022",
-            "openai/gpt-4o",
-        ] {
-            assert_eq!(style(id), None, "{id}");
-        }
-    }
-
-    fn thinking_request(model: &str, level: ThinkingLevel) -> GenerateRequest {
-        GenerateRequest {
-            model: ModelRef::new(model),
-            messages: vec![Message::new(Role::User, "think")],
-            thinking: level,
-            ..GenerateRequest::default()
-        }
-    }
-
-    #[test]
     fn an_adaptive_model_gets_adaptive_thinking_and_an_effort() {
         let value = to_value(
             &MessagesRequest::from_agenkit(
@@ -1525,19 +1510,65 @@ mod tests {
             value["output_config"],
             serde_json::json!({"effort": "high"})
         );
-        assert_eq!(value["max_tokens"], 4096 + 16_384);
+        // No output limit is listed, so High's room is a quarter of the
+        // 4,096-token default.
+        assert_eq!(value["max_tokens"], 4096 + 1_024);
 
-        // 4.6 predates `display` and summarizes unasked.
+        // A model found to refuse `display` is asked without it.
+        let request = thinking_request("anthropic/claude-sonnet-4-6", ThinkingLevel::Minimal);
+        let refused = Refused {
+            display: true,
+            ..Refused::default()
+        };
         let value = to_value(
-            &MessagesRequest::from_agenkit(
-                &thinking_request("anthropic/claude-sonnet-4-6", ThinkingLevel::Minimal),
-                false,
-                4096,
-            )
-            .unwrap(),
+            &MessagesRequest::from_agenkit_with_binding(&request, false, 4096, None, refused)
+                .unwrap(),
         );
         assert_eq!(value["thinking"], serde_json::json!({"type": "adaptive"}));
         assert_eq!(value["output_config"]["effort"], "low");
+    }
+
+    #[test]
+    fn a_refusal_names_the_part_to_leave_out_once() {
+        let request = thinking_request("anthropic/claude-opus-4-5", ThinkingLevel::High);
+        let wire = MessagesRequest::from_agenkit(&request, false, 4096).unwrap();
+        // Unknown to the model list: asked adaptively first.
+        assert_eq!(wire.thinking.as_ref().unwrap().kind, "adaptive");
+        let refused = wire
+            .adapt(
+                Refused::default(),
+                "thinking.type: Input tag 'adaptive' does not match the expected tags",
+            )
+            .unwrap();
+        assert!(refused.adaptive);
+        let wire = MessagesRequest::from_agenkit_with_binding(&request, false, 4096, None, refused)
+            .unwrap();
+        let value = to_value(&wire);
+        assert_eq!(value["thinking"]["type"], "enabled");
+        assert_eq!(value["thinking"]["budget_tokens"], 1_024);
+        // The same refusal again changes nothing: the error stands.
+        assert_eq!(
+            wire.adapt(refused, "adaptive thinking is not supported"),
+            None
+        );
+        // A refusal of something the request did not send is not adapted.
+        assert_eq!(wire.adapt(refused, "effort is not supported"), None);
+        assert_eq!(wire.adapt(refused, "messages: roles must alternate"), None);
+
+        let effort = thinking_request("anthropic/claude-sonnet-4-5", ThinkingLevel::High);
+        let wire = MessagesRequest::from_agenkit(&effort, false, 4096).unwrap();
+        let refused = wire
+            .adapt(
+                Refused::default(),
+                "output_config.effort: Extra inputs are not permitted",
+            )
+            .unwrap();
+        assert!(refused.effort && !refused.adaptive);
+        let value = to_value(
+            &MessagesRequest::from_agenkit_with_binding(&effort, false, 4096, None, refused)
+                .unwrap(),
+        );
+        assert!(value.get("output_config").is_none());
     }
 
     #[test]
@@ -1552,7 +1583,8 @@ mod tests {
         assert!(value.get("thinking").is_none());
         assert!(value["output_config"].get("effort").is_none());
         assert_eq!(value["output_config"]["format"]["type"], "json_schema");
-        assert_eq!(value["max_tokens"], 4096 + 8_192);
+        // Medium's room, an eighth of the default, raised to the API minimum.
+        assert_eq!(value["max_tokens"], 4096 + 1_024);
         assert!(value.get("tool_choice").is_none());
 
         // A schema JSON outputs can't express (a map) takes the prompt path,

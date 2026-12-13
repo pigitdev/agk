@@ -1,4 +1,6 @@
 ruleDirs:
   - lints/rules
+utilDirs:
+  - lints/utils
 testConfigs:
   - testDir: lints/tests

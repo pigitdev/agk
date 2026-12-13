@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::time::Duration;
 
 use agk::server::{
     Model, ModelRegistry, RefreshFailureReason, RefreshReport, RefreshSourceKind, ThinkingStyle,
@@ -50,20 +49,20 @@ pub(super) async fn run(args: ModelsArgs) -> Result<()> {
             .into_iter()
             .map(|model| model.id.to_string())
             .collect();
-        match tokio::time::timeout(Duration::from_secs(30), catalogue.registry.refresh()).await {
-            Ok(report) => print_report(&catalogue, provider, &saved, report),
-            Err(_) => anyhow::bail!(
-                "Couldn't reach {}: refresh timed out",
-                provider.display_name()
-            ),
-        }
+        // Each source stops a stalled request itself.
+        let report = catalogue.registry.refresh().await;
+        print_report(&catalogue, provider, &saved, report);
         options.registry = Some(catalogue.registry);
     } else {
         model_catalogue::initialize_short(&mut options).await;
     }
     let registry = model_catalogue::registry(&options, &env);
     let entries = if args.all {
-        let default = options.models(&env)?.into_iter().next();
+        // A listing needs no default model; there may be none to name yet.
+        let default = options
+            .models(&env)
+            .ok()
+            .and_then(|models| models.into_iter().next());
         let mut models = registry.provider_models(provider.model_namespace());
         models.sort_by(|a, b| {
             b.created_at
@@ -177,7 +176,6 @@ fn print_report(
         let reason = match reason {
             RefreshFailureReason::Timeout => "timed out",
             RefreshFailureReason::SourceError => "request failed",
-            RefreshFailureReason::TooManyEntries => "too many entries",
             RefreshFailureReason::InvalidEntry => "invalid entry",
             RefreshFailureReason::CacheWrite => "write failed",
         };

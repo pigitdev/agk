@@ -1,0 +1,27 @@
+# Code that only builds for tests: a `#[cfg(test)]` module, function or impl,
+# or a function marked `#[test]`, `#[tokio::test]` and the like. Rules use
+# this to keep test fixtures out of production-only checks. Whole test files
+# (`tests/`, `tests.rs`) are left out with each rule's `ignores` instead.
+id: rust-test-code
+language: Rust
+rule:
+  inside:
+    stopBy: end
+    any:
+      - kind: function_item
+        follows:
+          stopBy:
+            not:
+              kind: attribute_item
+          kind: attribute_item
+          regex: '^#\[(?:\w+::)*test(?:\]|\()'
+      - any:
+          - kind: mod_item
+          - kind: function_item
+          - kind: impl_item
+        follows:
+          stopBy:
+            not:
+              kind: attribute_item
+          kind: attribute_item
+          regex: '^#\[cfg\(test\)\]$'

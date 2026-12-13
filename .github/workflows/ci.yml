@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # The release workflow runs these checks before it builds anything.
+  workflow_call:
 
 permissions:
   contents: read
@@ -14,26 +16,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: rustup show
-      - run: cargo fmt --all -- --check
-      - name: Install ast-grep
-        run: npm install --global @ast-grep/cli@0.43.0
-      - name: Check Rust safety rules
-        run: |
-          ast-grep test
-          ast-grep scan
-      - run: cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
-      - run: cargo clippy --workspace --all-features --all-targets --locked --target wasm32-unknown-unknown -- -D warnings
-      - run: cargo test --workspace --all-features --locked
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - name: Install the Rust toolchain and ast-grep
+        run: just setup
+      - run: just fmt-check
+      - name: Check the ast-grep rules
+        run: just lint
+      - run: just clippy
+      - run: just clippy-wasm
+      - run: just test
       - name: Verify independent dependencies
-        run: |
-          cargo metadata --format-version 1 --locked | python3 -c '
-          import json, sys
-          metadata = json.load(sys.stdin)
-          members = set(metadata["workspace_members"])
-          offenders = [package["id"] for package in metadata["packages"]
-                       if package["id"] not in members
-                       and (package["name"].startswith("pocopine")
-                            or "mambisi/pocopine" in (package["source"] or "").lower())]
-          if offenders:
-              sys.exit("Unexpected Pocopine dependencies: " + ", ".join(offenders))'
+        run: just deps

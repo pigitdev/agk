@@ -40,9 +40,7 @@ use agk::server::{
     BoxFuture, BoxStream, GenerateRequest, GenerateResponse, Provider, ProviderCapabilities,
     ProviderContext, ProviderCredential, StreamChunk,
 };
-use agk_core::{
-    AgenkitError, AgenkitResult, ModelRef, ProviderFailure, SseFraming, ToolCall, ToolNameMap,
-};
+use agk_core::{AgenkitError, AgenkitResult, ModelRef, ProviderFailure, SseFraming, ToolNameMap};
 use futures::StreamExt;
 use serde::Deserialize;
 use tokio::sync::mpsc::UnboundedSender;
@@ -57,10 +55,6 @@ pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 
 /// Google's OpenAI-compatible Gemini API endpoint.
 pub const GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
-
-/// Default total timeout for a non-streaming request (streaming is never
-/// capped — an SSE stream is long-lived by design).
-const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Default number of retries on transient failures (429 / 5xx / network).
 const DEFAULT_MAX_RETRIES: u32 = 2;
@@ -116,7 +110,7 @@ pub struct OpenAiProvider {
     /// Which reasoning-request field to send for a requested thinking level.
     thinking_param: ThinkingParam,
     /// Total timeout for a non-streaming request.
-    request_timeout: Duration,
+    request_timeout: Option<Duration>,
     /// Retries on transient failures (429 / 5xx / network errors).
     max_retries: u32,
     http: reqwest::Client,
@@ -150,7 +144,7 @@ impl OpenAiProvider {
             strict_schema: true,
             max_tokens_param: None,
             thinking_param: ThinkingParam::ReasoningEffort,
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            request_timeout: None,
             max_retries: DEFAULT_MAX_RETRIES,
             // A connect timeout only on the shared client: an unreachable
             // endpoint fails fast. The request timeout covers the response
@@ -227,10 +221,11 @@ impl OpenAiProvider {
         self
     }
 
-    /// Timeout for a non-streaming request or for opening a stream. Once a
-    /// stream starts, this timeout does not limit its total duration.
+    /// Cap the time of a non-streaming request or of opening a stream. Once
+    /// a stream starts, this does not limit its total duration. Unset, a
+    /// request may take as long as the model needs.
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
-        self.request_timeout = timeout;
+        self.request_timeout = Some(timeout);
         self
     }
 
@@ -375,9 +370,7 @@ impl OpenAiProvider {
             self.thinking_param,
             scope.as_deref(),
         )?;
-        let response = self
-            .send_with_retry(&wire, Some(self.request_timeout))
-            .await?;
+        let response = self.send_with_retry(&wire, self.request_timeout).await?;
         let body = response.text().await.map_err(|err| {
             AgenkitError::provider(format!("reading response body failed: {err}"))
         })?;
@@ -403,12 +396,16 @@ impl OpenAiProvider {
             self.thinking_param,
             scope.as_deref(),
         )?;
-        // Bound the time before the response opens without cutting off an
-        // active stream. Expiry can mean the request reached the provider.
-        let response =
-            tokio::time::timeout(self.request_timeout, self.send_with_retry(&wire, None))
+        // A set timeout bounds the time before the response opens without
+        // cutting off an active stream. Expiry can mean the request reached
+        // the provider.
+        let opening = self.send_with_retry(&wire, None);
+        let response = match self.request_timeout {
+            Some(timeout) => tokio::time::timeout(timeout, opening)
                 .await
-                .map_err(|_| AgenkitError::provider_failure(ProviderFailure::RequestTimedOut))??;
+                .map_err(|_| AgenkitError::provider_failure(ProviderFailure::RequestTimedOut))??,
+            None => opening.await?,
+        };
         let thought_summaries = self.gemini_compatibility()
             && wire
                 .extra
@@ -767,8 +764,7 @@ fn emit_tool_calls(
                     ProviderFailure::InvalidResponse,
                 ));
             }
-            let args = wire::parse_tool_arguments(&call.arguments)?;
-            let tool = ToolCall::new(call.id, names.resolve(&call.name), args);
+            let tool = wire::tool_call(call.id, names.resolve(&call.name), &call.arguments);
             Ok(wire::with_tool_signature(tool, scope, call.signature))
         })
         .collect::<AgenkitResult<Vec<_>>>()?;
@@ -959,7 +955,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_tool_arguments_do_not_emit_calls_or_expose_the_payload() {
+    fn malformed_tool_arguments_become_a_call_the_model_can_retry_without_the_payload() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let tools = vec![
             ToolAccumulator {
@@ -974,11 +970,18 @@ mod tests {
                 ..ToolAccumulator::default()
             },
         ];
-        let error = emit_tool_calls(tools, &tx, &ToolNameMap::default(), None).unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains("malformed tool arguments"));
-        assert!(!message.contains("private-fixture"));
-        assert!(rx.try_recv().is_err());
+        emit_tool_calls(tools, &tx, &ToolNameMap::default(), None).unwrap();
+        let mut calls = Vec::new();
+        while let Ok(Ok(StreamChunk::ToolCall(call))) = rx.try_recv() {
+            calls.push(call);
+        }
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].malformed_arguments(), None);
+        let reason = calls[1].malformed_arguments().unwrap();
+        assert!(reason.contains("column"), "{reason}");
+        assert!(!reason.contains("private-fixture"));
+        assert_eq!(calls[1].args, serde_json::json!({}));
+        assert_eq!(calls[1].tool_id, "read");
     }
 
     #[test]

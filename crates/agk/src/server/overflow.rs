@@ -126,14 +126,30 @@ pub(crate) fn needs_compaction(
     fixed: u64,
     max_output: u32,
 ) -> bool {
-    let Some(window) = model.context_window else {
-        return false;
-    };
-    let room = u64::from(window)
+    compaction_line(model, fixed, max_output)
+        .is_some_and(|line| estimate_input_tokens(messages) > line)
+}
+
+/// The tokens `messages` can still grow by before [`needs_compaction`] stops
+/// the turn, or `None` when the model's window is unknown. A tool result that
+/// fits in this room is read by the model before the conversation compacts.
+pub(crate) fn room_before_compaction(
+    model: &Model,
+    messages: &[Message],
+    fixed: u64,
+    max_output: u32,
+) -> Option<u64> {
+    compaction_line(model, fixed, max_output)
+        .map(|line| line.saturating_sub(estimate_input_tokens(messages)))
+}
+
+/// The estimated input size at which the conversation compacts.
+fn compaction_line(model: &Model, fixed: u64, max_output: u32) -> Option<u64> {
+    let room = u64::from(model.context_window?)
         .saturating_sub(u64::from(max_output))
         .saturating_sub(fixed)
         .saturating_sub(MARGIN);
-    estimate_input_tokens(messages) > room / 10 * COMPACT_AT_TENTHS
+    Some(room / 10 * COMPACT_AT_TENTHS)
 }
 
 /// Drops the reasoning blocks of the assistant messages in `messages`. A
@@ -285,6 +301,22 @@ mod tests {
         assert!(needs_compaction(&model, &with(line + 10), fixed, 1_000));
         // No room at all: anything compacts.
         assert!(needs_compaction(&model, &with(10), fixed, 20_000));
+        // The room left is what the messages can grow by before that line.
+        let used = estimate_input_tokens(&with(100));
+        assert_eq!(
+            room_before_compaction(&model, &with(100), fixed, 1_000),
+            Some(line - used)
+        );
+        assert_eq!(
+            room_before_compaction(&model, &with(10), fixed, 20_000),
+            Some(0)
+        );
+        let mut unknown = model.clone();
+        unknown.info.context_window = None;
+        assert_eq!(
+            room_before_compaction(&unknown, &with(10), fixed, 1_000),
+            None
+        );
     }
 
     #[test]

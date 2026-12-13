@@ -1,0 +1,18 @@
+id: rust-no-print-outside-cli
+valid:
+  - 'fn f() { tracing::info!("loaded"); }'
+  - 'fn f() { let text = format!("{count} models"); }'
+  - 'fn f() { writeln!(output, "{text}")?; }'
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn skip() { eprintln!("SKIP: python3 unavailable"); }
+    }
+  - |
+    #[test]
+    fn live() { println!("{reply}"); }
+invalid:
+  - 'fn f() { println!("{frame}"); }'
+  - 'fn f() { eprintln!("warning: {error}"); }'
+  - 'fn f() { print!("{chunk}"); }'
+  - 'fn f() { std::eprint!("{chunk}"); }'

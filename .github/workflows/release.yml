@@ -1,0 +1,138 @@
+name: Release
+
+# Push a tag that matches the workspace version (v0.2.0 for 0.2.0) to build
+# agk for every platform and attach it to a draft GitHub release. Run it by
+# hand from the Actions tab to build the same archives without releasing.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    name: Checks
+    uses: ./.github/workflows/ci.yml
+
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - id: version
+        name: Match the tag to the workspace version
+        run: |
+          version="$(just version)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match the workspace version $version in Cargo.toml."
+            exit 1
+          fi
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: [checks, version]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-15
+          # Built on Apple Silicon: Xcode's toolchain targets both architectures.
+          - target: x86_64-apple-darwin
+            os: macos-15
+    env:
+      # ring's C code would otherwise look for a cross gcc named after the target.
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+      # Without this, C code is built for the runner's macOS version.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - name: Install musl
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes musl-tools
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup target add ${{ matrix.target }}
+      - name: Build and package
+        run: just package ${{ matrix.target }}
+      - name: Check the binary
+        run: |
+          archive="dist/agk-v${{ needs.version.outputs.version }}-${{ matrix.target }}.tar.gz"
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          binary="$RUNNER_TEMP/$(basename "$archive" .tar.gz)/agk"
+          file "$binary"
+          if [[ "$RUNNER_OS" == Linux ]] && ! file "$binary" | grep -q static; then
+            echo "::error::The Linux binary isn't statically linked."
+            exit 1
+          fi
+          arch="$(uname -m | sed 's/arm64/aarch64/')"
+          if [[ "${{ matrix.target }}" == "$arch"-* ]]; then
+            "$binary" --version
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agk-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Draft release
+    if: github.ref_type == 'tag'
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: agk-*
+          path: dist
+          merge-multiple: true
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: cat *.sha256 > SHA256SUMS
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*.tar.gz
+      - name: Create or update the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            # A rerun replaces the archives on the existing release.
+            gh release upload "$TAG" dist/* --clobber
+          else
+            flags=(--draft --verify-tag --generate-notes --title "agk $VERSION")
+            if [[ "$TAG" == *-* ]]; then
+              flags+=(--prerelease)
+            fi
+            gh release create "$TAG" dist/* "${flags[@]}"
+          fi

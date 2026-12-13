@@ -1,0 +1,50 @@
+id: rust-no-blocking-sleep-in-async
+snapshots:
+  async fn f() { std::thread::sleep(Duration::from_millis(10)); }:
+    labels:
+    - source: std::thread::sleep(Duration::from_millis(10))
+      style: primary
+      start: 15
+      end: 60
+    - source: async
+      style: secondary
+      start: 0
+      end: 5
+    - source: async fn f() { std::thread::sleep(Duration::from_millis(10)); }
+      style: secondary
+      start: 0
+      end: 63
+  fn f() { let task = async move || { thread::sleep(DELAY); }; }:
+    labels:
+    - source: thread::sleep(DELAY)
+      style: primary
+      start: 36
+      end: 56
+    - source: async move || { thread::sleep(DELAY); }
+      style: secondary
+      start: 20
+      end: 59
+  fn f() { let task = async { std::thread::sleep(DELAY); }; }:
+    labels:
+    - source: std::thread::sleep(DELAY)
+      style: primary
+      start: 28
+      end: 53
+    - source: async { std::thread::sleep(DELAY); }
+      style: secondary
+      start: 20
+      end: 56
+  pub async fn f() { thread::sleep(DELAY); }:
+    labels:
+    - source: thread::sleep(DELAY)
+      style: primary
+      start: 19
+      end: 39
+    - source: async
+      style: secondary
+      start: 4
+      end: 9
+    - source: pub async fn f() { thread::sleep(DELAY); }
+      style: secondary
+      start: 0
+      end: 42

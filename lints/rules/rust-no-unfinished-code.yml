@@ -1,0 +1,10 @@
+id: rust-no-unfinished-code
+language: Rust
+severity: error
+message: todo!() and unimplemented!() panic when reached.
+note: Finish the branch, or return an error that says what isn't supported.
+rule:
+  kind: macro_invocation
+  has:
+    field: macro
+    regex: '^(?:(?:::)?(?:std|core)\s*::\s*)?(?:todo|unimplemented)$'

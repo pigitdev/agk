@@ -29,7 +29,7 @@ let agenkit = Agenkit::builder()
 # let _ = (report, refresher, agenkit);
 ```
 
-Anthropic discovery is exposed by `AnthropicProvider::model_source()` and `AnthropicModelSource`. The latter also has `get` for one native model ID. `agk_oai::GeminiModelSource` reads Google's native model listing. `OpenAiModelSource` supplies IDs and creation dates from compatible endpoints. `OpenRouterModelSource` implements both `ModelSource` and `PriceSource`. `ModelsDev` implements both traits as an opt-in community fallback. Hosts can implement either async trait for their own feeds.
+Anthropic discovery is exposed by `AnthropicProvider::model_source()` and `AnthropicModelSource`. The latter also has `get` for one native model ID. `agk_oai::GeminiModelSource` reads Google's native model listing. `OpenAiModelSource` supplies IDs and creation dates from compatible endpoints. `OpenRouterModelSource` implements both `ModelSource` and `PriceSource`. `ModelsDev` implements both traits as a community fallback. `ModelsDev::only` keeps the rows for the namespaces a host reads. Hosts can implement either async trait for their own feeds.
 
 `lookup(&ModelRef)` returns an `Option<Arc<Model>>` from memory. It checks the full alias and supports a bare name such as `"gpt-4o"`. If multiple aliases share a bare name, source entries take precedence over manual-only aliases. Manual metadata takes precedence. Provider sources fill unknown fields in builder order, followed by community sources. Manual pricing overrides source prices. Price sources match full aliases, with earlier sources taking precedence and community rates last. A price file can describe a model whose limits and capabilities are still unknown.
 
@@ -67,11 +67,11 @@ cache_write_1h = 4.0
 
 `agk models --provider <provider>` writes JSON to stdout. Each entry's `newer` array lists IDs returned by `ModelRegistry::newer_than`. Use `--all` to include every model in the provider's listing, with dated models newest first. `--table` shows ID, context, max output, thinking style, vision, PDF, input and output prices in USD per million tokens, and creation date. It drops columns from the right as width decreases. Slash-separated rates follow the configured tier order.
 
-`--refresh` waits up to 30 seconds for a fetch and saves successful results. It writes the model count, priced count, new IDs, and source failures to stderr. A missing key error names the provider and gives the matching `agk auth set <provider>` command.
+`--refresh` fetches now and saves successful results. It writes the model count, priced count, new IDs, and source failures to stderr. A missing key error names the provider and gives the matching `agk auth set <provider>` command.
 
 AGK stores each listing in `models/<provider>-<first 12 hex digits of SHA-256 of the base URL>.json` under the cache directory. It uses `AGK_CACHE_DIR` when set. On Unix it otherwise uses `$XDG_CACHE_HOME/agk` for an absolute XDG path, then `~/.cache/agk`. On Windows the default is `%LOCALAPPDATA%\agk\cache`. Unix cache directories and files use modes `0700` and `0600`. Cache names depend on the provider and endpoint. Credentials stay in the provider's credential store or configured credential source.
 
-A listing younger than six hours loads immediately and refreshes in the background. For an older or missing list, startup waits up to two seconds while the fetch continues. The TUI, ACP, and MCP also refresh every six hours. If a provider is offline, AGK uses the last successful list. The TUI remembers newer-model notices in `newer-model-notices.json` in the config directory and shows at most one per selected model per UTC day. The user chooses when to switch models.
+A saved listing loads immediately, however old, and every launch refreshes it in the background. Only a first run with nothing saved waits for the fetch. The TUI, ACP, and MCP also refresh every hour. If a provider is offline, AGK uses the last successful list. The TUI remembers newer-model notices in `newer-model-notices.json` in the config directory and shows at most one per selected model per UTC day. The user chooses when to switch models.
 
 The CLI looks for prices in this order.
 
@@ -80,4 +80,16 @@ The CLI looks for prices in this order.
 3. `prices.toml` in the AGK config directory
 4. `prices.json` in the AGK config directory
 
-The config directory is `AGK_CONFIG_DIR` when set. Otherwise it is `$XDG_CONFIG_HOME/agk` for an absolute XDG path or `~/.config/agk` on Unix, and `%APPDATA%\agk` on Windows. CLI price files are read at startup and reloaded on refresh. Enable Models.dev with `--models-dev` or `AGK_MODELS_DEV=1`.
+The config directory is `AGK_CONFIG_DIR` when set. Otherwise it is `$XDG_CONFIG_HOME/agk` for an absolute XDG path or `~/.config/agk` on Unix, and `%APPDATA%\agk` on Windows. CLI price files are read at startup and reloaded on refresh.
+
+The CLI also reads the Models.dev catalogue, which supplies model limits and details: context, input and output limits, reasoning options, modalities, release dates, and prices, including long-context price tiers. The provider's own list says which models the key can use and wins for the request shapes its API reports, such as thinking style, effort levels, and web search. Limits come from the catalogue only. Pass `--provider-limits` or set `AGK_PROVIDER_LIMITS=1` to fill limits the catalogue lacks from the provider's list; an OpenAI-compatible server always uses its own. Turn the catalogue off with `--no-models-dev` or `AGK_MODELS_DEV=0`, and the provider's list then supplies everything.
+
+The CLI downloads the catalogue from `https://models.agenkitty.com/api.json`, Agenkitty's mirror of Models.dev. The mirror checks Models.dev for changes every 15 minutes and serves the catalogue unchanged. To use another source in the Models.dev format, such as `https://models.dev/api.json`, pass `--models-url URL` or set `AGK_MODELS_URL`.
+
+The CLI stores one copy of the catalogue in `models/catalogue-<first 12 hex digits of SHA-256 of the URL>.json` and keeps its `ETag` beside it. Each refresh sends the `ETag` back, so an unchanged catalogue costs no download. A changed catalogue replaces the file whole. If a refresh fails, the CLI keeps using the copy on disk. AGK processes that share the cache take turns through a lock file beside the copy. When one process downloads a new copy, the others read it from disk instead of asking again.
+
+Catalogue downloads and provider model lists have no size or row limit and no overall time limit. A request stops only when its connection takes more than 15 seconds to open or receives nothing for 60 seconds. Library users can change these limits with `with_timeouts` on each model source, and can cap the download size with `with_byte_limit`.
+
+With no model given by `--model` or `<PROVIDER>_MODEL`, a session uses the model last used with that provider, from `model-history.json` in the config directory, while the provider still lists it. Otherwise it uses the newest chat model in the provider's list, by catalogue release date, preferring models known to use tools.
+
+Anthropic replies may use the model's whole output limit. A model with no known limit gets 32,000 tokens. Requests have no overall time limit unless a library user sets one with `with_request_timeout`. Thinking budgets scale with the model's output limit. `Low` is a sixteenth of the limit, and each level up to `ExtraHigh` doubles the budget, so `ExtraHigh` is half of the limit. `Max` is three quarters, and `Minimal` is the API minimum of 1,024 tokens. The same scale sets the room added for an adaptive model's thinking. The thinking request follows the catalogue: an effort-based model is asked adaptively, a budget-only model with a budget, and a model with no off switch is never told to stop thinking. When Anthropic refuses part of a request, such as adaptive thinking, `display`, or `effort`, AGK sends it again without that part and remembers the lesson in `models/anthropic-refused-<hash of the base URL>.json`, so later requests to that model start in the accepted shape.

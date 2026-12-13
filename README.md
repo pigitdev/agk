@@ -29,13 +29,19 @@ The TUI remembers model, reasoning effort, and permission selections as defaults
 
 In `/accounts`, select a provider and press **k** to add or replace its API key. AGK remembers keys in the OS keyring for TUI, ACP, and headless runs. Use `agk auth status` to check saved keys and `agk auth remove <provider>` to remove one. See [provider credentials](docs/guides/agenkit/session-interfaces.md#provider-credentials) for endpoint scoping and headless setup.
 
-New sessions start in Auto permission mode. Ordinary edits inside the workspace can proceed under the workspace policy. Commands, sensitive edits, and other restricted actions use the existing approval rules. When a tool asks for approval, use arrows and Enter or click a decision in the review panel. Use Shift+Tab to cycle Auto, Manual, and Read only, or open `/permissions` for all modes. The reasoning picker and model list use the live provider registry. Hosts can supply their own price file and opt into Models.dev metadata. See the [model registry guide](docs/guides/agenkit/model-registry.md).
+New sessions start in Auto permission mode. Ordinary edits inside the workspace can proceed under the workspace policy. Commands, sensitive edits, and other restricted actions use the existing approval rules. When a tool asks for approval, use arrows and Enter or click a decision in the review panel. Use Shift+Tab to cycle Auto, Manual, and Read only, or open `/permissions` for all modes. The reasoning picker and model list use the live provider registry. Hosts can supply their own price file. Models.dev fills in context sizes and reasoning levels that a provider's list leaves out. See the [model registry guide](docs/guides/agenkit/model-registry.md).
+
+Project settings live in `.agenkitty/config.toml`. The settings cover tool approval classes, writable folders, sandbox network access, skills, the web tools, and session titles. See the [project configuration reference](docs/guides/agenkit/project-config.md).
 
 Use `agk run --format stream-jsonl` for a headless turn, `agk acp` for an ACP client, or `agk mcp` to serve read-only session and model discovery over MCP. The [session guide](docs/guides/agenkit/session-interfaces.md) covers shared session IDs and client configuration.
 
-New TUI, ACP, and headless sessions enable JavaScript Code Mode by default. The model can use `code.run` to search the workspace, read the matching files, and return a compact JSON result in one tool request. The transcript shows the individual calls under Code Mode with their own arguments and status.
+New TUI, ACP, and headless sessions enable JavaScript Code Mode by default. The model can use `code.run` to run a script that calls the session's tools, such as a search, the reads it leads to, and the edits that follow, and return a compact JSON result in one tool request. The transcript shows the individual calls under Code Mode with their own arguments, status, and diffs.
 
-Each script runs in a fresh, bounded interpreter. It can call the session's permitted `fs.search`, `fs.read`, and `fs.list` tools through the same permission checks as direct tool calls. The interpreter exposes no shell, network, or direct filesystem APIs. Use `--no-code-mode` when starting a session to disable it. When specifying `--tools`, include `code.run` explicitly if you want it available. Resumed sessions use their saved tool selection under the current workspace policy.
+A script can call every tool in the session, with the same arguments the tool takes directly. Each call goes through the same permission checks and approval prompts as a direct call: under Manual, a write in a script asks you just as a direct write does, and a refusal reaches the script with its reason. Calls in a `Promise.all` run at the same time.
+
+Each script runs in a process of its own, started from the `agk` binary with an empty environment. The script can reach nothing but its tools: the interpreter has no shell, network, or filesystem APIs of its own. AGK sets no time, memory, call-count, or size limit on a script. Press Esc to stop one, which ends its process. If the system stops a script, for example for running out of memory, the model is told and the session carries on. A result too large for the room left in the conversation is cut from the middle, with a note telling the model.
+
+Use `--no-code-mode` when starting a session to disable it. When specifying `--tools`, include `code.run` explicitly if you want it available. Resumed sessions use their saved tool selection under the current workspace policy.
 
 ## Model catalogue
 
@@ -43,7 +49,7 @@ Each script runs in a fresh, bounded interpreter. It can call the session's perm
 
 AGK saves provider lists under `models/` in `AGK_CACHE_DIR`, an absolute `$XDG_CACHE_HOME/agk`, or `~/.cache/agk`. On Windows, the default is `%LOCALAPPDATA%\agk\cache`. A saved list can supply model metadata offline. The TUI can show a newer-model notice once per selected model per day.
 
-Price files are checked in order from `--model-prices PATH` to `AGK_MODEL_PRICES`, then `prices.toml` and `prices.json` in the AGK config directory. Opt into the community feed with `--models-dev` or `AGK_MODELS_DEV=1`. See the [model registry guide](docs/guides/agenkit/model-registry.md).
+Price files are checked in order from `--model-prices PATH` to `AGK_MODEL_PRICES`, then `prices.toml` and `prices.json` in the AGK config directory. Model limits and details come from the Models.dev catalogue, which AGK downloads from its mirror at models.agenkitty.com. AGK caches the catalogue and refreshes it in the background at each launch and every hour. The provider's own list says which models the key can use. To use another source, pass `--models-url` or set `AGK_MODELS_URL`. To turn the catalogue off, pass `--no-models-dev` or set `AGK_MODELS_DEV=0`. Without `--model`, a session uses the model last used with that provider, else the newest one it lists. See the [model registry guide](docs/guides/agenkit/model-registry.md).
 
 ## Host integration
 
@@ -53,7 +59,7 @@ AGK emits structured events on `agk.trace` and operational logs on `agk.log`. Ru
 
 ## Development
 
-Install ast-grep with `npm install --global @ast-grep/cli@0.43.0`. CI uses the same version.
+Install [just](https://github.com/casey/just), then run `just setup` to install the pinned Rust toolchain and ast-grep 0.43.0, the version CI uses. `just` lists the recipes. `just install` builds `agk` from this checkout and installs it into `~/.cargo/bin`, and `just uninstall` removes it. `just check` runs everything CI runs:
 
 ```sh
 cargo fmt --all -- --check
@@ -63,6 +69,30 @@ cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
 cargo clippy --workspace --all-features --all-targets --locked --target wasm32-unknown-unknown -- -D warnings
 cargo test --workspace --all-features --locked
 ```
+
+The ast-grep rules in `lints/rules/` catch mistakes that Clippy can't see in this workspace. They flag the following:
+
+- Credentials in log or error messages.
+- Printing outside the CLI's output code: stdout carries ACP frames, and the TUI owns the terminal.
+- `std::process::exit` outside the CLI entry, which skips the TUI's terminal restore.
+- Blocking sleeps in async code.
+- Bare `unwrap()` outside tests.
+- `todo!()` and `unimplemented!()`.
+- Tests that launch `agk` without their own model cache and with Models.dev on.
+- Unsafe code outside the sandbox boundary.
+- Definitions in `mod.rs`.
+
+`just lint-new <id>` starts a rule and its examples, and `just lint-snapshots` refreshes the snapshots after a change.
+
+### Releases
+
+The [release workflow](.github/workflows/release.yml) builds static Linux binaries for x86_64 and arm64, and macOS binaries for Apple Silicon and Intel. To release:
+
+1. Set `version` under `[workspace.package]` in `Cargo.toml`, and commit.
+2. Tag that commit with the same version, then push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
+3. The workflow runs the CI checks, builds each archive, and attaches the archives, `SHA256SUMS` and build attestations to a draft release. Review the draft and publish it.
+
+A tag with a hyphen, such as `v0.3.0-rc.1`, makes a prerelease. To build the archives without releasing, run the workflow from the Actions tab. `just package` builds the archive for one target locally.
 
 See [AGENTS.md](AGENTS.md#rust-safety) for the workspace's Rust safety rules.
 

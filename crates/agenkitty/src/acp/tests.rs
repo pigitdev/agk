@@ -70,7 +70,7 @@ async fn tool_agent(dir: &Path) -> (Agent, String) {
                 options,
                 configuration: None,
                 approvals: Arc::default(),
-                title_attempted: false,
+                naming: Naming::default(),
             },
         )]),
         active: VecDeque::new(),
@@ -515,7 +515,7 @@ async fn usage_updates_include_turn_and_session_totals_and_replay_the_latest_sna
                 options,
                 configuration: None,
                 approvals: Arc::default(),
-                title_attempted: false,
+                naming: Naming::default(),
             },
         )]),
         active: VecDeque::new(),
@@ -538,10 +538,20 @@ async fn usage_updates_include_turn_and_session_totals_and_replay_the_latest_sna
         );
         let (updates, terminal) = finish_with_updates(agent.active.pop_front().unwrap()).await;
         assert_eq!(terminal["result"]["stopReason"], "end_turn");
-        let updates: Vec<_> = updates
+        // Snapshots sent during the turn carry the context but no turn record;
+        // the one that ends the turn has both.
+        let (live, updates): (Vec<_>, Vec<_>) = updates
             .into_iter()
             .filter(|frame| frame["params"]["update"]["sessionUpdate"] == "usage_update")
-            .collect();
+            .partition(|frame| {
+                frame["params"]["update"]["_meta"][rpc::USAGE_CAPABILITY]
+                    .get("last_turn")
+                    .is_none()
+            });
+        assert!(
+            live.iter()
+                .all(|frame| frame["params"]["update"]["used"].as_u64().is_some())
+        );
         assert_eq!(updates.len(), 1);
         let record = &updates[0]["params"]["update"];
         assert_eq!(record["size"], 16_384);
@@ -681,7 +691,7 @@ async fn image_prompts_reach_vision_models_and_survive_a_switch_to_text() {
                 options,
                 configuration: None,
                 approvals: Arc::default(),
-                title_attempted: false,
+                naming: Naming::default(),
             },
         )]),
         active: VecDeque::new(),
@@ -900,7 +910,7 @@ async fn a_waiting_approval_does_not_block_other_sessions_and_steering_is_confir
             options,
             configuration: None,
             approvals: Arc::default(),
-            title_attempted: false,
+            naming: Naming::default(),
         },
     );
 

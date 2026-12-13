@@ -28,8 +28,16 @@ pub struct SessionIdentity {
     pub thread_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// The first prompt, shortened and redacted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
+    /// The most recent prompt, shortened and redacted like `preview`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_prompt: Option<String>,
+    /// Prompts asked in this session. Zero for a session opened and left, and
+    /// for sessions saved before the count was kept.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub prompt_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_at_ms: Option<u64>,
     pub agent_id: String,
@@ -51,6 +59,10 @@ pub struct SessionIdentity {
     pub last_active_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 impl SessionIdentity {

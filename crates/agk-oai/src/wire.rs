@@ -29,12 +29,17 @@ pub(crate) fn with_tool_signature(
     }
 }
 
-pub(crate) fn parse_tool_arguments(arguments: &str) -> AgenkitResult<serde_json::Value> {
+/// A tool call from the model's arguments. Arguments that are not valid JSON
+/// make a malformed call the loop answers with an error, so one bad call does
+/// not end the turn. The parser's message names a position, never the text.
+pub(crate) fn tool_call(id: String, tool_id: String, arguments: &str) -> ToolCall {
     if arguments.trim().is_empty() {
-        return Ok(serde_json::json!({}));
+        return ToolCall::new(id, tool_id, serde_json::json!({}));
     }
-    serde_json::from_str(arguments)
-        .map_err(|_| AgenkitError::provider_failure(ProviderFailure::InvalidToolArguments))
+    match serde_json::from_str(arguments) {
+        Ok(args) => ToolCall::new(id, tool_id, args),
+        Err(error) => ToolCall::malformed(id, tool_id, error.to_string()),
+    }
 }
 
 /// Map a [`ThinkingLevel`] to OpenAI's `reasoning_effort`. `Off` requests none.
@@ -695,9 +700,9 @@ pub(crate) struct ResponseToolCall {
 
 impl ResponseToolCall {
     fn into_call(self, names: &ToolNameMap, scope: Option<&str>) -> AgenkitResult<ToolCall> {
-        let args = parse_tool_arguments(&self.function.arguments)?;
+        let tool_id = names.resolve(&self.function.name);
         Ok(with_tool_signature(
-            ToolCall::new(self.id, names.resolve(&self.function.name), args),
+            tool_call(self.id, tool_id, &self.function.arguments),
             scope,
             thought_signature(&self.extra_content).map(str::to_owned),
         ))

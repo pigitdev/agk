@@ -43,6 +43,8 @@ async fn decide_uses_explicit_credentials_and_prints_the_normalized_result() {
         .arg(&env_file)
         .arg(&input)
         .env("GEMINI_API_KEY", "other-fixture-key")
+        .env("AGK_CACHE_DIR", tmp.path().join("model-cache"))
+        .env("AGK_MODELS_DEV", "0")
         .output()
         .await
         .unwrap();

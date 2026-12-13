@@ -591,7 +591,7 @@ impl AiTool for ReadPart {
 
     fn call(&self, input: PartIn, _ctx: AiToolContext) -> BoxFuture<'_, AgenkitResult<PartOut>> {
         Box::pin(async move {
-            std::thread::sleep(Duration::from_millis(1500));
+            tokio::time::sleep(Duration::from_millis(1500)).await;
             let n = input.part;
             let mut text = String::new();
             for i in 0..120 {

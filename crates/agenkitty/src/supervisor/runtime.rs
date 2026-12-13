@@ -109,6 +109,9 @@ pub struct FrameworkRunner {
     /// `[policy]` overrides, consulted in `before_tool_call` before any
     /// context injection. Project-less runners evaluate under the defaults.
     policy: Arc<PolicyEvaluator>,
+    /// `[titles] model`: the model that names sessions in place of each
+    /// session's own chat model.
+    title_model: Option<String>,
     /// The host approver for `Ask` decisions (M1d). `None` = headless: every
     /// Ask fails closed.
     approver: Option<Arc<dyn ToolApprover>>,
@@ -183,6 +186,7 @@ impl FrameworkRunner {
             transcript_store: SessionStoreKind::InMemory,
             turn_lock_root: None,
             policy: default_policy(),
+            title_model: None,
             approver: None,
             settings: None,
             #[cfg(unix)]
@@ -260,6 +264,7 @@ impl FrameworkRunner {
             transcript_store: SessionStoreKind::InMemory,
             turn_lock_root: None,
             policy: default_policy(),
+            title_model: None,
             approver: None,
             settings: None,
             #[cfg(unix)]
@@ -302,7 +307,10 @@ impl FrameworkRunner {
     ) -> Result<Self> {
         let project_id = Some(project_id_from_root(root.as_ref()));
         let config = load_project_config(root.as_ref())?;
-        let policy = Arc::new(PolicyEvaluator::new(config.policy, builtin_tool_specs()));
+        let policy = Arc::new(PolicyEvaluator::new(
+            config.policy.clone(),
+            builtin_tool_specs(),
+        ));
         let session_runtime = Arc::new(SessionRuntime::in_memory());
         let memory_runtime = Arc::new(MemoryRuntime::in_memory());
         let artifact_runtime = Arc::new(ArtifactRuntime::new(Arc::new(
@@ -313,6 +321,7 @@ impl FrameworkRunner {
         let registration = register_project_tools_with_skills(
             builder,
             root,
+            &config,
             session_runtime.clone(),
             memory_runtime.clone(),
             secret_runtime.clone(),
@@ -332,6 +341,7 @@ impl FrameworkRunner {
             transcript_store: SessionStoreKind::InMemory,
             turn_lock_root: None,
             policy,
+            title_model: config.titles.model.clone(),
             approver: None,
             settings: None,
             #[cfg(unix)]
@@ -389,7 +399,10 @@ impl FrameworkRunner {
     ) -> Result<Self> {
         let project_id = Some(project_id_from_root(root));
         let config = load_project_config(root)?;
-        let policy = Arc::new(PolicyEvaluator::new(config.policy, builtin_tool_specs()));
+        let policy = Arc::new(PolicyEvaluator::new(
+            config.policy.clone(),
+            builtin_tool_specs(),
+        ));
         let transcript_root = session_root.join("threads");
         let metadata_root = session_root.join("metadata");
         let memory_root = session_root.join("memory");
@@ -411,6 +424,7 @@ impl FrameworkRunner {
         let registration = register_project_tools_with_skills(
             builder.thread_store(thread_store),
             root,
+            &config,
             session_runtime.clone(),
             memory_runtime.clone(),
             secret_runtime.clone(),
@@ -430,6 +444,7 @@ impl FrameworkRunner {
             transcript_store: SessionStoreKind::LocalJsonl,
             turn_lock_root: Some(session_root.join("turn-locks")),
             policy,
+            title_model: config.titles.model.clone(),
             approver: None,
             settings: None,
             #[cfg(unix)]
@@ -658,7 +673,9 @@ impl FrameworkRunner {
             .model(model)
             .system(options.system.clone())
             .tools(options.tool_ids.clone())
-            .code_mode_tools(crate::settings::CODE_MODE_READ_TOOLS)
+            // A cell may call every tool of the session; each call still
+            // passes the policy gate and approvals below.
+            .code_mode_tools(options.tool_ids.clone())
             .thinking(
                 configuration
                     .as_ref()
@@ -831,9 +848,22 @@ impl FrameworkRunner {
         let prompt = content
             .as_ref()
             .map_or_else(|| options.prompt.clone(), Content::as_text);
-        let preview = super::session_title::preview(&prompt);
+        let earlier = session.history().await.map_or(0, |history| {
+            history
+                .iter()
+                .filter(|message| message.role == agk_core::Role::User)
+                .count()
+        });
         let identity = self
-            .persist_identity(&thread_id, &options, configuration, preview)
+            .persist_identity(
+                &thread_id,
+                &options,
+                configuration,
+                Some(AskedPrompt {
+                    text: &prompt,
+                    earlier: u32::try_from(earlier).unwrap_or(u32::MAX),
+                }),
+            )
             .await?;
         if let Some(config_options) = config_options
             && let Some(sender) = live.as_mut().and_then(|live| live.configuration_tx.take())
@@ -896,7 +926,24 @@ impl FrameworkRunner {
         if let Some(live) = &live {
             live.handle.started();
         }
+        // While a turn runs, the context gauge follows each step: a snapshot
+        // goes to the client after compaction and, at most every
+        // `LIVE_USAGE_INTERVAL`, after a reply or a finished tool call. These
+        // are not stored; the snapshot at the end of the turn is.
+        let mut live_usage_at: Option<std::time::Instant> = None;
         while let Some(event) = stream.next().await {
+            let live_usage = self.settings.is_some()
+                && live.is_some()
+                && match &event {
+                    AgentEvent::Compacted { .. } => true,
+                    AgentEvent::AssistantText { .. }
+                    | AgentEvent::ToolCompleted { .. }
+                    | AgentEvent::ToolFailed { .. }
+                    | AgentEvent::ToolBlocked { .. } => {
+                        live_usage_at.is_none_or(|sent| sent.elapsed() >= LIVE_USAGE_INTERVAL)
+                    }
+                    _ => false,
+                };
             #[cfg(unix)]
             if matches!(
                 event,
@@ -932,6 +979,13 @@ impl FrameworkRunner {
             }
             self.publish_event(&thread_id, event, live.as_ref(), &mut events)
                 .await?;
+            if live_usage
+                && let Some(live) = &live
+                && let Ok(usage) = session.usage_snapshot().await
+            {
+                live_usage_at = Some(std::time::Instant::now());
+                let _ = live.tx.send(AgentEvent::SessionUsage { usage });
+            }
         }
         if let Some(live) = &live {
             live.handle.detach();
@@ -1173,10 +1227,27 @@ impl FrameworkRunner {
         thread_id: &str,
         options: &AgentRunOptions,
         configuration: Option<SessionConfiguration>,
-        preview: Option<String>,
+        prompt: Option<AskedPrompt<'_>>,
     ) -> Result<SessionIdentity> {
         let now = current_time_ms();
         let existing_identity = self.session_runtime.store().identity(thread_id).await?;
+        let asked =
+            prompt.map(|prompt| (super::session_title::preview(prompt.text), prompt.earlier));
+        let (latest_prompt, prompt_count) = {
+            let existing = existing_identity.as_ref();
+            let latest = existing.and_then(|identity| identity.latest_prompt.clone());
+            let count = existing.map_or(0, |identity| identity.prompt_count);
+            match &asked {
+                // Sessions saved before the count was kept start from the
+                // prompts already in the thread.
+                Some((preview, earlier)) => (
+                    preview.clone().or(latest),
+                    count.max(*earlier).saturating_add(1),
+                ),
+                None => (latest, count),
+            }
+        };
+        let preview = asked.and_then(|(preview, _)| preview);
         let created_at_ms = existing_identity
             .as_ref()
             .map_or(now, |identity| identity.created_at_ms);
@@ -1197,6 +1268,8 @@ impl FrameworkRunner {
             preview: existing_identity
                 .and_then(|identity| identity.preview)
                 .or(preview),
+            latest_prompt,
+            prompt_count,
             agent_id: options.agent_id.clone(),
             model: configuration
                 .as_ref()
@@ -1257,15 +1330,26 @@ impl FrameworkRunner {
         Ok(())
     }
 
-    pub(crate) async fn generate_session_title(&self, id: &str, prompt: &str) -> Option<String> {
+    /// Name a session from its prompts so far, unless it has a title
+    /// already: a name the user gave is never replaced.
+    pub(crate) async fn generate_session_title(
+        &self,
+        id: &str,
+        prompts: &[String],
+    ) -> Option<String> {
         let identity = self.owned_session_identity(id).await.ok()?;
-        if identity.title.is_some()
-            || identity.preview != super::session_title::preview(prompt)
-            || ModelRef::new(&identity.model).provider() == Some("local")
-        {
+        if identity.title.is_some() || ModelRef::new(&identity.model).provider() == Some("local") {
             return None;
         }
-        let title = super::session_title::generate(&self.agenkit, &identity.model, prompt).await?;
+        // The setting names one of the session provider's models.
+        let model = match (&self.title_model, ModelRef::new(&identity.model).provider()) {
+            (Some(model), Some(provider)) if !model.starts_with(&format!("{provider}/")) => {
+                format!("{provider}/{model}")
+            }
+            (Some(model), _) => model.clone(),
+            (None, _) => identity.model.clone(),
+        };
+        let title = super::session_title::generate(&self.agenkit, &model, prompts).await?;
         self.rename_session(id, &title, true).await.ok().flatten()
     }
 
@@ -1336,6 +1420,32 @@ impl FrameworkRunner {
             .persist_noclobber(canonical_target)
             .map_err(|err| err.error)?;
         Ok(())
+    }
+
+    /// A fresh usage snapshot for a saved session, measured with the model,
+    /// system prompt and tools its next turn would send.
+    pub(crate) async fn session_usage(
+        &self,
+        id: &str,
+        options: &AgentRunOptions,
+    ) -> Result<agk_core::SessionUsage> {
+        let (identity, saved) = self.owned_session_configuration(id).await?;
+        let (model, tool_ids) = match saved {
+            Some(config) => (config.model, config.tool_ids),
+            None => (identity.model, identity.tool_ids),
+        };
+        let system = self.compose_system_prompt(&options.system, &tool_ids);
+        let session = AgentSession::builder(&self.agenkit)
+            .principal(local_principal())
+            .config(
+                AgentConfig::new()
+                    .model(ModelRef::new(model))
+                    .system(system)
+                    .tools(tool_ids),
+            )
+            .open_existing(AgentThreadId::new(id))
+            .await?;
+        Ok(session.usage_snapshot().await?)
     }
 
     pub(crate) async fn compact_session(&self, id: &str) -> Result<(bool, agk_core::SessionUsage)> {
@@ -1548,6 +1658,14 @@ impl RunHandle {
 /// Upper bound on artifacts linked into the session at run end (a safety cap on
 /// a pathological run that produced an unbounded number of artifacts).
 const ARTIFACT_LINK_SCAN_LIMIT: usize = 1_000;
+
+/// A prompt that starts a turn, and how many prompts the thread held before it.
+struct AskedPrompt<'a> {
+    text: &'a str,
+    earlier: u32,
+}
+/// The least time between two context snapshots sent during a turn.
+const LIVE_USAGE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn local_principal() -> Principal {
     Principal::from_user(AuthUser::new(LOCAL_PRINCIPAL))

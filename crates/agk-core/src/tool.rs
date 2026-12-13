@@ -73,6 +73,11 @@ pub struct ToolCall {
     /// Opaque provider state serialized only with the durable call history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replay: Option<ToolCallReplay>,
+    /// Why the provider's arguments for this call did not parse, without the
+    /// arguments themselves. Such a call is answered with an error, so the
+    /// model can send it again, and is never run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    malformed: Option<String>,
 }
 
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -95,7 +100,27 @@ impl ToolCall {
             tool_id: tool_id.into(),
             args,
             replay: None,
+            malformed: None,
         }
+    }
+
+    /// A call whose arguments were not valid JSON. `reason` says what was
+    /// wrong, such as the parser's error and position, and must not quote the
+    /// arguments. The call carries empty arguments.
+    pub fn malformed(
+        id: impl Into<String>,
+        tool_id: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            malformed: Some(reason.into()),
+            ..Self::new(id, tool_id, serde_json::json!({}))
+        }
+    }
+
+    /// Why this call's arguments did not parse, when they did not.
+    pub fn malformed_arguments(&self) -> Option<&str> {
+        self.malformed.as_deref()
     }
 
     /// Attach opaque replay state to this call for one provider scope.

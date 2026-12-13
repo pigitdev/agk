@@ -1,4 +1,5 @@
 /target/
+/dist/
 
 # Local Agenkitty session logs (conversations, memory, artifacts)
 .agenkitty/sessions/

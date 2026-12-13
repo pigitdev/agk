@@ -128,7 +128,7 @@ pub struct SessionUsage {
     pub turns: Usage,
     /// Model calls made to compact the conversation.
     pub compaction: Usage,
-    /// Estimated context usage for the next request, if the model is sized.
+    /// Estimated context usage for the next request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<SessionContextUsage>,
     /// Estimated cumulative cost of turns and compactions with known pricing.
@@ -139,11 +139,13 @@ pub struct SessionUsage {
     pub last_turn: Option<TurnUsage>,
 }
 
-/// Estimated input usage and total size of the active model's context window.
+/// Estimated input usage and, when the model registry knows it, the total
+/// size of the active model's context window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionContextUsage {
     pub used: u64,
-    pub size: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u32>,
 }
 
 /// A single neutral trace event. The facade translates it to an

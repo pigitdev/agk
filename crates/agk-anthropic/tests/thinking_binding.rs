@@ -99,8 +99,25 @@ async fn binding_media_transformations_and_safe_errors() {
         .clone()
         .with_thinking_block_binding(PrefixMismatch::DropBlock);
     let cx = ProviderContext::default();
+    // What the model list says of each model: the request shape comes from it.
+    let info = |model: &str| {
+        use agk::server::ThinkingStyle::{Adaptive, Budget};
+        let (reasoning, style, can_disable) = match model {
+            "claude-opus-5-5" => (true, Some(Adaptive), Some(false)),
+            "claude-opus-4-6" => (true, Some(Adaptive), Some(true)),
+            "claude-opus-4-5" => (true, Some(Budget), Some(true)),
+            _ => (false, None, None),
+        };
+        agk::server::ModelInfo {
+            reasoning: Some(reasoning),
+            thinking_style: style,
+            thinking_can_disable: can_disable,
+            ..agk::server::ModelInfo::new(format!("anthropic/{model}"))
+        }
+    };
     let request = |model: &str, prompt: &str, thinking| GenerateRequest {
         model: format!("anthropic/{model}").into(),
+        model_info: Some(std::sync::Arc::new(info(model).into())),
         thinking,
         messages: vec![Message::user(prompt)],
         ..GenerateRequest::default()
@@ -190,7 +207,7 @@ async fn binding_media_transformations_and_safe_errors() {
         )));
         assert!(!error.contains("private data"));
     }
-    // A model that can turn thinking off keeps it off: no block, no beta.
+    // A model that can turn thinking off is told to, with no binding beta.
     bound
         .generate(request("claude-opus-4-6", "hello", ThinkingLevel::Off), &cx)
         .await
@@ -227,6 +244,6 @@ async fn binding_media_transformations_and_safe_errors() {
         "error"
     );
     assert!(!calls[8].0.contains_key("anthropic-beta"));
-    assert!(calls[8].1.get("thinking").is_none());
+    assert_eq!(calls[8].1["thinking"], json!({"type":"disabled"}));
     server.abort();
 }

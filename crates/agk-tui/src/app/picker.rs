@@ -2,8 +2,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame,
     layout::Rect,
-    text::Line,
-    widgets::{List, ListItem, ListState, Paragraph},
+    text::{Line, Span},
+    widgets::{List, ListItem, ListState},
 };
 
 use crate::surface;
@@ -54,15 +54,6 @@ impl Picker {
         Input::Changed
     }
 
-    pub fn search_field(&self, frame: &mut Frame<'_>, area: Rect, placeholder: &str) {
-        let line = if self.query.is_empty() {
-            Line::styled(format!("  {placeholder}"), surface::quiet())
-        } else {
-            Line::raw(format!("  / {}", self.query))
-        };
-        frame.render_widget(Paragraph::new(line), area);
-    }
-
     pub fn render(&self, frame: &mut Frame<'_>, area: Rect, items: Vec<ListItem<'_>>) -> ListRows {
         list(frame, area, items, self.selected)
     }
@@ -111,7 +102,7 @@ pub(super) fn render_list(
 ) {
     frame.render_stateful_widget(
         List::new(items)
-            .highlight_symbol("› ")
+            .highlight_symbol(Line::from(Span::styled("› ", surface::accent())))
             .highlight_style(surface::selected()),
         area,
         state,

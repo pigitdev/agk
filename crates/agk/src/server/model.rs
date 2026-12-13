@@ -18,6 +18,8 @@ pub struct ModelInfo {
     /// Creation time as Unix seconds.
     pub created_at: Option<i64>,
     pub context_window: Option<u32>,
+    /// Input tokens the model accepts, when less than its context window.
+    pub max_input: Option<u32>,
     pub max_output: Option<u32>,
     pub vision: Option<bool>,
     pub pdf_input: Option<bool>,
@@ -31,6 +33,7 @@ pub struct ModelInfo {
     pub image_output: Option<bool>,
     pub audio_input: Option<bool>,
     pub audio_output: Option<bool>,
+    pub video_output: Option<bool>,
     /// Whether the API lists a chat-capable generation method.
     pub chat: Option<bool>,
     pub deprecated: Option<bool>,

@@ -27,6 +27,7 @@ use self::markdown::MarkdownStreamCollector;
 use self::viewport::{RowBlock, Viewport};
 
 pub(crate) mod diff;
+pub(crate) mod fields;
 pub(crate) mod highlight;
 mod markdown;
 pub(crate) mod pager;
@@ -55,6 +56,8 @@ pub(crate) struct Transcript {
     rendered: Option<TranscriptRows>,
     dirty_entry: Option<usize>,
     turn: Option<TurnActivity>,
+    /// The newest user message that no longer fits in `entries`.
+    evicted_prompt: Option<String>,
 }
 
 #[derive(Default)]
@@ -88,6 +91,8 @@ pub(crate) struct TranscriptRows {
     pub lines: Vec<Line<'static>>,
     pub focused_row: Option<usize>,
     pub tools: Vec<ToolRow>,
+    /// The first text row of each user message, with its entry.
+    prompts: Vec<(usize, usize)>,
     blocks: Arc<[RowBlock]>,
     live_block: Option<RowBlock>,
     settled_rows: usize,
@@ -123,7 +128,12 @@ pub(crate) struct ToolRow {
 }
 
 enum Entry {
-    User(CappedText),
+    User {
+        text: CappedText,
+        /// What went with the text, in tray order, so a turn you scroll back to
+        /// still says what the model saw.
+        attachments: Vec<AttachmentRef>,
+    },
     Summary(String),
     Notice {
         id: String,
@@ -150,6 +160,13 @@ enum Entry {
         files: Vec<FileDiff>,
         expanded: bool,
     },
+}
+
+/// An attachment a sent message keeps, for the row under its text.
+#[derive(Clone)]
+struct AttachmentRef {
+    name: String,
+    image: bool,
 }
 
 impl Entry {
@@ -184,7 +201,7 @@ impl Transcript {
                     *command = None;
                     files.iter_mut().for_each(FileDiff::invalidate_render);
                 }
-                Entry::User(_) | Entry::Notice { .. } | Entry::Summary(_) => {}
+                Entry::User { .. } | Entry::Notice { .. } | Entry::Summary(_) => {}
             }
         }
     }
@@ -227,8 +244,22 @@ impl Transcript {
     }
 
     pub fn submit(&mut self, text: &str) {
+        self.submit_with(text, &[]);
+    }
+
+    /// A sent message, with the names of the attachments that went with it.
+    pub fn submit_with(&mut self, text: &str, attachments: &[String]) {
         self.finish();
-        self.push(Entry::User(CappedText::new(safe_text(text))));
+        self.push(Entry::User {
+            text: CappedText::new(safe_text(text)),
+            attachments: attachments
+                .iter()
+                .map(|name| AttachmentRef {
+                    name: safe_text(name),
+                    image: is_image_name(name),
+                })
+                .collect(),
+        });
     }
 
     pub fn begin_turn(&mut self) {
@@ -273,14 +304,25 @@ impl Transcript {
         self.push(Entry::Summary(summary));
     }
 
-    pub fn has_completed_turn(&self) -> bool {
-        let earlier = self.turn.as_ref().map_or(self.entries.len(), |turn| {
-            turn.first_entry.saturating_sub(self.first_entry)
-        });
-        self.entries
-            .iter()
-            .take(earlier)
-            .any(|entry| matches!(entry, Entry::Summary(_) | Entry::Assistant { .. }))
+    /// The user message whose turn reaches row `top` of the last rendered
+    /// rows, once that message's first line is above `top`. A message
+    /// dropped to keep the transcript small still heads the rows it left.
+    pub fn prompt_above(&self, top: usize) -> Option<&str> {
+        let rows = self.rendered.as_ref()?;
+        if top == 0 {
+            return None;
+        }
+        let seen = rows.prompts.partition_point(|&(row, _)| row <= top);
+        match rows.prompts[..seen].last() {
+            Some(&(row, entry)) if row < top => {
+                match self.entries.get(entry.checked_sub(self.first_entry)?) {
+                    Some(Entry::User { text, .. }) => Some(text.value.as_str()),
+                    _ => None,
+                }
+            }
+            Some(_) => None,
+            None => self.evicted_prompt.as_deref(),
+        }
     }
 
     pub fn notice(&mut self, summary: &str, detail: &str, warning: bool) {
@@ -295,7 +337,7 @@ impl Transcript {
     }
 
     pub fn remove_unsent(&mut self) {
-        if self.live_bytes == 0 && matches!(self.entries.back(), Some(Entry::User(_))) {
+        if self.live_bytes == 0 && matches!(self.entries.back(), Some(Entry::User { .. })) {
             self.entries.pop_back();
             self.invalidate(self.entries.len());
         }
@@ -304,21 +346,28 @@ impl Transcript {
     fn user(&mut self, text: &str) {
         self.finish();
         let text = safe_text(text);
-        if let Some(Entry::User(previous)) = self.entries.back_mut() {
+        if let Some(Entry::User { text: previous, .. }) = self.entries.back_mut() {
             previous.append(&text);
             self.invalidate(self.entries.len() - 1);
         } else {
-            self.push(Entry::User(CappedText::new(text)));
+            self.push(Entry::User {
+                text: CappedText::new(text),
+                attachments: Vec::new(),
+            });
         }
     }
 
     fn push(&mut self, entry: Entry) {
         if self.entries.len() >= MAX_ENTRIES {
-            if let Some(mut evicted) = self.entries.pop_front()
-                && let Some(turn) = &mut self.turn
-                && self.first_entry >= turn.first_entry
-            {
-                turn.record(&mut evicted);
+            if let Some(mut evicted) = self.entries.pop_front() {
+                if let Entry::User { text, .. } = &evicted {
+                    self.evicted_prompt = Some(text.value.clone());
+                }
+                if let Some(turn) = &mut self.turn
+                    && self.first_entry >= turn.first_entry
+                {
+                    turn.record(&mut evicted);
+                }
             }
             self.first_entry += 1;
             self.rendered = None;
@@ -393,7 +442,7 @@ impl Transcript {
         self.entries
             .iter()
             .rev()
-            .take_while(|entry| !matches!(entry, Entry::User(_)))
+            .take_while(|entry| !matches!(entry, Entry::User { .. }))
             .any(|entry| matches!(entry, Entry::Assistant { source, .. } if !source.trim().is_empty()))
     }
 
@@ -443,7 +492,7 @@ impl Transcript {
                         .as_str()
                         .unwrap_or("attachment");
                     let preceding = match self.entries.back() {
-                        Some(Entry::User(text)) if !start => &text.value,
+                        Some(Entry::User { text, .. }) if !start => &text.value,
                         _ => "",
                     };
                     let label = crate::app::attachments::image_label(name, preceding);
@@ -656,7 +705,7 @@ impl Transcript {
         detailed: bool,
         previous: Option<(TranscriptRows, usize)>,
     ) -> TranscriptRows {
-        let (mut out, mut focused_row, mut tools, mut blocks, mut index) =
+        let (mut out, mut focused_row, mut tools, mut prompts, mut blocks, mut index) =
             if let Some((mut rows, dirty)) = previous {
                 let settled = &rows.blocks;
                 let (keep, next, row) = if dirty >= rows.settled_end_entry {
@@ -674,10 +723,13 @@ impl Transcript {
                 rows.lines.truncate(row);
                 rows.tools
                     .truncate(rows.tools.partition_point(|tool| tool.row < row));
+                rows.prompts
+                    .truncate(rows.prompts.partition_point(|&(prompt, _)| prompt < row));
                 (
                     rows.lines,
                     rows.focused_row.filter(|&focused| focused < row),
                     rows.tools,
+                    rows.prompts,
                     settled[..keep].to_vec(),
                     next - self.first_entry,
                 )
@@ -685,6 +737,7 @@ impl Transcript {
                 (
                     Vec::new(),
                     None,
+                    Vec::new(),
                     Vec::new(),
                     Vec::with_capacity(self.entries.len() + 1),
                     0,
@@ -730,7 +783,7 @@ impl Transcript {
                             _ => None,
                         })
                         .min();
-                    out.extend(exploration_rows(group, width, *expanded, focused));
+                    out.extend(exploration_rows(group, width, *expanded, focused, detailed));
                     let disclosure = out.len() - 1;
                     tools.push(ToolRow {
                         row,
@@ -799,10 +852,15 @@ impl Transcript {
                             disclosure,
                         });
                     }
-                    Entry::User(text) => {
+                    Entry::User { text, attachments } => {
+                        // The rows open with a blank line above the text.
+                        prompts.push((out.len() + 1, self.first_entry + index));
                         out.extend(user_rows(&text.value, width, content_width));
                         if text.truncated {
                             out.push(truncated_row(width));
+                        }
+                        if !attachments.is_empty() {
+                            out.push(attachments_row(attachments, width));
                         }
                     }
                     Entry::Assistant {
@@ -859,6 +917,7 @@ impl Transcript {
                             command,
                             text: text.as_ref().map(|text| text.value.as_str()),
                             result,
+                            detailed,
                         };
                         if !detailed && !files.is_empty() {
                             out.extend(edit_rows(&activity, files, width, focused, open));
@@ -913,6 +972,7 @@ impl Transcript {
             lines: out,
             focused_row,
             tools,
+            prompts,
             blocks: blocks.into(),
         };
         self.render_live(&mut rows, true);
@@ -1092,6 +1152,7 @@ fn exploration_rows(
     group: &[Entry],
     width: usize,
     open: bool,
+    detailed: bool,
     focused: bool,
 ) -> Vec<Line<'static>> {
     let running = group.iter().any(|entry| matches!(entry, Entry::Tool { status, .. } if matches!(status.as_str(), "in_progress" | "pending")));
@@ -1124,6 +1185,7 @@ fn exploration_rows(
                 command: &[],
                 text: text.as_ref().map(|text| text.value.as_str()),
                 result,
+                detailed,
             };
             rows.extend(prefix_lines(
                 if open {
@@ -1277,6 +1339,47 @@ fn wrap_rows(rows: &[Line<'static>], width: usize) -> Vec<Line<'static>> {
         .collect()
 }
 
+/// The attachments that went with a message, muted, under its text: an image
+/// with a beam icon, a file with a muted one.
+fn attachments_row(attachments: &[AttachmentRef], width: usize) -> Line<'static> {
+    let style = surface::prompt_style(true);
+    let mut line = Line::default().style(style);
+    line.spans.push(Span::raw("  "));
+    for (index, attachment) in attachments.iter().enumerate() {
+        if index > 0 {
+            line.spans.push(Span::raw("   "));
+        }
+        let icon = if attachment.image { "▣ " } else { "▤ " };
+        line.spans.push(Span::styled(
+            icon,
+            if attachment.image {
+                surface::secondary()
+            } else {
+                surface::quiet()
+            },
+        ));
+        line.spans
+            .push(Span::styled(attachment.name.clone(), surface::quiet()));
+    }
+    if line.width() > width {
+        line = Line::styled(surface::fit(&line.to_string(), width), style);
+    } else {
+        line.spans
+            .push(Span::raw(" ".repeat(width.saturating_sub(line.width()))));
+    }
+    line
+}
+
+/// Whether a sent attachment was an image, from its name.
+fn is_image_name(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, extension)| {
+        matches!(
+            extension.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp"
+        )
+    })
+}
+
 fn assistant_rows(source: &str, width: usize, streaming: bool) -> Vec<Line<'static>> {
     let rows = markdown::render(source, width, streaming);
     prefix_lines(rows, Span::styled("• ", surface::quiet()), Span::raw("  "))
@@ -1355,6 +1458,42 @@ mod tests {
     }
 
     #[test]
+    fn the_message_that_started_the_rows_on_screen_is_found_once_it_scrolls_away() {
+        let chunk = |text: &str| json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}});
+        let mut transcript = Transcript::default();
+        transcript.submit("first question");
+        transcript.update(&chunk(&"An answer paragraph.\n\n".repeat(12)));
+        transcript.finish();
+        transcript.submit("second\nquestion");
+        transcript.update(&chunk("A short answer."));
+        transcript.finish();
+        let rows = transcript.viewport(80, false);
+        let [(first, _), (second, _)] = rows.prompts[..] else {
+            panic!("two prompts: {:?}", rows.prompts);
+        };
+        assert!(rows.lines[first].to_string().contains("first question"));
+        assert!(rows.lines[second].to_string().contains("second"));
+        assert_eq!(transcript.prompt_above(0), None);
+        assert_eq!(transcript.prompt_above(first), None);
+        assert_eq!(transcript.prompt_above(first + 1), Some("first question"));
+        assert_eq!(transcript.prompt_above(second - 1), Some("first question"));
+        assert_eq!(transcript.prompt_above(second), None);
+        assert_eq!(
+            transcript.prompt_above(second + 1),
+            Some("second\nquestion")
+        );
+
+        let mut transcript = Transcript::default();
+        transcript.submit("a long task");
+        for index in 0..MAX_ENTRIES {
+            transcript.notice(&format!("step {index}"), "", false);
+        }
+        transcript.viewport(80, false);
+        assert_eq!(transcript.prompt_above(0), None);
+        assert_eq!(transcript.prompt_above(4), Some("a long task"));
+    }
+
+    #[test]
     fn transcript_marks_eviction_at_the_beginning_of_the_retained_history() {
         let mut transcript = Transcript::default();
         for index in 0..MAX_ENTRIES + 2 {
@@ -1393,7 +1532,7 @@ mod tests {
             .entries
             .iter()
             .filter_map(|entry| match entry {
-                Entry::User(text) => Some(text.value.as_str()),
+                Entry::User { text, .. } => Some(text.value.as_str()),
                 _ => None,
             })
             .collect();
@@ -1432,13 +1571,183 @@ mod tests {
         let has_arguments = |rows: &TranscriptRows| {
             rows.lines
                 .iter()
-                .any(|line| line.to_string().contains(r#""query": "kitty""#))
+                .any(|line| line.to_string().contains("query  kitty"))
         };
         assert!(has_arguments(transcript.viewport(80, false)));
         assert!(has_arguments(transcript.viewport(80, true)));
     }
 
     #[test]
+    fn an_opened_row_reads_its_arguments_and_result_as_fields() {
+        let mut transcript = Transcript::default();
+        transcript.update(&json!({
+            "sessionUpdate":"tool_call", "toolCallId":"fetch", "title":"net.fetch", "status":"completed",
+            "rawInput":{"url": "https://docs.rs/ratatui/latest/ratatui/", "max_length": 8000, "raw": true},
+            "content":[{"type":"content","content":{"type":"text","text":"8,000 chars"}}]
+        }));
+        let rows = |transcript: &mut Transcript, detailed: bool| -> Vec<String> {
+            transcript
+                .viewport(120, detailed)
+                .lines
+                .iter()
+                .map(|line| line.to_string())
+                .collect()
+        };
+        // The closed row keeps its one-line summary.
+        let closed = rows(&mut transcript, false);
+        assert!(
+            closed[0].contains("Fetch  https://docs.rs/ratatui/latest/ratatui/"),
+            "{closed:?}"
+        );
+        assert!(transcript.activity_key(KeyCode::F(4).into()));
+        assert!(transcript.activity_key(KeyCode::Enter.into()));
+        // The opened row draws the tool's ID under the └, then its arguments
+        // and result in two columns, as the dock does; no JSON reaches the screen.
+        let opened = rows(&mut transcript, false);
+        assert_eq!(
+            opened,
+            [
+                "✓ Fetch  https://docs.rs/ratatui/latest/ratatui/",
+                "  └ net.fetch",
+                "    url         https://docs.rs/ratatui/latest/ratatui/",
+                "    max length  8,000",
+                "    raw         yes",
+                "    result      8,000 chars",
+                "  − Hide details",
+            ]
+        );
+        // Field names are muted and values are in the foreground colour.
+        let line = transcript
+            .viewport(120, false)
+            .lines
+            .iter()
+            .find(|line| line.to_string().contains("max length"))
+            .cloned()
+            .expect("the max length row");
+        let name = line
+            .spans
+            .iter()
+            .find(|span| span.content == "max length")
+            .expect("name");
+        let value = line
+            .spans
+            .iter()
+            .find(|span| span.content == "8,000")
+            .expect("value");
+        assert_eq!(name.style, surface::quiet());
+        assert_eq!(value.style, surface::foreground());
+        // The detailed transcript shows the same record, without the disclosure.
+        assert!(
+            rows(&mut transcript, true)
+                .iter()
+                .any(|row| row == "    result      8,000 chars")
+        );
+    }
+
+    #[test]
+    fn a_failed_call_reports_its_error_in_red_in_the_same_column() {
+        let mut transcript = Transcript::default();
+        transcript.update(&json!({
+            "sessionUpdate":"tool_call", "toolCallId":"fetch", "title":"net.fetch", "status":"failed",
+            "rawInput":{"url": "https://example.invalid/", "max_length": 8000},
+            "content":[{"type":"content","content":{"type":"text","text":"dns: unreachable"}}]
+        }));
+        assert!(transcript.activity_key(KeyCode::F(4).into()));
+        assert!(transcript.activity_key(KeyCode::Enter.into()));
+        let rows = transcript.viewport(100, false);
+        let text: Vec<_> = rows.lines.iter().map(|line| line.to_string()).collect();
+        assert!(
+            text.contains(&"× Fetch  https://example.invalid/  Failed".to_owned()),
+            "{text:?}"
+        );
+        assert!(
+            text.contains(&"    max length  8,000".to_owned()),
+            "{text:?}"
+        );
+        let error = rows
+            .lines
+            .iter()
+            .find(|line| line.to_string().contains("    error"))
+            .cloned()
+            .expect("the error row");
+        let value = error
+            .spans
+            .iter()
+            .find(|span| span.content == "dns: unreachable")
+            .unwrap();
+        assert_eq!(value.style, surface::fault());
+        // A successful call calls the same field "result" in the foreground.
+        assert!(!text.iter().any(|row| row.contains("Error:")), "{text:?}");
+    }
+
+    #[test]
+    fn a_long_value_folds_in_the_row_and_the_detailed_transcript_shows_it_all() {
+        let body = "The retry test sleeps for exactly the backoff delay, so a busy scheduler can wake it early. Under load the jitter rounds to zero and the first retry fires before the mock server is listening. The retry test sleeps for exactly the backoff delay, so a busy scheduler can wake it early. Under load the jitter rounds to zero and the first retry fires before the mock server is listening. The retry test sleeps for exactly the backoff delay, so a busy scheduler can wake it early.";
+        let mut transcript = Transcript::default();
+        transcript.update(&json!({
+            "sessionUpdate":"tool_call", "toolCallId":"issue", "title":"mcp.github.create_issue", "status":"completed",
+            "rawInput":{"repo": "pigitdev/agk", "title": "Retry test is flaky under load", "body": body, "labels": ["bug", "tests"]},
+            "content":[{"type":"content","content":{"type":"text","text":"Created issue #418  https://github.com/pigitdev/agk/issues/418"}}]
+        }));
+        // The closed row summarises with the same field names as the opened one.
+        let header = transcript.viewport(120, false).lines[0].to_string();
+        assert!(header.contains("✓ MCP  github › create_issue"), "{header}");
+        assert!(header.contains("· repo pigitdev/agk"), "{header}");
+        assert!(
+            header.contains("· title Retry test is flaky under load"),
+            "{header}"
+        );
+        assert!(header.contains("…"), "{header}");
+        assert!(!header.contains("="), "{header}");
+        assert!(transcript.activity_key(KeyCode::F(4).into()));
+        assert!(transcript.activity_key(KeyCode::Enter.into()));
+        let opened: Vec<_> = transcript
+            .viewport(120, false)
+            .lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        let text = opened.join("\n");
+        assert!(text.contains("  └ mcp.github.create_issue"), "{text}");
+        assert!(text.contains("    labels  bug, tests"), "{text}");
+        // Three lines of the body, then how many are hidden and the way to see them.
+        let body_rows: Vec<_> = opened
+            .iter()
+            .filter(|row| row.starts_with("    body") || row.starts_with("            "))
+            .collect();
+        assert_eq!(body_rows.len(), 3, "{text}");
+        assert!(text.contains("more lines  ^T shows all"), "{text}");
+        assert!(
+            text.contains(
+                "    result  Created issue #418  https://github.com/pigitdev/agk/issues/418"
+            ),
+            "{text}"
+        );
+        // The address in the result is a link: accent and underlined.
+        let link = transcript
+            .viewport(120, false)
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content == "https://github.com/pigitdev/agk/issues/418")
+            .cloned()
+            .expect("the issue link");
+        assert_eq!(link.style, surface::accent_plain().underlined());
+        // ^T shows every line.
+        let detailed: Vec<_> = transcript
+            .viewport(120, true)
+            .lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        let all = detailed.join("\n");
+        assert!(!all.contains("more lines"), "{all}");
+        assert!(!all.contains("^T shows all"), "{all}");
+        assert_eq!(all.matches("wake it early").count(), 3, "{all}");
+    }
+
+    #[test]
+
     fn late_diffs_expand_on_the_original_activity_and_appear_in_the_pager() {
         let workspace = std::env::temp_dir().join("agk-diff-fixture");
         let path = workspace.join("src/main.rs");

@@ -15,7 +15,8 @@ pub(super) const STEER_NOTIFICATION: &str = "_io.github.pigitdev.agk/session/ste
 
 pub(super) struct Turn {
     pub session_id: String,
-    pub title_prompt: Option<String>,
+    /// The prompts so far, when this turn should try to name the session.
+    pub title_prompt: Option<Vec<String>>,
     pub close_requests: Vec<Value>,
     run: LiveRun,
     approvals: mpsc::Receiver<Approval>,

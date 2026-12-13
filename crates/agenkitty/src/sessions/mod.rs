@@ -1,4 +1,5 @@
 mod host;
+pub(crate) mod stores;
 
 pub use agenkitty_core::sessions::*;
 pub use host::{

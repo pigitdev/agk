@@ -3,26 +3,22 @@ use std::collections::VecDeque;
 use anyhow::Result;
 use serde_json::Value;
 
-use super::{
-    App, BuiltIn, Notice, Panel, PromptSource,
-    attachments::{FileMention, Image},
-};
+use super::{App, BuiltIn, Notice, Panel, PromptSource, attachments::Tray};
 
 const MAX_FOLLOW_UPS: usize = 32;
 
 #[derive(Clone)]
 pub(super) struct PromptDraft {
     pub text: String,
-    pub images: Vec<Image>,
-    pub files: Vec<FileMention>,
+    /// The attachments that went with the text, in tray order.
+    pub tray: Tray,
 }
 
 impl PromptDraft {
     pub fn text(text: String) -> Self {
         Self {
             text,
-            images: Vec::new(),
-            files: Vec::new(),
+            tray: Tray::default(),
         }
     }
 }
@@ -95,19 +91,12 @@ impl App<'_> {
             return;
         }
         let text = self.composer.take_text();
-        let (images, files) = if BuiltIn::parse(&text).is_some() {
-            (Vec::new(), Vec::new())
+        let tray = if BuiltIn::parse(&text).is_some() {
+            Tray::default()
         } else {
-            (
-                std::mem::take(&mut self.images),
-                std::mem::take(&mut self.files),
-            )
+            std::mem::take(&mut self.tray)
         };
-        self.followups.queued.push_back(PromptDraft {
-            text,
-            images,
-            files,
-        });
+        self.followups.queued.push_back(PromptDraft { text, tray });
         self.slash_selected = 0;
         self.slash_hidden = false;
         self.status.clear();
@@ -136,8 +125,7 @@ impl App<'_> {
         if let Some(draft) = self.followups.queued.remove(index) {
             self.followups.paused |= !self.followups.queued.is_empty();
             self.composer.replace(&draft.text);
-            self.images = draft.images;
-            self.files = draft.files;
+            self.tray = draft.tray;
             self.slash_selected = 0;
             self.slash_hidden = false;
             self.panel = Panel::Compose;

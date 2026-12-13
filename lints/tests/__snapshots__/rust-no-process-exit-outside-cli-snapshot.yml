@@ -1,0 +1,14 @@
+id: rust-no-process-exit-outside-cli
+snapshots:
+  fn f() { std::process::exit(1); }:
+    labels:
+    - source: std::process::exit(1)
+      style: primary
+      start: 9
+      end: 30
+  'fn f(code: i32) { process::exit(code) }':
+    labels:
+    - source: process::exit(code)
+      style: primary
+      start: 18
+      end: 37

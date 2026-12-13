@@ -9,10 +9,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 
-use super::{
-    App, BuiltIn, Notice, Panel,
-    attachments::{FileMention, MAX_FILES},
-};
+use super::{App, BuiltIn, Notice, Panel, attachments::FileMention};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -74,11 +71,12 @@ impl App<'_> {
                     String::new(),
                 ));
             }
-            "--clear" => self.files.clear(),
+            "--clear" => self.tray.items.retain(|attachment| attachment.image().is_some()),
             path => match FileMention::new(&self.options.workspace, path) {
-                Ok(file) if self.files.contains(&file) => {}
-                Ok(file) if self.files.len() < MAX_FILES => self.files.push(file),
-                Ok(_) => self.show_notice(Notice::error("The draft already has eight files")),
+                Ok(file) if self.tray.items.iter().any(|held| matches!(held, super::attachments::Attachment::File(existing) if existing == &file)) => {}
+                Ok(file) => {
+                    self.attach_file(file);
+                }
                 Err(error) => self.show_notice(Notice::error(&error.to_string())),
             },
         }

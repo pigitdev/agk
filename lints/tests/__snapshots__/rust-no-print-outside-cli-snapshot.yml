@@ -1,0 +1,42 @@
+id: rust-no-print-outside-cli
+snapshots:
+  'fn f() { eprintln!("warning: {error}"); }':
+    labels:
+    - source: 'eprintln!("warning: {error}")'
+      style: primary
+      start: 9
+      end: 38
+    - source: eprintln
+      style: secondary
+      start: 9
+      end: 17
+  fn f() { print!("{chunk}"); }:
+    labels:
+    - source: print!("{chunk}")
+      style: primary
+      start: 9
+      end: 26
+    - source: print
+      style: secondary
+      start: 9
+      end: 14
+  fn f() { println!("{frame}"); }:
+    labels:
+    - source: println!("{frame}")
+      style: primary
+      start: 9
+      end: 28
+    - source: println
+      style: secondary
+      start: 9
+      end: 16
+  fn f() { std::eprint!("{chunk}"); }:
+    labels:
+    - source: std::eprint!("{chunk}")
+      style: primary
+      start: 9
+      end: 32
+    - source: std::eprint
+      style: secondary
+      start: 9
+      end: 20

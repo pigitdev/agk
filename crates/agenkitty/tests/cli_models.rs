@@ -48,6 +48,7 @@ impl Cli {
         ] {
             command.env(variable, self.path(directory));
         }
+        command.env("AGK_MODELS_DEV", "0");
         let prefix = provider.to_ascii_uppercase();
         command.env(format!("{prefix}_BASE_URL"), endpoint);
         command.env(format!("{prefix}_API_KEY"), self.credential.expose());
@@ -219,7 +220,7 @@ async fn refresh_saves_reports_changes_and_serves_newest_first_offline() {
 }
 
 #[tokio::test]
-async fn fresh_cache_skips_wait_and_aged_cache_waits_at_most_two_seconds() {
+async fn a_saved_list_never_waits_however_old_and_refreshes_in_the_background() {
     let cli = Cli::new();
     let server = server().await;
     let endpoint = server.uri();
@@ -251,10 +252,9 @@ async fn fresh_cache_skips_wait_and_aged_cache_waits_at_most_two_seconds() {
         .set_times(FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(7 * 3600)))
         .unwrap();
     let start = Instant::now();
-    let stale = success(cli.command("openrouter", &endpoint).arg("--all")).await;
-    let elapsed = start.elapsed();
-    assert!(elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(4));
-    assert_eq!(json_output(&stale), json_output(&fresh));
+    let aged = success(cli.command("openrouter", &endpoint).arg("--all")).await;
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(json_output(&aged), json_output(&fresh));
     // The short-lived CLI exits with the saved data while the worker still fetches.
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
@@ -386,4 +386,47 @@ async fn cache_uses_absolute_xdg_then_home() {
     .await;
     assert!(cli.path("home/.cache/agk/models").join(filename).is_file());
     assert!(!cli.path("relative-cache").exists());
+}
+
+#[tokio::test]
+async fn the_default_model_is_the_last_used_else_the_newest_listed() {
+    let cli = Cli::new();
+    let server = server().await;
+    let endpoint = server.uri();
+    mount(
+        &server,
+        "/models",
+        ResponseTemplate::new(200).set_body_json(router_models(true)),
+    )
+    .await;
+    success(cli.command("openrouter", &endpoint).arg("--refresh")).await;
+    let default = |output: &Output| {
+        json_output(output)
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["default"] == true)
+            .map(|entry| entry["id"].as_str().unwrap().to_owned())
+    };
+    // Nothing used yet: the newest chat model, never the image model.
+    let newest = success(&mut cli.command("openrouter", &endpoint)).await;
+    assert_eq!(
+        default(&newest).as_deref(),
+        Some("openrouter/vendor/chat-2")
+    );
+
+    fs::create_dir_all(cli.path("config")).unwrap();
+    fs::write(
+        cli.path("config/model-history.json"),
+        json!([
+            {"model": "openai/elsewhere", "turns": 9},
+            {"model": "openrouter/vendor/retired", "turns": 5},
+            {"model": "openrouter/vendor/chat-1", "turns": 1}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    // The last model used with this provider that it still lists.
+    let used = success(&mut cli.command("openrouter", &endpoint)).await;
+    assert_eq!(default(&used).as_deref(), Some("openrouter/vendor/chat-1"));
 }

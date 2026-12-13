@@ -1,0 +1,31 @@
+id: rust-no-bare-unwrap
+snapshots:
+  ? |
+    #[cfg(not(test))]
+    fn f() { value.unwrap(); }
+  : labels:
+    - source: value.unwrap()
+      style: primary
+      start: 27
+      end: 41
+  ? |
+    #[test]
+    fn parses() {}
+    fn helper() { value.unwrap(); }
+  : labels:
+    - source: value.unwrap()
+      style: primary
+      start: 37
+      end: 51
+  'fn f() { let n: u32 = text.parse().unwrap(); }':
+    labels:
+    - source: text.parse().unwrap()
+      style: primary
+      start: 22
+      end: 43
+  fn f() { let out = child.stdout.take().unwrap(); }:
+    labels:
+    - source: child.stdout.take().unwrap()
+      style: primary
+      start: 19
+      end: 47

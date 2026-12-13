@@ -1,0 +1,523 @@
+# RFC-122: plans — `/plan`, the coordinator, and `/machines`
+
+**Status:** Draft (design only; nothing below is built yet)
+**Crates:** `agk-tui` (side pane, `/plan`, `/machines`), `agenkitty` (plan runner, coordinator tools, machine checks), `agk` (child threads, a script runtime), `agenkitty-core` (plan and machine config types)
+**Design:** Paper file "Agk Cli", boards 14 Plans and 15 Machines
+**Skill:** `.agents/skills/plan/SKILL.md` (how the coordinator drafts and runs a plan)
+**Relates to:** RFC-121 (skills), the code-mode cell (`crates/agk/src/server/code_mode.rs`), agent threads (`crates/agk/src/server/thread.rs`)
+
+## Summary
+
+`/plan <prompt>` asks a coordinator agent to turn a request into a plan: tasks in
+groups that take turns, a model and effort for each task, the machine each task
+runs on, and the checks that must pass between groups. The plan opens in a side
+pane beside the conversation and nothing runs until the user starts it. While it
+runs, agk follows the plan's script in order. The coordinator steps in only to
+answer questions, retry a task once, or move a task. `/plan` alone lists every
+plan in the repository. `/machines` lists the computers, reached over SSH, that
+a plan may build or run on.
+
+A plan is two files the user can read and edit: a Markdown document and a short
+script. Both live in the repository under `.agenkitty/plans/`.
+
+## Goals
+
+- One prompt produces a plan the user can read in a minute, change, and start.
+- Work that can run at once does: a group's tasks run together, groups run in order.
+- The coordinator picks a model, an effort and a machine for each task, inside
+  limits the user sets, and writes down why.
+- A run is predictable. The script fixes what runs, in what order, with which
+  checks. The coordinator cannot widen it while it runs.
+- The conversation stays usable while a plan runs.
+- Builds and tests can run on a bigger machine. The work always comes back to
+  this computer, where the Git credentials are.
+
+## Non-goals
+
+- Pushing, opening pull requests or merging into the default branch. A plan
+  ends with commits on its own branch; landing them is the user's step.
+- Running untrusted plans from other people. A plan file from a fetched branch
+  is shown, never started, until the user starts it.
+- Scheduling across users or a shared queue of machines.
+- Hard-coded caps. Every limit in a plan is a setting the user chooses (see
+  Limits). agk adds no timeout, size or count limit of its own.
+
+## User surface
+
+### Commands
+
+| Input | Result |
+| ----- | ------ |
+| `/plan <prompt>` | The coordinator drafts a new plan. The side pane opens on it, focused. |
+| `/plan` | The side pane opens on the list of plans. |
+| `/machines` | The machines panel opens. |
+
+### The side pane
+
+- Opens on the right at a third of the terminal width. The pane is at least 36
+  columns and the conversation at least 64; a one-column `│` divider sits
+  between them.
+- Below 100 columns there is no split: the focused side fills the screen, and
+  its footer names the other side and whether it is busy.
+- `^/` moves focus between the conversation and the pane. Each keeps its own
+  draft and scroll position.
+- The conversation stays drawn while the pane is focused: its composer dimmed,
+  its status line unfocused.
+- The pane has a tab strip, one tab per open plan plus the list. `×` closes a
+  tab; closing never stops a plan.
+- `z` widens the pane to the full width and back.
+
+### Views of one plan
+
+Each plan has three views, switched with `⇥`:
+
+- **Doc.** The plan file, rendered. It shows the state line, the limits, the goal,
+  the tasks by group and any open questions. Open questions are answered with `1`–`9`.
+- **Run.** One row of squares per agent, one task per line, and the card for
+  whatever needs the user.
+- **Script.** The script with line numbers. `e` opens it in `$EDITOR`. It can be
+  edited before the start and while paused.
+
+Keys:
+
+| Key | Doc | Run | Script |
+| --- | --- | --- | ------ |
+| `s` | start | — | start |
+| `p` | — | pause / resume | — |
+| `1`–`9` | answer the open question | answer the card | — |
+| `⏎` | — | open the agent's transcript | — |
+| `e` | edit the plan in `$EDITOR` | — | edit the script |
+| `w` | — | send a moved task back to its machine | — |
+
+### The plan list
+
+`/plan` with no words lists every plan in the repository, one line each:
+
+- a square coloured by state;
+- the plan's name;
+- a state word on the right.
+
+Plans that need the user come first. `n` or the **+ New plan** row at the top
+starts a new one.
+
+### The conversation while a plan runs
+
+- **Transcript:** a plan that needs the user adds one notice to the transcript,
+  for example "◇ Stacked reviews needs you · lanes asks about task 4 · ^/ to answer".
+- **Status line:** keeps a chip, for example "▪ 1 plan needs you" or "▪ 1 plan at work".
+- **Nothing else:** a plan never writes into the conversation.
+
+### Drawing conventions
+
+- **Groups:** each has a colour (A `#C4A4FE`, B `#5ED9E6`, C `#FEA668`, D `#F387C7`,
+  E `#BCE177`). A task line starts with a `▌` bar in its group's colour.
+- **State squares:** `▪`, coloured by state:
+
+  | State | Colour |
+  | ----- | ------ |
+  | working | the group's colour |
+  | waits on you | amber |
+  | failed | red |
+  | taken | green |
+  | not started or idle | dark |
+
+- **Agent timeline:** one `▪` per time slot, coloured the same way.
+- **Working tasks:** end in a spinning braille grid, `⣾ ⣽ ⣻ ⢿ ⡿ ⣟ ⣯ ⣷`, one frame per
+  redraw tick. A shimmer moves across the title: a band of brighter cells, one
+  cell further each tick.
+- **Reduced motion:** with `NO_COLOR`, or `[tui] motion = "reduced"`, the spinner is
+  a still `⣿` and there is no shimmer.
+
+## The plan file
+
+Path: `.agenkitty/plans/<slug>.md`. The slug comes from the plan's name.
+
+```markdown
+---
+plan: stacked-reviews
+state: planning            # planning | running | paused | done | stopped
+coordinator:
+  model: anthropic/sonnet-4.5
+  effort: medium
+workers:
+  models: [anthropic/*, qwen/*]
+  effort: high              # the most any task may use
+at_once: 3                  # agents running at the same time
+answers: not-critical       # all | not-critical | none
+budget: 5.00                # optional; no budget when absent
+machines: [here, build-box] # optional; `here` alone when absent
+branch: plan/stacked-reviews
+base: 41b0c2e
+---
+
+# Stacked reviews
+
+## Goal
+Reviews shows a stack of pull requests as one row, folded under its base.
+Keep the commit lane.
+
+## Tasks
+
+### A · its tasks run at once
+- [ ] 1 Find chains by base and head
+  Read crates/reviews/src/model.rs and say how a chain is found. No edits.
+- [ ] 2 Read the Reviews row model
+
+### B · starts when A is taken
+- [ ] 3 Fold a stack under its row
+- [ ] 4 Keep the commit lane
+- [ ] 5 Cover folded stacks with tests
+
+### C · starts when B is taken
+- [ ] 6 Photograph both themes
+
+## Open questions
+1. Does a stack of one pull request get a row of its own?
+   1. Yes
+   2. No, it stays a plain row
+
+## Decisions
+- 09:14 You: a stack of one stays a plain row.
+
+## Progress
+- 09:18 Started group A.
+- 09:27 Taken: group A, a41c9e2.
+- 09:31 Moved task 5 here: build-box is busy (load 15 of 16) and its rule is "when idle".
+```
+
+Rules:
+
+- **Task lines:** each is `- [ ] <n> <title>`. `[ ]` is not started, `[x]` taken, `[-]`
+  dropped. Numbers are unique in the plan and never reused.
+- **Task brief:** indented lines under a task line are its brief: what to do,
+  where, and when it is done. The worker receives the brief, the goal, and the
+  Decisions section.
+- **Groups:** a `###` heading is a group: a letter, then a line saying when it
+  starts. A group's tasks must not edit the same files. The coordinator checks
+  this when drafting, from the files each brief names.
+- **No owners:** no task line names an agent or a model. Those live in the script.
+- **Progress:** each note starts with one of `Started`, `Taken`, `Learned`,
+  `Asked`, `Moved`, `Failed` or `Done`. agk appends these; the user may add their own.
+- **Parsing:** the file is parsed strictly. A file that doesn't parse is shown with
+  the error and the line, and cannot be started.
+
+An event log beside the plan, `.agenkitty/plans/<slug>.log.jsonl`, records every
+state change, decision, question, answer and move with a time. The Run view and
+resuming after a restart read it. The Markdown file stays the readable record.
+
+## The script
+
+Path: `.agenkitty/plans/<slug>.js`. The coordinator writes it with the plan.
+
+```js
+await group("A", [
+  task(1, "glm-5.4", "low"),                         // reading: here
+  task(2, "glm-5.4", "low"),
+])
+await check("cargo test -p agk-tui")
+
+await group("B", [
+  task(3, "glm-5.4", "medium", { on: "build-box" }), // builds the workspace
+  task(4, "sonnet-4.5", "high"),                      // judgement, no build: here
+  task(5, "haiku-4.5", "low", { on: "build-box" }),  // runs the tests
+])
+await check("cargo test --workspace", { on: "build-box" })
+await check("ast-grep scan")                          // ast-grep is only here
+
+await group("C", [task(6, "glm-5.4", "low")])
+```
+
+### API
+
+| Call | Meaning |
+| ---- | ------- |
+| `task(n, model, effort, { on })` | Describes task `n`. Calling it starts nothing. `on` names a machine; leaving it out means this computer. |
+| `group(name, tasks)` | Starts the tasks, never more than `at_once` agents in all, and resolves when each is taken or dropped. |
+| `check(command, { on })` | Runs a command in the plan's worktree on a machine. A non-zero exit fails the check. |
+
+### Before the start, agk validates the script
+
+- Every task in the plan appears exactly once, in a group whose name matches
+  its heading.
+- Each model is allowed by `workers.models`.
+- Each effort is no higher than `workers.effort`.
+- Each `on:` is listed in `machines`.
+- The machine's `use` allows the work: `build`, or `both`.
+
+A script that fails validation is shown with the reason and cannot be started.
+
+### Runtime
+
+- **Engine:** the script runs in its own QuickJS context, separate from the
+  `code.run` cell, which calls the session's tools in a process of its own. Like
+  that cell, the plan runner has no time limit: it runs until the plan is done,
+  paused or stopped.
+- **Globals:** the context has only `task`, `group` and `check`. There is no file,
+  network, environment, clock or random access, so a script always runs the
+  same way.
+- **Pausing and resuming:** pausing waits for running agents to reach a stopping
+  point, then holds the script. Resuming continues from the event log; finished
+  tasks are not run again.
+- **Changes while paused:** an edited script is validated again before it
+  resumes. A task already taken cannot be moved into a later group.
+
+## The coordinator
+
+The coordinator is an agent thread with its own model and effort. Its skill,
+`plan`, holds its instructions.
+
+### Drafting
+
+Inputs:
+
+- the prompt;
+- a summary of the conversation;
+- read-only repository tools (`fs.read`, search);
+- the model catalogue, with prices and limits from Models.dev;
+- the latest check of each allowed machine.
+
+Outputs: the plan file, the script, and an estimate of the cost.
+
+It may ask open questions in the plan, but only ones the repository cannot answer.
+
+### Choosing a model and an effort
+
+- **Stay inside the limits:** use only models in `workers.models`, at no more than
+  `workers.effort`.
+- **Match the work:**
+  - reading, searching and copying a pattern: a fast, cheap model at low effort;
+  - edits with an exact spec: a mid model at medium effort;
+  - layout, API shape, anything that needs judgement: a strong model at high effort.
+- **Say why:** the reason goes in the script comment beside the task.
+- **Cost:** add up each task's expected tokens at the catalogue prices. If the
+  estimate is over the budget, cut models or effort before asking the user.
+
+### Choosing a machine
+
+A task or check goes to another machine only when all of these hold:
+
+1. The machine is in `machines`, and its `use` allows the work.
+2. Its `when` rule holds at the time of the latest check.
+3. Every tool the work needs was found on it.
+4. The work does not need anything that stays on this computer:
+   - Git credentials, so no pushing or fetching private remotes;
+   - tools found only here;
+   - the user's display.
+
+Among the machines that pass:
+
+- builds and tests go to the one with the most free cores;
+- reading and judgement stay here, because copying files costs more than it saves;
+- `run on` machines take long-lived work, such as previews or GPU jobs, and nothing else.
+
+The reason goes in the script comment.
+
+### While a plan runs
+
+The coordinator gets four tools and nothing else. It has no shell and cannot
+write files.
+
+| Tool | Use |
+| ---- | --- |
+| `plan.answer(question, choice, basis)` | Answers a worker's question, when the `answers` limit allows. `basis` names the decision, file or rule it rests on. |
+| `plan.retry(task, brief)` | Runs a failed task once more, with the failure output and a sharper brief. |
+| `plan.move(task, machine)` | Moves a task that has not started to another allowed machine, or to this computer. |
+| `plan.ask(question, choices)` | Sends a question to the user. |
+
+What it cannot do:
+
+- raise a limit;
+- add a task or a group;
+- change the script;
+- answer a question the `answers` limit keeps for the user.
+
+### Question routing
+
+1. **The plan itself:** decisions already in the plan answer the question.
+2. **The coordinator:** answers next, if the `answers` limit allows it:
+   - `all` lets it answer everything;
+   - `not-critical` lets it answer everything except questions marked critical:
+     anything that deletes data, changes a public API, or adds a dependency;
+   - `none` sends every question to the user.
+3. **The user:** anything left comes as a card in the Run view.
+
+Each answer becomes a line under Decisions.
+
+## Execution
+
+- **Branch:** at the start, agk creates `plan/<slug>` from the current `HEAD` and
+  records `base`. The user's working tree is never touched.
+- **Tasks:** each task runs as a child agent thread in its own worktree on branch
+  `plan/<slug>/t<n>`.
+- **Worker tools:** a worker uses the tools of the user's permission profile, with
+  the worktree as its root.
+- **Taking a group:** when every task in a group is done, agk merges their
+  branches into `plan/<slug>`, runs the checks after the group, and commits as
+  "Group B: <titles>". The group is then taken.
+- **Merge conflicts:** on a conflict, the coordinator re-briefs one task to rebase.
+  A second conflict asks the user.
+- **Failures:** a failed task gets one retry, `plan.retry`. A second failure stops
+  that task and asks the user. Its group waits; other agents keep working.
+- **Failed checks:** a failed check gets one retry, after the coordinator re-briefs
+  the task the output points to. A second failure asks the user.
+- **The end:** when the last group is taken the plan is done. agk pushes nothing.
+
+## Machines
+
+### Registry
+
+Machines are personal, so they live in the user's config directory, not the
+repository: `<config>/machines.toml`.
+
+```toml
+[[machine]]
+name = "build-box"
+host = "build-box"          # an ~/.ssh/config alias, or user@host[:port]
+folder = "~/agk-work"       # each plan works in its own copy under here
+use = "build"               # build | run | both
+when = "idle"               # always | idle | on-battery
+```
+
+- **This computer:** always present as `here`. It cannot be removed, and plans,
+  merges and commits always happen on it.
+- **`idle`:** no other agk plan is using the machine, and its one-minute load
+  average is below its core count. Both numbers come from the machine; agk
+  picks no threshold.
+- **`on-battery`:** this computer is running on battery. Linux reads it from
+  `/sys/class/power_supply`, macOS from `pmset`.
+
+### Adding and checking a machine
+
+- **Panel:** `/machines` lists this computer, then the ready machines, then the
+  offline ones. A **+ Add machine** row comes first, and `a` does the same.
+- **Host:** the field completes from `~/.ssh/config`.
+- **The check:** one read-only SSH connection runs a fixed script that reports:
+  - `uname -sr`, `nproc`, memory, free disk under `folder`, and the load average;
+  - `command -v` for each tool the plan's checks name, plus `git`, `rsync` and `sh`;
+  - whether `git ls-remote` reaches the plan's remote, read-only.
+
+  It changes nothing on the machine.
+- **When it runs:** on add, on `t`, before each plan starts, and before each task
+  that is sent to the machine.
+- **Offline:** a machine that does not answer is shown as offline and gets no new
+  work.
+
+### SSH
+
+- **Flags:** agk runs the system `ssh` with `-o BatchMode=yes`,
+  `-o StrictHostKeyChecking=yes`, `-o ForwardAgent=no`, and no `SendEnv`.
+- **Host keys:** a host whose key is not in `known_hosts` stops the add; agk never
+  accepts a new host key for the user.
+- **Keys:** agk stores no SSH keys and no passwords. It uses the user's SSH config
+  and agent.
+- **Environment:** remote commands run under `env -i` with an explicit `PATH`,
+  `HOME` and `LANG` read from the machine's login shell. Nothing from this
+  computer's environment is forwarded.
+- **Timeouts:** agk sets none. A connection that fails, under the user's own SSH
+  settings, marks the machine offline.
+
+### Building on a machine
+
+- **Sending:** agk copies the task's files with
+  `rsync -a --delete --files-from=<(git ls-files -co --exclude-standard)` into
+  `<folder>/<slug>/task-<n>`.
+- **Build cache:** a cache directory under `<folder>/<slug>/` stays between the
+  plan's tasks.
+- **Bringing it back:** when the task is done, agk marks new files with
+  `git add -N`, streams `git diff --binary` back, and applies it with
+  `git apply --index` in the local worktree.
+- **Commits:** they happen here, like every other task's.
+- **Running on a machine** (`use = "run"`): long-lived work starts there and
+  keeps running. Examples are a preview server or a GPU job. The plan records
+  how to stop it, and **Stop** on the plan stops it.
+
+### Permissions
+
+- **Same approval path:** remote commands go through the same approval path as
+  `process.run`, and the approval names the machine.
+- **No local sandbox:** the bubblewrap sandbox does not apply on another machine.
+  Remote commands are therefore Ask by default.
+- **Exceptions:** two kinds run without asking under the Auto profile:
+  - checks written in a script the user started;
+  - worker commands that match the profile's allow rules.
+- **Machine failures:** a task on a machine that stops answering fails, and its
+  one retry goes to another allowed machine.
+- **Moves:** when a machine's rule no longer holds before a task starts, the
+  coordinator moves the task with `plan.move`. A card says why, and `w` sends the
+  task back to its machine.
+
+## Limits
+
+Every limit is a field in the plan's front matter, set or confirmed by the user
+before the start:
+
+- the coordinator's model and effort;
+- `workers.models` and `workers.effort`;
+- `at_once`;
+- `answers`;
+- `budget`;
+- `machines`.
+
+Defaults:
+
+- **Proposed by the coordinator:** `at_once`, `answers`, `budget` and the
+  workers, from the estimate. The user can change any of them in the Doc view.
+- **Unset fields:** no `budget` means no budget, and no `machines` means `here`
+  only.
+- **Nothing hidden:** agk adds no timeout, size, retry-count or concurrency limit
+  of its own. The one built-in rule is "retry once, then ask". It is a behaviour,
+  not a cap, and the skill states it.
+
+## Security
+
+- **Credentials:** any credential agk handles stays in `SecretString`. None is
+  copied to a machine, and none appears in a plan, a log, a progress note or a
+  tool result.
+- **Input is fallible:** a plan file, a script, a machine's check output and a
+  worker's answer may all be wrong. Each one that fails to parse is an error
+  shown to the user, never a guess.
+- **Checks in the execution path:** authorization and isolation are checked
+  where the command runs:
+  - local commands in a worktree use the sandbox;
+  - remote commands ask unless the rules above allow them.
+- **Untrusted plans:** a plan file the user did not write here, for example one
+  that came with a fetched branch, opens in Doc view with **Start** disabled.
+  The user can start it after reading it with `s` held for a second.
+
+## Milestones
+
+| # | Ships | Done when |
+| - | ----- | --------- |
+| P1 | Plan file format, `/plan <prompt>` drafting, side pane with the Doc view, `/plan` list | A prompt produces a valid plan file and script; the pane follows the width rules; nothing runs. |
+| P2 | Script validation and runner, worktrees, the Run view, checks, retry once | A local three-group plan runs to done on a test repository with the mock provider. |
+| P3 | Question routing, the coordinator's run-time tools, progress notes, resume after restart | Killing agk mid-plan and starting it again resumes without rerunning finished tasks. |
+| P4 | `/machines`, the check, building and running on a machine, moves | A plan builds on a test SSH host (a local `sshd` fixture) and its diffs come back. |
+| P5 | Narrow terminals, reduced motion, docs | The guide covers `/plan` and `/machines`; the TUI tests cover the width rules. |
+
+## Testing
+
+- **Plan file:** parse and print round trips, and rejection with a line number for
+  each broken rule.
+- **Script:** validation for each rule, and the runner against a fake clock-free
+  scheduler.
+- **Runner:** an end-to-end test on a temporary Git repository with the mock
+  provider. Each test launches with its environment set at spawn time, as
+  AGENTS.md requires.
+- **Machines:**
+  - the check parser on recorded outputs;
+  - the SSH runner behind a trait, so the planner is tested without a network;
+  - one fixture test against a local `sshd` started for the test.
+- **TUI:** `TestBackend` tests for the 36/64/100 column rules, the tab strip, the
+  squares and bars, and the reduced-motion frames.
+
+## Open questions
+
+1. Should plan files be committed? The default proposed here is to leave
+   `.agenkitty/plans/` to the user's `.gitignore`.
+2. Should a finished plan offer to open a pull request, or stay out of
+   publishing entirely?
+3. Is JavaScript the right script language, or would a declarative TOML file be
+   easier to review? JavaScript is proposed because the QuickJS engine is
+   already in the tree and comments sit naturally beside each choice.
+4. Should `run on` work started by a plan stop when the plan is done, or keep
+   running until the user stops it?

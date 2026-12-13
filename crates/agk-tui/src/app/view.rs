@@ -1,15 +1,13 @@
 use std::time::Instant;
 
-use agk_core::{SessionUsage, Usage};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    style::{Color, Modifier, Style, Stylize},
+    style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Clear, ListItem, Paragraph, Wrap},
+    widgets::{Block, Clear, ListItem, Paragraph, Wrap},
 };
 
-use super::choice_panels::command_rows;
 use super::footer_hint::first_fitting_line;
 use super::layout::{
     ChatLayout, Header, editor_width, max_dock_rows, max_editor_rows, render_composer,
@@ -17,15 +15,16 @@ use super::layout::{
 };
 use super::picker::{ListRows, list};
 use super::search::Query;
-use super::status::{activity_dot, fmt_elapsed_compact, shimmer_tool, summary_shimmer};
-use super::workflows::StatusField;
-use super::{App, MenuClick, Panel, PickerPanel, TranscriptClick, commands::BuiltIn};
-use crate::bindings::Action;
-use crate::kitty;
+use super::status::shimmer_tool;
+use super::status_line::{self};
+use super::{App, MenuClick, Panel, PickerPanel, TranscriptClick};
+use super::{account_panels, header, status_panel, usage_panel};
+use super::{attachments, tray};
 use crate::surface;
 use crate::terminal::links::Links;
 use crate::text::{safe_text, width::display_width};
 use crate::theme;
+use crate::ui::{self, keys::Keys, pane::Pane};
 
 pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App<'_>, links: &mut Links) {
     let theme = app.displayed_theme();
@@ -69,12 +68,11 @@ fn draw_themed(frame: &mut Frame<'_>, app: &mut App<'_>, links: &mut Links) {
     }
     let working = app.turn_started_at.filter(|_| app.is_turn());
     let image_row = u16::from(app.has_attachments());
+    let tray_focused = app.tray_focus.is_some();
     let header_style = if show_welcome_kitty(area, app.transcript.is_empty()) {
         Header::Welcome
-    } else if app.transcript.has_completed_turn() {
-        Header::Compact
     } else {
-        Header::Details
+        Header::Bare
     };
     let (rows, caret) = app.composer.viewport(
         editor_width(area.width),
@@ -82,7 +80,7 @@ fn draw_themed(frame: &mut Frame<'_>, app: &mut App<'_>, links: &mut Links) {
             .saturating_sub(image_row as usize)
             .max(1),
     );
-    let workspace = app.options.workspace.to_string_lossy();
+    let workspace = app.workspace_label.clone();
     let dock_height = app
         .permissions
         .front_mut()
@@ -95,46 +93,63 @@ fn draw_themed(frame: &mut Frame<'_>, app: &mut App<'_>, links: &mut Links) {
     );
     let modal = !matches!(app.panel, Panel::Compose) || !app.permissions.is_empty();
 
-    header(frame, app, layout.header, header_style);
+    header::render(frame, app, layout.header, header_style);
     conversation(frame, app, &layout, !modal, working, links);
 
     if !modal {
         let draft = if app.composer.text().is_empty() {
-            vec![Line::styled("Describe a task", surface::quiet())]
+            let placeholder = if app.is_turn() {
+                "Add to the task, or queue a follow-up"
+            } else {
+                "What should we work on?"
+            };
+            vec![Line::styled(placeholder, surface::quiet())]
+        } else if app.slash_open()
+            && let [row] = rows.as_slice()
+            && let Some(query) = row.strip_prefix('/')
+        {
+            vec![Line::from(vec![
+                Span::styled("/", surface::accent().add_modifier(Modifier::BOLD)),
+                Span::raw(query.to_owned()),
+            ])]
         } else {
-            rows.into_iter().map(Line::from).collect()
+            rows.iter().map(|row| draft_row(app, row)).collect()
         };
         let mut composer = layout.composer;
         if image_row > 0 && composer.height > 1 {
-            let names = app
-                .images
-                .iter()
-                .map(|image| image.name.as_str())
-                .chain(app.files.iter().map(|file| file.name.as_str()))
-                .map(safe_text)
-                .collect::<Vec<_>>()
-                .join(" · ");
-            let label = surface::fit(&format!("  Attachments · {names}"), composer.width as usize);
-            frame.render_widget(
-                Paragraph::new(label).style(surface::raised()),
-                Rect::new(composer.x, composer.y, composer.width, 1),
-            );
+            let tray_area = Rect::new(composer.x, composer.y, composer.width, 1);
+            frame.render_widget(Block::default().style(surface::raised()), tray_area);
+            tray::render_tray(frame, app, tray_area);
             composer.y += 1;
             composer.height -= 1;
         }
+        let draft = draft
+            .into_iter()
+            .map(|row| {
+                if tray_focused {
+                    row.patch_style(surface::dim())
+                } else {
+                    row
+                }
+            })
+            .collect();
         app.composer_area = render_composer(
             frame,
             composer,
             draft,
-            (!app.transcript.activity_focused()).then_some(caret),
+            (!tray_focused && !app.transcript.activity_focused()).then_some(caret),
             surface::prompt_style(false),
         );
+        if app.slash_open() {
+            ghost_completion(frame, app, caret);
+        }
+        composer_hints(frame, app, composer);
     }
-    status(frame, app, layout.status, layout.footer);
+    status_line::render(frame, app, layout.status);
+    status_line::footer(frame, app, layout.footer);
     let queued = app.permissions.len();
     if let Some(permission) = app.permissions.front_mut() {
-        let workspace = app.options.workspace.to_string_lossy();
-        permission.render(frame, layout.composer, &workspace, queued);
+        permission.render(frame, layout.composer, &app.workspace_label, queued);
         return;
     }
 
@@ -188,65 +203,59 @@ fn draw_themed(frame: &mut Frame<'_>, app: &mut App<'_>, links: &mut Links) {
             }
         }
         Panel::Compose if app.slash_open() => {
-            let commands = BuiltIn::matching(app.composer.text(), false);
+            let menu = app.command_menu();
             let keep_activity = u16::from(app.is_turn());
-            let mut area = layout.command_popup(commands.len().max(1) as u16 + 1 + keep_activity);
-            area.height = area.height.saturating_sub(keep_activity);
-            if area.height > 1 {
+            // The list may cover the transcript but its last few rows, so the
+            // latest reply stays in view above it.
+            let free = layout
+                .command_popup(u16::MAX)
+                .height
+                .saturating_sub(keep_activity);
+            let keep_transcript = if free > 12 { 2 } else { 0 };
+            // Padding above and below the rows, and a gap before the composer.
+            let rows = usize::from(free.saturating_sub(keep_transcript + 3));
+            let width = layout.composer.width.saturating_sub(5);
+            if rows > 0 && width > 0 {
+                let (lines, hits) = menu.lines(app.slash_selected, width, rows);
+                let height = lines.len() as u16 + 3;
+                let mut area = layout.command_popup(height + keep_activity);
+                area.height = area.height.saturating_sub(keep_activity);
                 clear_themed(frame, area);
-                let [list, hint] =
-                    Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
-                menu_hits.extend(
-                    command_rows(
-                        frame,
-                        list,
-                        commands,
-                        app.slash_selected,
-                        app.composer.text(),
+                let panel = Rect::new(area.x, area.y, area.width, area.height - 1);
+                frame.render_widget(Block::default().style(surface::raised()), panel);
+                let inner = Rect::new(panel.x + 2, panel.y + 1, width, panel.height - 2);
+                frame.render_widget(Paragraph::new(lines), inner);
+                menu_hits.extend(hits.into_iter().map(|(line, index)| {
+                    (
+                        Rect::new(inner.x, inner.y + line as u16, inner.width, 1),
+                        MenuClick::Slash(index),
                     )
-                    .hits(MenuClick::Slash),
-                );
-                render_hint(
-                    frame,
-                    hint,
-                    &[
-                        "  ↑↓ Move   Tab Complete   Enter Run   Esc Close",
-                        "  Tab Complete   Enter Run   Esc Close",
-                    ],
-                );
+                }));
             }
         }
         Panel::Compose | Panel::Help(_) | Panel::Pager { .. } => {}
-        Panel::Accounts(picker) => menu_hits.extend(
-            picker
-                .render(frame, app)
-                .hits(MenuClick::rows(PickerPanel::Account)),
-        ),
-        Panel::Key(input) => {
-            let account = &app.options.accounts[input.account];
-            let hint = account.key_variable.as_deref().unwrap_or("API key");
-            let storage = if app.save_key.is_some() {
-                "Saved in the system keyring when available."
-            } else {
-                "Held in memory until AGK exits."
-            };
-            let text = format!("{hint}\n\n{}\n\n{storage}", input.mask());
-            message(
-                frame,
-                &format!("{} API key", account.name),
-                &text,
-                "Enter Connect · Esc Cancel",
-                9,
-            );
+        Panel::Preview { title, body } => {
+            let lines: Vec<_> = body.iter().map(|line| Line::raw(safe_text(line))).collect();
+            preview(frame, title, &lines);
         }
+        Panel::Accounts(panel) => menu_hits.extend(panel.render(frame, app)),
+        Panel::Region(panel) => menu_hits.extend(panel.render(frame, app)),
+        Panel::Key(input) => account_panels::render_key(frame, app, input),
+        Panel::AddAccount(panel) => menu_hits.extend(panel.render(frame, app)),
+        Panel::AccountForm(form) => form.render(frame, app),
         Panel::Settings(panel) => menu_hits.extend(
             panel
                 .render(frame, app.client.as_ref())
                 .hits(MenuClick::rows(PickerPanel::Setting)),
         ),
         Panel::Models(_) => {}
-        Panel::Usage => usage(frame, app),
-        Panel::Status => session_status(frame, app),
+        Panel::Usage(panel) => usage_panel::render(
+            frame,
+            app.client.as_ref(),
+            panel,
+            &app.options.accounts[app.active].name,
+        ),
+        Panel::Status => status_panel::render(frame, app),
         Panel::Theme(panel) => menu_hits.extend(
             panel
                 .render(frame, app.theme)
@@ -263,20 +272,14 @@ fn draw_themed(frame: &mut Frame<'_>, app: &mut App<'_>, links: &mut Links) {
                 .hits(MenuClick::rows(PickerPanel::Queue)),
         ),
         Panel::Catalog(panel) => menu_hits.extend(panel.render(frame)),
-        Panel::Commands(panel) => menu_hits.extend(
-            panel
-                .render(frame)
-                .hits(MenuClick::rows(PickerPanel::Command)),
-        ),
         Panel::Resume(input) => input.render_session_id(frame),
-        Panel::Sessions(picker) => menu_hits.extend(
-            picker
-                .render(frame, app)
-                .hits(MenuClick::rows(PickerPanel::Session)),
-        ),
+        Panel::Sessions(picker) => menu_hits.extend(picker.render(frame, app)),
         Panel::Attach(panel) => {
             menu_hits.extend(panel.render(frame, app).hits(MenuClick::Attachment))
         }
+    }
+    if !matches!(app.panel, Panel::Compose) {
+        status_line::flash_over_keys(frame, app);
     }
     app.menu_hits = menu_hits;
 }
@@ -291,7 +294,7 @@ fn conversation(
 ) {
     let area = layout.transcript;
     if app.transcript.is_empty() && interactive {
-        welcome(frame, app, area);
+        header::welcome(frame, app, area);
         return;
     }
     let live_answer = app.transcript.has_live_answer();
@@ -349,6 +352,14 @@ fn conversation(
             }
         }
     }
+    // The message that started what is on screen stays on the top row once
+    // its first line has scrolled away.
+    if let Some(prompt) = app.transcript.prompt_above(window.start)
+        && let Some(top) = visible.first_mut()
+    {
+        *top = header::pinned_prompt(prompt, area.width);
+        app.transcript_hits.retain(|(target, _)| target.y != area.y);
+    }
     let activity_y = area.y + ((visible.len() + 1).min(usize::from(area.height)) as u16);
     if let Some(paths) = paths {
         let paths: Vec<_> = paths.iter().map(String::as_str).collect();
@@ -379,663 +390,129 @@ fn conversation(
             activity_y
         };
         let row = Rect::new(area.x, y, area.width, 1);
-        frame.render_widget(Paragraph::new(activity_line(app, area.width, started)), row);
+        frame.render_widget(
+            Paragraph::new(header::turn_strip(app, area.width, started)),
+            row,
+        );
     }
 }
 
-fn welcome(frame: &mut Frame<'_>, app: &mut App<'_>, area: Rect) {
-    const TIPS: [&str; 4] = [
-        "Type / to see the available commands.",
-        "Use @ to attach a workspace file.",
-        "Use Shift+Tab to change permission mode.",
-        "Use /model to switch models.",
-    ];
-    let client = app.client.as_ref();
-    let current = client.map_or("", |client| client.session.as_str());
-    let fresh_draft = app.composer.text().is_empty() && !app.has_attachments();
-    let sessions: Vec<_> = app.welcome_sessions.recent(current).collect();
-    let width = usize::from(area.width);
-    let mut rows = vec![Line::default()];
-    if !sessions.is_empty() && area.height >= 5 {
-        let mut heading = Line::styled("  Recent sessions", surface::secondary().bold());
-        if fresh_draft {
-            heading.push_span(Span::styled(" · ↓ Select · Enter Resume", surface::quiet()));
+pub(super) use super::status_line::model_alias;
+pub(crate) use crate::ui::number::compact as compact_count;
+
+/// Keys that act on the draft, at the bottom right of the composer: while a
+/// turn runs, Enter steers it and Tab queues the draft for later.
+/// One visual row of the draft, with each `[image N]` mark in amber. A mark
+/// whose image cannot go turns fault red; the chosen attachment's mark is
+/// underlined while the tray has focus, so you see what goes with it.
+fn draft_row(app: &App<'_>, row: &str) -> Line<'static> {
+    let blocked = app.blocked_attachments();
+    let chosen_mark = app.tray_focus.as_ref().and_then(|focus| {
+        app.tray
+            .items
+            .get(focus.selected)
+            .filter(|attachment| attachment.image().is_some())
+            .map(|_| focus.selected + 1)
+    });
+    let mut line = Line::default();
+    let mut rest = row;
+    while let Some(mark) = attachments::marks(rest).first().copied() {
+        if mark.start > 0 {
+            line.spans.push(Span::raw(rest[..mark.start].to_owned()));
         }
-        rows.push(heading);
-        for (index, session) in sessions
-            .iter()
-            .take(usize::from(area.height.saturating_sub(4)))
-            .enumerate()
-        {
-            let title = session.title.as_deref().unwrap_or(&session.id);
-            let selected = fresh_draft && app.welcome_sessions.picker.selected == index;
-            let style = if selected {
-                surface::accent().bold()
-            } else {
-                surface::quiet()
-            };
-            if fresh_draft {
-                app.menu_hits.push((
-                    Rect::new(area.x, area.y + rows.len() as u16, area.width, 1),
-                    MenuClick::Welcome(index),
-                ));
-            }
-            let age = session
-                .age()
-                .map_or_else(String::new, |age| format!(" · {age}"));
-            rows.push(Line::styled(
-                surface::fit(
-                    &format!(
-                        "  {} {}{age}",
-                        if selected { "›" } else { " " },
-                        safe_text(title)
-                    ),
+        let fault = blocked.iter().any(|(index, _)| *index + 1 == mark.number);
+        let mut style = if fault {
+            surface::fault()
+        } else {
+            surface::accent_plain()
+        };
+        if chosen_mark == Some(mark.number) {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        line.spans
+            .push(Span::styled(rest[mark.start..mark.end].to_owned(), style));
+        rest = &rest[mark.end..];
+    }
+    line.spans.push(Span::raw(rest.to_owned()));
+    line
+}
+
+fn composer_hints(frame: &mut Frame<'_>, app: &App<'_>, composer: Rect) {
+    if composer.height < 3 || composer.width < 40 || app.mentions.query.is_some() {
+        return;
+    }
+    if app.slash_open() {
+        let summary = app.command_menu().summary();
+        let width = display_width(&summary) as u16;
+        if width + 4 <= composer.width {
+            frame.render_widget(
+                Paragraph::new(Span::styled(summary, surface::quiet())),
+                Rect::new(
+                    composer.right() - width - 1,
+                    composer.bottom() - 1,
                     width,
+                    1,
                 ),
-                style,
-            ));
-        }
-        rows.push(Line::default());
-    }
-    rows.push(Line::styled(
-        surface::fit(&format!("  {}", TIPS[app.welcome_tip % TIPS.len()]), width),
-        surface::quiet(),
-    ));
-    frame.render_widget(Paragraph::new(rows), area);
-}
-
-fn activity_line(app: &App<'_>, width: u16, started: Instant) -> Line<'static> {
-    let (label, phase) = app.summary.label().unwrap_or(("Working", started));
-    let turn_time = started.elapsed();
-    let elapsed = fmt_elapsed_compact(turn_time.as_secs());
-    let hint = if width >= 36 {
-        format!("  {elapsed} · Esc interrupt")
-    } else {
-        format!("  {elapsed}")
-    };
-    let label = surface::fit(
-        label,
-        usize::from(width).saturating_sub(display_width(&hint) + 2),
-    );
-    let mut spans = vec![activity_dot(turn_time)];
-    spans.extend(summary_shimmer(&label, phase.elapsed()));
-    if width >= 64 {
-        let used = spans.iter().map(Span::width).sum::<usize>() + display_width(&hint);
-        spans.push(Span::raw(
-            " ".repeat(usize::from(width).saturating_sub(used)),
-        ));
-    }
-    spans.push(Span::styled(hint, surface::quiet()));
-    Line::from(spans)
-}
-
-fn header(frame: &mut Frame<'_>, app: &App<'_>, area: Rect, header: Header) {
-    if area.is_empty() {
-        return;
-    }
-    if header == Header::Compact {
-        let client = app.client.as_ref();
-        let title = client
-            .and_then(|client| client.title.as_deref())
-            .unwrap_or("AGK");
-        let id = client.map_or("", |client| client.session.as_str());
-        let width = usize::from(area.width);
-        let id = surface::fit(&safe_text(id), width / 2);
-        let title = surface::fit(
-            &safe_text(title),
-            width.saturating_sub(display_width(&id) + 4),
-        );
-        let gap = width.saturating_sub(display_width(&title) + display_width(&id) + 2);
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::raw(" "),
-                Span::raw(title).bold(),
-                Span::raw(" ".repeat(gap)),
-                Span::styled(id, surface::quiet()),
-            ])),
-            area,
-        );
-        return;
-    }
-    let show_kitty = header == Header::Welcome;
-    let directory =
-        safe_text(&app.options.workspace.display().to_string()).replace(['\n', '\t'], " ");
-    let session = app.client.as_ref().map_or_else(
-        || app.options.accounts[app.active].name.clone(),
-        |client| {
-            let provider = &app.options.accounts[app.active].name;
-            format!(
-                "{} · {} effort · {}",
-                model_alias(&client.model),
-                effort(client),
-                provider
-            )
-        },
-    );
-    let indent = if show_kitty { kitty::WIDTH + 3 } else { 1 };
-    let cells = usize::from(area.width.saturating_sub(indent + 1));
-    let version = env!("CARGO_PKG_VERSION");
-    let mut heading = vec![
-        "AGK".bold(),
-        Span::styled(format!(" v{version}"), surface::quiet()),
-    ];
-    if let Some(title) = app
-        .client
-        .as_ref()
-        .and_then(|client| client.title.as_deref())
-    {
-        heading.push(Span::raw("  "));
-        heading.push(Span::raw(surface::fit(&safe_text(title), cells / 2)));
-    }
-    let details = [
-        Line::from(heading),
-        Line::styled(
-            surface::fit(&safe_text(&session), cells),
-            surface::secondary(),
-        ),
-        Line::styled(surface::fit(&directory, cells), surface::quiet()),
-    ];
-    let mut lines = vec![Line::default()];
-    if show_kitty {
-        let detail_offset = (usize::from(kitty::HEIGHT).saturating_sub(details.len())) / 2;
-        let mut details = details.into_iter();
-        for (index, row) in kitty::mark().into_iter().enumerate() {
-            let mut spans = vec![Span::raw(" ")];
-            spans.extend(row);
-            if index >= detail_offset
-                && let Some(detail) = details.next()
-            {
-                spans.push(Span::raw("  "));
-                spans.extend(detail.spans);
-            }
-            lines.push(Line::from(spans));
-        }
-    } else {
-        for detail in details {
-            let mut spans = vec![Span::raw(" ")];
-            spans.extend(detail.spans);
-            lines.push(Line::from(spans));
-        }
-    }
-    frame.render_widget(Paragraph::new(lines), area);
-    if !show_kitty
-        && area.width >= 64
-        && let Some(client) = &app.client
-    {
-        let label = safe_text(&client.session);
-        let label = surface::fit(&label, usize::from(area.width / 2));
-        let x = area.right() - display_width(&label) as u16 - 2;
-        frame.buffer_mut().set_span(
-            x,
-            area.y + 1,
-            &Span::styled(label, surface::quiet()),
-            area.right() - x,
-        );
-    }
-}
-
-fn effort(client: &crate::acp::Client) -> &str {
-    match client.selected("effort").and_then(|value| value.as_str()) {
-        Some("xhigh") => "extra high",
-        Some("max") => "maximum",
-        Some("off") | None => "default",
-        Some(value) => value,
-    }
-}
-
-pub(super) fn model_alias(model: &str) -> &str {
-    model.split_once('/').map_or(model, |(_, alias)| alias)
-}
-
-fn session_status(frame: &mut Frame<'_>, app: &App<'_>) {
-    let Some(client) = &app.client else {
-        message(frame, "Session status", "No open session", "Esc Close", 6);
-        return;
-    };
-    let mut lines = vec![
-        format!("Session     {}", safe_text(&client.session)),
-        format!(
-            "Workspace   {}",
-            safe_text(&app.options.workspace.display().to_string())
-        ),
-        format!("Model       {}", safe_text(&client.model)),
-        format!("Effort      {}", effort(client)),
-        format!("Permissions {}", permission_label(client)),
-    ];
-    if let Some(title) = &client.title {
-        lines.insert(0, format!("Title       {}", safe_text(title)));
-    }
-    if let Some(usage) = &client.usage {
-        lines.push(String::new());
-        lines.push(usage_text(usage, frame.area().width));
-    }
-    let text = lines.join("\n");
-    let height = (text.lines().count() as u16 + 4).min(frame.area().height);
-    message(frame, "Session status", &text, "Esc Close", height);
-}
-
-fn permission_label(client: &crate::acp::Client) -> &'static str {
-    match client.selected("tools").and_then(|value| value.as_str()) {
-        Some("auto") => "Auto",
-        Some("configured" | "manual") => "Manual",
-        Some("read-only") => "Read only",
-        Some("none") => "No tools",
-        _ => "",
-    }
-}
-
-fn permission_badge(label: &str, changed: bool) -> Span<'static> {
-    let (light, dark) = match label {
-        "Auto" => ((206, 239, 221), (28, 73, 55)),
-        "Manual" => ((255, 235, 188), (96, 61, 22)),
-        "Read only" => ((213, 231, 253), (32, 59, 90)),
-        _ => ((235, 218, 239), (72, 49, 79)),
-    };
-    let mut style = Style::new().bold();
-    if surface::color_enabled() {
-        let (r, g, b) = if surface::light_background() {
-            light
-        } else {
-            dark
-        };
-        style = surface::ink(Color::Rgb(24, 29, 36), Color::Rgb(250, 250, 250))
-            .bold()
-            .bg(Color::Rgb(r, g, b));
-    }
-    if changed {
-        style = style.add_modifier(Modifier::REVERSED);
-    }
-    Span::styled(format!(" {label} "), style)
-}
-
-fn context_percent(client: &crate::acp::Client) -> Option<u64> {
-    let context = client
-        .usage
-        .as_ref()?
-        .context
-        .filter(|context| context.size > 0)?;
-    Some(context.used.saturating_mul(100) / u64::from(context.size))
-}
-
-fn usage_indicator(client: &crate::acp::Client) -> Option<String> {
-    client.usage.as_ref().map(|usage| {
-        if let Some(percent) = context_percent(client) {
-            let filled = ((percent.min(100) * 4 + 50) / 100) as usize;
-            format!(
-                "Context {}{} {percent}%",
-                "▰".repeat(filled),
-                "▱".repeat(4 - filled)
-            )
-        } else {
-            format!(
-                "{} tokens",
-                compact_count(usage.turns.merge(usage.compaction).total())
-            )
-        }
-    })
-}
-
-fn status_field_style(field: StatusField, context_warning: bool) -> Style {
-    match field {
-        StatusField::Provider => surface::accent(),
-        StatusField::Model => Style::new().bold(),
-        StatusField::Effort => surface::secondary(),
-        StatusField::Usage if context_warning => surface::warning(),
-        StatusField::Usage => surface::usage(),
-        _ => surface::quiet(),
-    }
-}
-
-fn status(frame: &mut Frame<'_>, app: &App<'_>, status: Rect, note: Rect) {
-    let mut labels = Vec::new();
-    let mut usage_hint = None;
-    let mode_changed = app.mode_flash.is_some_and(|until| Instant::now() < until);
-    let context_warning = app
-        .client
-        .as_ref()
-        .and_then(context_percent)
-        .is_some_and(|percent| percent >= 80);
-    if let Some(client) = &app.client {
-        let provider = safe_text(&app.options.accounts[app.active].name);
-        let model = model_alias(&client.model);
-        let effort = effort(client);
-        let permission = permission_label(client);
-        let show_mode = !permission.is_empty() && status.width >= 18;
-        let mode_width = if show_mode {
-            3 + display_width(permission) + 2
-        } else {
-            0
-        };
-        let settings = match status.width {
-            60.. => format!("  ·  Effort {effort}"),
-            44.. => format!(" · {effort}"),
-            _ => String::new(),
-        };
-        let usage = usage_indicator(client);
-        let indicator = if status.width >= 76 {
-            usage.map_or_else(String::new, |value| format!("  ·  {value}"))
-        } else if status.width >= 28
-            && let Some(context) = usage
-                .as_deref()
-                .and_then(|value| value.strip_prefix("Context "))
-        {
-            format!(" · {context}")
-        } else {
-            usage_hint = usage;
-            String::new()
-        };
-        let provider = if status.width >= 44 {
-            format!("  {provider}  ")
-        } else {
-            "  ".to_owned()
-        };
-        let remaining = usize::from(status.width).saturating_sub(
-            display_width(&provider)
-                + display_width(&settings)
-                + mode_width
-                + display_width(&indicator),
-        );
-        labels.push(Span::styled(
-            provider,
-            status_field_style(StatusField::Provider, context_warning),
-        ));
-        labels.push(Span::styled(
-            surface::fit(&safe_text(model), remaining),
-            status_field_style(StatusField::Model, context_warning),
-        ));
-        labels.push(Span::styled(
-            settings,
-            status_field_style(StatusField::Effort, context_warning),
-        ));
-        if show_mode {
-            labels.push(Span::styled(" · ", surface::quiet()));
-            labels.push(permission_badge(permission, mode_changed));
-        }
-        labels.push(Span::styled(
-            indicator,
-            status_field_style(StatusField::Usage, context_warning),
-        ));
-    } else {
-        labels.push(Span::styled(
-            "  /accounts to choose a provider",
-            surface::quiet(),
-        ));
-    }
-    let line = if let (Some(client), Some(fields)) = (&app.client, &app.status_line.fields) {
-        usage_hint = None;
-        let values = fields.iter().filter_map(|field| {
-            let text = match field {
-                StatusField::Provider => Some(app.options.accounts[app.active].name.clone()),
-                StatusField::Model => Some(model_alias(&client.model).to_owned()),
-                StatusField::Effort => Some(format!("Effort {}", effort(client))),
-                StatusField::Permissions => Some(permission_label(client).to_owned()),
-                StatusField::Usage => usage_indicator(client),
-                StatusField::Session => Some(client.session.clone()),
-                StatusField::Workspace => Some(app.options.workspace.display().to_string()),
-            }?;
-            if text.is_empty() {
-                return None;
-            }
-            Some(if *field == StatusField::Permissions {
-                permission_badge(&text, mode_changed)
-            } else {
-                Span::styled(
-                    safe_text(&text),
-                    status_field_style(*field, context_warning),
-                )
-            })
-        });
-        let mut line = Line::default();
-        for value in values {
-            if !line.spans.is_empty() {
-                line.push_span(Span::styled(" · ", surface::quiet()));
-            }
-            line.push_span(value);
-        }
-        line
-    } else {
-        Line::from(labels)
-    };
-    frame.render_widget(Paragraph::new(line).style(surface::status_line()), status);
-    if app
-        .quit_deadline
-        .is_some_and(|deadline| Instant::now() < deadline)
-    {
-        let reminder = surface::fit("  Ctrl+C again to quit", usize::from(note.width));
-        frame.render_widget(Paragraph::new(reminder).style(surface::warning()), note);
-        return;
-    }
-    if let Some(notice) = &app.notice {
-        let composing = matches!(app.panel, Panel::Compose) && app.permissions.is_empty();
-        let ready =
-            app.composer.text().is_empty() && !app.has_attachments() && app.request.is_none();
-        let hint = if notice.retryable && app.retry_prompt.is_some() && ready {
-            Some(if composing {
-                "Ctrl+R Retry"
-            } else {
-                "Esc, then Ctrl+R"
-            })
-        } else if composing && !app.is_turn() && !app.slash_open() {
-            Some("Esc Dismiss")
-        } else {
-            None
-        };
-        notice.render(frame, note, hint);
-        return;
-    }
-    if let Some(flash) = app
-        .flash
-        .as_ref()
-        .filter(|flash| Instant::now() < flash.expires)
-    {
-        frame.render_widget(
-            Paragraph::new(format!("  {}", flash.text)).style(surface::secondary()),
-            note,
-        );
-        return;
-    }
-    let caption = if !app.status.is_empty() {
-        format!("  {}", app.status)
-    } else if app.transcript.activity_focused() {
-        render_hint(
-            frame,
-            note,
-            &[
-                "  ↑↓ Calls · Enter Toggle · ←→ Close/Open · Esc Back",
-                "  ↑↓ Move · Enter Toggle · Esc Back",
-                "  Enter Toggle · Esc Back",
-            ],
-        );
-        return;
-    } else if matches!(app.panel, Panel::Compose)
-        && app.permissions.is_empty()
-        && (app.is_turn() || !app.followups.queued.is_empty())
-    {
-        let queue = &app.followups;
-        let mut pending = Vec::new();
-        if !queue.steering.is_empty() {
-            pending.push(format!("{} steering", queue.steering.len()));
-        }
-        if !queue.queued.is_empty() {
-            pending.push(format!(
-                "{} queued{}",
-                queue.queued.len(),
-                if queue.paused { " (paused)" } else { "" }
-            ));
-        }
-        pending.push("/queue Manage".to_owned());
-        let summary = pending.join(" · ");
-        let steer = app.is_turn()
-            && !app.has_attachments()
-            && app
-                .client
-                .as_ref()
-                .is_some_and(|client| client.supports_steering);
-        let keys = if steer {
-            "Enter Steer · Tab Queue"
-        } else {
-            "Tab Queue"
-        };
-        let full = if app.is_turn() {
-            format!("  {keys} · {summary}")
-        } else {
-            format!("  {summary}")
-        };
-        render_hint(frame, note, &[&full, &format!("  {summary}"), "  /queue"]);
-        return;
-    } else if context_warning {
-        let percent = app
-            .client
-            .as_ref()
-            .and_then(context_percent)
-            .unwrap_or_default();
-        render_hint(
-            frame,
-            note,
-            &[
-                &format!("  {percent}% context used · /compact Summarize older context"),
-                "  /compact Summarize context",
-            ],
-        );
-        return;
-    } else if let Some(usage) = usage_hint {
-        format!("  / Commands    /effort    {usage}")
-    } else {
-        let palette = Action::Palette.hint("Palette");
-        let calls = Action::Calls.hint("Calls");
-        let permissions = Action::Permissions.hint("Permissions");
-        let transcript = Action::Transcript.hint("Transcript");
-        render_hint(
-            frame,
-            note,
-            &[
-                &format!(
-                    "  / Commands    {palette}    Wheel Scroll    {calls}    {permissions}    {transcript}"
-                ),
-                &format!("  / Commands    {palette}    Wheel Scroll    {calls}    {transcript}"),
-                &format!("  / Commands    /effort    {palette}    {permissions}"),
-                &format!("  / Commands    /effort    {palette}"),
-                "  / Commands",
-            ],
-        );
-        return;
-    };
-    frame.render_widget(Paragraph::new(caption).style(surface::quiet()), note);
-}
-
-pub(crate) fn compact_count(value: u64) -> String {
-    if value >= 1_000_000 {
-        format!("{:.1}M", value as f64 / 1_000_000.0)
-    } else if value >= 1_000 {
-        format!("{:.1}k", value as f64 / 1_000.0)
-    } else {
-        value.to_string()
-    }
-}
-
-fn usage(frame: &mut Frame<'_>, app: &App<'_>) {
-    let Some(usage) = app.client.as_ref().and_then(|client| client.usage.as_ref()) else {
-        message(
-            frame,
-            "Session usage",
-            "Usage appears after a completed turn.",
-            "Esc Close",
-            6,
-        );
-        return;
-    };
-    let width = frame.area().width;
-    let text = usage_text(usage, width);
-    message(
-        frame,
-        "Session usage",
-        &text,
-        "Esc Close",
-        (text.lines().count() as u16 + 4).min(frame.area().height),
-    );
-}
-
-fn usage_text(usage: &SessionUsage, width: u16) -> String {
-    let describe = |label, count: Usage| {
-        if width < 44 {
-            return format!(
-                "{label}\n  {} in · {} out\n  {} cached · {} written",
-                count.input_tokens,
-                count.output_tokens,
-                count.cache_read_tokens,
-                count.cache_creation_tokens
             );
         }
-        let fit_number = |value: u64| {
-            if value >= 100_000_000 {
-                compact_count(value)
-            } else {
-                value.to_string()
-            }
-        };
-        format!(
-            "{label:<12}{:>8}{:>8}{:>8}{:>8}",
-            fit_number(count.input_tokens),
-            fit_number(count.output_tokens),
-            fit_number(count.cache_read_tokens),
-            fit_number(count.cache_creation_tokens),
-        )
+        return;
+    }
+    let steer = app.is_turn()
+        && !app.has_attachments()
+        && app
+            .client
+            .as_ref()
+            .is_some_and(|client| client.supports_steering);
+    let keys = match (app.is_turn(), steer, app.composer.text().is_empty()) {
+        (true, true, false) => Keys::new(&[("⏎", "steer"), ("⇥", "queue")]),
+        (true, false, false) => Keys::new(&[("⇥", "queue")]),
+        (true, _, true) => Keys::new(&[("esc", "interrupt")]),
+        (false, _, _) => Keys::new(&[("@", "file"), ("/", "commands")]),
     };
-    let mut rows = Vec::new();
-    if width >= 44 {
-        rows.push(format!(
-            "{:<12}{:>8}{:>8}{:>8}{:>8}",
-            "Tokens", "Input", "Output", "Cached", "Written"
-        ));
+    let line = keys.line();
+    let width = line.width() as u16;
+    if width + 4 > composer.width {
+        return;
     }
-    rows.push(describe("All turns", usage.turns));
-    rows.push(describe("Compaction", usage.compaction));
-    if let Some(turn) = &usage.last_turn {
-        rows.push(describe(
-            "Last turn",
-            turn.generation.merge(turn.compaction),
-        ));
-    }
-    rows.push(String::new());
-    if let Some(context) = usage.context {
-        rows.push(format!(
-            "Context        {} / {} tokens",
-            context.used, context.size
-        ));
-    }
-    if let Some(cost) = &usage.cost {
-        rows.push(format!(
-            "Estimated cost {:.6} {}",
-            cost.amount,
-            safe_text(&cost.currency)
-        ));
-    } else {
-        rows.push("Estimated cost unavailable".to_owned());
-    }
-    rows.join("\n")
-}
-
-pub(super) fn panel_at_bottom(screen: Rect, height: u16) -> Rect {
-    let end = screen.bottom().saturating_sub(2);
-    let height = height.min(end.saturating_sub(screen.top()));
-    Rect::new(screen.x, end - height, screen.width, height)
-}
-
-pub(super) fn dialog(frame: &mut Frame<'_>, area: Rect, title: &str, footer: &str) -> Rect {
-    clear_themed(frame, area);
-    let [title_area, inner, hint_area] = Layout::vertical([
-        Constraint::Length(2),
-        Constraint::Min(0),
-        Constraint::Length(1),
-    ])
-    .areas(area);
-    frame.render_widget(
-        Paragraph::new(format!("  {title}")).style(surface::secondary().bold()),
-        title_area,
+    let row = Rect::new(
+        composer.right() - width - 2,
+        composer.bottom() - 1,
+        width,
+        1,
     );
-    let hint = format!("  {footer}");
-    render_hint(frame, hint_area, &[&hint, "  Esc Close"]);
-    inner
+    frame.render_widget(Paragraph::new(line), row);
+}
+
+/// The rest of the selected command after what has been typed, in dim text
+/// at the cursor, so Tab's result shows before it is pressed.
+fn ghost_completion(frame: &mut Frame<'_>, app: &App<'_>, caret: (usize, usize)) {
+    let draft = app.composer.text();
+    let Some(rest) = app.command_menu().completion(app.slash_selected, draft) else {
+        return;
+    };
+    let editor = app.composer_area;
+    let x = editor.x + caret.1 as u16;
+    let y = editor.y + caret.0 as u16;
+    if caret.0 > 0 || x >= editor.right() || y >= editor.bottom() {
+        return;
+    }
+    let width = (editor.right() - x).min(display_width(rest) as u16);
+    frame.render_widget(
+        Paragraph::new(Span::styled(rest, surface::dim())),
+        Rect::new(x, y, width, 1),
+    );
+}
+
+/// A panel area sized for the old dialog chrome: one title row over the body.
+pub(super) fn panel_at_bottom(screen: Rect, height: u16) -> Rect {
+    ui::pane::at_bottom(screen, height + 1)
+}
+
+/// Frame a panel and return its body. Key hints go to the footer row.
+pub(super) fn dialog(frame: &mut Frame<'_>, area: Rect, title: &str, footer: &str) -> Rect {
+    Pane::new(title)
+        .keys(Keys::parse(footer))
+        .render(frame, area)
 }
 
 fn clear_themed(frame: &mut Frame<'_>, area: Rect) {
@@ -1066,4 +543,16 @@ pub(super) fn message(frame: &mut Frame<'_>, title: &str, text: &str, footer: &s
     let area = panel_at_bottom(frame.area(), height);
     let inner = dialog(frame, area, title, footer);
     frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
+}
+
+/// An attachment opened from the tray: its lines in a panel, under a title,
+/// with the keys that close it.
+fn preview(frame: &mut Frame<'_>, title: &str, lines: &[Line<'static>]) {
+    let height = lines.len().clamp(1, 12) as u16 + 3;
+    let area = panel_at_bottom(frame.area(), height);
+    let inner = dialog(frame, area, title, "⏎ Close · Esc Close");
+    frame.render_widget(
+        Paragraph::new(lines.to_vec()).wrap(Wrap { trim: false }),
+        inner,
+    );
 }

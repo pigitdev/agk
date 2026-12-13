@@ -6,7 +6,29 @@ use rmcp::{ClientHandler, ServiceExt, model::CallToolRequestParams};
 use serde_json::Value;
 
 fn agk() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_agk"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agk"));
+    command
+        .env(
+            "AGK_CACHE_DIR",
+            std::env::temp_dir().join("agk-interface-cli-cache"),
+        )
+        // Sessions opened here go on this list, not the developer's.
+        .env(
+            "AGK_CONFIG_DIR",
+            std::env::temp_dir().join("agk-interface-cli-config"),
+        )
+        .env("AGK_MODELS_DEV", "0");
+    command
+}
+
+#[test]
+fn version_prints_the_package_version() {
+    let output = agk().arg("--version").output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        format!("agk {}", env!("CARGO_PKG_VERSION"))
+    );
 }
 
 #[test]
@@ -63,6 +85,8 @@ async fn mcp_lists_models_and_only_sessions_in_its_workspace() {
         .arg("--session-root")
         .arg(sessions.path())
         .args(["--provider", "gemini", "--allow-model", "gemini-3.8-flash"])
+        .env("AGK_CACHE_DIR", sessions.path().join("model-cache"))
+        .env("AGK_MODELS_DEV", "0")
         .env_remove("GEMINI_MODEL")
         .env(
             "GEMINI_BASE_URL",
@@ -115,6 +139,7 @@ async fn openai_and_openrouter_use_their_own_environment_credentials_and_model_i
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let workspace = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
     let server = MockServer::start().await;
     for (provider, prefix, model) in [
         ("openai", "OPENAI", "gpt-5-mini"),
@@ -157,6 +182,8 @@ async fn openai_and_openrouter_use_their_own_environment_credentials_and_model_i
             .arg(workspace.path())
             .args(["--format", "stream-jsonl", "Test the fixture"])
             .env_clear()
+            .env("AGK_CACHE_DIR", cache.path())
+            .env("AGK_MODELS_DEV", "0")
             .env(format!("{prefix}_API_KEY"), &key)
             .env(
                 format!("{prefix}_BASE_URL"),

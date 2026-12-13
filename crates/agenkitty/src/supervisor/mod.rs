@@ -6,3 +6,4 @@ pub use runtime::{
     AgentRunOptions, AgentRunReport, FrameworkRunner, LiveRun, QwenProviderConfig, RunHandle,
 };
 pub(crate) use runtime::{mock_builder, qwen_builder};
+pub(crate) use session_title::{is_small_talk, preview as prompt_preview};

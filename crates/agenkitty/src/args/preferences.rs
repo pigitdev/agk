@@ -74,6 +74,29 @@ pub(super) fn record_prompt(path: &Path, prompt: &str) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn load_command_history(path: Option<&Path>) -> Vec<agk_tui::CommandUse> {
+    path.and_then(|path| fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Count one more run of a command, such as `/model`, for the command list.
+pub(super) fn record_command(path: &Path, name: &str) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("AGK command history directory is required")?;
+    fs::create_dir_all(parent)?;
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    let mut history = load_command_history(Some(path));
+    agk_tui::CommandUse::record(&mut history, name, 64);
+    save(path, &serde_json::to_vec(&history)?)
+}
+
 pub(super) fn record_model(
     path: &Path,
     model: &str,
@@ -123,4 +146,26 @@ pub(super) fn claim_model_notice(path: &Path, model: &str, day: u64) -> Result<b
     seen.insert(model.to_owned(), day);
     save(path, &serde_json::to_vec(&seen)?)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_history_counts_repeats_and_keeps_the_newest_last() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("command-history.json");
+        assert!(load_command_history(Some(&path)).is_empty());
+        for name in ["/model", "/diff", "/model"] {
+            record_command(&path, name)?;
+        }
+        let history = load_command_history(Some(&path));
+        let names: Vec<_> = history
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.count))
+            .collect();
+        assert_eq!(names, [("/diff", 1), ("/model", 2)]);
+        Ok(())
+    }
 }

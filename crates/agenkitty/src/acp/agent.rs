@@ -23,6 +23,7 @@ use super::approvals::{ClientApprover, RememberedApprovals};
 use super::replay;
 use super::rpc::{self, Request, error, success, update, write_frame};
 use super::turn::{Turn, Update};
+use super::usage;
 
 const SESSION_PAGE_SIZE: usize = 50;
 const STEER_CAPABILITY: &str = "io.github.pigitdev.agk/steering";
@@ -155,6 +156,8 @@ enum PromptBlock {
         data: String,
         mime_type: String,
         uri: Option<String>,
+        #[serde(rename = "_meta", default)]
+        meta: Value,
     },
     #[serde(other)]
     Unsupported,
@@ -209,6 +212,7 @@ impl PromptBlock {
                 data,
                 mime_type,
                 uri,
+                meta,
             } => {
                 if let Some(uri) = uri {
                     let uri = url::Url::parse(&uri)?;
@@ -216,7 +220,11 @@ impl PromptBlock {
                         validate_inline_file_uri(runner.attachment_root()?, &uri)?;
                     }
                 }
-                content.image(&mime_type, &data)
+                content.image(&mime_type, &data)?;
+                if let Some(name) = meta[super::replay::ATTACHMENT_NAME_META].as_str() {
+                    content.name_last_image(name);
+                }
+                Ok(())
             }
             Self::Unsupported => anyhow::bail!("unsupported prompt content type"),
         }
@@ -228,7 +236,47 @@ struct Session {
     options: AgentRunOptions,
     configuration: Option<Value>,
     approvals: Arc<RememberedApprovals>,
-    title_attempted: bool,
+    naming: Naming,
+}
+
+/// How many of a session's prompts automatic naming reads before it stops.
+const NAMING_PROMPTS: usize = 3;
+
+/// How far automatic naming has got for one session.
+#[derive(Default)]
+struct Naming {
+    /// The session has a title, from the model or the user.
+    done: bool,
+    /// Prompts asked so far, at most [`NAMING_PROMPTS`]. A greeting doesn't
+    /// name a session, and a turn that didn't finish doesn't end naming, so
+    /// the next prompt tries again with all of them.
+    prompts: Vec<String>,
+}
+
+impl Naming {
+    fn opened(identity: Option<&agenkitty_core::SessionIdentity>) -> Self {
+        Self {
+            done: identity.is_some_and(|identity| identity.title.is_some()),
+            prompts: identity
+                .and_then(|identity| identity.preview.clone())
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    /// Record a prompt and say whether its turn should try to name the
+    /// session, with which prompts.
+    fn prompt(&mut self, text: String) -> Option<Vec<String>> {
+        if self.done || self.prompts.len() >= NAMING_PROMPTS || text.trim().is_empty() {
+            return None;
+        }
+        self.prompts.push(text);
+        let asked = !self
+            .prompts
+            .iter()
+            .all(|prompt| crate::supervisor::is_small_talk(prompt));
+        asked.then(|| self.prompts.clone())
+    }
 }
 
 struct Agent {
@@ -354,6 +402,9 @@ async fn serve(
             }
             Some((session, title)) = titles.next(), if !titles.is_empty() => {
                 if let Some(title) = title {
+                    if let Some(entry) = agent.sessions.get_mut(&session) {
+                        entry.naming.done = true;
+                    }
                     write_frame(&mut output, &json!({
                         "jsonrpc":"2.0","method":SESSION_TITLE_EVENT,
                         "params":{"sessionId":session,"title":title}
@@ -405,12 +456,12 @@ async fn serve(
                         write_frame(&mut output, &response).await?;
                         if titles.len() < 4
                             && response["result"]["stopReason"] == "end_turn"
-                            && let Some(prompt) = title_prompt
+                            && let Some(prompts) = title_prompt
                             && let Some(session) = agent.sessions.get(&session_id)
                         {
                             let runner = session.runner.clone();
                             titles.push(Box::pin(async move {
-                                let title = runner.generate_session_title(&session_id, &prompt).await;
+                                let title = runner.generate_session_title(&session_id, &prompts).await;
                                 (session_id, title)
                             }));
                         }
@@ -489,6 +540,7 @@ impl Agent {
                     .await?
             }
             "session/list" => self.list_sessions(id, params).await,
+            usage::USAGE_SUMMARY_REQUEST => self.usage_summary(id, params).await,
             "session/set_config_option" => self.set_config_option(id, params).await,
             CATALOG_REQUEST => self.session_catalog(id, &params).await,
             "_io.github.pigitdev.agk/session/rename" => {
@@ -662,6 +714,19 @@ impl Agent {
             OpenMode::New => json!({"sessionId":session_id}),
             OpenMode::Load | OpenMode::Resume => json!({}),
         };
+        // Measure the context now, with today's model and tools, so the gauge
+        // is right before the first turn. A new session's client learns its
+        // ID from this response, so the measurement rides in it.
+        if let Ok(usage) = runner.session_usage(&session_id, &options).await {
+            if matches!(mode, OpenMode::New) {
+                if self.usage_extension {
+                    result["_meta"][rpc::USAGE_CAPABILITY] = json!(usage);
+                }
+            } else if let Some(frame) = rpc::usage_frame(&session_id, &usage, self.usage_extension)
+            {
+                write_frame(output, &frame).await?;
+            }
+        }
         if let Some(config) = &config_options {
             result["configOptions"] = config.clone();
         }
@@ -679,7 +744,7 @@ impl Agent {
                 options,
                 configuration: config_options,
                 approvals: Arc::default(),
-                title_attempted: title.is_some(),
+                naming: Naming::opened(identity.as_ref()),
             },
         );
         if let Some(previous) = previous {
@@ -862,7 +927,18 @@ impl Agent {
                 if change.profile.is_some() {
                     session.approvals = Arc::default();
                 }
-                success(id, json!({"configOptions":config_options}))
+                let mut result = json!({"configOptions":config_options});
+                // A new model has its own window, so the client gets the
+                // context measured against it.
+                if change.model.is_some()
+                    && let Ok(usage) = session
+                        .runner
+                        .session_usage(&params.session_id, &session.options)
+                        .await
+                {
+                    result["_meta"][rpc::USAGE_CAPABILITY] = json!(usage);
+                }
+                success(id, result)
             }
             _ => error(
                 id,
@@ -896,6 +972,39 @@ impl Agent {
         }
     }
 
+    async fn usage_summary(&self, id: Value, params: Value) -> Value {
+        let params = if params.is_null() {
+            usage::SummaryParams::default()
+        } else {
+            let Ok(params) = serde_json::from_value::<usage::SummaryParams>(params) else {
+                return error(id, -32602, "Invalid usage summary parameters");
+            };
+            params
+        };
+        if params.cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
+            return error(id, -32602, "Usage cwd must be an absolute directory");
+        }
+        let cwd = params.cwd.unwrap_or_else(|| PathBuf::from("."));
+        let Ok(cwd) = canonical_workspace(&cwd) else {
+            return error(id, -32602, "Usage cwd must be an absolute directory");
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            });
+        match self.options.usage_hosts(&cwd) {
+            Ok(hosts) => {
+                let project = (!params.all_workspaces).then(|| cwd.to_string_lossy().into_owned());
+                match usage::summary(&hosts, project, params.since_ms, now_ms).await {
+                    Ok(summary) => success(id, summary),
+                    Err(_) => error(id, -32603, "AGK could not read session usage"),
+                }
+            }
+            Err(_) => error(id, -32603, "AGK could not open session metadata"),
+        }
+    }
+
     async fn list_sessions(&self, id: Value, params: Value) -> Value {
         const RECENT: &str = "io.github.pigitdev.agk/recentSessions";
         let params = if params.is_null() {
@@ -913,7 +1022,7 @@ impl Agent {
         let Ok(cwd) = canonical_workspace(&cwd) else {
             return error(id, -32602, "Session cwd must be an absolute directory");
         };
-        let mut sessions = match self.options.session_host(&cwd) {
+        let sessions = match self.options.session_host(&cwd) {
             Ok(Some(host)) => {
                 let filter = SessionListFilter::local(Some(cwd.to_string_lossy().into_owned()));
                 match host.list_identities(filter).await {
@@ -925,6 +1034,24 @@ impl Agent {
             Err(_) => return error(id, -32603, "AGK could not open session metadata"),
         };
         let recent = params.meta[RECENT] == true;
+        // The recent list leaves out a session where nothing was asked, so
+        // opening AGK and closing it again leaves no row behind. A plain list
+        // keeps it: a client may show a session it has just created.
+        let mut prompts = HashMap::new();
+        let mut sessions = if recent {
+            let threads = self.options.thread_root(&cwd);
+            let mut asked = Vec::with_capacity(sessions.len());
+            for entry in sessions {
+                let counted = super::session_list::prompts(&threads, &entry).await;
+                if counted.count > 0 {
+                    prompts.insert(entry.thread_id.clone(), counted);
+                    asked.push(entry);
+                }
+            }
+            asked
+        } else {
+            sessions
+        };
         if recent {
             sessions.sort_by(|left, right| {
                 right
@@ -945,14 +1072,27 @@ impl Agent {
         let entries: Vec<_> = page
             .iter()
             .map(|entry| {
+                let asked = prompts.remove(&entry.thread_id).unwrap_or_default();
                 let mut info = json!({"sessionId":entry.thread_id,"cwd":cwd});
-                if let Some(title) = entry.display_title() {
+                // An untitled session is known by its first prompt.
+                if let Some(title) = entry
+                    .title
+                    .as_deref()
+                    .or(asked.first.as_deref())
+                    .or(entry.preview.as_deref())
+                {
                     info["title"] = json!(title);
                 }
                 if recent {
+                    let short = |text: Option<String>| {
+                        text.map(|text| crate::tools::session::redact_text_to_limit(&text, 256))
+                    };
                     info["_meta"][RECENT] = json!({
                         "model":entry.model,"lastActiveAtMs":entry.last_active_at_ms,
-                        "preview":entry.preview.as_deref().map(|text| crate::tools::session::redact_text_to_limit(text, 256))
+                        "titled":entry.title.is_some(),
+                        "preview":short(asked.first),
+                        "latestPrompt":short(asked.latest),
+                        "promptCount":asked.count,
                     });
                 }
                 info
@@ -1008,11 +1148,11 @@ impl Agent {
         }
         let mut context = PromptContent::default();
         for block in prompt.prompt {
-            if block.append(&mut context, &session.runner).is_err() {
+            if let Err(fault) = block.append(&mut context, &session.runner) {
                 return Some(error(
                     id,
                     -32602,
-                    "Prompt attachment exceeds limits or is unavailable in this workspace",
+                    &format!("Prompt attachment can't be used: {fault}"),
                 ));
             }
         }
@@ -1045,9 +1185,8 @@ impl Agent {
             self.usage_extension,
             self.turn_details,
         );
-        if self.automatic_titles && !session.title_attempted && !title_prompt.trim().is_empty() {
-            session.title_attempted = true;
-            turn.title_prompt = Some(title_prompt);
+        if self.automatic_titles {
+            turn.title_prompt = session.naming.prompt(title_prompt);
         }
         self.active.push_back(turn);
         None

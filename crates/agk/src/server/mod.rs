@@ -5,6 +5,7 @@ pub mod agent;
 pub mod artifact;
 pub mod bridge;
 pub mod catalog;
+mod catalogue_cache;
 mod code_mode;
 pub mod context;
 pub mod credentials;
@@ -54,9 +55,11 @@ pub use async_trait::async_trait;
 pub use bridge::{PublicFlowError, stream_filter};
 pub use catalog::{
     GenerationKind, GenerationModel, ImageGenerationConfig, VideoGenerationConfig,
-    generation_models, lookup_generation,
+    generation_models,
 };
-pub use code_mode::{CODE_MODE_TOOL_ID, CodeModeInput, CodeModeTool};
+pub use code_mode::{
+    CODE_MODE_TOOL_ID, CodeCellHost, CodeModeInput, CodeModeTool, serve_code_cell,
+};
 pub use context::{AiContext, AiToolContext, AppState, EmbedContext, RetrievalContext};
 pub use credentials::{EnvCredentials, ProviderCredential, ProviderCredentials, SecretString};
 pub use embed::{AiEmbedder, DynEmbedder, EmbedderRegistry};
@@ -68,7 +71,9 @@ pub use model_registry::{
     DEFAULT_MODEL_REFRESH_INTERVAL, ModelRegistry, ModelRegistryBuilder, ModelSource, PriceSource,
     RefreshFailure, RefreshFailureReason, RefreshReport, RefreshSourceKind,
 };
-pub use model_sources::{FilePrices, ModelsDev, OpenAiModelSource, OpenRouterModelSource};
+pub use model_sources::{
+    FilePrices, MODELS_DEV_URL, ModelsDev, OpenAiModelSource, OpenRouterModelSource,
+};
 #[doc(hidden)]
 pub use model_sources::{ModelDiscoveryHttp, model_limit, model_rows, model_time};
 pub use oauth::{

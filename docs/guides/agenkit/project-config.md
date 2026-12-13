@@ -1,0 +1,93 @@
+# Project configuration
+
+AGK reads `.agenkitty/config.toml` in the project root. The file is optional: without it, every setting has its default. AGK rejects an unknown or misspelled key with an error that names the file, so a typo never runs under the defaults. `agk doctor` reports whether the file is valid.
+
+Each section can be partial. A key that is left out keeps its default.
+
+```toml
+[policy]
+command_mode = "ask"
+
+[workspace]
+writable_roots = ["/media/backup/cargo-target"]
+
+[sandbox]
+network = true
+
+[web]
+search_model = "claude-sonnet-5-5"
+
+[titles]
+model = "claude-haiku-5-5"
+```
+
+## `[policy]`
+
+These keys set how tools of each class are approved. Each one takes `"allow"`, `"ask"`, or `"deny"`. If a key is unset, each tool keeps the mode it declares for itself.
+
+| Key | Tools it covers |
+| --- | --- |
+| `read_mode` | Tools that read files and project state. |
+| `write_mode` | Tools that change files. |
+| `command_mode` | Tools that run commands. |
+| `network_mode` | Tools that make network requests. |
+
+The class settings never change secret tools or MCP tools, which keep their own approval rules. The permission mode chosen in the TUI or on the command line also applies.
+
+## `[workspace]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `writable_roots` | `["."]` | Folders that commands run by the process tools may write to, besides the workspace and `/tmp`. Relative paths resolve against the project root. Write home folders as full paths, because `~` is not expanded. A folder that does not exist is not granted. |
+
+This release reads the `root`, `include`, and `exclude` keys but does not use them.
+
+## `[sandbox]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `network` | `false` | Lets commands run by the process tools open network sockets. This setting also lets a command reach local servers outside the sandbox, such as a compiler cache. |
+
+## `[skills]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | Loads Agent Skills. |
+| `roots` | `[".agents/skills", ".claude/skills"]` | Folders searched for skills, in order. When two skills have the same name, the one in the earlier folder wins. Relative paths resolve against the project root. |
+| `index_byte_budget` | `16384` | Bytes of skill descriptions included in every system prompt. |
+| `entry_byte_cap` | `1536` | Bytes of one skill's description and `when_to_use` in that index. |
+| `body_byte_limit` | `65536` | Bytes of a skill body that `skill.use` returns. A longer body is cut, and the cut is reported. |
+
+## `[web]`
+
+These settings apply to the provider web tools: `web.search`, `research.start`, and `research.status`. Each limit is unset by default, which means no limit.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `search_model` | the session's model | The model that `web.search` uses, from the session's provider, for example `claude-sonnet-5-5`. A model listed without web search makes the tool fail before it sends anything, and the error names this key. |
+| `research_agent` | the agent this release was tested with | The Gemini Deep Research agent that `research.start` runs. |
+| `max_reply_bytes` | no limit | The largest provider reply, in bytes, that a web tool reads before it fails. |
+| `max_output_tokens` | no limit | Output tokens for one search answer. If unset, the field is left out of the request. Anthropic requires the field, so its requests use the model's output limit from the model list. |
+| `max_searches` | no limit | Searches the provider may run for one `web.search` call. Only Anthropic supports this setting. |
+
+When `search_model` is unset, `web.search` starts with the session's model. With Anthropic, OpenAI, and Qwen, a reply shows whether the model searched. If the model answers without searching, or the endpoint refuses it, `web.search` asks the other chat models in the provider's own model list, which is what the account's plan offers. It asks models seen searching first, then models listed with tool use, newest first. The answer names the model that searched and says that it replaced the session's model. AGK remembers which models searched at each endpoint, in `web-search-<hash>.json` in the model cache, so later searches go straight to a model that searches. Gemini and OpenRouter search with every model, so they ask only the session's model. A `search_model` you set is the only model asked.
+
+## `[titles]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `model` | the session's model | The model that names sessions, for example `claude-haiku-5-5`. A name without a provider uses the session's provider. |
+
+## `[agent]`
+
+This release reads the `id`, `model`, `instructions`, `tools`, and `max_steps_per_turn` keys but does not use them. Choose the model with `--model` or in the TUI. AGK reads instructions from `AGENTS.md` and `.agenkitty/instructions.md`.
+
+## Settings outside this file
+
+The command line and environment variables control model discovery:
+
+- `--models-url` or `AGK_MODELS_URL` sets the model catalogue address.
+- `--no-models-dev` or `AGK_MODELS_DEV=0` turns the catalogue off.
+- `--provider-limits` or `AGK_PROVIDER_LIMITS=1` uses the provider's own limits when the catalogue has none.
+
+See the [model registry guide](model-registry.md) for details.

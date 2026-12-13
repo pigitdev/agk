@@ -15,6 +15,9 @@ use super::rpc::{
     with_tool_result, with_tool_text, write_frame,
 };
 
+/// The name a client gave an attached image, kept in a block's `_meta`.
+pub(super) const ATTACHMENT_NAME_META: &str = "io.github.pigitdev.agk/attachmentName";
+
 /// Replay transcript text and tool events in each recorded turn's order.
 pub(super) async fn write_replay(
     output: &mut (impl AsyncWrite + Unpin),
@@ -177,7 +180,7 @@ async fn write_text(
                     };
                     let mut chunk = json!({"sessionUpdate":kind,"content":{"type":"image","mimeType":media.media_type,"data":data}});
                     if let Some(name) = &media.name {
-                        chunk["_meta"]["io.github.pigitdev.agk/attachmentName"] =
+                        chunk["_meta"][ATTACHMENT_NAME_META] =
                             json!(redact_text_to_limit(name, 256));
                     }
                     chunk

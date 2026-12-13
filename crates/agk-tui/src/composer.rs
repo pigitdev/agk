@@ -45,6 +45,56 @@ impl Composer {
         &self.draft
     }
 
+    /// The caret's byte offset in the draft.
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    /// The caret's visual row and column at the editor's current width.
+    pub fn caret_row(&mut self) -> (usize, usize) {
+        if self.editor_width == 0 {
+            return (0, 0);
+        }
+        let (_, position) = self.viewport(self.editor_width.max(1), usize::MAX);
+        position
+    }
+
+    pub fn recall_is_active(&self) -> bool {
+        self.recall.is_some()
+    }
+
+    /// How many edits a run of ^Z would undo, so another editor sharing the
+    /// draft can tell whether its own edit is the next to go.
+    pub fn undo_depth(&self) -> usize {
+        self.undo.len()
+    }
+
+    /// Replace a range of the draft as one recorded edit, moving the caret to
+    /// the end of what was inserted. The attachment tray edits its marks this
+    /// way, so they undo with the rest of the draft.
+    pub fn splice(&mut self, start: usize, end: usize, replacement: &str) {
+        self.flush();
+        self.paste.clear_after_explicit_paste();
+        self.edit(start, end, replacement);
+    }
+
+    /// Replace the whole draft as one recorded edit, keeping the caret where
+    /// it was when the text around it still matches.
+    pub fn replace_all(&mut self, text: &str) {
+        self.flush();
+        self.paste.clear_after_explicit_paste();
+        self.recall = None;
+        if text == self.draft {
+            return;
+        }
+        let caret = self.cursor.min(text.len());
+        self.edit(0, self.draft.len(), text);
+        if self.draft.get(..caret) == Some(&text[..caret]) && text.is_char_boundary(caret) {
+            self.cursor = caret;
+            self.align_caret();
+        }
+    }
+
     pub fn file_mention(&self) -> Option<(Range<usize>, &str)> {
         let before = &self.draft[..self.cursor];
         let start = before.rfind(char::is_whitespace).map_or(0, |pos| {
@@ -224,8 +274,17 @@ impl Composer {
             KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => self.line_edge(false),
             KeyCode::Home => self.line_edge(true),
             KeyCode::End => self.line_edge(false),
-            KeyCode::Backspace => self.delete(self.previous_boundary(), self.cursor),
-            KeyCode::Delete => self.delete(self.cursor, self.next_boundary()),
+            KeyCode::Backspace => {
+                // A mark deletes as one unit; the image stays in the tray.
+                let start = crate::app::attachments::mark_ending_at(&self.draft, self.cursor)
+                    .map_or_else(|| self.previous_boundary(), |mark| mark.start);
+                self.delete(start, self.cursor);
+            }
+            KeyCode::Delete => {
+                let end = crate::app::attachments::mark_starting_at(&self.draft, self.cursor)
+                    .map_or_else(|| self.next_boundary(), |mark| mark.end);
+                self.delete(self.cursor, end);
+            }
             _ if Action::KillStart.matches(key) => {
                 let start = self.draft[..self.cursor]
                     .rfind('\n')

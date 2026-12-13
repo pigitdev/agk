@@ -10,12 +10,10 @@ use crate::tools::fs::common::{
     checked_descendant_target_path, checked_existing_entry_path, open_workspace_file,
 };
 
-const MAX_FILE_BYTES: usize = 64 * 1024;
-const MAX_CONTEXT_BYTES: usize = 256 * 1024;
-const MAX_ATTACHMENTS: usize = 16;
+// Attachments have no count or size cap of their own: the provider refuses
+// an image it cannot take, and a prompt too large for the model's context
+// window ends the turn as full rather than being cut here.
 const ATTACHMENT: &str = "prompt attachment";
-const MAX_IMAGES: usize = 4;
-pub(crate) const MAX_IMAGE_BYTES: usize = 512 * 1024;
 
 #[derive(Debug)]
 pub(crate) struct UnsupportedImageModel;
@@ -47,10 +45,6 @@ pub(crate) fn has_images(content: &Content) -> bool {
 #[derive(Default)]
 pub(crate) struct PromptContent {
     parts: Vec<ContentPart>,
-    attachment_bytes: usize,
-    attachments: usize,
-    image_bytes: usize,
-    images: usize,
 }
 
 impl PromptContent {
@@ -64,10 +58,8 @@ impl PromptContent {
     }
 
     pub fn file(&mut self, root: &Path, path: &Path) -> Result<()> {
-        self.check_budget(0)?;
         let relative = relative_path(root, path)?;
-        let bytes = read_attachment(root, relative, MAX_FILE_BYTES)?;
-        self.check_budget(bytes.len())?;
+        let bytes = read_attachment(root, relative)?;
         let text = String::from_utf8(bytes).context("attachment must be UTF-8 text")?;
         self.add_attachment(relative, text)
     }
@@ -76,9 +68,17 @@ impl PromptContent {
         self.add_image(mime, decode_image(mime, data)?)
     }
 
+    /// Names the image just added, as the client called it, so a replayed
+    /// session shows the name rather than a bare "attachment".
+    pub fn name_last_image(&mut self, name: &str) {
+        if let Some(ContentPart::Media(media)) = self.parts.last_mut() {
+            media.name = Some(name.to_owned());
+        }
+    }
+
     pub fn image_file(&mut self, root: &Path, path: &Path) -> Result<()> {
         let relative = relative_path(root, path)?;
-        let bytes = read_attachment(root, relative, MAX_IMAGE_BYTES)?;
+        let bytes = read_attachment(root, relative)?;
         let mime = image_mime(&bytes).context("unsupported image format")?;
         self.add_image(mime, bytes)?;
         if let Some(ContentPart::Media(media)) = self.parts.last_mut() {
@@ -90,13 +90,6 @@ impl PromptContent {
     }
 
     fn add_image(&mut self, mime: &str, bytes: Vec<u8>) -> Result<()> {
-        ensure!(
-            self.images < MAX_IMAGES
-                && self.image_bytes.saturating_add(bytes.len()) <= MAX_IMAGE_BYTES,
-            "image attachments exceed the limit"
-        );
-        self.images += 1;
-        self.image_bytes += bytes.len();
         self.parts.push(ContentPart::Media(MediaPart {
             media_type: mime.to_owned(),
             url: None,
@@ -140,10 +133,6 @@ impl PromptContent {
         blob: &str,
         root: Option<&Path>,
     ) -> Result<()> {
-        ensure!(
-            blob.len() <= MAX_FILE_BYTES.div_ceil(3) * 4,
-            "embedded text blob exceeds the byte limit"
-        );
         let bytes = base64_decode(blob).context("invalid embedded text base64")?;
         self.embedded(
             uri,
@@ -157,27 +146,11 @@ impl PromptContent {
         Content::from_parts(self.parts)
     }
 
-    fn check_budget(&self, bytes: usize) -> Result<()> {
-        ensure!(
-            self.attachments < MAX_ATTACHMENTS,
-            "too many prompt attachments"
-        );
-        ensure!(
-            bytes <= MAX_FILE_BYTES
-                && self.attachment_bytes.saturating_add(bytes) <= MAX_CONTEXT_BYTES,
-            "prompt attachment exceeds the byte limit"
-        );
-        Ok(())
-    }
-
     fn add_attachment(&mut self, label: &str, text: String) -> Result<()> {
-        self.check_budget(text.len())?;
         ensure!(
             !text.contains('\0'),
             "attachment must be UTF-8 text without NUL bytes"
         );
-        self.attachments += 1;
-        self.attachment_bytes += text.len();
         self.text(format!(
             "[Attached context {label:?}]\n{text}\n[/Attached context]"
         ));
@@ -185,7 +158,7 @@ impl PromptContent {
     }
 }
 
-fn read_attachment(root: &Path, relative: &str, limit: usize) -> Result<Vec<u8>> {
+fn read_attachment(root: &Path, relative: &str) -> Result<Vec<u8>> {
     let absolute = checked_existing_entry_path(root, relative, ATTACHMENT, false)?;
     ensure!(absolute.is_file(), "attachment must be a regular file");
     let file = open_workspace_file(root, &absolute).context("open workspace attachment")?;
@@ -194,8 +167,8 @@ fn read_attachment(root: &Path, relative: &str, limit: usize) -> Result<Vec<u8>>
         "attachment must be a regular file"
     );
     let mut bytes = Vec::new();
-    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= limit, "attachment exceeds the byte limit");
+    let mut file = file;
+    file.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -246,13 +219,9 @@ fn image_mime(bytes: &[u8]) -> Option<&'static str> {
 }
 
 pub(crate) fn decode_image(mime: &str, data: &str) -> Result<Vec<u8>> {
-    ensure!(
-        data.len() <= MAX_IMAGE_BYTES.div_ceil(3) * 4,
-        "image attachment exceeds the byte limit"
-    );
     let bytes = base64_decode(data).context("invalid image base64")?;
     ensure!(
-        bytes.len() <= MAX_IMAGE_BYTES && image_mime(&bytes) == Some(mime),
+        image_mime(&bytes) == Some(mime),
         "image attachment has an unsupported format or incorrect MIME type"
     );
     Ok(bytes)

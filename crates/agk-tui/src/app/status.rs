@@ -60,6 +60,17 @@ pub(crate) fn frame_interval() -> Duration {
     }
 }
 
+/// The tab title's turning glyph while a turn runs: a quarter turn a frame,
+/// one full turn a second. It leads the title so a narrow tab still shows it.
+const TITLE_FRAMES: [char; 4] = ['◐', '◓', '◑', '◒'];
+pub(crate) const TITLE_FRAME: Duration = Duration::from_millis(250);
+
+pub(crate) fn title_spinner(elapsed: Duration) -> char {
+    let frame = elapsed.as_millis() / TITLE_FRAME.as_millis();
+    let index = usize::try_from(frame % TITLE_FRAMES.len() as u128).unwrap_or_default();
+    TITLE_FRAMES[index]
+}
+
 pub(super) fn activity_dot(elapsed: Duration) -> Span<'static> {
     let visible = (elapsed.as_millis() / DOT_INTERVAL.as_millis()).is_multiple_of(2);
     Span::styled(if visible { "● " } else { "  " }, surface::accent())
@@ -128,6 +139,18 @@ fn rgb_color((r, g, b): (u8, u8, u8)) -> ratatui::style::Color {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_title_glyph_turns_a_quarter_each_frame_and_comes_round() {
+        let frames: String = (0..5)
+            .map(|frame| super::title_spinner(super::TITLE_FRAME * frame))
+            .collect();
+        assert_eq!(frames, "◐◓◑◒◐");
+        assert_eq!(
+            super::title_spinner(super::TITLE_FRAME + super::TITLE_FRAME / 2),
+            '◓'
+        );
+    }
+
     use super::*;
 
     #[test]

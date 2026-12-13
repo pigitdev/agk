@@ -4,6 +4,8 @@ mod agent;
 mod approvals;
 mod replay;
 mod rpc;
+mod session_list;
 mod turn;
+mod usage;
 
 pub(crate) use agent::{run, run_stream};

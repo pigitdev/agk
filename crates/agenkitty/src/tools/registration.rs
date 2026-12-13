@@ -1,7 +1,12 @@
 use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use agenkitty_core::config::AgenkittyConfig;
 use agk::server::AgenkitBuilder;
+#[cfg(unix)]
+use agk_core::AgenkitError;
 use agk_core::AgenkitResult;
 
 use super::{
@@ -103,6 +108,7 @@ pub fn register_tools_with_all_runtimes_and_artifacts(
     Ok(register_project_tools(
         builder,
         root,
+        &AgenkittyConfig::default(),
         session_runtime,
         memory_runtime,
         secret_runtime,
@@ -120,6 +126,7 @@ pub(crate) struct RegisteredProjectTools {
 fn register_project_tools(
     builder: AgenkitBuilder,
     root: impl AsRef<Path>,
+    config: &AgenkittyConfig,
     session_runtime: Arc<SessionRuntime>,
     memory_runtime: Arc<MemoryRuntime>,
     secret_runtime: Arc<SecretRuntime>,
@@ -140,10 +147,12 @@ fn register_project_tools(
         root,
         &ProcessToolConfig {
             secret_runtime: Some(secret_runtime),
-            ..ProcessToolConfig::default()
+            ..command_sandbox(root, config)?
         },
         processes.clone(),
     )?;
+    #[cfg(not(unix))]
+    let _ = config;
     Ok(RegisteredProjectTools {
         builder,
         #[cfg(unix)]
@@ -167,6 +176,7 @@ pub fn register_tools_with_all_runtimes_artifacts_and_skills(
     Ok(register_project_tools_with_skills(
         builder,
         root,
+        &AgenkittyConfig::default(),
         session_runtime,
         memory_runtime,
         secret_runtime,
@@ -176,9 +186,11 @@ pub fn register_tools_with_all_runtimes_artifacts_and_skills(
     .builder)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn register_project_tools_with_skills(
     builder: AgenkitBuilder,
     root: impl AsRef<Path>,
+    config: &AgenkittyConfig,
     session_runtime: Arc<SessionRuntime>,
     memory_runtime: Arc<MemoryRuntime>,
     secret_runtime: Arc<SecretRuntime>,
@@ -188,6 +200,7 @@ pub(crate) fn register_project_tools_with_skills(
     let mut registration = register_project_tools(
         builder,
         root,
+        config,
         session_runtime,
         memory_runtime,
         secret_runtime,
@@ -195,4 +208,67 @@ pub(crate) fn register_project_tools_with_skills(
     )?;
     registration.builder = register_skill_tools(registration.builder, skill_runtime);
     Ok(registration)
+}
+
+/// The project's `[workspace] writable_roots` and `[sandbox] network`, as the
+/// process tools' sandbox settings. The workspace and `/tmp` stay writable
+/// either way.
+#[cfg(unix)]
+fn command_sandbox(root: &Path, config: &AgenkittyConfig) -> AgenkitResult<ProcessToolConfig> {
+    let extra_writable_roots = config
+        .workspace
+        .writable_roots
+        .iter()
+        .map(|path| {
+            if path.starts_with("~") {
+                return Err(AgenkitError::config(format!(
+                    "workspace.writable_roots: write `{}` as a full path; `~` is not expanded",
+                    path.display()
+                )));
+            }
+            Ok(if path.is_absolute() {
+                path.clone()
+            } else {
+                root.join(path)
+            })
+        })
+        .filter(|path| path.as_deref() != Ok(root))
+        .collect::<AgenkitResult<Vec<PathBuf>>>()?;
+    Ok(ProcessToolConfig {
+        extra_writable_roots,
+        allow_network: config.sandbox.network,
+        ..ProcessToolConfig::default()
+    })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_project_config_sets_where_commands_write_and_whether_they_reach_the_network() {
+        let root = Path::new("/work/project");
+        let defaults = command_sandbox(root, &AgenkittyConfig::default()).unwrap();
+        assert!(defaults.extra_writable_roots.is_empty());
+        assert!(!defaults.allow_network);
+
+        let config: AgenkittyConfig = toml::from_str(
+            "[workspace]\nwritable_roots = [\".\", \"build\", \"/mnt/cache\"]\n\n[sandbox]\nnetwork = true\n",
+        )
+        .unwrap();
+        let sandbox = command_sandbox(root, &config).unwrap();
+        assert_eq!(
+            sandbox.extra_writable_roots,
+            [
+                PathBuf::from("/work/project/build"),
+                PathBuf::from("/mnt/cache")
+            ]
+        );
+        assert!(sandbox.allow_network);
+
+        let tilde: AgenkittyConfig =
+            toml::from_str("[workspace]\nwritable_roots = [\"~/cache\"]\n").unwrap();
+        let error = command_sandbox(root, &tilde).unwrap_err().to_string();
+        assert!(error.contains("full path"), "{error}");
+    }
 }

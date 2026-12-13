@@ -136,7 +136,12 @@ async fn native_listing_drives_adaptive_thinking_and_keeps_good_data_on_failures
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     let provider = AnthropicProvider::new("anthropic", &key).with_base_url(&base);
-    let source = Arc::new(provider.model_source().unwrap());
+    let source = Arc::new(
+        provider
+            .model_source()
+            .and_then(|source| source.with_timeouts(Duration::from_secs(5), Duration::from_secs(1)))
+            .unwrap(),
+    );
     let detail = source.get("moon-model").await.unwrap();
     assert_eq!(detail.display_name.as_deref(), Some("Fixture Moon"));
     assert_eq!(detail.family.as_deref(), Some("opus"));

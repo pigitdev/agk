@@ -75,9 +75,11 @@ fn other(id: &str, description: &str, mode: ToolMode) -> ToolSpec {
 /// capability admission.
 pub fn builtin_tool_specs() -> Vec<ToolSpec> {
     let mut specs = vec![
+        // The cell itself changes nothing: each tool it calls passes the
+        // policy gate and approvals on its own.
         read(
             agk::server::CODE_MODE_TOOL_ID,
-            "Run a bounded JavaScript cell",
+            "Run a JavaScript cell that calls the session's tools",
         ),
         // fs — bounded, path-validated workspace access.
         fs_read(FS_SEARCH_TOOL_ID, "Search workspace files"),

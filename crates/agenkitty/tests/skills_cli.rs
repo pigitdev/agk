@@ -12,6 +12,11 @@ use tempfile::TempDir;
 
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_agk"))
+        .env(
+            "AGK_CACHE_DIR",
+            std::env::temp_dir().join("agk-skills-cli-cache"),
+        )
+        .env("AGK_MODELS_DEV", "0")
         .arg("skills")
         .args(args)
         .output()

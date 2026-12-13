@@ -52,6 +52,27 @@ let config = ProcessToolConfig {
 let agenkit = register_process_tools_with(builder, &root, &config)?.build()?;
 ```
 
+The `agk` CLI builds this config from the project's
+`.agenkitty/config.toml`. Commands can always write to the workspace and
+`/tmp`. Two keys widen that:
+
+```toml
+[workspace]
+# Extra folders commands may write to. Relative paths resolve against the
+# project root. A folder that does not exist is not granted. `~` is not expanded.
+writable_roots = ["/mnt/cargo-build"]
+
+[sandbox]
+# Let commands open network sockets. This also lets them reach local servers
+# that run outside the sandbox, such as a compiler cache like sccache.
+network = true
+```
+
+Tools configured to write elsewhere need their folder here. Cargo's
+`build.build-dir` is one example: `--target-dir` and `CARGO_TARGET_DIR` do not
+move it. When a run fails with a permission error, its result carries a
+`sandbox_note` that names the writable folders and these keys.
+
 `process.run` is the only id in `default_process_tool_ids()`; the long-running
 handle tools are opt-in because they hold state across calls.
 

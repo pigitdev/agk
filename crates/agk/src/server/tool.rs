@@ -14,7 +14,7 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use super::context::AiToolContext;
 use super::provider::BoxFuture;
-use super::schema::schema_ref_for;
+use super::schema::{decode_tool_input, schema_ref_for};
 
 /// A typed, author-facing tool.
 pub trait AiTool: Send + Sync + 'static {
@@ -81,7 +81,8 @@ impl<T: AiTool> DynTool for T {
         ctx: AiToolContext,
     ) -> BoxFuture<'a, AgenkitResult<serde_json::Value>> {
         Box::pin(async move {
-            let input: T::Input = serde_json::from_value(args).map_err(|err| {
+            let input: T::Input = decode_tool_input(args, || self.descriptor().input.json_schema)
+                .map_err(|err| {
                 AgenkitError::validation(format!("tool `{}` input: {err}", T::ID))
             })?;
             let output = T::call(self, input, ctx).await?;
@@ -209,5 +210,55 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), "validation");
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    struct ReadInput {
+        path: String,
+        #[serde(default)]
+        max_lines: Option<usize>,
+    }
+
+    struct ReadLines;
+
+    impl AiTool for ReadLines {
+        const ID: &'static str = "read_lines";
+        type Input = ReadInput;
+        type Output = serde_json::Value;
+
+        fn descriptor() -> ToolDescriptor {
+            ToolDescriptor::new("read_lines", "Read lines")
+        }
+
+        fn call(
+            &self,
+            input: ReadInput,
+            _ctx: AiToolContext,
+        ) -> BoxFuture<'_, AgenkitResult<serde_json::Value>> {
+            Box::pin(async move { Ok(serde_json::json!([input.path, input.max_lines])) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_number_sent_as_a_string_is_read_as_the_number() {
+        let mut registry = ToolRegistry::new();
+        registry.register(ReadLines);
+        let tool = registry.get("read_lines").unwrap();
+        let output = tool
+            .call_json(
+                serde_json::json!({"path": "200", "max_lines": "200"}),
+                ctx(),
+            )
+            .await
+            .unwrap();
+        // The string field keeps its string; the count becomes a number.
+        assert_eq!(output, serde_json::json!(["200", 200]));
+
+        let err = tool
+            .call_json(serde_json::json!({"path": "a", "max_lines": "lots"}), ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), "validation");
+        assert!(err.to_string().contains("lots"), "{err}");
     }
 }

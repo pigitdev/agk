@@ -32,10 +32,3 @@ The grouping and preview behavior follows Codex's
 and [activity previews](https://github.com/openai/codex/blob/main/codex-rs/tui/src/history_cell/activity_preview.rs).
 
 See [CODEX-LICENSE](CODEX-LICENSE) and [CODEX-NOTICE](CODEX-NOTICE).
-
-## Kitty
-
-`assets/kitty.txt` maps the pixel grid of Agenkitty's canonical loaf SVG to
-ASCII characters. Its source is
-`crates/agenkitty/assets/kitty/kitty.svg` in the Agenkitty repository at
-`d4fb0b442d98cf16a1ecd53b5a98e12f90004029`.

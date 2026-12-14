@@ -191,6 +191,7 @@ impl PlanPane {
             return;
         };
         let tab = PaneTab::Plan {
+            notes: super::progress::NoteCursor::default(),
             slug: entry.slug.clone(),
             view: PlanViewTab::Doc,
             scroll: 0,

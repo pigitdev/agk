@@ -277,6 +277,7 @@ fn finish(lines: Vec<Line<'static>>, targets: Vec<DocTarget>) -> DocLines {
         lines,
         targets,
         copies,
+        notes: Vec::new(),
     }
 }
 
@@ -550,5 +551,6 @@ pub(super) fn build_script_lines(
         lines,
         targets,
         copies,
+        notes: Vec::new(),
     }
 }

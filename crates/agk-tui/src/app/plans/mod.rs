@@ -10,6 +10,7 @@ mod layout;
 mod log_tail;
 #[cfg(test)]
 mod mouse_tests;
+mod progress;
 #[cfg(test)]
 mod run_tests;
 mod run_view;

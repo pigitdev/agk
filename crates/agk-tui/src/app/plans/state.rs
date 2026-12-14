@@ -13,6 +13,7 @@ use crate::selection::Selector;
 use super::click::PaneClick;
 use super::divider::DividerDrag;
 use super::drafting::DraftKey;
+use super::progress::NoteCursor;
 use super::store::{PlanCounts, PlanEntry, PlanListStatus, load_plan, scan_plans};
 
 /// Which view of a plan its tab shows, switched with `⇥`.
@@ -52,6 +53,8 @@ pub(crate) enum PaneTab {
         view: PlanViewTab,
         scroll: usize,
         entry: Box<PlanEntry>,
+        /// Where the reader is among the plan's progress notes.
+        notes: NoteCursor,
     },
 }
 
@@ -85,6 +88,8 @@ pub(crate) enum PlanKeyAction {
         slug: String,
         thread: String,
     },
+    /// Copy this text, such as a progress note.
+    Copy(String),
 }
 
 /// A key pressed once that does something hard to undo, waiting for the
@@ -253,6 +258,7 @@ impl PlanPane {
             self.active_tab = index;
         } else {
             self.tabs.push(PaneTab::Plan {
+                notes: NoteCursor::default(),
                 slug: entry.slug.clone(),
                 view: PlanViewTab::Doc,
                 scroll: 0,
@@ -486,14 +492,73 @@ impl PlanPane {
                 entry,
                 view,
                 slug,
+                notes,
             }) => match key.code {
+                // In Doc, ↑↓ pick a progress note once one is in view, and
+                // scroll the rest of the doc.
                 KeyCode::Up | KeyCode::Char('k') if plain => {
-                    *scroll = scroll.saturating_sub(1);
+                    if *view != PlanViewTab::Doc || !notes.up() {
+                        *scroll = scroll.saturating_sub(1);
+                    }
                     PlanKeyAction::None
                 }
                 KeyCode::Down | KeyCode::Char('j') if plain => {
-                    *scroll = scroll.saturating_add(1);
+                    let height = usize::from(self.doc.area.height);
+                    if *view != PlanViewTab::Doc || !notes.down(*scroll, height) {
+                        *scroll = scroll.saturating_add(1);
+                    }
                     PlanKeyAction::None
+                }
+                KeyCode::Enter
+                    if key.modifiers.is_empty() && *view == PlanViewTab::Doc && notes.toggle() =>
+                {
+                    PlanKeyAction::None
+                }
+                KeyCode::End if key.modifiers.is_empty() && *view == PlanViewTab::Doc => {
+                    *scroll = usize::MAX;
+                    notes.newest();
+                    PlanKeyAction::None
+                }
+                KeyCode::Home if key.modifiers.is_empty() => {
+                    *scroll = 0;
+                    notes.selected = None;
+                    notes.open = None;
+                    PlanKeyAction::None
+                }
+                KeyCode::Char('c') if plain && *view == PlanViewTab::Doc => {
+                    let note = notes.selected.and_then(|at| {
+                        entry
+                            .content
+                            .as_ref()
+                            .ok()
+                            .and_then(|plan| plan.progress.get(at))
+                    });
+                    match note {
+                        Some(note) => PlanKeyAction::Copy(super::progress::source(note)),
+                        None => PlanKeyAction::Flash("Pick a note with ↑↓ first".to_owned()),
+                    }
+                }
+                KeyCode::Char('t') if plain && *view == PlanViewTab::Doc => {
+                    let task = notes.selected.and_then(|at| {
+                        entry
+                            .content
+                            .as_ref()
+                            .ok()
+                            .and_then(|plan| plan.progress.get(at))
+                            .and_then(super::progress::task_of)
+                    });
+                    let Some(task) = task else {
+                        return PlanKeyAction::Flash("This note isn't about a task".to_owned());
+                    };
+                    let slug = slug.clone();
+                    match self
+                        .runs
+                        .get(&slug)
+                        .and_then(|run| super::agent_view::task_agent(run, task))
+                    {
+                        Some(agent) => self.open_agent(&slug, agent),
+                        None => PlanKeyAction::Flash(format!("Task {task}'s agent hasn't started")),
+                    }
                 }
                 KeyCode::PageUp if key.modifiers.is_empty() => {
                     *scroll = scroll.saturating_sub(10);

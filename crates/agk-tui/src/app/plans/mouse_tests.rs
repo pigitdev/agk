@@ -328,3 +328,110 @@ async fn a_drag_in_a_plan_copies_its_text_and_a_click_still_answers() {
         std::fs::read_to_string(dir.path().join(PLANS_DIR).join("markdown-plan.md")).unwrap();
     assert!(saved.contains("clickable? -> Yes"), "{saved}");
 }
+
+/// A plan with more progress notes than the pane shows at once.
+fn noted_plan(notes: usize) -> String {
+    let mut plan = MARKDOWN_PLAN_MD.replace(
+        "## Open questions\n1. Which `Redactor` method keeps text whole?\n   1. `text`\n   2. `json`\n2. Should the second question be clickable?\n   1. Yes\n   2. No\n",
+        "## Progress\n- 09:00 Started on plan/markdown-plan — e19beb2\n",
+    );
+    for at in 1..notes {
+        plan.push_str(&format!(
+            "- 09:{at:02} Learned: task 1 runs again — qwen/glm · low\n  Try {at} failed. It runs again.\n"
+        ));
+    }
+    plan
+}
+
+fn press(app: &mut App<'_>, code: crossterm::event::KeyCode, dir: &std::path::Path) {
+    let key = crossterm::event::KeyEvent::new(code, KeyModifiers::NONE);
+    app.plans.key(key, dir);
+}
+
+#[tokio::test]
+async fn the_newest_note_stays_in_reach_and_follows_at_the_end() {
+    use crossterm::event::KeyCode;
+    let dir = tempfile::tempdir().unwrap();
+    write_plan_file(dir.path(), "markdown-plan.md", &noted_plan(12));
+    let mut app = app_in(dir.path());
+    app.plans.open_plan(dir.path(), "markdown-plan");
+    app.plans.focused = true;
+
+    // At the top of the doc, the last row leads back to the newest note.
+    let (rows, _) = render_text(&mut app, 180, 30);
+    let screen = rows.join("\n");
+    assert!(screen.contains("↓ newest  End"), "{screen}");
+    assert!(screen.contains("End newest"), "{screen}");
+
+    // End jumps to the newest note, which is picked, and the doc follows.
+    press(&mut app, KeyCode::End, dir.path());
+    let (rows, _) = render_text(&mut app, 180, 30);
+    let screen = rows.join("\n");
+    assert!(
+        screen.contains("09:11  learned  task ▪1 runs again"),
+        "{screen}"
+    );
+    assert!(screen.contains("at the end"), "{screen}");
+    assert!(screen.contains("⏎ open"), "{screen}");
+    assert!(screen.contains("t task 1"), "{screen}");
+    assert!(!screen.contains("↓ newest"), "{screen}");
+
+    // A new note at the end scrolls in and takes the pick.
+    let more = noted_plan(12) + "- 09:30 Taken: group A — 4e1a9c2\n";
+    write_plan_file(dir.path(), "markdown-plan.md", &more);
+    app.plans.refresh(dir.path());
+    let (rows, _) = render_text(&mut app, 180, 30);
+    let screen = rows.join("\n");
+    assert!(screen.contains("09:30  taken    group A"), "{screen}");
+    let Some(PaneTab::Plan { notes, .. }) = app.plans.active() else {
+        panic!("the plan is open");
+    };
+    assert_eq!(notes.selected, Some(12));
+
+    // Scrolled up, a new note only changes the count on the button.
+    for _ in 0..6 {
+        press(&mut app, KeyCode::Up, dir.path());
+    }
+    let (_, _) = render_text(&mut app, 180, 30);
+    let more = more + "- 09:31 Started task 2 in group A\n";
+    write_plan_file(dir.path(), "markdown-plan.md", &more);
+    app.plans.refresh(dir.path());
+    let (rows, _) = render_text(&mut app, 180, 30);
+    let screen = rows.join("\n");
+    assert!(screen.contains("↓ 1 new  End"), "{screen}");
+    let Some(PaneTab::Plan { notes, .. }) = app.plans.active() else {
+        panic!("the plan is open");
+    };
+    assert_eq!(
+        notes.selected,
+        Some(6),
+        "the pick stays where the reader put it"
+    );
+
+    // ⏎ opens the picked note in place, and c copies it as the file has it.
+    press(&mut app, KeyCode::Enter, dir.path());
+    let (rows, _) = render_text(&mut app, 180, 30);
+    let screen = rows.join("\n");
+    assert!(screen.contains("⏎ fold"), "{screen}");
+    assert!(
+        rows.iter()
+            .any(|row| row.trim_end().ends_with("  Try 6 failed.")),
+        "a sentence to a line: {screen}"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.trim_end().ends_with("  It runs again.")),
+        "{screen}"
+    );
+    let action = app.plans.key(
+        crossterm::event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+        dir.path(),
+    );
+    assert_eq!(
+        action,
+        super::state::PlanKeyAction::Copy(
+            "- 09:06 Learned: task 1 runs again — qwen/glm · low\n  Try 6 failed. It runs again."
+                .to_owned()
+        )
+    );
+}

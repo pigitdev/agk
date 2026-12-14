@@ -19,6 +19,7 @@ use crate::ui::section::pad_between;
 
 use super::click::PaneClick;
 use super::drafting::DraftKey;
+use super::progress::NoteCursor;
 use super::state::{DocView, PaneTab, PlanPane, PlanViewTab};
 use super::store::{PlanEntry, PlanListStatus};
 
@@ -204,6 +205,7 @@ pub(crate) fn render(
             mut scroll,
             entry,
             slug,
+            mut notes,
         }) => {
             let run = pane.runs.get(&slug).cloned();
             let answers = match view {
@@ -242,17 +244,37 @@ pub(crate) fn render(
                 run.as_ref(),
                 from_elsewhere,
                 &mut scroll,
+                &mut notes,
                 body_area,
                 &mut hits,
                 &mut pane.selector,
             );
             pane.doc.tab = tab;
+            let at_end = notes.at_end;
+            let note_keys = (view == PlanViewTab::Doc && !notes.rows.is_empty()).then(|| {
+                let task = notes.selected.and_then(|at| {
+                    entry
+                        .content
+                        .as_ref()
+                        .ok()
+                        .and_then(|plan| plan.progress.get(at))
+                        .and_then(super::progress::task_of)
+                });
+                NoteKeys {
+                    picked: notes.selected.is_some(),
+                    open: notes.open.is_some(),
+                    task,
+                    at_end,
+                }
+            });
             if let Some(PaneTab::Plan {
                 scroll: stored_scroll,
+                notes: stored_notes,
                 ..
             }) = pane.tabs.get_mut(pane.active_tab)
             {
                 *stored_scroll = scroll;
+                *stored_notes = notes;
             }
             render_footer(
                 frame,
@@ -268,6 +290,7 @@ pub(crate) fn render(
                             matches!(run.state, RunState::Running | RunState::Pausing)
                         }),
                     from_elsewhere,
+                    notes: note_keys,
                 },
                 pane.zoomed,
                 split,
@@ -540,6 +563,7 @@ fn render_doc(
     run: Option<&PlanRunStatus>,
     from_elsewhere: bool,
     scroll: &mut usize,
+    notes: &mut NoteCursor,
     area: Rect,
     hits: &mut Hits,
     selector: &mut Selector,
@@ -555,23 +579,57 @@ fn render_doc(
     );
     let DocLines {
         lines,
-        targets,
+        mut targets,
         copies,
+        notes: note_rows,
     } = match (&entry.content, view) {
         (_, PlanViewTab::Run) => {
             super::run_view::build_run_lines(entry, run, padded.width, usize::from(padded.height))
         }
         (_, PlanViewTab::Script) => super::run_view::build_script_lines(entry, run, padded.width),
-        (Ok(plan), PlanViewTab::Doc) => build_doc_lines(plan, view, padded.width, from_elsewhere),
+        (Ok(plan), PlanViewTab::Doc) => {
+            build_doc_lines(plan, view, padded.width, from_elsewhere, Some(notes))
+        }
         (Err(err), PlanViewTab::Doc) => DocLines {
             lines: build_parse_error_lines(entry, view, err.line, &err.message, padded.width),
             targets: Vec::new(),
             copies: Vec::new(),
+            notes: Vec::new(),
         },
     };
     let height = usize::from(padded.height);
     let max_scroll = lines.len().saturating_sub(height);
-    *scroll = (*scroll).min(max_scroll);
+    let mut lines = lines;
+    if view == PlanViewTab::Doc {
+        follow_notes(notes, note_rows, scroll, max_scroll, height);
+        // Above the end, the last row holds a way back to the newest note.
+        if !notes.at_end && !notes.rows.is_empty() && height > 1 {
+            let label = match notes.new_notes() {
+                0 => " ↓ newest  End ".to_owned(),
+                count => format!(" ↓ {count} new  End "),
+            };
+            let row = (*scroll + height - 1).min(lines.len().saturating_sub(1));
+            let width = usize::from(padded.width);
+            let label_width = display_width(&label);
+            if let Some(line) = lines.get_mut(row)
+                && width > label_width + 2
+            {
+                let mut kept = fit_spans(line.clone(), width - label_width - 1);
+                let used: usize = kept.iter().map(Span::width).sum();
+                kept.push(Span::raw(" ".repeat(width - label_width - used)));
+                kept.push(Span::styled(label, surface::chip(surface::Tone::Beam)));
+                *line = Line::from(kept).style(line.style);
+                targets.push(DocTarget {
+                    line: row,
+                    x: width - label_width,
+                    width: label_width,
+                    click: PaneClick::Key(KeyCode::End),
+                });
+            }
+        }
+    } else {
+        *scroll = (*scroll).min(max_scroll);
+    }
     for target in targets {
         let Some(line) = target
             .line
@@ -688,6 +746,8 @@ pub(super) struct DocLines {
     pub lines: Vec<Line<'static>>,
     pub targets: Vec<DocTarget>,
     pub copies: Vec<RowCopy>,
+    /// Each progress note's rows.
+    pub notes: Vec<std::ops::Range<usize>>,
 }
 
 /// Markdown rows after a two-cell marker, as copies to put next to them.
@@ -701,7 +761,59 @@ fn marked(
     rendered.lines
 }
 
-fn build_doc_lines(plan: &Plan, view: PlanViewTab, width: u16, from_elsewhere: bool) -> DocLines {
+/// Keep the doc where the reader put it, bring a picked note into view, and
+/// at the end let a new note scroll in and take the pick.
+fn follow_notes(
+    notes: &mut NoteCursor,
+    rows: Vec<std::ops::Range<usize>>,
+    scroll: &mut usize,
+    max_scroll: usize,
+    height: usize,
+) {
+    // End asks for the very bottom.
+    *scroll = (*scroll).min(max_scroll);
+    let count = rows.len();
+    let before = notes.rows.len();
+    notes.rows = rows;
+    let seen = *notes.seen.get_or_insert(count);
+    // Reading an older note isn't interrupted: only a reader at the end
+    // with the newest note, or none, picked follows new notes.
+    let on_newest = notes.selected.is_none_or(|at| at + 1 == before);
+    if notes.at_end && on_newest && count > before && before > 0 {
+        *scroll = max_scroll;
+        if notes.selected.is_some() {
+            notes.selected = Some(count - 1);
+            notes.open = None;
+        }
+    }
+    if notes.selected.is_some_and(|at| at >= count) {
+        notes.selected = count.checked_sub(1);
+        notes.open = None;
+    }
+    if std::mem::take(&mut notes.reveal)
+        && let Some(range) = notes.selected.and_then(|at| notes.rows.get(at))
+    {
+        if range.end > *scroll + height {
+            *scroll = range.end.saturating_sub(height).min(range.start);
+        }
+        if range.start < *scroll {
+            *scroll = range.start;
+        }
+    }
+    *scroll = (*scroll).min(max_scroll);
+    notes.at_end = *scroll >= max_scroll;
+    if notes.at_end || seen > count {
+        notes.seen = Some(count);
+    }
+}
+
+fn build_doc_lines(
+    plan: &Plan,
+    view: PlanViewTab,
+    width: u16,
+    from_elsewhere: bool,
+    cursor: Option<&NoteCursor>,
+) -> DocLines {
     let w = usize::from(width);
     let mut targets = Vec::new();
     let mut copies = Vec::new();
@@ -933,22 +1045,18 @@ fn build_doc_lines(plan: &Plan, view: PlanViewTab, width: u16, from_elsewhere: b
         }
     }
 
-    // PROGRESS section.
+    // PROGRESS section (board 19).
+    let mut notes = Vec::new();
     if !plan.progress.is_empty() {
         lines.push(Line::default());
-        lines.push(Line::styled("PROGRESS", surface::quiet()));
-        for note in &plan.progress {
-            let mut text = String::new();
-            if let Some(time) = &note.time {
-                text.push_str(time);
-                text.push(' ');
-            }
-            text.push_str(note.kind.as_str());
-            text.push_str(&note.rest);
-            for wrapped in wrap_text(&safe_text(&text), w) {
-                lines.push(Line::styled(wrapped, surface::quiet()));
-            }
-        }
+        let at = lines.len();
+        let section = super::progress::section(plan, w, cursor);
+        notes = section
+            .notes
+            .into_iter()
+            .map(|rows| rows.start + at..rows.end + at)
+            .collect();
+        lines.extend(section.lines);
     }
 
     copies.resize(lines.len(), RowCopy::default());
@@ -956,6 +1064,7 @@ fn build_doc_lines(plan: &Plan, view: PlanViewTab, width: u16, from_elsewhere: b
         lines,
         targets,
         copies,
+        notes,
     }
 }
 
@@ -1045,11 +1154,29 @@ enum FooterMode {
         stops: bool,
         /// The plan came from elsewhere, so `s` is held to start it.
         from_elsewhere: bool,
+        /// The keys of the plan's progress notes, when it has some.
+        notes: Option<NoteKeys>,
     },
     /// One of the run's agents, over its Run view.
     Agent {
         answers: bool,
     },
+}
+
+/// What the footer says while the doc follows new notes.
+const AT_THE_END: &str = "at the end ";
+
+/// What the progress notes' keys do in the footer.
+#[derive(Clone, Copy)]
+struct NoteKeys {
+    /// A note is picked.
+    picked: bool,
+    /// The picked note is open.
+    open: bool,
+    /// The task the picked note is about.
+    task: Option<u32>,
+    /// The doc is at its end, following new notes.
+    at_end: bool,
 }
 
 /// The run key a view offers: `s` starts in Doc and Script, `p` pauses or
@@ -1085,6 +1212,14 @@ fn render_footer(
     let switch_label = if narrow { "conversation" } else { "main" };
     let narrow_state = narrow.then_some(if main_busy { " (busy)" } else { " (idle)" });
 
+    let note_keys = match &mode {
+        FooterMode::Plan { notes, .. } => *notes,
+        _ => None,
+    };
+    let task_label = note_keys
+        .and_then(|keys| keys.task)
+        .map(|task| format!("task {task}"))
+        .unwrap_or_default();
     let mut items: Vec<(&str, &str)> = match mode {
         FooterMode::List => vec![
             ("↑↓", "choose"),
@@ -1123,8 +1258,24 @@ fn render_footer(
             agents,
             stops,
             from_elsewhere,
+            notes,
         } => {
             let mut keys = Vec::new();
+            if let Some(notes) = notes {
+                keys.push(("↑↓", "note"));
+                if notes.picked {
+                    keys.push(("⏎", if notes.open { "fold" } else { "open" }));
+                }
+                if notes.task.is_some() {
+                    keys.push(("t", task_label.as_str()));
+                }
+                if notes.picked {
+                    keys.push(("c", "copy"));
+                }
+                if !notes.at_end {
+                    keys.push(("End", "newest"));
+                }
+            }
             if answers {
                 keys.push(("1-9", "answer"));
             }
@@ -1150,8 +1301,14 @@ fn render_footer(
         }
     };
 
-    // Drop middle hints if the pane is too narrow, keeping `^/ ...` at the end.
-    while items.len() > 1 && footer_width(&items, narrow_state) > inner {
+    // Drop middle hints if the pane is too narrow, keeping `^/ ...` at the end
+    // and room for "at the end".
+    let reserve = if note_keys.is_some_and(|keys| keys.at_end) {
+        display_width(AT_THE_END) + 2
+    } else {
+        0
+    };
+    while items.len() > 1 && footer_width(&items, narrow_state) + reserve > inner {
         if items.len() > 2 {
             items.remove(items.len() - 2);
         } else {
@@ -1180,6 +1337,16 @@ fn render_footer(
             spans.push(Span::styled(state.to_owned(), surface::dim()));
         }
     }
+    // Following new notes, the footer says so at its end.
+    if note_keys.is_some_and(|keys| keys.at_end) {
+        let end = AT_THE_END;
+        let used: usize = spans.iter().map(Span::width).sum();
+        let width = usize::from(area.width);
+        if used + display_width(end) + 2 <= width {
+            spans.push(Span::raw(" ".repeat(width - used - display_width(end))));
+            spans.push(Span::styled(end, surface::quiet()));
+        }
+    }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
@@ -1189,6 +1356,7 @@ fn footer_click(key: &str) -> Option<PaneClick> {
     let code = match key {
         "⏎" => KeyCode::Enter,
         "⇥" => KeyCode::Tab,
+        "End" => KeyCode::End,
         "esc" => KeyCode::Esc,
         "^/" => return Some(PaneClick::FocusMain),
         key => {

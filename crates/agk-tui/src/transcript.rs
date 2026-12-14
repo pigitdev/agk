@@ -160,6 +160,7 @@ fn goal_label(verdict: &str) -> (&'static str, ratatui::style::Style) {
         "met" => ("Goal met", surface::ok()),
         "not_yet" => ("Not there yet", surface::accent_plain()),
         "stuck" => ("Goal needs you", surface::fault()),
+        "cleared" => ("Goal cleared", surface::quiet()),
         _ => ("Goal not checked", surface::dim()),
     }
 }

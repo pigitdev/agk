@@ -12,6 +12,11 @@ pub struct SessionConfiguration {
     /// the agent is about to stop, a model checks it against the work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<String>,
+    /// The plan that carries the goal, by its name, when a plan does
+    /// (RFC-123). The plan checks the goal against its branch, so the
+    /// session's own turns aren't held to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_owner: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

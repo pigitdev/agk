@@ -54,6 +54,7 @@ impl SessionSettings {
             tool_profile: ToolProfile::Configured,
             tool_ids: identity.tool_ids.clone(),
             goal: None,
+            goal_owner: None,
         }
     }
 
@@ -111,6 +112,11 @@ impl SessionSettings {
                 .map(str::to_owned),
             None => saved.as_ref().and_then(|config| config.goal.clone()),
         };
+        // Setting or clearing the goal takes it back from a plan.
+        let goal_owner = match &change.goal {
+            Some(_) => None,
+            None => saved.as_ref().and_then(|config| config.goal_owner.clone()),
+        };
         let mut tool_ids = profile_tools(&options.tool_ids, tool_profile, policy);
         // The saved set is a ceiling on automatic resume. A new explicit
         // profile selection can opt back into tools allowed by the host today.
@@ -125,6 +131,7 @@ impl SessionSettings {
             tool_profile,
             tool_ids,
             goal,
+            goal_owner,
         })
     }
 

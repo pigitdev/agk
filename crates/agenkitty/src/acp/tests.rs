@@ -1478,3 +1478,157 @@ async fn stop_needs_a_running_plan_and_delete_takes_a_plans_files() {
     let again = ask(PLAN_DELETE_REQUEST, "gone").await;
     assert_eq!(again["error"]["message"], "There is no plan by that name");
 }
+
+#[tokio::test]
+async fn a_plan_carries_the_session_goal_and_takes_it_when_it_ends() {
+    use agenkitty_core::plan::{PLAN_DELETE_REQUEST, PLAN_RUN_REQUEST, PLANS_DIR};
+    use agk_core::stream::{SESSION_GOAL_EVENT, SESSION_GOAL_META, SESSION_GOAL_OWNER_META};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let plans = root.join(PLANS_DIR);
+    std::fs::create_dir_all(&plans).unwrap();
+    std::fs::write(
+        plans.join("big.md"),
+        "---\nplan: big\nstate: planning\ncoordinator:\n  model: local/default\n  effort: low\nworkers:\n  models: [local/*]\n  effort: low\nat_once: 1\nanswers: all\n---\n\n# Big\n\n## Goal\nEvery crate builds.\n\n## Tasks\n\n### A · first\n- [ ] 1 Do it\n  Done when it is done.\n",
+    )
+    .unwrap();
+    let (mut agent, id) = tool_agent(&root).await;
+    let runner = agent.sessions[&id].runner.clone();
+    let set_goal = async |agent: &mut Agent, goal: &str| {
+        agent
+            .set_config_option(
+                json!(1),
+                json!({"sessionId": id, "configId": "goal", "value": goal}),
+            )
+            .await
+    };
+
+    // A goal held here keeps a plan with its own goal from starting.
+    set_goal(&mut agent, "notes.txt exists").await;
+    let mut wire = Vec::new();
+    agent
+        .handle(
+            Request {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(2)),
+                method: PLAN_RUN_REQUEST.into(),
+                params: json!({"sessionId": id, "slug": "big", "trust": true}),
+            },
+            &mut wire,
+        )
+        .await
+        .unwrap();
+    let refused: Value =
+        serde_json::from_str(String::from_utf8(wire).unwrap().lines().last().unwrap()).unwrap();
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("holds a goal of its own"),
+        "{refused}"
+    );
+    assert!(!plans.join("big.log.jsonl").exists(), "nothing ran");
+    set_goal(&mut agent, "").await;
+
+    // The plan carries it: the session's turns are free of it, and a new
+    // goal waits until it is cleared.
+    runner
+        .hand_goal_to_plan(&id, "Every crate builds.", "big")
+        .await
+        .unwrap();
+    let refused = set_goal(&mut agent, "something else").await;
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("The goal is on the plan big"),
+        "{refused}"
+    );
+    assert_eq!(
+        runner.session_goal(&id).await.unwrap().as_deref(),
+        Some("Every crate builds.")
+    );
+    assert_eq!(
+        runner.session_goal_owner(&id).await.unwrap().as_deref(),
+        Some("big")
+    );
+
+    // A plan paused keeps it; one stopped takes it, and says so.
+    let mut status = crate::plan::run::idle_status(&root, "big")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| {
+            serde_json::from_value(json!({
+                "slug": "big", "title": "Big", "workspace": root, "state": "paused",
+                "step": 0, "steps": [], "tasks": [], "cards": []
+            }))
+            .unwrap()
+        });
+    status.slug = "big".into();
+    status.title = "Big".into();
+    status.workspace = root.display().to_string();
+    status.state = RunState::Paused;
+    assert!(agent.plan_ended(&status).await.is_empty());
+    status.state = RunState::Stopped;
+    let frames = agent.plan_ended(&status).await;
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["method"], SESSION_GOAL_EVENT);
+    assert_eq!(frames[0]["params"]["verdict"], "cleared");
+    assert_eq!(frames[0]["params"]["plan"], "big");
+    assert_eq!(runner.session_goal(&id).await.unwrap(), None);
+    assert!(
+        agent.plan_ended(&status).await.is_empty(),
+        "a plan that no longer carries the goal leaves it be"
+    );
+
+    // Done means met; deleting the plan takes the goal too.
+    runner
+        .hand_goal_to_plan(&id, "Every crate builds.", "big")
+        .await
+        .unwrap();
+    status.state = RunState::Done;
+    let frames = agent.plan_ended(&status).await;
+    assert_eq!(frames[0]["params"]["verdict"], "met");
+    assert_eq!(frames[0]["params"]["title"], "Big");
+    runner
+        .hand_goal_to_plan(&id, "Every crate builds.", "big")
+        .await
+        .unwrap();
+    let mut wire = Vec::new();
+    agent
+        .handle(
+            Request {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(3)),
+                method: PLAN_DELETE_REQUEST.into(),
+                params: json!({"sessionId": id, "slug": "big"}),
+            },
+            &mut wire,
+        )
+        .await
+        .unwrap();
+    assert_eq!(runner.session_goal(&id).await.unwrap(), None);
+    assert_eq!(runner.session_goal_owner(&id).await.unwrap(), None);
+
+    // Clearing a goal a plan carries clears it from the session (and stops
+    // the plan when it runs).
+    runner
+        .hand_goal_to_plan(&id, "Every crate builds.", "gone")
+        .await
+        .unwrap();
+    let cleared = set_goal(&mut agent, "").await;
+    assert!(
+        cleared["result"]["_meta"][SESSION_GOAL_META].is_null(),
+        "{cleared}"
+    );
+    assert_eq!(runner.session_goal_owner(&id).await.unwrap(), None);
+
+    // A goal set here says the session owns it.
+    let set = set_goal(&mut agent, "notes.txt exists").await;
+    assert_eq!(
+        set["result"]["_meta"][SESSION_GOAL_META],
+        "notes.txt exists"
+    );
+    assert_eq!(set["result"]["_meta"][SESSION_GOAL_OWNER_META], "session");
+}

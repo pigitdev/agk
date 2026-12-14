@@ -2,7 +2,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use agk_core::stream::{
-    SESSION_GOAL_EVENT, SESSION_GOAL_META, SESSION_TITLE_EVENT, SESSION_TITLE_META,
+    SESSION_GOAL_EVENT, SESSION_GOAL_META, SESSION_GOAL_OWNER_META, SESSION_TITLE_EVENT,
+    SESSION_TITLE_META,
 };
 use agk_core::{SessionContextUsage, SessionUsage};
 use anyhow::{Context, Result, ensure};
@@ -28,6 +29,9 @@ pub(crate) struct Client {
     pub title: Option<String>,
     /// What the session works toward until it holds, set with `/goal`.
     pub goal: Option<String>,
+    /// The plan that carries the goal, by its name, while one does
+    /// (RFC-123). The session is then free of it.
+    pub goal_plan: Option<String>,
     pub model: String,
     pub usage: Option<SessionUsage>,
     /// Each turn finished while this client was open, oldest first.
@@ -63,6 +67,7 @@ impl Client {
             session: String::new(),
             title: None,
             goal: None,
+            goal_plan: None,
             model: model.to_owned(),
             usage: None,
             turns: Vec::new(),
@@ -101,6 +106,7 @@ impl Client {
                 session: String::new(),
                 title: None,
                 goal: None,
+            goal_plan: None,
                 model: String::new(),
                 usage: None,
                 turns: Vec::new(),
@@ -149,6 +155,7 @@ impl Client {
             }
             client.title = result["_meta"][SESSION_TITLE_META].as_str().map(str::to_owned);
             client.goal = result["_meta"][SESSION_GOAL_META].as_str().map(str::to_owned);
+            client.goal_plan = goal_plan(&result["_meta"]);
             Ok(client)
         })
         .await
@@ -483,6 +490,14 @@ fn read_usage(frame: &Value) -> Option<SessionUsage> {
 }
 
 /// A goal check from agk, as the transcript update it shows as.
+/// The plan that carries the goal, from a result's `_meta`.
+pub(crate) fn goal_plan(meta: &Value) -> Option<String> {
+    meta[SESSION_GOAL_OWNER_META]["plan"]
+        .as_str()
+        .filter(|slug| agenkitty_core::plan::is_valid_slug(slug))
+        .map(str::to_owned)
+}
+
 pub(crate) fn goal_update(params: &Value) -> Value {
     json!({
         "sessionUpdate": crate::transcript::GOAL_UPDATE,

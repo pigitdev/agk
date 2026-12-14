@@ -860,8 +860,11 @@ impl FrameworkRunner {
         };
         // The goal this turn works toward: the runner's own, such as a plan
         // task's, or the one the session set with `/goal`.
+        // A goal a plan carries is checked against the plan's branch: the
+        // session's own turns are free of it.
         let session_goal = configuration
             .as_ref()
+            .filter(|config| config.goal_owner.is_none())
             .and_then(|config| config.goal.clone())
             .filter(|_| self.turn_goal.is_none());
         let goal = self.turn_goal.clone().or_else(|| session_goal.clone());
@@ -1443,6 +1446,48 @@ impl FrameworkRunner {
                 .await?;
         }
         Ok(())
+    }
+
+    /// The plan that carries the session's goal, if a plan does.
+    pub(crate) async fn session_goal_owner(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .owned_session_configuration(id)
+            .await?
+            .1
+            .and_then(|config| config.goal_owner))
+    }
+
+    /// Hand the session's goal to the plan `slug`, which carries `goal` from
+    /// now on (RFC-123).
+    pub(crate) async fn hand_goal_to_plan(&self, id: &str, goal: &str, slug: &str) -> Result<()> {
+        let (identity, saved) = self.owned_session_configuration(id).await?;
+        let Some(mut config) = saved else {
+            return Ok(());
+        };
+        config.goal = Some(goal.trim().to_owned()).filter(|goal| !goal.is_empty());
+        config.goal_owner = config.goal.as_ref().map(|_| slug.to_owned());
+        self.session_runtime
+            .store()
+            .upsert_configured_identity(identity, config)
+            .await?;
+        Ok(())
+    }
+
+    /// The plan `slug` ended, or was deleted: the goal it carried leaves the
+    /// session with it. Whether it carried the goal.
+    pub(crate) async fn release_plan_goal(&self, id: &str, slug: &str) -> Result<bool> {
+        let (identity, saved) = self.owned_session_configuration(id).await?;
+        let Some(mut config) = saved.filter(|config| config.goal_owner.as_deref() == Some(slug))
+        else {
+            return Ok(false);
+        };
+        config.goal = None;
+        config.goal_owner = None;
+        self.session_runtime
+            .store()
+            .upsert_configured_identity(identity, config)
+            .await?;
+        Ok(true)
     }
 
     /// The session's goal, if it has one.

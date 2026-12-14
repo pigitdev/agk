@@ -1259,6 +1259,8 @@ impl<'a> App<'a> {
                     self.flash("This plan came from elsewhere · read it, then hold s to start it");
                 } else if let Some(error) = frame["error"]["message"].as_str() {
                     self.show_notice(Notice::error(error));
+                } else {
+                    self.goal_handed_to_plan(&slug, &frame["result"]);
                 }
                 return;
             }

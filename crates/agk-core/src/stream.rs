@@ -244,8 +244,14 @@ pub const SESSION_COMPACT_REQUEST: &str = "_io.github.pigitdev.agk/session/compa
 /// The session's goal, set with `/goal`, in a session's open result and in
 /// the answer to setting it: a string, absent when it has none.
 pub const SESSION_GOAL_META: &str = "agk/sessionGoal";
+/// Who owns the session's goal, beside [`SESSION_GOAL_META`] (RFC-123):
+/// `"session"` while the session works it, or `{"plan": "<slug>"}` while a
+/// plan carries it.
+pub const SESSION_GOAL_OWNER_META: &str = "agk/sessionGoalOwner";
 /// A goal check, sent when the agent was about to stop: `sessionId`,
-/// `verdict` (`met`, `not_yet`, `stuck` or `unchecked`) and `reason`.
+/// `verdict` (`met`, `not_yet`, `stuck` or `unchecked`) and `reason`. When a
+/// plan carried the goal and ended, `plan` names it and `title` gives its
+/// title: `met` when it was done, `cleared` when it was stopped or deleted.
 pub const SESSION_GOAL_EVENT: &str = "_agk/session/goal";
 
 pub fn session_title_preview(prompt: &str) -> Option<String> {

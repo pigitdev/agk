@@ -10,6 +10,7 @@ use agenkitty_core::plan::{
     PLAN_RUN_STATUS_EVENT, PLAN_UNTRUSTED_ERROR, PLANS_DIR, PlanRunStatus, RunState, RunStep,
     is_valid_slug,
 };
+use agk_core::stream::{SESSION_GOAL_META, SESSION_GOAL_OWNER_META};
 use serde_json::{Value, json};
 
 use crate::args::SessionOptions;
@@ -70,6 +71,32 @@ pub(super) async fn start(
             "This plan came from elsewhere. Read it, then start it saying you trust it",
         );
     }
+    // One goal per session (RFC-123): a plan carries it only when the
+    // session holds none of its own.
+    let goal = plan_goal(workspace, slug);
+    match runner.session_goal_owner(session).await {
+        Ok(Some(owner)) if owner != slug => {
+            return error(
+                id,
+                -32010,
+                &format!("The session's goal is on the plan {owner}; clear it first"),
+            );
+        }
+        Ok(None)
+            if goal.is_some()
+                && runner
+                    .session_goal(session)
+                    .await
+                    .is_ok_and(|held| held.is_some()) =>
+        {
+            return error(
+                id,
+                -32010,
+                "The session holds a goal of its own; clear it before starting a plan",
+            );
+        }
+        _ => {}
+    }
     let profile = match runner.session_tool_profile(run_options).await {
         Ok(profile) => profile,
         Err(err) => return error(id, -32010, &redact_text(&format!("{err:#}"))),
@@ -84,9 +111,32 @@ pub(super) async fn start(
         .plan_runs()
         .start(request, |watcher| options.plan_host(workspace, watcher))
     {
-        Ok(()) => success(id, json!({"slug":slug,"state":"running"})),
+        Ok(()) => {
+            let mut result = json!({"slug":slug,"state":"running"});
+            // The answer says the plan carries the goal now.
+            if let Some(goal) = goal {
+                match runner.hand_goal_to_plan(session, &goal, slug).await {
+                    Ok(()) => {
+                        result["_meta"][SESSION_GOAL_META] = json!(redact_text(&goal));
+                        result["_meta"][SESSION_GOAL_OWNER_META] = json!({"plan": slug});
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "could not hand the session's goal to its plan");
+                    }
+                }
+            }
+            success(id, result)
+        }
         Err(err) => error(id, -32010, &redact_text(&format!("{err:#}"))),
     }
+}
+
+/// The goal a plan carries: its `## Goal`.
+fn plan_goal(workspace: &Path, slug: &str) -> Option<String> {
+    let text =
+        std::fs::read_to_string(workspace.join(PLANS_DIR).join(format!("{slug}.md"))).ok()?;
+    let plan = agenkitty_core::plan::parse(&text).ok()?;
+    Some(plan.goal.trim().to_owned()).filter(|goal| !goal.is_empty())
 }
 
 /// Pause a running plan, or carry on one that isn't running.
@@ -141,6 +191,7 @@ pub(super) fn stop(
 pub(super) async fn delete(
     options: &SessionOptions,
     runner: &FrameworkRunner,
+    session: &str,
     id: Value,
     params: &Value,
 ) -> Value {
@@ -152,6 +203,10 @@ pub(super) async fn delete(
     };
     match options.plan_runs().delete(workspace, slug).await {
         Ok(deleted) => {
+            // The goal it carried leaves the session with it.
+            if let Err(err) = runner.release_plan_goal(session, slug).await {
+                tracing::warn!(error = %err, "could not clear a deleted plan's goal");
+            }
             if let Some(trust) = options.plan_trust()
                 && let Err(err) = trust.forget(workspace, slug)
             {

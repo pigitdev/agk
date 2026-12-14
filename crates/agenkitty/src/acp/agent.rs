@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
@@ -7,11 +7,12 @@ use std::time::Duration;
 use agenkitty_core::plan::{
     PLAN_DELETE_REQUEST, PLAN_DRAFT_DISMISS_REQUEST, PLAN_DRAFT_REQUEST, PLAN_DRAFT_RETRY_REQUEST,
     PLAN_RUN_ANSWER_REQUEST, PLAN_RUN_PAUSE_REQUEST, PLAN_RUN_REQUEST, PLAN_RUN_STOP_REQUEST,
-    PLAN_RUN_TRANSCRIPT_REQUEST, PLAN_TRUST_REQUEST,
+    PLAN_RUN_TRANSCRIPT_REQUEST, PLAN_TRUST_REQUEST, PlanRunStatus, RunState,
 };
 use agk_core::ThinkingLevel;
 use agk_core::stream::{
-    SESSION_COMPACT_REQUEST, SESSION_GOAL_META, SESSION_TITLE_EVENT, SESSION_TITLE_META,
+    SESSION_COMPACT_REQUEST, SESSION_GOAL_EVENT, SESSION_GOAL_META, SESSION_GOAL_OWNER_META,
+    SESSION_TITLE_EVENT, SESSION_TITLE_META,
 };
 
 use crate::tools::session::redact_text;
@@ -458,6 +459,12 @@ async fn serve(
                 if agent.initialized {
                     write_frame(&mut output, &plan_runs::status_frame(&status)).await?;
                 }
+                // A plan that ended takes its goal with it (RFC-123).
+                for frame in agent.plan_ended(&status).await {
+                    if agent.initialized {
+                        write_frame(&mut output, &frame).await?;
+                    }
+                }
             }
             (index, event) = std::future::poll_fn(|cx| {
                 for (index, turn) in agent.active.iter_mut().enumerate() {
@@ -561,6 +568,41 @@ impl Agent {
         Ok(plan_drafts::start(&self.options, runner, request, id))
     }
 
+    /// A plan that ended as done or stopped clears the goal it carried in
+    /// its session: the frames that tell the client.
+    async fn plan_ended(&self, status: &PlanRunStatus) -> Vec<Value> {
+        let verdict = match status.state {
+            RunState::Done => "met",
+            RunState::Stopped => "cleared",
+            _ => return Vec::new(),
+        };
+        let mut frames = Vec::new();
+        for (id, session) in &self.sessions {
+            let runner = &session.runner;
+            if runner
+                .session_workspace()
+                .is_none_or(|workspace| workspace != Path::new(&status.workspace))
+            {
+                continue;
+            }
+            match runner.release_plan_goal(id, &status.slug).await {
+                Ok(true) => frames.push(json!({
+                    "jsonrpc": "2.0", "method": SESSION_GOAL_EVENT,
+                    "params": {
+                        "sessionId": id,
+                        "verdict": verdict,
+                        "reason": "",
+                        "plan": status.slug,
+                        "title": redact_text(&status.title),
+                    },
+                })),
+                Ok(false) => {}
+                Err(err) => tracing::warn!(error = %err, "could not clear an ended plan's goal"),
+            }
+        }
+        frames
+    }
+
     /// Start, pause, stop or carry on a plan run, answer one of its cards,
     /// or delete a plan.
     async fn plan_run_action(&self, method: &str, id: Value, params: &Value) -> Value {
@@ -579,7 +621,7 @@ impl Agent {
                 plan_runs::pause(options, runner, &session.options, session_id, id, params).await
             }
             PLAN_RUN_STOP_REQUEST => plan_runs::stop(options, runner, id, params),
-            PLAN_DELETE_REQUEST => plan_runs::delete(options, runner, id, params).await,
+            PLAN_DELETE_REQUEST => plan_runs::delete(options, runner, session_id, id, params).await,
             _ => plan_runs::answer(options, runner, id, params).await,
         }
     }
@@ -883,6 +925,8 @@ impl Agent {
         }
         if let Ok(Some(goal)) = runner.session_goal(&session_id).await {
             result["_meta"][SESSION_GOAL_META] = json!(redact_text(&goal));
+            let owner = runner.session_goal_owner(&session_id).await.ok().flatten();
+            result["_meta"][SESSION_GOAL_OWNER_META] = goal_owner(owner.as_deref());
         }
         // Drafts cut off when agk last closed carry on now. The answer goes
         // first, so the client knows the session before it hears of them.
@@ -1075,6 +1119,27 @@ impl Agent {
             // Free text: what the session works toward. Empty clears it.
             "goal" => {
                 let goal = params.value.trim();
+                let owner = session
+                    .runner
+                    .session_goal_owner(&params.session_id)
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(slug) = owner {
+                    if !goal.is_empty() {
+                        return error(
+                            id,
+                            -32010,
+                            &format!("The goal is on the plan {slug}; clearing it stops the plan"),
+                        );
+                    }
+                    // Clearing a goal a plan carries stops the plan.
+                    if let Some(workspace) = session.runner.session_workspace()
+                        && let Some(control) = self.options.plan_runs().control(workspace, &slug)
+                    {
+                        control.stop();
+                    }
+                }
                 change.goal = Some((!goal.is_empty()).then(|| goal.to_owned()));
             }
             _ => return error(id, -32602, "Unknown session configuration option"),
@@ -1094,6 +1159,9 @@ impl Agent {
                     && let Ok(goal) = session.runner.session_goal(&params.session_id).await
                 {
                     result["_meta"][SESSION_GOAL_META] = json!(goal.as_deref().map(redact_text));
+                    if goal.is_some() {
+                        result["_meta"][SESSION_GOAL_OWNER_META] = goal_owner(None);
+                    }
                 }
                 // A new model has its own window, so the client gets the
                 // context measured against it.
@@ -1372,6 +1440,14 @@ impl Agent {
 
 /// How long a session's turns and tools get to close, from its workspace's
 /// settings. A config agk couldn't read already kept the session from opening.
+/// Who owns a session's goal, as [`SESSION_GOAL_OWNER_META`] says it.
+fn goal_owner(plan: Option<&str>) -> Value {
+    match plan {
+        Some(slug) => json!({"plan": slug}),
+        None => json!("session"),
+    }
+}
+
 fn shutdown_wait(runner: &FrameworkRunner) -> Option<Duration> {
     let workspace = runner.session_workspace()?;
     let config = crate::project::load_project_config(workspace).ok()?;

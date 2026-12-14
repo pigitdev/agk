@@ -96,13 +96,14 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &App<'_>, area: Rect, focused: 
     };
     let flashed = app.mode_flash.is_some_and(|until| Instant::now() < until);
     let plans = app.plans.counts();
+    let goal = goal_chip(client, &app.plans.runs);
     let line = match &app.status_line.fields {
         Some(fields) => custom(app, client, fields, flashed, area.width),
         None => standard(
             client,
             account_name(app).as_deref(),
             (&app.workspace_label, app.branch.as_deref()),
-            plans,
+            (plans, goal),
             flashed,
             focused,
             area.width,
@@ -235,11 +236,49 @@ fn width(spans: &[Span<'_>]) -> usize {
 /// Cells the workspace keeps before the status line drops it.
 const PLACE_CELLS: usize = 12;
 
+/// Who works the session's goal (RFC-123): `◎ goal` here, or the plan
+/// that carries it and how far it is.
+fn goal_chip(
+    client: &Client,
+    runs: &std::collections::HashMap<String, agenkitty_core::plan::PlanRunStatus>,
+) -> Vec<Span<'static>> {
+    use agenkitty_core::plan::{RunState, TaskRunState};
+    if client.goal.is_none() {
+        return Vec::new();
+    }
+    let mut spans = vec![
+        Span::styled("◎", surface::accent_plain()),
+        Span::styled(" goal", surface::quiet()),
+    ];
+    let Some(slug) = &client.goal_plan else {
+        return spans;
+    };
+    let status = runs.get(slug);
+    let how = match status {
+        Some(status) if !status.cards.is_empty() => {
+            spans.push(Span::styled(" · plan needs you", surface::accent_plain()));
+            return spans;
+        }
+        Some(status) if status.state == RunState::Running && !status.tasks.is_empty() => {
+            let taken = status
+                .tasks
+                .iter()
+                .filter(|task| task.state == TaskRunState::Taken)
+                .count();
+            format!(" · plan · {taken} of {}", status.tasks.len())
+        }
+        Some(status) if status.state != RunState::Running => " · plan · paused".to_owned(),
+        _ => " · plan".to_owned(),
+    };
+    spans.push(Span::styled(how, surface::quiet()));
+    spans
+}
+
 fn standard(
     client: &Client,
     account: Option<&str>,
     (path, branch): (&str, Option<&str>),
-    plans: PlanCounts,
+    (plans, goal): (PlanCounts, Vec<Span<'static>>),
     flashed: bool,
     focused: bool,
     cells: u16,
@@ -248,13 +287,12 @@ fn standard(
     let model = safe_text(model_alias(&client.model));
     let lamp = mode_lamp(client, flashed);
     let mut plan_chip = plan_status_spans(plans);
-    // A session with a goal keeps working until it holds.
-    if client.goal.is_some() {
+    // A session with a goal keeps working until it holds, or a plan does.
+    if !goal.is_empty() {
         if !plan_chip.is_empty() {
             plan_chip.push(Span::raw("   "));
         }
-        plan_chip.push(Span::styled("◎", surface::accent_plain()));
-        plan_chip.push(Span::styled(" goal", surface::quiet()));
+        plan_chip.extend(goal);
     }
     let place_width = display_width(path) + branch.map_or(0, |branch| display_width(branch) + 3);
     // Try the full line first, then give up pieces from the least needed.
@@ -668,7 +706,7 @@ mod tests {
                 &client,
                 Some("Qwen Personal"),
                 place,
-                PlanCounts::default(),
+                (PlanCounts::default(), Vec::new()),
                 false,
                 true,
                 cells,

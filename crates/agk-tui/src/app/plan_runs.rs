@@ -150,6 +150,7 @@ impl App<'_> {
             return;
         }
         self.plans.deleted(&self.options.workspace, slug);
+        self.goal_plan_deleted(slug);
         let kept: Vec<&str> = frame["result"]["kept"]
             .as_array()
             .map(|kept| kept.iter().filter_map(Value::as_str).collect())

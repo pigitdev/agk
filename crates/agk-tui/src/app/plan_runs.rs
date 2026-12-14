@@ -21,6 +21,7 @@ impl App<'_> {
             return;
         };
         self.plans.agent_run_changed(&status.slug);
+        let slug = status.slug.clone();
         match self.plans.run_status(&self.options.workspace, status) {
             RunNews::None => {}
             RunNews::NeedsYou { title, asks } => {
@@ -29,7 +30,20 @@ impl App<'_> {
                 } else {
                     Action::TogglePane.hint("to answer")
                 };
-                self.transcript.plan_needs_you(&title, &asks, &hint);
+                // The plan carrying the session's goal waits: the goal does.
+                if self
+                    .client
+                    .as_ref()
+                    .and_then(|client| client.goal_plan.as_deref())
+                    == Some(slug.as_str())
+                {
+                    self.transcript.update(&crate::acp::goal_update(&json!({
+                        "verdict": "needs_you",
+                        "reason": format!("◇ {title} · {asks} · {hint}"),
+                    })));
+                } else {
+                    self.transcript.plan_needs_you(&title, &asks, &hint);
+                }
                 self.attention();
             }
             RunNews::Done(title) => {

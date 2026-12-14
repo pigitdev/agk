@@ -174,6 +174,14 @@ async fn a_goal_on_a_plan_shows_how_the_plan_goes_and_leaves_with_it() {
         status_line(&rows).contains("◎ goal · plan needs you"),
         "{rows:#?}"
     );
+    // The plan carries the goal, so the goal is what waits on the person.
+    let screen = rows.join("\n");
+    assert!(
+        screen.contains("◎ Goal needs you  ◇ Every crate builds · "),
+        "{screen}"
+    );
+    assert!(screen.contains("to answer"), "{screen}");
+    assert!(!screen.contains("Plan needs you"), "{screen}");
     app.receive(&big_run(dir.path(), "paused", 1, false));
     let (rows, _) = render_text(&mut app, 120, 24);
     assert!(

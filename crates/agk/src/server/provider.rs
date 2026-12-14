@@ -550,6 +550,14 @@ impl ProviderRegistry {
     pub fn is_empty(&self) -> bool {
         self.providers.is_empty()
     }
+
+    /// Fail each provider's requests once its model has sent nothing for
+    /// `limit`.
+    pub(crate) fn limit_silence(&mut self, limit: std::time::Duration) {
+        for provider in self.providers.values_mut() {
+            *provider = super::silence::SilenceLimit::wrap(provider.clone(), limit);
+        }
+    }
 }
 
 /// A deterministic in-memory provider for tests and examples (§D13 "local

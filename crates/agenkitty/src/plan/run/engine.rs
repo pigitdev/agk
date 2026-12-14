@@ -3,7 +3,7 @@
 //! the plan's branch, the checks between, and a card whenever it needs the
 //! person. Everything it does goes in its log, so it carries on from there.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -220,6 +220,8 @@ pub struct PlanRun {
     /// The models the harness offers, when it says.
     offered: Vec<String>,
     replan: Option<PendingReplan>,
+    /// The failed tasks the coordinator is looking at now.
+    looking: BTreeSet<u32>,
 }
 
 /// Where a plan's files are.
@@ -273,6 +275,7 @@ impl PlanRun {
             stopping: false,
             offered: Vec::new(),
             replan: None,
+            looking: BTreeSet::new(),
         };
         Ok((run, handle))
     }
@@ -569,10 +572,14 @@ impl PlanRun {
             if self.stopping {
                 return Ok(Flow::Stopped);
             }
+            // The coordinator's look at a failed task changes nothing until
+            // it answers, so a pause doesn't wait on it: the coordinator
+            // looks again when the plan carries on.
+            if self.pausing && running.is_empty() {
+                self.let_go_of_looks();
+                return Ok(Flow::Paused);
+            }
             if running.is_empty() && recovering.is_empty() {
-                if self.pausing {
-                    return Ok(Flow::Paused);
-                }
                 if let Some(pending) = self.replan.take() {
                     match self.replan(at, pending).await? {
                         Some(flow) => return Ok(flow),
@@ -655,6 +662,12 @@ impl PlanRun {
         waiting: &mut VecDeque<(u32, Why)>,
         recovering: &mut Recovering,
     ) -> Result<()> {
+        // What the task sent before it ended comes first, such as the
+        // thread it started, which a retry carries on. A turn that ends in
+        // the poll that started it leaves that still queued.
+        while let Ok(control) = self.control.try_recv() {
+            self.handle(control, waiting)?;
+        }
         match outcome {
             Ok(commit) => {
                 self.record(RunEvent::TaskFinished {
@@ -754,6 +767,7 @@ impl PlanRun {
             task.state = TaskRunState::Failed;
             task.note = Some("The coordinator looks at why it failed".to_owned());
         });
+        self.looking.insert(number);
         recovering.push(Box::pin(async move {
             let outcome = recover::recover(&coordinator, &plan, &failing, &limits).await;
             (number, outcome)
@@ -767,6 +781,7 @@ impl PlanRun {
         outcome: Result<Recovery>,
         waiting: &mut VecDeque<(u32, Why)>,
     ) -> Result<()> {
+        self.looking.remove(&number);
         let error = self
             .progress
             .tasks
@@ -825,6 +840,16 @@ impl PlanRun {
         }
         self.publish();
         Ok(())
+    }
+
+    /// The run pauses while the coordinator looks at failed tasks: their
+    /// looks end unanswered, to start again when the plan carries on.
+    fn let_go_of_looks(&mut self) {
+        for number in std::mem::take(&mut self.looking) {
+            self.set_task(number, |task| {
+                task.note = Some("The coordinator looks at it when the plan carries on".to_owned());
+            });
+        }
     }
 
     /// Rewrite the plan's tasks once its agents are idle. The same failure
@@ -894,17 +919,33 @@ impl PlanRun {
         let work =
             async move { recover::replan(&coordinator, &request, &snapshot, &limits, stop).await };
         tokio::pin!(work);
+        // The coordinator's new plan changes nothing until it is written, so
+        // a pause or a stop doesn't wait on it: on carrying on, the task's
+        // failure asks for one again.
+        let waits_for_new_plan = |task: &mut RunTask| {
+            task.note = Some("The coordinator rewrites the plan when it carries on".to_owned());
+        };
         let outcome = loop {
             tokio::select! {
                 outcome = &mut work => break outcome,
                 Some(control) = self.control.recv() => {
                     self.handle(control, &mut VecDeque::new())?;
-                    if self.stopping {
-                        return Ok(Some(Flow::Stopped));
+                    if self.stopping || self.pausing {
+                        self.set_task(number, waits_for_new_plan);
+                        return Ok(Some(self.halted()));
                     }
                 }
             }
         };
+        // A pause or stop asked for as the answer was read stops its script
+        // being read, which isn't the answer's fault.
+        if outcome.is_err() && self.stop_reading.load(Ordering::Acquire) {
+            while let Ok(control) = self.control.try_recv() {
+                self.handle(control, &mut VecDeque::new())?;
+            }
+            self.set_task(number, waits_for_new_plan);
+            return Ok(Some(self.halted()));
+        }
         let replanned = match outcome {
             Ok(replanned) => replanned,
             Err(failure) => {

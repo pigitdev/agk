@@ -262,8 +262,14 @@ A script that fails validation is shown with the reason and cannot be started.
   network, environment, clock or random access, so a script always runs the
   same way.
 - **Pausing and resuming:** pausing waits for running agents to reach a stopping
-  point, then holds the script. Resuming continues from the event log; finished
-  tasks are not run again.
+  point, then holds the script. It doesn't wait for the coordinator to answer
+  about a failed task, or to rewrite the plan: nothing changes until it answers,
+  so it is asked again on resume. Resuming continues from the event log;
+  finished tasks are not run again.
+- **Silent models:** `[agent] model_silence_seconds` fails a model request
+  that has sent nothing for that long, so a provider that never answers
+  doesn't hold a task. Unset, AGK waits as long as the model takes. The failed
+  task goes to the coordinator like any other.
 - **Stopping:** stopping ends the run at once. Agents stop where they are,
   their worktrees stay, and resuming carries the plan on from its log.
 - **Changes while paused:** an edited script is validated again before it

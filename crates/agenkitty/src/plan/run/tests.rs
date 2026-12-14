@@ -1012,3 +1012,86 @@ async fn deleting_a_plan_keeps_a_branch_with_its_work() {
     assert_eq!(branches(&fixture), "main\nplan/three");
     assert!(!fixture.repo.join(".agenkitty/plans/three.md").exists());
 }
+
+/// Workers can't start, and the coordinator asked about them never answers.
+struct SilentCoordinator(mpsc::UnboundedSender<()>);
+
+impl AgentHarness for SilentCoordinator {
+    fn run<'a>(
+        &'a self,
+        turn: AgentTurn,
+        _events: Arc<dyn TurnEvents>,
+    ) -> BoxFuture<'a, Result<AgentReply>> {
+        Box::pin(async move {
+            if turn.role == crate::plan::COORDINATOR {
+                let _ = self.0.send(());
+                return futures::future::pending().await;
+            }
+            Err(super::harness::Unstarted("its model is gone".to_owned()).into())
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_pause_lets_go_of_a_coordinator_that_never_answers() {
+    let fixture = fixture();
+    let (sender, _statuses) = mpsc::unbounded_channel();
+    let (asked, mut asks) = mpsc::unbounded_channel();
+    let host = RunHost {
+        harness: Arc::new(SilentCoordinator(asked)),
+        checker: Arc::new(SandboxChecker),
+        watcher: Arc::new(Statuses(sender)),
+        worktrees: Some(fixture.worktrees.clone()),
+        trust: None,
+    };
+    let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");
+    let (run, control) =
+        PlanRun::new(request(&fixture, ToolProfile::Auto), host, lock).expect("the run is set up");
+    let running = tokio::spawn(run.run());
+    // An agent that never started goes to the coordinator at once.
+    for _ in 0..2 {
+        asks.recv().await.expect("the coordinator is asked");
+    }
+    control.pause();
+    let (status, lock) = running.await.expect("the run ends");
+    assert_eq!(status.state, RunState::Paused, "{status:#?}");
+    for number in [1, 2] {
+        let task = status
+            .tasks
+            .iter()
+            .find(|task| task.number == number)
+            .expect("the task");
+        assert_eq!(
+            task.note.as_deref(),
+            Some("The coordinator looks at it when the plan carries on"),
+            "{task:?}"
+        );
+    }
+
+    // Carrying on, the coordinator is asked again; this one can't help, so
+    // the person runs each task again, from its brief.
+    let (status, cards, _) = run_to_end(
+        &fixture,
+        request(&fixture, ToolProfile::Auto),
+        harness(&fixture, false),
+        Arc::new(SandboxChecker),
+        lock,
+        |card| {
+            if card.title.ends_with("needs you") {
+                Reply::Choose(0)
+            } else {
+                allow_everything(card)
+            }
+        },
+    )
+    .await;
+    assert_eq!(status.state, RunState::Done, "{status:#?}");
+    assert_eq!(
+        cards
+            .iter()
+            .filter(|card| card.title.ends_with("needs you"))
+            .count(),
+        2
+    );
+    assert_eq!(git(&fixture.repo, &["show", "plan/three:one.txt"]), "one");
+}

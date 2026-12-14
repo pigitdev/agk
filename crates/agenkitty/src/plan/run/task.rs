@@ -217,8 +217,10 @@ fn reply_outcome(reply: &super::harness::AgentReply) -> Result<()> {
 }
 
 fn prompt(crew: &Crew, job: &Job) -> String {
-    match &job.why {
-        Why::Fresh => {
+    match (&job.why, &job.thread) {
+        // An attempt whose agent never started left no thread to go back
+        // to, so the task starts afresh, told why.
+        (Why::Fresh, _) | (Why::Retry(_), None) => {
             let mut prompt = format!("Plan: {}\n\nGoal:\n{}\n", crew.plan_title, crew.goal.trim());
             if !crew.decisions.is_empty() {
                 prompt.push_str("\nDecided already:\n");
@@ -239,14 +241,19 @@ fn prompt(crew: &Crew, job: &Job) -> String {
                      Your worktree may hold their changes. Keep what helps and undo the rest.\n"
                 ));
             }
+            if let Why::Retry(error) = &job.why {
+                prompt.push_str(&format!(
+                    "\nAn earlier attempt at this task failed:\n{error}\n"
+                ));
+            }
             prompt
         }
-        Why::Retry(error) => format!(
+        (Why::Retry(error), Some(_)) => format!(
             "Your last attempt at task {} failed:\n{error}\n\nYour worktree still has the \
              changes you made. Do the task again: {}",
             job.number, job.title
         ),
-        Why::CarryOn => format!(
+        (Why::CarryOn, _) => format!(
             "The plan stopped while you worked on task {}. Your worktree still has the \
              changes you made so far. Carry on with the task and finish it: {}",
             job.number, job.title

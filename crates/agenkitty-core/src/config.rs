@@ -48,6 +48,12 @@ pub struct AgentConfigSection {
     /// to stop and its tools to close. Unset, it waits until they have.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shutdown_wait_seconds: Option<u64>,
+    /// How long a model request may get nothing back from the provider
+    /// before it fails, so a request the provider never answers doesn't hold
+    /// its turn. Unset, agk waits as long as the model takes. A model that
+    /// thinks without streaming sends nothing while it thinks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_silence_seconds: Option<u64>,
 }
 
 impl Default for AgentConfigSection {
@@ -59,6 +65,7 @@ impl Default for AgentConfigSection {
             tools: Vec::new(),
             max_steps_per_turn: default_max_steps(),
             shutdown_wait_seconds: None,
+            model_silence_seconds: None,
         }
     }
 }
@@ -265,6 +272,14 @@ mod tests {
                 .unwrap();
         assert_eq!(config.agent.shutdown_wait_seconds, Some(30));
         assert_eq!(config.tui.motion, Some(Motion::Reduced));
+    }
+
+    #[test]
+    fn agk_waits_on_a_silent_model_until_a_limit_is_set() {
+        assert_eq!(AgenkittyConfig::default().agent.model_silence_seconds, None);
+        let config: AgenkittyConfig =
+            toml::from_str("[agent]\nmodel_silence_seconds = 300\n").unwrap();
+        assert_eq!(config.agent.model_silence_seconds, Some(300));
     }
 
     #[test]

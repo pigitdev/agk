@@ -38,6 +38,8 @@ mod schema;
 /// Durable, branchable conversation sessions (roadmap W7) — a single-writer
 /// append-only event log with parent-pointer forks and compaction checkpoints.
 pub mod session;
+/// A limit on how long a model may send nothing, when the host sets one.
+mod silence;
 mod spans;
 pub mod thread;
 pub mod tool;

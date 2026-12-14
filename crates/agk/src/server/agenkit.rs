@@ -551,6 +551,7 @@ pub struct AgenkitBuilder {
     artifact_sink: Option<Arc<dyn super::artifact::ArtifactSink>>,
     artifact_append_budget: Option<usize>,
     model_allowlist: HashSet<String>,
+    model_silence: Option<std::time::Duration>,
 }
 
 impl AgenkitBuilder {
@@ -680,12 +681,23 @@ impl AgenkitBuilder {
         self
     }
 
+    /// How long a model may send nothing before its request fails: before a
+    /// streamed reply opens, between its parts, or for all of a reply that
+    /// doesn't stream. `None`, the default, waits as long as the model takes.
+    pub fn model_silence(mut self, limit: Option<std::time::Duration>) -> Self {
+        self.model_silence = limit;
+        self
+    }
+
     /// Finalize the runtime. Fails if no provider was registered.
-    pub fn build(self) -> AgenkitResult<Agenkit> {
+    pub fn build(mut self) -> AgenkitResult<Agenkit> {
         if self.providers.is_empty() {
             return Err(AgenkitError::config(
                 "Agenkit requires at least one provider",
             ));
+        }
+        if let Some(limit) = self.model_silence {
+            self.providers.limit_silence(limit);
         }
         Ok(Agenkit {
             inner: Arc::new(AgenkitInner {

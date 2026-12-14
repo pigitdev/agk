@@ -95,6 +95,7 @@ When `search_model` is unset, `web.search` starts with the session's model. With
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `shutdown_wait_seconds` | no limit | When AGK's client goes away, such as when the TUI quits, how long AGK waits for a session's cancelled turns to stop and its MCP servers to close. If unset, AGK waits until they have. |
+| `model_silence_seconds` | no limit | How long a model request can go without any output from the provider before AGK fails it. This covers the time before a streamed reply starts and each gap between its parts. A reply that doesn't stream sends nothing until it's complete, and some models send nothing while they think, so leave room for both. If unset, AGK waits as long as the model takes. A failed request fails the turn; in a plan, the task then goes to the coordinator like any other failure. |
 
 This release also reads the `id`, `model`, `instructions`, `tools`, and `max_steps_per_turn` keys but does not use them. Choose the model with `--model` or in the TUI. AGK reads instructions from `AGENTS.md` and `.agenkitty/instructions.md`.
 

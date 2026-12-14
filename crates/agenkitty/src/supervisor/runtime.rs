@@ -339,7 +339,10 @@ impl FrameworkRunner {
             skill_runtime.clone(),
         )?;
         Ok(Self {
-            agenkit: registration.builder.build()?,
+            agenkit: registration
+                .builder
+                .model_silence(model_silence(&config))
+                .build()?,
             session_runtime,
             memory_runtime,
             artifact_runtime,
@@ -444,7 +447,10 @@ impl FrameworkRunner {
             skill_runtime.clone(),
         )?;
         Ok(Self {
-            agenkit: registration.builder.build()?,
+            agenkit: registration
+                .builder
+                .model_silence(model_silence(&config))
+                .build()?,
             session_runtime,
             memory_runtime,
             artifact_runtime,
@@ -1965,6 +1971,15 @@ fn tool_call_ref(call_id: &str, tool_id: &str) -> SessionSourceRef {
     }
 }
 
+/// How long the settings let a model send nothing before its request fails:
+/// a provider that stops answering doesn't hold a turn forever. Unset, agk
+/// waits as long as the model takes.
+fn model_silence(config: &agenkitty_core::config::AgenkittyConfig) -> Option<std::time::Duration> {
+    config
+        .agent
+        .model_silence_seconds
+        .map(std::time::Duration::from_secs)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

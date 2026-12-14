@@ -40,6 +40,15 @@ pub const PLAN_START_REQUEST: &str = "_agk/plan/start";
 /// The tool a planning session writes its draft with.
 pub const PLAN_WRITE_TOOL: &str = "plan.write";
 
+/// The tool that hands the session's goal to a plan when it needs more than
+/// one agent (RFC-123 flow 2).
+pub const GOAL_PLAN_TOOL: &str = "goal.plan";
+
+/// A plan started without a request: a goal handed to a plan whose draft
+/// fits the `[plan]` defaults. Its params are what `_agk/plan/start`
+/// answers, with `sessionId`.
+pub const PLAN_STARTED_EVENT: &str = "_agk/plan/started";
+
 /// ACP extension method to answer a running plan's card with a choice.
 pub const PLAN_RUN_ANSWER_REQUEST: &str = "_agk/plan/run_answer";
 

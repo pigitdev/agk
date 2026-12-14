@@ -128,6 +128,11 @@ impl App<'_> {
             }
             return;
         }
+        // The goal went to a plan: the session plans now, and no check is
+        // news.
+        if params["verdict"] == "unchecked" && client.planning {
+            return;
+        }
         // A goal that holds is done with.
         if params["verdict"] == "met" {
             client.goal = None;

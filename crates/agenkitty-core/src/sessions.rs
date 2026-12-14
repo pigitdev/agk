@@ -21,6 +21,20 @@ pub struct SessionConfiguration {
     /// draft a plan with `plan.write` until it starts or planning is left.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub planning: bool,
+    /// The goal outgrew the session (`goal.plan`, RFC-123): set from then
+    /// until a plan takes the goal or the goal changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_hand_off: Option<GoalHandOff>,
+}
+
+/// A goal on its way from the session to a plan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalHandOff {
+    /// Why it needs a plan, in a line for the person.
+    pub reason: String,
+    /// The commit the plan branches from: the session's work, committed or
+    /// in a snapshot.
+    pub base: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

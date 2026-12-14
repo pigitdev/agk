@@ -112,6 +112,15 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
             ToolMode::Allow,
         )
         .side_effecting(),
+        // goal.plan — hands the session's goal to a plan. It changes no
+        // file: the agent commits with git first, which asks as any git
+        // change does, or the plan starts from a snapshot.
+        other(
+            agenkitty_core::plan::GOAL_PLAN_TOOL,
+            "Hand the session's goal to a plan",
+            ToolMode::Allow,
+        )
+        .side_effecting(),
         // skills — progressive disclosure of Agent Skills (RFC-121): reads
         // confined to discovered skill directories; the family's own
         // visibility/activation gates run inside the tools.
@@ -465,6 +474,7 @@ mod tests {
                     || id == NET_DOWNLOAD_TOOL_ID
                     || [WEB_SEARCH, RESEARCH_START, RESEARCH_STATUS].contains(&id.as_str())
                     || id == agenkitty_core::plan::PLAN_WRITE_TOOL
+                    || id == agenkitty_core::plan::GOAL_PLAN_TOOL
                     || id.starts_with("mcp."),
                 "spec `{id}` has no known registration path"
             );

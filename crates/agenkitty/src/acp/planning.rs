@@ -87,11 +87,14 @@ pub(super) async fn start(
             "There's no draft to start · /plan ‹words› drafts one",
         );
     };
-    // One goal per session.
-    if runner
-        .session_goal(session)
-        .await
-        .is_ok_and(|goal| goal.is_some())
+    // One goal per session: a goal it holds goes to the plan only when it
+    // was handed over (`goal.plan`).
+    let hand_off = runner.goal_hand_off(session).await.ok().flatten();
+    if hand_off.is_none()
+        && runner
+            .session_goal(session)
+            .await
+            .is_ok_and(|goal| goal.is_some())
     {
         return error(id, -32010, "The session holds a goal · /goal clear first");
     }
@@ -105,7 +108,14 @@ pub(super) async fn start(
     match plan.task_count() {
         0 => error(id, -32010, "The plan has no tasks yet"),
         1 => start_here(runner, run_options, workspace, id, &slug, &plan, goal).await,
-        _ => start_plan(options, runner, run_options, session, id, &slug, &plan).await,
+        _ => {
+            if let Some(hand_off) = &hand_off
+                && let Err(err) = crate::plan::ready_draft(workspace, &slug, &hand_off.base, None)
+            {
+                return error(id, -32010, &redact_text(&format!("{err:#}")));
+            }
+            start_plan(options, runner, run_options, session, id, &slug, &plan).await
+        }
     }
 }
 

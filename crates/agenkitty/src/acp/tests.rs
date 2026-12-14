@@ -1636,37 +1636,46 @@ async fn a_plan_carries_the_session_goal_and_takes_it_when_it_ends() {
 /// An agent whose model drafts `plan` with `plan.write` when asked to plan,
 /// and tries to write a file when asked to.
 async fn planning_agent(dir: &Path, plan: &str, script: &str) -> (Agent, String) {
-    let builder = Agenkit::builder()
-        .provider(
-            MockProvider::new("local")
-                .on_prompt_tool(
-                    "plan the jitter",
-                    agenkitty_core::plan::PLAN_WRITE_TOOL,
-                    json!({"plan": plan, "script": script}),
-                )
-                .on_prompt_tool(
-                    "write a fixture",
-                    "fs.write",
-                    json!({"path": "fixture.txt", "content": "written while planning"}),
-                )
-                .default_text("Drafted."),
+    let provider = MockProvider::new("local")
+        .on_prompt_tool(
+            "plan the jitter",
+            agenkitty_core::plan::PLAN_WRITE_TOOL,
+            json!({"plan": plan, "script": script}),
         )
+        .on_prompt_tool(
+            "write a fixture",
+            "fs.write",
+            json!({"path": "fixture.txt", "content": "written while planning"}),
+        )
+        .default_text("Drafted.");
+    agent_on(dir, &dir.join("sessions"), provider, Default::default()).await
+}
+
+/// An agent with one session in `dir`, its sessions kept in `sessions`,
+/// answered by `provider`, and plans that start on their own within
+/// `defaults`.
+async fn agent_on(
+    dir: &Path,
+    sessions: &Path,
+    provider: MockProvider,
+    defaults: agenkitty_core::config::PlanConfigSection,
+) -> (Agent, String) {
+    let builder = Agenkit::builder()
+        .provider(provider)
         .default_model(ModelRef::new("local/default"));
-    let runner = FrameworkRunner::from_builder_with_repo_tools_and_session_root(
-        builder,
-        dir,
-        dir.join("sessions"),
-    )
-    .unwrap()
-    .with_session_settings(SessionSettings {
-        registry: Default::default(),
-        workspace: dir.to_path_buf(),
-        models: vec!["local/default".into()],
-        default_effort: None,
-        thought_summaries: false,
-        default_profile: agenkitty_core::ToolProfile::Auto,
-        overrides: Default::default(),
-    });
+    let runner =
+        FrameworkRunner::from_builder_with_repo_tools_and_session_root(builder, dir, sessions)
+            .unwrap()
+            .with_plan_defaults(defaults)
+            .with_session_settings(SessionSettings {
+                registry: Default::default(),
+                workspace: dir.to_path_buf(),
+                models: vec!["local/default".into()],
+                default_effort: None,
+                thought_summaries: false,
+                default_profile: agenkitty_core::ToolProfile::Auto,
+                overrides: Default::default(),
+            });
     let mut options = AgentRunOptions {
         agent_id: "fixture".into(),
         model: "local/default".into(),
@@ -1848,5 +1857,247 @@ async fn a_draft_of_several_tasks_starts_as_a_plan_that_carries_the_goal() {
     assert_eq!(
         runner.session_goal_owner(&id).await.unwrap().as_deref(),
         Some("retry-jitter")
+    );
+}
+
+/// A git repository at `root/repo` with one commit, for plans that branch
+/// from the session's work. Its identity is its own.
+fn hand_off_repo(root: &Path) -> std::path::PathBuf {
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}");
+    };
+    git(&["init", "--quiet", "--initial-branch", "main"]);
+    for (key, value) in [
+        ("user.name", "Plan Test"),
+        ("user.email", "plan@example.invalid"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(&["config", key, value]);
+    }
+    std::fs::write(repo.join("README.md"), "A test repository.\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "--quiet", "-m", "init"]);
+    repo
+}
+
+fn git_out(repo: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+#[tokio::test]
+async fn a_goal_that_outgrows_the_session_becomes_a_plan_from_its_work() {
+    use agenkitty_core::config::{NoBudget, PlanBudget, PlanConfigSection};
+    use agenkitty_core::plan::{
+        AnswersPolicy, CoordinatorSpec, GOAL_PLAN_TOOL, PLAN_STARTED_EVENT, PLAN_WRITE_TOOL,
+        PLANS_DIR, PlanEffort, WorkersSpec,
+    };
+    use agk_core::stream::{GOAL_PLAN_META, PLAN_WRITE_META, SESSION_GOAL_OWNER_META};
+
+    let plan = format!(
+        "{}\n### B · starts when A is taken\n- [ ] 2 Test the jitter\n  Done when the test passes.\n",
+        crate::plan::planning_tests::DRAFT.trim_end()
+    );
+    let script = "await group(\"A\", [task(1, \"local/default\", \"low\")])\nawait group(\"B\", [task(2, \"local/default\", \"low\")])";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let repo = hand_off_repo(&root);
+    let head = git_out(&repo, &["rev-parse", "HEAD"]);
+    // What the session did for the goal, not committed.
+    std::fs::write(repo.join("jitter.txt"), "half the work\n").unwrap();
+    let provider = MockProvider::new("local")
+        .on_prompt_tool(
+            "hand it over",
+            GOAL_PLAN_TOOL,
+            json!({"reason": "The work reaches two parts that build at once"}),
+        )
+        .on_prompt_tool(
+            "Draft the plan for it",
+            PLAN_WRITE_TOOL,
+            json!({"plan": plan, "script": script}),
+        )
+        .default_text("Done.");
+    let defaults = PlanConfigSection {
+        coordinator: Some(CoordinatorSpec {
+            model: "local/default".into(),
+            effort: PlanEffort::Low,
+        }),
+        workers: Some(WorkersSpec {
+            models: vec!["local/*".into()],
+            effort: PlanEffort::Low,
+        }),
+        at_once: Some(3),
+        answers: Some(AnswersPolicy::NotCritical),
+        budget: Some(PlanBudget::Word(NoBudget::None)),
+        machines: Some(Vec::new()),
+    };
+    let (mut agent, id) = agent_on(&repo, &root.join("sessions"), provider, defaults).await;
+    let runner = agent.sessions[&id].runner.clone();
+    let options = agent.sessions[&id].options.clone();
+    runner
+        .configuration_options(
+            &options,
+            Some(&crate::settings::ConfigChange {
+                goal: Some(Some("Retries spread out.".into())),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+    // The turn hands the goal over, and the same prompt drafts its plan.
+    assert!(
+        agent
+            .prompt(
+                json!(2),
+                json!({"sessionId": id, "prompt": [{"type": "text", "text": "hand it over"}]})
+            )
+            .is_none()
+    );
+    let (updates, terminal) = finish_with_updates(agent.active.pop_front().unwrap()).await;
+    assert_eq!(terminal["result"]["stopReason"], "end_turn", "{terminal}");
+    let handed = updates
+        .iter()
+        .find_map(|update| {
+            let meta = &update["params"]["update"]["_meta"][GOAL_PLAN_META];
+            meta.is_object().then(|| meta.clone())
+        })
+        .expect("goal.plan went through");
+    assert_eq!(
+        handed,
+        json!({"reason": "The work reaches two parts that build at once", "snapshot": true})
+    );
+    assert!(
+        updates.iter().any(
+            |update| update["params"]["update"]["_meta"][PLAN_WRITE_META]["slug"] == "retry-jitter"
+        ),
+        "the plan is drafted in the same prompt"
+    );
+    assert!(
+        !updates
+            .iter()
+            .any(|update| update["params"]["verdict"] == "not_yet"),
+        "a goal handed over isn't pushed on here"
+    );
+    assert!(runner.session_planning(&id).await.unwrap());
+
+    // The plan branches from a snapshot of the work; the tree stays as it is.
+    let hand_off = runner.goal_hand_off(&id).await.unwrap().unwrap();
+    assert_ne!(hand_off.base, head);
+    assert_eq!(
+        git_out(&repo, &["show", &format!("{}:jitter.txt", hand_off.base)]),
+        "half the work"
+    );
+    assert!(
+        !git_out(&repo, &["ls-tree", "-r", "--name-only", &hand_off.base]).contains(".agenkitty"),
+        "agk's own files stay out of it"
+    );
+    assert_eq!(git_out(&repo, &["rev-parse", "HEAD"]), head);
+    assert!(git_out(&repo, &["status", "--porcelain"]).contains("?? jitter.txt"));
+
+    // The draft asks nothing and the settings set every limit: it starts.
+    let started = agent.start_on_its_own(&id).await.expect("it starts");
+    assert_eq!(started["method"], PLAN_STARTED_EVENT);
+    assert_eq!(started["params"]["mode"], "plan", "{started}");
+    assert_eq!(started["params"]["sessionId"], id.as_str());
+    assert_eq!(
+        started["params"]["_meta"][SESSION_GOAL_OWNER_META],
+        json!({"plan": "retry-jitter"})
+    );
+    let saved = std::fs::read_to_string(repo.join(PLANS_DIR).join("retry-jitter.md")).unwrap();
+    assert!(
+        saved.contains(&format!("base: {}", hand_off.base)),
+        "{saved}"
+    );
+    assert!(saved.contains("at_once: 3"), "{saved}");
+    assert!(saved.contains("answers: not-critical"), "{saved}");
+    assert!(saved.contains("- [ ] 2 Test the jitter"), "{saved}");
+    assert!(runner.goal_hand_off(&id).await.unwrap().is_none());
+    assert!(!runner.session_planning(&id).await.unwrap());
+    assert_eq!(
+        runner.session_goal_owner(&id).await.unwrap().as_deref(),
+        Some("retry-jitter")
+    );
+}
+
+#[tokio::test]
+async fn a_handed_over_goal_waits_for_start_without_every_limit_set() {
+    use agenkitty_core::plan::{GOAL_PLAN_TOOL, PLAN_START_REQUEST, PLAN_WRITE_TOOL};
+    use agk_core::stream::SESSION_GOAL_OWNER_META;
+
+    let plan = format!(
+        "{}\n### B · starts when A is taken\n- [ ] 2 Test the jitter\n  Done when the test passes.\n",
+        crate::plan::planning_tests::DRAFT.trim_end()
+    );
+    let script = "await group(\"A\", [task(1, \"local/default\", \"low\")])\nawait group(\"B\", [task(2, \"local/default\", \"low\")])";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let repo = hand_off_repo(&root);
+    let head = git_out(&repo, &["rev-parse", "HEAD"]);
+    let provider = MockProvider::new("local")
+        .on_prompt_tool(
+            "hand it over",
+            GOAL_PLAN_TOOL,
+            json!({"reason": "Two parts at once"}),
+        )
+        .on_prompt_tool(
+            "Draft the plan for it",
+            PLAN_WRITE_TOOL,
+            json!({"plan": plan, "script": script}),
+        )
+        .default_text("Done.");
+    let (mut agent, id) =
+        agent_on(&repo, &root.join("sessions"), provider, Default::default()).await;
+    let runner = agent.sessions[&id].runner.clone();
+    let options = agent.sessions[&id].options.clone();
+
+    // Without a goal of its own, the session has nothing to hand over.
+    agent.prompt(
+        json!(2),
+        json!({"sessionId": id, "prompt": [{"type": "text", "text": "hand it over"}]}),
+    );
+    finish_with_updates(agent.active.pop_front().unwrap()).await;
+    assert!(runner.goal_hand_off(&id).await.unwrap().is_none());
+    assert!(!runner.session_planning(&id).await.unwrap());
+
+    runner
+        .configuration_options(
+            &options,
+            Some(&crate::settings::ConfigChange {
+                goal: Some(Some("Retries spread out.".into())),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    agent.prompt(
+        json!(2),
+        json!({"sessionId": id, "prompt": [{"type": "text", "text": "hand it over"}]}),
+    );
+    finish_with_updates(agent.active.pop_front().unwrap()).await;
+
+    // Committed work, or none, leaves the plan on HEAD.
+    assert_eq!(runner.goal_hand_off(&id).await.unwrap().unwrap().base, head);
+    assert!(agent.start_on_its_own(&id).await.is_none(), "it waits");
+
+    // Start takes the goal the session held to the plan.
+    let started = ask(&mut agent, PLAN_START_REQUEST, json!({"sessionId": id})).await;
+    assert_eq!(started["result"]["mode"], "plan", "{started}");
+    assert_eq!(
+        started["result"]["_meta"][SESSION_GOAL_OWNER_META],
+        json!({"plan": "retry-jitter"})
     );
 }

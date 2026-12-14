@@ -34,6 +34,74 @@ pub(super) async fn git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+/// The commit a plan of the session's work branches from (RFC-123): `HEAD`
+/// when the working tree holds nothing more, else a snapshot of it, `HEAD`
+/// with every change on top, untracked files too. The snapshot is made in an
+/// index of its own, so the person's working tree and index stay as they
+/// are, and a ref keeps it. Returns the commit and whether it is a snapshot.
+pub(crate) async fn work_base(workspace: &Path) -> Result<(String, bool)> {
+    let (root, prefix) = locate(workspace).await?;
+    let head = head(&root).await?;
+    // agk's own files, at the top and in the workspace.
+    let own_here = format!(":(top,exclude){}", prefix.join(".agenkitty").display());
+    let index = git(&root, &["rev-parse", "--git-path", "agk-snapshot-index"]).await?;
+    let index = root.join(index);
+    let in_index = |args: &[&str]| {
+        let mut command = command(&root, args);
+        command.env("GIT_INDEX_FILE", &index);
+        command
+    };
+    let result = async {
+        run(in_index(&["read-tree", &head])).await?;
+        run(in_index(&["add", "--all", "--", ":(top)", OWN, &own_here])).await?;
+        let tree = run(in_index(&["write-tree"])).await?;
+        if tree == git(&root, &["rev-parse", &format!("{head}^{{tree}}")]).await? {
+            return Ok((head.clone(), false));
+        }
+        let snapshot = git(
+            &root,
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                &head,
+                "-m",
+                "The session's work when its goal became a plan",
+            ],
+        )
+        .await?;
+        git(
+            &root,
+            &[
+                "update-ref",
+                &format!("refs/agk/snapshots/{snapshot}"),
+                &snapshot,
+            ],
+        )
+        .await?;
+        Ok((snapshot, true))
+    }
+    .await;
+    if let Err(err) = std::fs::remove_file(&index)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(error = %err, "could not remove the snapshot's index");
+    }
+    result
+}
+
+/// Run a git command made by [`command`] and return what it printed.
+async fn run(mut command: tokio::process::Command) -> Result<String> {
+    let output = command.output().await.context("Could not run git")?;
+    if !output.status.success() {
+        bail!(
+            "git failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
 /// Whether git in `dir` succeeds, for commands that answer by their status.
 async fn git_status(dir: &Path, args: &[&str]) -> Result<bool> {
     Ok(command(dir, args)

@@ -200,6 +200,14 @@ pub(super) fn with_tool_result(mut update: Value, tool: &str, output: &Value) ->
             return with_tool_text(update, &text);
         }
     }
+    // The goal is on its way to a plan, and the session plans now.
+    if tool == agenkitty_core::plan::GOAL_PLAN_TOOL && output.is_object() {
+        update["_meta"][agk_core::stream::GOAL_PLAN_META] = json!({
+            "reason": crate::tools::session::redact_text(output["reason"].as_str().unwrap_or_default()),
+            "snapshot": output["snapshot"].as_bool().unwrap_or(false),
+        });
+        return update;
+    }
     // The client draws the draft as a card from the call's input.
     if tool == agenkitty_core::plan::PLAN_WRITE_TOOL && output.is_object() {
         update["_meta"][agk_core::stream::PLAN_WRITE_META] =

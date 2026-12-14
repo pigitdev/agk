@@ -616,15 +616,34 @@ impl PlanRun {
         Ok(())
     }
 
-    /// Start the plan's branch from `HEAD` and record where the run keeps
-    /// its worktrees.
+    /// Start the plan's branch, from `HEAD` or from the `base` its draft
+    /// names, and record where the run keeps its worktrees.
     async fn set_up(&mut self, repo: &Path) -> Result<Setup> {
         let root = self
             .host
             .worktrees
             .clone()
             .context("agk has no folder for plan worktrees; set AGK_DATA_DIR")?;
-        let base = git::head(&self.request.workspace).await?;
+        // A goal handed from its session brings the session's work: its
+        // commit, or a snapshot of it (RFC-123). A plan that ran before
+        // has a branch, and starts again from `HEAD`.
+        let planned = std::fs::read_to_string(&self.markdown)
+            .ok()
+            .and_then(|text| parse(&text).ok())
+            .filter(|plan| plan.front_matter.branch.is_none())
+            .and_then(|plan| plan.front_matter.base);
+        let base = match planned {
+            Some(base) if base.is_empty() || !base.chars().all(|c| c.is_ascii_hexdigit()) => {
+                bail!("The plan starts from {base}, which isn't a commit id")
+            }
+            Some(base) => git::git(
+                repo,
+                &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
+            )
+            .await
+            .with_context(|| format!("The plan starts from {base}, which isn't a commit here"))?,
+            None => git::head(&self.request.workspace).await?,
+        };
         let branch = format!("plan/{}", self.request.slug);
         let worktrees = root.join(repo_key(repo)).join(&self.request.slug);
         if worktrees.exists() {

@@ -251,6 +251,10 @@ pub const SESSION_GOAL_OWNER_META: &str = "agk/sessionGoalOwner";
 /// What `plan.write` wrote, on its result: `slug`, `title`, `tasks`,
 /// `groups`, `questions` and `revised` (RFC-123).
 pub const PLAN_WRITE_META: &str = "agk/planWrite";
+
+/// What `goal.plan` did, on its result: the `reason` the goal needs a plan,
+/// and whether its plan branches from a `snapshot` of uncommitted work.
+pub const GOAL_PLAN_META: &str = "agk/goalPlan";
 /// A goal check, sent when the agent was about to stop: `sessionId`,
 /// `verdict` (`met`, `not_yet`, `stuck` or `unchecked`) and `reason`. When a
 /// plan carried the goal and ended, `plan` names it and `title` gives its

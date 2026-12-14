@@ -103,7 +103,7 @@ pub(crate) fn write_draft(
 
 /// Write over a draft through a file beside it, so a reader never sees half
 /// of it. A symlink in its place is replaced, not followed.
-fn replace(path: &Path, contents: &str) -> Result<()> {
+pub(super) fn replace(path: &Path, contents: &str) -> Result<()> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())

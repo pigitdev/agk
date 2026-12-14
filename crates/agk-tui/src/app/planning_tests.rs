@@ -221,3 +221,65 @@ fn planning_that_agk_refuses_says_why_and_the_lamp_goes_out() {
         "{rows:#?}"
     );
 }
+
+#[test]
+fn a_goal_that_outgrows_the_session_says_why_and_its_plan_starts_on_its_own() {
+    use agenkitty_core::plan::{GOAL_PLAN_TOOL, PLAN_STARTED_EVENT};
+    use agk_core::stream::{GOAL_PLAN_META, SESSION_GOAL_EVENT};
+
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let mut app = app_in(dir.path());
+    let session = app.client.as_ref().expect("a session").session.clone();
+    if let Some(client) = app.client.as_mut() {
+        client.goal = Some("Retries spread out.".to_owned());
+    }
+    app.receive(&update(json!({
+        "sessionUpdate": "tool_call", "toolCallId": "g1", "title": GOAL_PLAN_TOOL,
+        "status": "in_progress", "rawInput": {"reason": "Two parts build at once"}
+    })));
+    app.receive(&update(json!({
+        "sessionUpdate": "tool_call_update", "toolCallId": "g1", "status": "completed",
+        "_meta": {(GOAL_PLAN_META): {"reason": "Two parts build at once", "snapshot": true}}
+    })));
+    // The skipped check of the goal that left is no news.
+    app.receive(
+        &json!({"jsonrpc": "2.0", "method": SESSION_GOAL_EVENT, "params": {
+            "sessionId": session, "verdict": "unchecked", "reason": "The goal needs a plan"
+        }}),
+    );
+    assert!(app.client.as_ref().expect("a session").planning);
+    let (rows, _) = render_text(&mut app, 120, 30);
+    let screen = rows.join("\n");
+    assert!(
+        screen
+            .contains("◇ Becomes a plan  Two parts build at once · from a snapshot of the changes"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Goal not checked"), "{screen}");
+    assert!(!screen.contains(GOAL_PLAN_TOOL), "{screen}");
+    assert!(rows[rows.len() - 2].contains("PLANNING"), "{rows:#?}");
+
+    // The draft fit the settings, so its plan started without Start.
+    write(&mut app, "w1", PLAN);
+    app.receive(
+        &json!({"jsonrpc": "2.0", "method": PLAN_STARTED_EVENT, "params": {
+            "sessionId": session, "mode": "plan", "slug": "retry-jitter", "state": "running",
+            "title": "Retry jitter", "tasks": 5, "groups": 3,
+            "_meta": {(SESSION_GOAL_META): "Retries spread out.",
+                      (SESSION_GOAL_OWNER_META): {"plan": "retry-jitter"}}
+        }}),
+    );
+    let client = app.client.as_ref().expect("a session");
+    assert!(!client.planning);
+    assert_eq!(client.goal_plan.as_deref(), Some("retry-jitter"));
+    let (rows, _) = render_text(&mut app, 120, 30);
+    let screen = rows.join("\n");
+    assert!(
+        screen.contains("◇ Plan  Retry jitter · rev 1 · started"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("◎ Goal set  on the plan · 5 tasks in 3 groups"),
+        "{screen}"
+    );
+}

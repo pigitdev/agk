@@ -136,6 +136,8 @@ fn register_project_tools(
     let builder = register_secret_tools(builder, secret_runtime.clone())?;
     let builder = register_fs_tools(builder, root)?;
     let builder = register_patch_tools(builder, root)?;
+    // Offered only while the session holds a goal of its own.
+    let builder = builder.tool(super::GoalPlanTool::new(root, session_runtime.clone()));
     let builder = register_session_tools(builder, session_runtime);
     let builder = register_memory_tools(builder, memory_runtime);
     let builder = register_artifact_tools(builder, artifact_runtime);

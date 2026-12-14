@@ -27,6 +27,8 @@ pub struct AgenkittyConfig {
     #[serde(default)]
     pub goals: GoalsConfigSection,
     #[serde(default)]
+    pub plan: PlanConfigSection,
+    #[serde(default)]
     pub tui: TuiConfigSection,
 }
 
@@ -156,6 +158,48 @@ pub struct GoalsConfigSection {
     pub model: Option<String>,
 }
 
+/// Limits for plans that start on their own (RFC-123): a goal that
+/// outgrows its session becomes a plan, and the plan starts without asking
+/// when every field here is set and its draft asks the person nothing.
+/// While any is unset, the draft waits for Start. agk sets none of its own.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PlanConfigSection {
+    /// The coordinator's model and effort.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coordinator: Option<crate::plan::CoordinatorSpec>,
+    /// The models workers may use, and their highest effort.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workers: Option<crate::plan::WorkersSpec>,
+    /// How many tasks run at once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at_once: Option<usize>,
+    /// Which questions the coordinator may answer on its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answers: Option<crate::plan::AnswersPolicy>,
+    /// What a plan may spend, or `"none"` for no budget.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<PlanBudget>,
+    /// The machines a plan may use; `[]` keeps it on this one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machines: Option<Vec<String>>,
+}
+
+/// A plan's budget in settings: an amount, or `"none"`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PlanBudget {
+    Amount(f64),
+    Word(NoBudget),
+}
+
+/// `"none"`: plans have no budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoBudget {
+    None,
+}
+
 /// How the terminal interface looks.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -281,6 +325,38 @@ mod tests {
         let config: AgenkittyConfig =
             toml::from_str("[agent]\nmodel_silence_seconds = 300\n").unwrap();
         assert_eq!(config.agent.model_silence_seconds, Some(300));
+    }
+
+    #[test]
+    fn plans_start_on_their_own_only_within_limits_the_person_set() {
+        assert_eq!(
+            AgenkittyConfig::default().plan,
+            PlanConfigSection::default()
+        );
+        let config: AgenkittyConfig = toml::from_str(
+            "[plan]\n\
+             coordinator = { model = \"anthropic/claude-opus-5-5\", effort = \"high\" }\n\
+             workers = { models = [\"anthropic/*\"], effort = \"medium\" }\n\
+             at_once = 3\n\
+             answers = \"not-critical\"\n\
+             budget = \"none\"\n\
+             machines = []\n",
+        )
+        .unwrap();
+        let plan = config.plan;
+        assert_eq!(
+            plan.coordinator.map(|spec| (spec.model, spec.effort)),
+            Some((
+                "anthropic/claude-opus-5-5".to_owned(),
+                crate::plan::PlanEffort::High
+            ))
+        );
+        assert_eq!(plan.at_once, Some(3));
+        assert_eq!(plan.budget, Some(PlanBudget::Word(NoBudget::None)));
+        assert_eq!(plan.machines, Some(Vec::new()));
+        let spend: AgenkittyConfig = toml::from_str("[plan]\nbudget = 5\n").unwrap();
+        assert_eq!(spend.plan.budget, Some(PlanBudget::Amount(5.0)));
+        assert!(toml::from_str::<AgenkittyConfig>("[plan]\nbudget = \"lots\"\n").is_err());
     }
 
     #[test]

@@ -58,6 +58,7 @@ impl SessionSettings {
             goal: None,
             goal_owner: None,
             planning: false,
+            goal_hand_off: None,
         }
     }
 
@@ -118,10 +119,13 @@ impl SessionSettings {
         let planning = change
             .planning
             .unwrap_or_else(|| saved.as_ref().is_some_and(|config| config.planning));
-        // Setting or clearing the goal takes it back from a plan.
-        let goal_owner = match &change.goal {
-            Some(_) => None,
-            None => saved.as_ref().and_then(|config| config.goal_owner.clone()),
+        // Setting or clearing the goal takes it back from a plan, and from
+        // its way to one.
+        let (goal_owner, goal_hand_off) = match &change.goal {
+            Some(_) => (None, None),
+            None => saved.as_ref().map_or((None, None), |config| {
+                (config.goal_owner.clone(), config.goal_hand_off.clone())
+            }),
         };
         let mut tool_ids = profile_tools(&options.tool_ids, tool_profile, policy);
         // The saved set is a ceiling on automatic resume. A new explicit
@@ -139,6 +143,7 @@ impl SessionSettings {
             goal,
             goal_owner,
             planning,
+            goal_hand_off,
         })
     }
 

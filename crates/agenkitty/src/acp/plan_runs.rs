@@ -87,7 +87,11 @@ pub(super) async fn start(
                 && runner
                     .session_goal(session)
                     .await
-                    .is_ok_and(|held| held.is_some()) =>
+                    .is_ok_and(|held| held.is_some())
+                && runner
+                    .goal_hand_off(session)
+                    .await
+                    .is_ok_and(|hand_off| hand_off.is_none()) =>
         {
             return error(
                 id,

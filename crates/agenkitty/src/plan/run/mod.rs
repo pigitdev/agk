@@ -23,6 +23,7 @@ pub(crate) use agk::{AgkHarness, Runners};
 pub(crate) use check::SandboxChecker;
 pub use delete::Deleted;
 pub use engine::{PlanRun, RunControl, RunHost, RunLock, RunRequest, idle_status};
+pub(crate) use git::work_base;
 pub use harness::{
     AgentHarness, AgentReply, AgentTurn, CheckJob, CheckRun, Checker, GoalOutcome, Question,
     RunWatcher, TurnEvents,

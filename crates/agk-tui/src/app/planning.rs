@@ -113,6 +113,20 @@ impl App<'_> {
         true
     }
 
+    /// A goal the session handed to a plan: its draft fit the `[plan]`
+    /// defaults, so the plan started without Start.
+    pub(super) fn started_on_its_own(&mut self, params: &Value) {
+        let Some(client) = self.client.as_mut() else {
+            return;
+        };
+        if params["sessionId"] != client.session.as_str() {
+            return;
+        }
+        client.planning = false;
+        self.apply_configuration(params);
+        self.planned_started(params);
+    }
+
     /// The draft started: here, with its task's brief as the turn, or on a
     /// plan that carries the goal.
     fn planned_started(&mut self, result: &Value) {

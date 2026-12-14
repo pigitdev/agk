@@ -167,6 +167,7 @@ fn goal_label(verdict: &str) -> (&'static str, ratatui::style::Style) {
         "stuck" => ("Goal needs you", surface::fault()),
         "cleared" => ("Goal cleared", surface::quiet()),
         "set" => ("Goal set", surface::accent_plain()),
+        "planned" => ("Becomes a plan", surface::foreground()),
         _ => ("Goal not checked", surface::dim()),
     }
 }
@@ -750,6 +751,33 @@ impl Transcript {
             });
         }
         self.plan_written(id, update);
+        self.goal_planned(id, update);
+    }
+
+    /// A `goal.plan` that went through: the goal is on its way to a plan,
+    /// and the call shows as the line that says why.
+    fn goal_planned(&mut self, id: &str, update: &Value) {
+        let planned = &update["_meta"][agk_core::stream::GOAL_PLAN_META];
+        if !planned.is_object() {
+            return;
+        }
+        let Some(index) = self.entries.iter().rposition(|entry| {
+            matches!(entry, Entry::Tool { id: existing, title, status, .. }
+                if existing == id
+                    && title == agenkitty_core::plan::GOAL_PLAN_TOOL
+                    && status == "completed")
+        }) else {
+            return;
+        };
+        let mut reason = safe_text(planned["reason"].as_str().unwrap_or_default());
+        if planned["snapshot"] == true {
+            reason.push_str(" · from a snapshot of the changes");
+        }
+        self.entries[index] = Entry::Goal {
+            verdict: "planned".to_owned(),
+            reason,
+        };
+        self.invalidate(index);
     }
 
     /// A `plan.write` that went through becomes a revision of its draft's
@@ -1009,8 +1037,14 @@ impl Transcript {
                     }
                     Entry::Goal { verdict, reason } => {
                         let (label, style) = goal_label(verdict);
+                        // The goal on its way to a plan wears the plan's mark.
+                        let glyph = if verdict == "planned" {
+                            Span::styled("◇ ", crate::app::plans::plan_glyph_style())
+                        } else {
+                            Span::styled("◎ ", style)
+                        };
                         let mut spans = vec![
-                            Span::styled("◎ ", style),
+                            glyph,
                             Span::styled(label, style.add_modifier(ratatui::style::Modifier::BOLD)),
                         ];
                         let lead = 2 + display_width(label) + 2;

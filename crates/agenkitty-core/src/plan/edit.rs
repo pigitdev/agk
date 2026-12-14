@@ -6,7 +6,7 @@
 //! edit is parsed again before it is returned, so a file is never written in
 //! a shape that wouldn't read back.
 
-use super::model::{Plan, TaskStatus};
+use super::model::{Plan, PlanFrontMatter, TaskStatus};
 use super::parse;
 
 fn lines_of(source: &str) -> Vec<String> {
@@ -57,6 +57,16 @@ pub fn set_field_in_text(source: &str, key: &str, value: &str) -> Result<String,
         None => lines.insert(close, format!("{key}: {value}\n")),
     }
     let edited = lines.concat();
+    reparse(&edited)?;
+    Ok(edited)
+}
+
+/// Put `front` in place of the whole front matter, as when its limits come
+/// from settings. The rest of the file stays as it was written.
+pub fn set_front_matter_in_text(source: &str, front: &PlanFrontMatter) -> Result<String, String> {
+    let lines = lines_of(source);
+    let (_, close) = front_matter(&lines).ok_or("The plan has no front matter")?;
+    let edited = super::print::print_front_matter(front) + &lines[close + 1..].concat();
     reparse(&edited)?;
     Ok(edited)
 }

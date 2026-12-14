@@ -8,7 +8,7 @@ use agenkitty_core::plan::{
     PLAN_DELETE_REQUEST, PLAN_DRAFT_DISMISS_REQUEST, PLAN_DRAFT_REQUEST, PLAN_DRAFT_RETRY_REQUEST,
     PLAN_PLANNING_META, PLAN_PLANNING_REQUEST, PLAN_RUN_ANSWER_REQUEST, PLAN_RUN_PAUSE_REQUEST,
     PLAN_RUN_REQUEST, PLAN_RUN_STOP_REQUEST, PLAN_RUN_TRANSCRIPT_REQUEST, PLAN_START_REQUEST,
-    PLAN_TRUST_REQUEST, PlanRunStatus, RunState,
+    PLAN_STARTED_EVENT, PLAN_TRUST_REQUEST, PlanRunStatus, RunState,
 };
 use agk_core::ThinkingLevel;
 use agk_core::stream::{
@@ -507,6 +507,11 @@ async fn serve(
                         let title_prompt = turn.title_prompt.take();
                         let response = turn.finish().await;
                         write_frame(&mut output, &response).await?;
+                        if response["result"]["stopReason"] == "end_turn"
+                            && let Some(started) = agent.start_on_its_own(&session_id).await
+                        {
+                            write_frame(&mut output, &started).await?;
+                        }
                         if titles.len() < 4
                             && response["result"]["stopReason"] == "end_turn"
                             && let Some(prompts) = title_prompt
@@ -603,6 +608,56 @@ impl Agent {
             }
         }
         frames
+    }
+
+    /// A goal the session handed to a plan starts on its own once its draft
+    /// asks the person nothing and the `[plan]` defaults set every limit
+    /// (RFC-123 flow 2). Otherwise the draft waits for Start. The frame that
+    /// tells the client.
+    pub(super) async fn start_on_its_own(&mut self, session_id: &str) -> Option<Value> {
+        let session = self.sessions.get_mut(session_id)?;
+        let runner = &session.runner;
+        if !runner.session_planning(session_id).await.unwrap_or(false) {
+            return None;
+        }
+        let hand_off = runner.goal_hand_off(session_id).await.ok().flatten()?;
+        let workspace = runner.session_workspace()?;
+        let (slug, plan) = crate::plan::session_draft(workspace, session_id)?;
+        if !plan.open_questions.is_empty() || plan.task_count() < 2 {
+            return None;
+        }
+        match crate::plan::ready_draft(
+            workspace,
+            &slug,
+            &hand_off.base,
+            Some(runner.plan_defaults()),
+        ) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(err) => {
+                tracing::warn!(error = %err, "a handed-over goal's draft couldn't start on its own");
+                return None;
+            }
+        }
+        let answer = planning::start(
+            &self.options,
+            &session.runner,
+            &session.options,
+            session_id,
+            Value::Null,
+            &json!({"slug": slug}),
+        )
+        .await;
+        if let Some(message) = answer["error"]["message"].as_str() {
+            tracing::warn!(error = %message, "a handed-over goal's plan didn't start");
+            return None;
+        }
+        let mut params = answer["result"].clone();
+        if let Some(config) = params.get("configOptions") {
+            session.configuration = Some(config.clone());
+        }
+        params["sessionId"] = json!(session_id);
+        Some(json!({"jsonrpc": "2.0", "method": PLAN_STARTED_EVENT, "params": params}))
     }
 
     /// Put a session into planning or take it out, or start its draft.

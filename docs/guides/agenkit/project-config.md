@@ -84,6 +84,19 @@ When `search_model` is unset, `web.search` starts with the session's model. With
 | --- | --- | --- |
 | `model` | the session's model | The model that checks a goal set with `/goal`, and a plan worker's "Done when" goal, each time the agent is about to stop. A name without a provider uses the session's provider. |
 
+## `[plan]`
+
+A session that holds a goal can hand it to a plan when the goal needs more than one agent. The session drafts the plan in the same prompt. The plan starts on its own only if its draft has no open questions and every key below is set. If a key is unset, the draft waits until you start it with `/start`. AGK adds no limits of its own.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `coordinator` | unset | The coordinator's model and effort, for example `{ model = "anthropic/claude-opus-5-5", effort = "high" }`. |
+| `workers` | unset | The models workers may use and their highest effort, for example `{ models = ["anthropic/*"], effort = "medium" }`. |
+| `at_once` | unset | How many tasks run at once. |
+| `answers` | unset | Which questions the coordinator may answer itself: `all`, `not-critical` or `none`. |
+| `budget` | unset | How much a plan may spend. Set it to `"none"` to let plans start on their own with no budget. |
+| `machines` | unset | The machines a plan may use. `[]` keeps it on this one. |
+
 ## `[tui]`
 
 | Key | Default | Meaning |

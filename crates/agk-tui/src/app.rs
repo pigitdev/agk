@@ -3,7 +3,7 @@ use std::future::pending;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use agenkitty_core::plan::{PLAN_DRAFT_STATUS_EVENT, PLAN_RUN_STATUS_EVENT};
+use agenkitty_core::plan::{PLAN_DRAFT_STATUS_EVENT, PLAN_RUN_STATUS_EVENT, PLAN_STARTED_EVENT};
 use agk_core::stream::{SESSION_COMPACT_REQUEST, SESSION_GOAL_EVENT, session_title_preview};
 use agk_primitives::SecretString;
 use anyhow::{Result, ensure};
@@ -1289,6 +1289,10 @@ impl<'a> App<'a> {
             self.plan_draft_status(&frame["params"]);
             return;
         }
+        if frame["method"] == PLAN_STARTED_EVENT {
+            self.started_on_its_own(&frame["params"]);
+            return;
+        }
         if self.welcome_request.is_some() && frame["id"].as_u64() == self.welcome_request {
             self.welcome_request = None;
             self.welcome_sessions.update(&frame["result"]);
@@ -1342,6 +1346,12 @@ impl<'a> App<'a> {
                 _ => {}
             }
             self.transcript.update(update);
+            // The goal went to a plan: the session plans it from here.
+            if update["_meta"][agk_core::stream::GOAL_PLAN_META].is_object()
+                && let Some(client) = self.client.as_mut()
+            {
+                client.planning = true;
+            }
             if matches!(
                 update["status"].as_str(),
                 Some("completed" | "failed" | "cancelled")

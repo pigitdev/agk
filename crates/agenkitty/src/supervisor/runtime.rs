@@ -115,6 +115,8 @@ pub struct FrameworkRunner {
     /// `[goals] model`: the model that checks goals in place of each
     /// session's own chat model.
     goal_model: Option<String>,
+    /// `[plan]`: the limits a plan starts on its own within (RFC-123).
+    plan_defaults: agenkitty_core::config::PlanConfigSection,
     /// A goal for the next turns of this runner in place of the session's
     /// own, such as a plan task's: it isn't saved, and stays when met.
     turn_goal: Option<String>,
@@ -194,6 +196,7 @@ impl FrameworkRunner {
             policy: default_policy(),
             title_model: None,
             goal_model: None,
+            plan_defaults: Default::default(),
             turn_goal: None,
             approver: None,
             settings: None,
@@ -274,6 +277,7 @@ impl FrameworkRunner {
             policy: default_policy(),
             title_model: None,
             goal_model: None,
+            plan_defaults: Default::default(),
             turn_goal: None,
             approver: None,
             settings: None,
@@ -356,6 +360,7 @@ impl FrameworkRunner {
             policy,
             title_model: config.titles.model.clone(),
             goal_model: config.goals.model.clone(),
+            plan_defaults: config.plan.clone(),
             turn_goal: None,
             approver: None,
             settings: None,
@@ -464,6 +469,7 @@ impl FrameworkRunner {
             policy,
             title_model: config.titles.model.clone(),
             goal_model: config.goals.model.clone(),
+            plan_defaults: config.plan.clone(),
             turn_goal: None,
             approver: None,
             settings: None,
@@ -650,11 +656,51 @@ impl FrameworkRunner {
         Ok(&settings.workspace)
     }
 
+    /// Run one prompt. A goal the session hands to a plan during it
+    /// (`goal.plan`) is drafted in the same prompt, in planning, from what
+    /// the turn found (RFC-123 flow 2).
     async fn run(
+        &self,
+        options: AgentRunOptions,
+        content: Option<Content>,
+        mut live: Option<Live>,
+    ) -> Result<AgentRunReport> {
+        let planning_before = match options.thread_id.as_deref() {
+            Some(id) => self.session_planning(id).await.unwrap_or(false),
+            None => false,
+        };
+        let report = self.run_turn(options.clone(), content, &mut live).await?;
+        if planning_before || self.settings.is_none() {
+            return Ok(report);
+        }
+        let thread_id = report.thread_id.clone();
+        let Ok((_, Some(config))) = self.owned_session_configuration(&thread_id).await else {
+            return Ok(report);
+        };
+        let (Some(goal), Some(hand_off), true) = (
+            config.goal.as_deref(),
+            config.goal_hand_off.as_ref(),
+            config.planning,
+        ) else {
+            return Ok(report);
+        };
+        let drafting = AgentRunOptions {
+            thread_id: Some(thread_id),
+            prompt: crate::plan::drafting_prompt(goal, &hand_off.reason),
+            ..options
+        };
+        let mut drafted = self.run_turn(drafting, None, &mut live).await?;
+        let mut events = report.events;
+        events.append(&mut drafted.events);
+        drafted.events = events;
+        Ok(drafted)
+    }
+
+    async fn run_turn(
         &self,
         mut options: AgentRunOptions,
         content: Option<Content>,
-        mut live: Option<Live>,
+        live: &mut Option<Live>,
     ) -> Result<AgentRunReport> {
         let (_turn_lock, saved) = match options.thread_id.as_deref() {
             Some(id) => {
@@ -694,6 +740,15 @@ impl FrameworkRunner {
                         &settings.models,
                         &options.system,
                     );
+                }
+                // While the session holds a goal of its own, it can hand
+                // the goal to a plan.
+                (false, Some(_), Some(_))
+                    if config.goal.is_some()
+                        && config.goal_owner.is_none()
+                        && self.turn_goal.is_none() =>
+                {
+                    options.tool_ids = crate::plan::goal_tools(&config.tool_ids, &policy);
                 }
                 _ => options.tool_ids.clone_from(&config.tool_ids),
             }
@@ -890,11 +945,29 @@ impl FrameworkRunner {
             Some(goal) => {
                 let kit = self.agenkit.clone();
                 let model = super::goal::checker_model(self.goal_model.as_deref(), &options.model);
+                // A goal handed to a plan in this turn isn't the turn's to
+                // meet any more: the plan is drafted next.
+                let handed = session_goal
+                    .as_ref()
+                    .and(options.thread_id.clone())
+                    .map(|id| (self.clone(), id));
                 builder.goal_check(move |messages| {
                     let kit = kit.clone();
                     let model = model.clone();
                     let goal = goal.clone();
-                    Box::pin(async move { super::goal::check(&kit, &model, &goal, messages).await })
+                    let handed = handed.clone();
+                    Box::pin(async move {
+                        if let Some((runner, id)) = handed
+                            && runner.session_planning(&id).await.unwrap_or(false)
+                        {
+                            return Ok(agk::server::GoalCheck {
+                                verdict: GoalVerdict::Unchecked,
+                                reason: "The goal needs a plan".to_owned(),
+                                follow_up: String::new(),
+                            });
+                        }
+                        super::goal::check(&kit, &model, &goal, messages).await
+                    })
                 })
             }
             None => builder,
@@ -1475,6 +1548,33 @@ impl FrameworkRunner {
             .is_some_and(|config| config.planning))
     }
 
+    /// Plans start on their own within `defaults`, as `[plan]` sets.
+    #[cfg(test)]
+    pub(crate) fn with_plan_defaults(
+        mut self,
+        defaults: agenkitty_core::config::PlanConfigSection,
+    ) -> Self {
+        self.plan_defaults = defaults;
+        self
+    }
+
+    /// The limits a plan starts on its own within: the `[plan]` settings.
+    pub(crate) fn plan_defaults(&self) -> &agenkitty_core::config::PlanConfigSection {
+        &self.plan_defaults
+    }
+
+    /// The goal on its way from the session to a plan, if one is.
+    pub(crate) async fn goal_hand_off(
+        &self,
+        id: &str,
+    ) -> Result<Option<agenkitty_core::sessions::GoalHandOff>> {
+        Ok(self
+            .owned_session_configuration(id)
+            .await?
+            .1
+            .and_then(|config| config.goal_hand_off))
+    }
+
     /// The plan that carries the session's goal, if a plan does.
     pub(crate) async fn session_goal_owner(&self, id: &str) -> Result<Option<String>> {
         Ok(self
@@ -1493,6 +1593,7 @@ impl FrameworkRunner {
         };
         config.goal = Some(goal.trim().to_owned()).filter(|goal| !goal.is_empty());
         config.goal_owner = config.goal.as_ref().map(|_| slug.to_owned());
+        config.goal_hand_off = None;
         self.session_runtime
             .store()
             .upsert_configured_identity(identity, config)

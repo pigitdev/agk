@@ -2,6 +2,7 @@
 
 pub mod artifacts;
 pub mod fs;
+mod goal_plan;
 #[cfg(unix)]
 pub mod mcp;
 pub mod memory;
@@ -38,6 +39,7 @@ pub use fs::{
     default_read_only_tool_ids as default_fs_read_only_tool_ids, register_fs_tools,
     resolve_tool_ids as resolve_fs_tool_ids,
 };
+pub use goal_plan::{GoalPlanInput, GoalPlanOutput, GoalPlanTool};
 #[cfg(unix)]
 pub use mcp::{
     CapabilitySet, MCP_CALL_TOOL_ID, MCP_GET_PROMPT_TOOL_ID, MCP_NAMESPACE,

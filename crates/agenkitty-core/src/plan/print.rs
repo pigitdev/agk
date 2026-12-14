@@ -1,40 +1,11 @@
 use std::fmt::Write;
 
-use super::model::Plan;
+use super::model::{Plan, PlanFrontMatter};
 
 /// Print a [`Plan`] in the canonical RFC-122 Markdown + YAML front-matter
 /// format. Parsing the printed output always round-trips to the same [`Plan`].
 pub fn print(plan: &Plan) -> String {
-    let fm = &plan.front_matter;
-    let mut out = String::new();
-    let _ = writeln!(out, "---");
-    let _ = writeln!(out, "plan: {}", fm.plan);
-    let _ = writeln!(out, "state: {}", fm.state);
-    let _ = writeln!(out, "coordinator:");
-    let _ = writeln!(out, "  model: {}", fm.coordinator.model);
-    let _ = writeln!(out, "  effort: {}", fm.coordinator.effort);
-    let _ = writeln!(out, "workers:");
-    let _ = writeln!(out, "  models: [{}]", fm.workers.models.join(", "));
-    let _ = writeln!(out, "  effort: {}", fm.workers.effort);
-    let _ = writeln!(out, "at_once: {}", fm.at_once);
-    let _ = writeln!(out, "answers: {}", fm.answers);
-    if let Some(budget) = fm.budget {
-        // Shortest form that reads back as the same number: 0.001 stays 0.001.
-        let _ = writeln!(out, "budget: {budget}");
-    }
-    if !fm.machines.is_empty() {
-        let _ = writeln!(out, "machines: [{}]", fm.machines.join(", "));
-    }
-    if let Some(branch) = &fm.branch {
-        let _ = writeln!(out, "branch: {branch}");
-    }
-    if let Some(base) = &fm.base {
-        let _ = writeln!(out, "base: {base}");
-    }
-    if let Some(session) = &fm.session {
-        let _ = writeln!(out, "session: {session}");
-    }
-    let _ = writeln!(out, "---");
+    let mut out = print_front_matter(&plan.front_matter);
     let _ = writeln!(out);
     let _ = writeln!(out, "# {}", plan.title);
     let _ = writeln!(out);
@@ -96,5 +67,39 @@ pub fn print(plan: &Plan) -> String {
             }
         }
     }
+    out
+}
+
+/// Print a plan's front matter, between its `---` lines.
+pub fn print_front_matter(fm: &PlanFrontMatter) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "---");
+    let _ = writeln!(out, "plan: {}", fm.plan);
+    let _ = writeln!(out, "state: {}", fm.state);
+    let _ = writeln!(out, "coordinator:");
+    let _ = writeln!(out, "  model: {}", fm.coordinator.model);
+    let _ = writeln!(out, "  effort: {}", fm.coordinator.effort);
+    let _ = writeln!(out, "workers:");
+    let _ = writeln!(out, "  models: [{}]", fm.workers.models.join(", "));
+    let _ = writeln!(out, "  effort: {}", fm.workers.effort);
+    let _ = writeln!(out, "at_once: {}", fm.at_once);
+    let _ = writeln!(out, "answers: {}", fm.answers);
+    if let Some(budget) = fm.budget {
+        // Shortest form that reads back as the same number: 0.001 stays 0.001.
+        let _ = writeln!(out, "budget: {budget}");
+    }
+    if !fm.machines.is_empty() {
+        let _ = writeln!(out, "machines: [{}]", fm.machines.join(", "));
+    }
+    if let Some(branch) = &fm.branch {
+        let _ = writeln!(out, "branch: {branch}");
+    }
+    if let Some(base) = &fm.base {
+        let _ = writeln!(out, "base: {base}");
+    }
+    if let Some(session) = &fm.session {
+        let _ = writeln!(out, "session: {session}");
+    }
+    let _ = writeln!(out, "---");
     out
 }

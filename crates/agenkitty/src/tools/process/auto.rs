@@ -5,7 +5,10 @@ use std::path::{Component, Path, PathBuf};
 use agk_core::{AgenkitError, AgenkitResult, ToolCall};
 use serde_json::Value;
 
-use super::{PROCESS_RUN_TOOL_ID, ProcessRunInput, common::resolve_cwd};
+use super::{
+    PROCESS_RUN_TOOL_ID, PROCESS_SPAWN_TOOL_ID, PROCESS_WRITE_TOOL_ID, ProcessRunInput,
+    ProcessSpawnInput, ProcessWriteInput, common::resolve_cwd, git_writes,
+};
 use crate::tools::fs::common::{canonical_existing_path, is_protected_path};
 
 // The hook uses this marker to request a tighter sandbox. Supplying it without
@@ -20,7 +23,7 @@ pub(super) struct ReadOnlyCommand {
 }
 
 pub(crate) fn auto_read_args(root: &Path, call: &ToolCall) -> Option<Value> {
-    if call.tool_id != PROCESS_RUN_TOOL_ID || !super::sandbox::supports_read_only_commands() {
+    if call.tool_id != PROCESS_RUN_TOOL_ID || !super::sandbox::kernel_sandbox_available() {
         return None;
     }
     let input = serde_json::from_value::<ProcessRunInput>(call.args.clone()).ok()?;
@@ -28,6 +31,32 @@ pub(crate) fn auto_read_args(root: &Path, call: &ToolCall) -> Option<Value> {
     let mut args = call.args.clone();
     args["env"] = serde_json::json!({(READ_ONLY_ENV): "1"});
     Some(args)
+}
+
+/// Whether Auto mode runs a process call without asking. Only when the
+/// kernel sandbox confines what it can write, no secret goes into it, and it
+/// runs no git command that changes history or reaches a remote.
+pub(crate) fn auto_runs(call: &ToolCall) -> bool {
+    if !super::sandbox::kernel_sandbox_available() {
+        return false;
+    }
+    let args = call.args.clone();
+    match call.tool_id.as_str() {
+        PROCESS_RUN_TOOL_ID => serde_json::from_value::<ProcessRunInput>(args).is_ok_and(|input| {
+            input.secret_env.is_empty()
+                && !git_writes::changes_git(&input.command, input.shell == Some(true))
+        }),
+        PROCESS_SPAWN_TOOL_ID => {
+            serde_json::from_value::<ProcessSpawnInput>(args).is_ok_and(|input| {
+                input.secret_env.is_empty()
+                    && !git_writes::changes_git(&input.command, input.shell == Some(true))
+            })
+        }
+        // What goes to a process's input may be a shell's next command.
+        PROCESS_WRITE_TOOL_ID => serde_json::from_value::<ProcessWriteInput>(args)
+            .is_ok_and(|input| !git_writes::script_changes_git(&input.data)),
+        _ => false,
+    }
 }
 
 impl ReadOnlyCommand {
@@ -363,7 +392,7 @@ mod tests {
 
     #[tokio::test]
     async fn approved_git_and_workspace_reads_run_in_the_real_sandbox() {
-        if !super::super::sandbox::supports_read_only_commands()
+        if !super::super::sandbox::kernel_sandbox_available()
             || !Path::new("/usr/bin/git").is_file()
         {
             return;

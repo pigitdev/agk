@@ -371,10 +371,13 @@ pub use linux::SandboxInstaller;
 #[cfg(not(target_os = "linux"))]
 pub use other::SandboxInstaller;
 
-pub(super) fn supports_read_only_commands() -> bool {
+/// Whether the kernel fully supports the sandbox, so a command is confined
+/// rather than run as it would be without it. Auto mode runs commands
+/// without asking only then.
+pub(super) fn kernel_sandbox_available() -> bool {
     #[cfg(target_os = "linux")]
     {
-        linux::supports_read_only_commands()
+        linux::kernel_sandbox_available()
     }
     #[cfg(not(target_os = "linux"))]
     false
@@ -403,7 +406,7 @@ mod linux {
     // IoctlDev so device ioctls (e.g. on /dev/null stdio) keep working.
     const LANDLOCK_ABI: ABI = ABI::V3;
 
-    pub(super) fn supports_read_only_commands() -> bool {
+    pub(super) fn kernel_sandbox_available() -> bool {
         static SUPPORTED: OnceLock<bool> = OnceLock::new();
         *SUPPORTED.get_or_init(|| {
             target_arch().is_some()

@@ -158,7 +158,7 @@ impl SessionSettings {
             "id":"tools", "name":"Permission mode", "type":"select", "category":"mode",
             "currentValue":config.tool_profile,
             "options":[
-                {"value":ToolProfile::Auto,"name":"Auto","description":"Allow ordinary workspace edits, known read-only commands, and web searches. Ask about higher-risk actions."},
+                {"value":ToolProfile::Auto,"name":"Auto","description":"Allow ordinary workspace edits, commands in the sandbox, and web searches. Ask about git changes and higher-risk actions."},
                 {"value":ToolProfile::Configured,"name":"Manual","description":"Review actions that require approval under workspace rules."},
                 {"value":ToolProfile::ReadOnly,"name":"Read only","description":"Inspect the workspace with read-only tools."},
                 {"value":ToolProfile::None,"name":"No tools"}
@@ -216,8 +216,14 @@ pub(crate) fn session_tool_decision(
             return PolicyDecision::Allow;
         }
         #[cfg(unix)]
-        if let Some(args) = crate::tools::process::auto_read_args(workspace, call) {
-            return PolicyDecision::Rewrite { args };
+        {
+            // A read-only command runs in the tighter read-only sandbox.
+            if let Some(args) = crate::tools::process::auto_read_args(workspace, call) {
+                return PolicyDecision::Rewrite { args };
+            }
+            if crate::tools::process::auto_runs(call) {
+                return PolicyDecision::Allow;
+            }
         }
     }
     decision
@@ -417,6 +423,65 @@ mod tests {
                 PolicyDecision::Allow => "allow",
             };
             assert_eq!(actual, expected);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auto_runs_sandboxed_commands_but_asks_about_git_changes_and_secrets() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let call = |id, args| ToolCall::new("fixture-call", id, args);
+        let build = call("process.run", json!({"command":["cargo","build"]}));
+        if !crate::tools::process::auto_runs(&build) {
+            // No kernel sandbox here: Auto asks, as it must.
+            return;
+        }
+        let decide = |mode, profile, call: &ToolCall| {
+            let policy = PolicyEvaluator::new(
+                PolicyConfigSection {
+                    command_mode: mode,
+                    ..Default::default()
+                },
+                crate::tools::builtin_tool_specs(),
+            );
+            session_tool_decision(&policy, Some(profile), Some(root), call)
+        };
+        let asks = |decision| matches!(decision, PolicyDecision::Ask { .. });
+        for runs in [
+            build.clone(),
+            call(
+                "process.run",
+                json!({"command":["cargo fmt && cargo test"],"shell":true}),
+            ),
+            call("process.spawn", json!({"command":["npm","run","dev"]})),
+            call("process.write", json!({"handle_id":"h1","data":"y"})),
+        ] {
+            assert_eq!(
+                decide(None, ToolProfile::Auto, &runs),
+                PolicyDecision::Allow,
+                "{runs:?}"
+            );
+            assert!(asks(decide(None, ToolProfile::Configured, &runs)));
+            assert!(asks(decide(Some(ToolMode::Ask), ToolProfile::Auto, &runs)));
+        }
+        for asked in [
+            call("process.run", json!({"command":["git","push"]})),
+            call(
+                "process.run",
+                json!({"command":["cargo fmt && git commit -am fmt"],"shell":true}),
+            ),
+            call("process.spawn", json!({"command":["git","fetch","--all"]})),
+            call(
+                "process.write",
+                json!({"handle_id":"h1","data":"git reset --hard"}),
+            ),
+            call(
+                "process.run",
+                json!({"command":["cargo","publish"],"secret_env":{"TOKEN":"handle"}}),
+            ),
+        ] {
+            assert!(asks(decide(None, ToolProfile::Auto, &asked)), "{asked:?}");
         }
     }
 }

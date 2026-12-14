@@ -15,12 +15,13 @@ mod auto;
 mod cgroup;
 mod common;
 mod egress_shim;
+mod git_writes;
 mod handle;
 mod registry;
 mod run;
 mod sandbox;
 
-pub(crate) use auto::auto_read_args;
+pub(crate) use auto::{auto_read_args, auto_runs};
 pub use common::{CapturedStream, ResourceLimits};
 // Crate-internal reuse seams for the MCP stdio transport (`tools::mcp`): the
 // sandboxed-child builder plus its lifecycle helpers. These stay `pub(crate)`

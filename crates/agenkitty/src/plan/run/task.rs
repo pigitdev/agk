@@ -107,11 +107,24 @@ pub(super) struct Job {
     pub goal: Option<String>,
     /// Why the coordinator changed the task after it kept failing.
     pub recovered: Option<String>,
+    /// What the tasks before it reported, one line each, such as what a
+    /// task that only read found.
+    pub earlier: Vec<String>,
+    /// Its first attempt conflicted with the rest of its group, which is on
+    /// the branch now: the branch that keeps that attempt, and the files.
+    pub set_aside: Option<(Option<String>, Vec<String>)>,
 }
 
-/// Do `job` and commit its work on the task's branch. Returns the commit,
-/// or `None` when the task changed nothing.
-pub(super) async fn work(crew: Arc<Crew>, job: Job) -> Result<Option<String>> {
+/// A task its worker finished.
+pub(super) struct Finished {
+    /// Its work's commit, or `None` when it changed nothing.
+    pub commit: Option<String>,
+    /// What its agent said it did or found.
+    pub report: String,
+}
+
+/// Do `job` and commit its work on the task's branch.
+pub(super) async fn work(crew: Arc<Crew>, job: Job) -> Result<Finished> {
     git::worktree(&crew.repo, &job.worktree, &job.branch, &crew.branch).await?;
     let turn = AgentTurn {
         workspace: crew.workspace.clone(),
@@ -146,7 +159,10 @@ pub(super) async fn work(crew: Arc<Crew>, job: Job) -> Result<Option<String>> {
             || matches!(reply.goal, Some(GoalOutcome::Met)),
         "Its agent ended with no reply and no changes"
     );
-    Ok(commit)
+    Ok(Finished {
+        commit,
+        report: reply.text.trim().to_owned(),
+    })
 }
 
 /// A failed check, for an agent to fix.
@@ -230,6 +246,14 @@ fn prompt(crew: &Crew, job: &Job) -> String {
                     prompt.push('\n');
                 }
             }
+            if !job.earlier.is_empty() {
+                prompt.push_str("\nWhat the tasks before yours reported:\n");
+                for line in &job.earlier {
+                    prompt.push_str("- ");
+                    prompt.push_str(line);
+                    prompt.push('\n');
+                }
+            }
             prompt.push_str(&format!("\nYour task, {}: {}\n", job.number, job.title));
             for line in &job.brief {
                 prompt.push_str(line);
@@ -240,6 +264,22 @@ fn prompt(crew: &Crew, job: &Job) -> String {
                     "\nEarlier attempts at this task failed, so its brief changed: {why}\n\
                      Your worktree may hold their changes. Keep what helps and undo the rest.\n"
                 ));
+            }
+            if let Some((saved, files)) = &job.set_aside {
+                prompt.push_str(
+                    "\nAn earlier attempt at this task conflicted with the rest of its group, \
+                     whose work is in your worktree now. Do the task on top of that work",
+                );
+                if let Some(saved) = saved {
+                    prompt.push_str(&format!(
+                        "; the earlier attempt is on the branch {saved}, if it helps to read it"
+                    ));
+                }
+                prompt.push('.');
+                if !files.is_empty() {
+                    prompt.push_str(&format!(" It conflicted on: {}.", files.join(", ")));
+                }
+                prompt.push('\n');
             }
             if let Why::Retry(error) = &job.why {
                 prompt.push_str(&format!(

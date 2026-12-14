@@ -142,6 +142,25 @@ pub(super) async fn remove_worktree(repo: &Path, path: &Path, branch: Option<&st
     Ok(())
 }
 
+/// Keep a task's first try on `saved`, and take away its worktree, so the
+/// task starts again from the plan's branch.
+pub(super) async fn set_aside(repo: &Path, path: &Path, branch: &str, saved: &str) -> Result<()> {
+    if path.exists() {
+        git(
+            repo,
+            &["worktree", "remove", "--force", &path.to_string_lossy()],
+        )
+        .await?;
+    }
+    if branch_exists(repo, branch).await? {
+        if branch_exists(repo, saved).await? {
+            bail!("The branch {saved} already exists, so {branch} stays as it is");
+        }
+        git(repo, &["branch", "-m", branch, saved]).await?;
+    }
+    Ok(())
+}
+
 /// Commit everything changed in the worktree at `dir` but agk's own files.
 /// Returns the commit, or `None` when nothing changed.
 pub(super) async fn commit_all(dir: &Path, message: &str) -> Result<Option<String>> {

@@ -60,6 +60,7 @@ fn parse_front_matter(
     let mut machines: Vec<String> = Vec::new();
     let mut branch: Option<String> = None;
     let mut base: Option<String> = None;
+    let mut session: Option<String> = None;
 
     let mut block: Option<FmBlock> = None;
 
@@ -208,6 +209,13 @@ fn parse_front_matter(
                         return Err(PlanParseError::new(line_no, "`base` cannot be empty"));
                     }
                     base = Some(value);
+                }
+                "session" => {
+                    let value = unquote(val);
+                    if value.is_empty() {
+                        return Err(PlanParseError::new(line_no, "`session` cannot be empty"));
+                    }
+                    session = Some(value);
                 }
                 other => {
                     return Err(PlanParseError::new(
@@ -361,6 +369,7 @@ fn parse_front_matter(
         machines,
         branch,
         base,
+        session,
     })
 }
 
@@ -706,6 +715,14 @@ fn parse_body(
                     idx += 1;
                     continue;
                 }
+                // An indented line under a note is one of its reasons.
+                if raw.starts_with("  ")
+                    && let Some(note) = progress.last_mut()
+                {
+                    note.body.push(trimmed.to_owned());
+                    idx += 1;
+                    continue;
+                }
                 let Some(body) = raw.strip_prefix("- ") else {
                     return Err(PlanParseError::new(
                         line_no,
@@ -921,12 +938,13 @@ fn parse_progress_note(body: &str, line_no: usize) -> Result<ProgressNote, PlanP
                 time: time.map(str::to_owned),
                 kind,
                 rest: rest.to_owned(),
+                body: Vec::new(),
             });
         }
     }
     Err(PlanParseError::new(
         line_no,
-        "progress note must start with Started, Taken, Learned, Asked, Moved, Failed, or Done",
+        "progress note must start with Started, Taken, Learned, Asked, Moved, Failed, Checked, or Done",
     ))
 }
 

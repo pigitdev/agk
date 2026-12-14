@@ -269,6 +269,9 @@ pub struct PlanFrontMatter {
     pub machines: Vec<String>,
     pub branch: Option<String>,
     pub base: Option<String>,
+    /// The session the plan belongs to. A plan without one, such as one
+    /// written by hand, belongs to whichever session starts it.
+    pub session: Option<String>,
 }
 
 /// Completion mark of a single task line (`[ ]`, `[x]`, `[-]`).
@@ -360,17 +363,20 @@ pub enum ProgressKind {
     Asked,
     Moved,
     Failed,
+    /// The plan's goal was checked against its branch.
+    Checked,
     Done,
 }
 
 impl ProgressKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Started,
         Self::Taken,
         Self::Learned,
         Self::Asked,
         Self::Moved,
         Self::Failed,
+        Self::Checked,
         Self::Done,
     ];
 
@@ -382,10 +388,15 @@ impl ProgressKind {
             Self::Asked => "Asked",
             Self::Moved => "Moved",
             Self::Failed => "Failed",
+            Self::Checked => "Checked",
             Self::Done => "Done",
         }
     }
 }
+
+/// Between a note's headline and what stands to its right, such as the
+/// model and effort a task runs on.
+pub const NOTE_META: &str = " — ";
 
 /// A single bullet in `## Progress`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -394,6 +405,53 @@ pub struct ProgressNote {
     pub kind: ProgressKind,
     /// Raw text after the verb (preserving leading `:` or space for round-trip).
     pub rest: String,
+    /// The reasons under the note: its indented lines, without the indent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body: Vec<String>,
+}
+
+impl ProgressNote {
+    /// The note's line after its verb, without the `:` and what stands
+    /// to its right.
+    fn line(&self) -> &str {
+        self.rest.trim_start_matches(':').trim()
+    }
+
+    /// What happened, in a few words, such as "task 2 runs again". A note
+    /// written as one long line, with no reasons under it, keeps what comes
+    /// before its first `: ` as the headline.
+    pub fn headline(&self) -> &str {
+        let line = self.line();
+        let line = line.split_once(NOTE_META).map_or(line, |(head, _)| head);
+        if self.body.is_empty()
+            && let Some((head, _)) = line.split_once(": ")
+        {
+            return head.trim();
+        }
+        line.trim().trim_end_matches('.')
+    }
+
+    /// What stands to the right of the headline, such as the model and
+    /// effort, or a commit.
+    pub fn meta(&self) -> Option<&str> {
+        self.line()
+            .split_once(NOTE_META)
+            .map(|(_, meta)| meta.trim())
+            .filter(|meta| !meta.is_empty())
+    }
+
+    /// Why, as the coordinator or agk wrote it: the lines under the note, or
+    /// for a note written as one long line, what comes after its first `: `.
+    pub fn reasons(&self) -> String {
+        if !self.body.is_empty() {
+            return self.body.join("\n");
+        }
+        let line = self.line();
+        let line = line.split_once(NOTE_META).map_or(line, |(head, _)| head);
+        line.split_once(": ")
+            .map(|(_, reasons)| reasons.trim().to_owned())
+            .unwrap_or_default()
+    }
 }
 
 /// A parsed plan Markdown document (`.agenkitty/plans/<slug>.md`).

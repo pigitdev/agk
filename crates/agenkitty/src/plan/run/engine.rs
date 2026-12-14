@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use agenkitty_core::ToolProfile;
 use agenkitty_core::plan::{
-    AnswersPolicy, CheckRunState, Plan, PlanRunStatus, PlanTask, RunCard, RunState, RunStep,
-    RunTask, TaskMark, TaskRunState, TaskStatus, add_progress_in_text, parse, set_field_in_text,
-    set_task_mark_in_text,
+    AnswersPolicy, CheckRunState, NOTE_META, Plan, PlanRunStatus, PlanTask, ProgressKind, RunCard,
+    RunState, RunStep, RunTask, TaskMark, TaskRunState, TaskStatus, add_progress_in_text, parse,
+    set_field_in_text, set_task_mark_in_text,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use futures::StreamExt as _;
@@ -25,11 +25,12 @@ use crate::plan::draft::plans_dir_inside;
 use crate::tools::session::redact_text;
 
 use super::git::{self, Taken};
+use super::goal_check::{self, GoalCheck, GoalVerdict};
 use super::harness::{AgentHarness, CheckJob, Checker, Question, RunWatcher, Unstarted};
-use super::log::{Ended, Progress, RunEvent, RunLog, Setup};
-use super::recover::{self, Coordinator, Failing, Limits, Recovery, Replan};
+use super::log::{Ended, Progress, ReplanKind, RunEvent, RunLog, Setup};
+use super::recover::{self, Coordinator, Failing, Limits, Recovery, Replan, ReplanCause};
 use super::script::{ScriptTask, Step, plan_steps};
-use super::task::{self, Crew, Job, Why};
+use super::task::{self, Crew, Finished, Job, Why};
 
 /// What a run hears while it goes.
 pub(super) enum Control {
@@ -158,13 +159,16 @@ enum Flow {
     /// The coordinator rewrote the plan's tasks, and the run carries on
     /// with them.
     Replanned,
+    /// Part of the group was taken and a task set aside runs again on top
+    /// of it, so the group's tasks run again.
+    Again,
 }
 
 /// A replan the run makes once its agents are idle.
 struct PendingReplan {
-    task: u32,
-    /// The person asked for it.
-    asked: bool,
+    /// The task whose failure or drop led to it, when one did.
+    task: Option<u32>,
+    cause: ReplanCause,
 }
 
 /// What a group's tasks run with.
@@ -177,7 +181,7 @@ struct GroupContext<'a> {
     tasks: &'a [ScriptTask],
 }
 
-type Running = FuturesUnordered<BoxFuture<'static, (u32, Result<Option<String>>)>>;
+type Running = FuturesUnordered<BoxFuture<'static, (u32, Result<Finished>)>>;
 type Recovering = FuturesUnordered<BoxFuture<'static, (u32, Result<Recovery>)>>;
 
 /// What answering a card does.
@@ -197,6 +201,7 @@ const RUN_AGAIN: &str = "Run it again";
 const REPLAN: &str = "Replan";
 const DROP: &str = "Drop it";
 const STOP: &str = "Stop the plan";
+const CHECK_AGAIN: &str = "Check the goal again";
 
 /// One run of a plan, from where its log left off to a pause, a stop, a
 /// failure or the end.
@@ -222,6 +227,9 @@ pub struct PlanRun {
     replan: Option<PendingReplan>,
     /// The failed tasks the coordinator is looking at now.
     looking: BTreeSet<u32>,
+    /// Tasks dropped in the group under way, which groups after it may
+    /// have counted on.
+    dropped_lately: Vec<u32>,
 }
 
 /// Where a plan's files are.
@@ -276,6 +284,7 @@ impl PlanRun {
             offered: Vec::new(),
             replan: None,
             looking: BTreeSet::new(),
+            dropped_lately: Vec::new(),
         };
         Ok((run, handle))
     }
@@ -292,7 +301,9 @@ impl PlanRun {
         };
         let (event, state) = match outcome {
             Ok(Flow::Continue) => (RunEvent::Done, RunState::Done),
-            Ok(Flow::Paused | Flow::Replanned) => (RunEvent::Paused, RunState::Paused),
+            Ok(Flow::Paused | Flow::Replanned | Flow::Again) => {
+                (RunEvent::Paused, RunState::Paused)
+            }
             Err(_) if self.pausing => (RunEvent::Paused, RunState::Paused),
             Ok(Flow::Stopped) => (RunEvent::Stopped, RunState::Stopped),
             Err(error) => {
@@ -439,7 +450,22 @@ impl PlanRun {
                         plan_tree: &plan_tree,
                         tasks,
                     };
-                    self.run_group(&at, name).await?
+                    let flow = self.run_group(&at, name).await?;
+                    let dropped = std::mem::take(&mut self.dropped_lately);
+                    let later = steps[index + 1..].iter().any(|step| {
+                        matches!(step, Step::Group { name, .. } if !self.progress.taken.contains_key(name))
+                    });
+                    // Groups after a dropped task may count on its work, so
+                    // the coordinator looks at what they need.
+                    if matches!(flow, Flow::Continue) && later && !dropped.is_empty() {
+                        let pending = PendingReplan {
+                            task: dropped.first().copied(),
+                            cause: ReplanCause::Dropped(dropped),
+                        };
+                        self.replan(&at, pending).await?.unwrap_or(Flow::Continue)
+                    } else {
+                        flow
+                    }
                 }
                 Step::Check { command } if !self.progress.check_done(index, command) => {
                     self.run_check(&crew, &plan, index, command, &setup, &plan_tree)
@@ -451,7 +477,118 @@ impl PlanRun {
                 return Ok(flow);
             }
         }
-        Ok(Flow::Continue)
+        // Every group is taken: the plan is done only when its goal holds
+        // on its branch.
+        let at = GroupContext {
+            crew: &crew,
+            coordinator: &coordinator,
+            plan: &plan,
+            setup: &setup,
+            plan_tree: &plan_tree,
+            tasks: &[],
+        };
+        self.check_goal(&at).await
+    }
+
+    /// Check the plan's goal on its branch: done when met, a replan for
+    /// what is missing when not yet, and a card when it is stuck or
+    /// couldn't be checked.
+    async fn check_goal(&mut self, at: &GroupContext<'_>) -> Result<Flow> {
+        let markdown = std::fs::read_to_string(&self.markdown)
+            .with_context(|| format!("Could not read {}", self.markdown.display()))?;
+        let current =
+            parse(&markdown).map_err(|error| anyhow!("The plan doesn't parse: {error}"))?;
+        let root = at.plan_tree.join(&at.crew.prefix);
+        let check = GoalCheck {
+            plan: &current,
+            tree: at.plan_tree,
+            root: &root,
+            base: &at.setup.base,
+            checks: self
+                .progress
+                .checks_done
+                .iter()
+                .map(|(_, command)| command.clone())
+                .collect(),
+        };
+        self.status.note = Some("The coordinator checks the plan's goal".to_owned());
+        self.publish();
+        let checking = goal_check::check_goal(at.coordinator, &check);
+        tokio::pin!(checking);
+        let verdict = loop {
+            tokio::select! {
+                verdict = &mut checking => break verdict,
+                Some(control) = self.control.recv() => {
+                    self.handle(control, &mut VecDeque::new())?;
+                    // The check changes nothing, so a pause doesn't wait
+                    // on it: it runs again when the plan carries on.
+                    if self.stopping || self.pausing {
+                        self.status.note = None;
+                        return Ok(self.halted());
+                    }
+                }
+            }
+        };
+        self.status.note = None;
+        match verdict {
+            Ok(GoalVerdict::Met(why)) => {
+                self.note_with(ProgressKind::Checked, "the goal is met", None, Some(&why));
+                Ok(Flow::Continue)
+            }
+            Ok(GoalVerdict::NotYet { why, missing }) => {
+                let why = redact_text(&why);
+                let missing = redact_text(&missing);
+                self.note_with(
+                    ProgressKind::Checked,
+                    "the goal isn't met yet",
+                    None,
+                    Some(&format!("{why}\n{missing}")),
+                );
+                let pending = PendingReplan {
+                    task: None,
+                    cause: ReplanCause::GoalNotMet(missing),
+                };
+                Ok(self.replan(at, pending).await?.unwrap_or(Flow::Paused))
+            }
+            Ok(GoalVerdict::Stuck(why)) => {
+                let why = redact_text(&why);
+                self.note_with(ProgressKind::Checked, "the goal is stuck", None, Some(&why));
+                self.goal_card("The plan's goal is stuck", &why).await
+            }
+            Err(error) => {
+                let message = redact_text(&format!("{error:#}"));
+                self.note_with(
+                    ProgressKind::Failed,
+                    "the goal couldn't be checked",
+                    None,
+                    Some(&message),
+                );
+                self.goal_card("The plan's goal couldn't be checked", &message)
+                    .await
+            }
+        }
+    }
+
+    /// The plan's goal needs the person: they check it again or stop the
+    /// plan.
+    async fn goal_card(&mut self, title: &str, detail: &str) -> Result<Flow> {
+        let card = self.add_card(
+            None,
+            Question {
+                title: title.to_owned(),
+                detail: Some(detail.to_owned()),
+                choices: vec![CHECK_AGAIN.to_owned(), STOP.to_owned()],
+            },
+            CardAction::Blocking,
+        )?;
+        self.publish();
+        match self.wait_for(card).await? {
+            None => Ok(self.halted()),
+            // The run reads the plan again, and every group is taken, so the
+            // goal is checked again.
+            Some(0) => Ok(Flow::Replanned),
+            Some(_) => Ok(Flow::Stopped),
+        }
     }
 
     /// A task already taken stays in the group it was taken with, even in a
@@ -515,11 +652,40 @@ impl PlanRun {
         })?;
         self.edit_plan(|text| set_field_in_text(text, "branch", &branch));
         self.edit_plan(|text| set_field_in_text(text, "base", &base));
-        self.note(&format!("Started on {branch} from {}.", git::short(&base)));
+        // A plan written by hand belongs to the session that starts it.
+        let owned = std::fs::read_to_string(&self.markdown)
+            .ok()
+            .and_then(|text| parse(&text).ok())
+            .is_some_and(|plan| plan.front_matter.session.is_some());
+        if !owned {
+            let session = setup.session.clone();
+            self.edit_plan(|text| set_field_in_text(text, "session", &session));
+        }
+        self.note(&format!(
+            "Started on {branch}{NOTE_META}{}",
+            git::short(&base)
+        ));
         Ok(setup)
     }
 
     async fn run_group(&mut self, at: &GroupContext<'_>, name: &str) -> Result<Flow> {
+        loop {
+            if let Some(flow) = self.run_tasks(at).await? {
+                return Ok(flow);
+            }
+            match self
+                .take_group(at.plan, at.setup, at.plan_tree, name, at.tasks)
+                .await?
+            {
+                Flow::Again => {}
+                flow => return Ok(flow),
+            }
+        }
+    }
+
+    /// Run the group's tasks until each is finished or dropped. `None` when
+    /// they are, and the group can be taken.
+    async fn run_tasks(&mut self, at: &GroupContext<'_>) -> Result<Option<Flow>> {
         let at_once = at.plan.front_matter.at_once.max(1);
         let mut waiting = VecDeque::new();
         let mut recovering = Recovering::new();
@@ -570,19 +736,19 @@ impl PlanRun {
             }
             self.publish();
             if self.stopping {
-                return Ok(Flow::Stopped);
+                return Ok(Some(Flow::Stopped));
             }
             // The coordinator's look at a failed task changes nothing until
             // it answers, so a pause doesn't wait on it: the coordinator
             // looks again when the plan carries on.
             if self.pausing && running.is_empty() {
                 self.let_go_of_looks();
-                return Ok(Flow::Paused);
+                return Ok(Some(Flow::Paused));
             }
             if running.is_empty() && recovering.is_empty() {
                 if let Some(pending) = self.replan.take() {
                     match self.replan(at, pending).await? {
-                        Some(flow) => return Ok(flow),
+                        Some(flow) => return Ok(Some(flow)),
                         None => continue,
                     }
                 }
@@ -604,8 +770,7 @@ impl PlanRun {
                 Some(control) = self.control.recv() => self.handle(control, &mut waiting)?,
             }
         }
-        self.take_group(at.plan, at.setup, at.plan_tree, name, at.tasks)
-            .await
+        Ok(None)
     }
 
     fn job(&self, plan: &Plan, setup: &Setup, script: &ScriptTask, why: Why) -> Job {
@@ -637,27 +802,71 @@ impl PlanRun {
             brief: brief.clone(),
         }
         .done_when();
+        let named = recovery
+            .as_ref()
+            .map_or_else(|| script.model.clone(), |recovery| recovery.model.clone());
+        // A model the account can't run would fail before the agent starts,
+        // so the task moves to one the plan allows that it can.
+        let limits = Limits::new(plan, &self.offered, &self.progress.unavailable);
+        let model = match limits.substitute() {
+            Some(other) if !limits.allows(&named) => {
+                if why == Why::Fresh {
+                    self.note_with(
+                        ProgressKind::Moved,
+                        &format!("task {} to {other}", script.number),
+                        None,
+                        Some(&format!("{named} can't run for this account.")),
+                    );
+                }
+                other
+            }
+            _ => named,
+        };
+        let set_aside = progress
+            .and_then(|progress| progress.set_aside.clone())
+            .map(|aside| (aside.saved, aside.files));
         Job {
             number: script.number,
             title: task.map(|task| task.title.clone()).unwrap_or_default(),
             brief,
             goal,
-            model: recovery
-                .as_ref()
-                .map_or_else(|| script.model.clone(), |recovery| recovery.model.clone()),
+            model,
             effort,
             worktree: setup.worktrees.join(format!("t{}", script.number)),
             branch: task_branch(&setup.branch, script.number),
             thread: progress.and_then(|progress| progress.thread.clone()),
             why,
             recovered: recovery.map(|recovery| recovery.why),
+            earlier: self.earlier_reports(plan, script.number),
+            set_aside,
         }
+    }
+
+    /// What the tasks in the groups before task `number`'s reported, one
+    /// line each.
+    fn earlier_reports(&self, plan: &Plan, number: u32) -> Vec<String> {
+        let Some(at) = plan
+            .groups
+            .iter()
+            .position(|group| group.tasks.iter().any(|task| task.number == number))
+        else {
+            return Vec::new();
+        };
+        plan.groups[..at]
+            .iter()
+            .flat_map(|group| &group.tasks)
+            .filter_map(|task| {
+                let report = self.progress.tasks.get(&task.number)?.report.as_deref()?;
+                (!report.is_empty())
+                    .then(|| format!("Task {}, {}: {report}", task.number, task.title))
+            })
+            .collect()
     }
 
     fn task_ended(
         &mut self,
         number: u32,
-        outcome: Result<Option<String>>,
+        outcome: Result<Finished>,
         at: &GroupContext<'_>,
         waiting: &mut VecDeque<(u32, Why)>,
         recovering: &mut Recovering,
@@ -669,10 +878,11 @@ impl PlanRun {
             self.handle(control, waiting)?;
         }
         match outcome {
-            Ok(commit) => {
+            Ok(Finished { commit, report }) => {
                 self.record(RunEvent::TaskFinished {
                     task: number,
                     commit,
+                    report: (!report.is_empty()).then(|| redact_text(&report)),
                 })?;
                 self.sync_task(number);
                 self.set_task(number, |task| task.state = TaskRunState::Finished);
@@ -681,11 +891,19 @@ impl PlanRun {
                 let blocked = error.downcast_ref::<task::Blocked>().is_some();
                 let unstarted = error.downcast_ref::<Unstarted>().is_some();
                 let message = redact_text(&format!("{error:#}"));
+                let model = self
+                    .status
+                    .tasks
+                    .iter()
+                    .find(|task| task.number == number)
+                    .map(|task| task.model.clone())
+                    .filter(|model| unstarted && !model.is_empty());
                 self.record(RunEvent::TaskFailed {
                     task: number,
                     error: message,
                     blocked,
                     unstarted,
+                    model,
                 })?;
                 self.after_failure(number, at, waiting, recovering)?;
             }
@@ -760,7 +978,7 @@ impl PlanRun {
             unstarted: progress.unstarted,
             root,
         };
-        let limits = Limits::new(at.plan, &self.offered);
+        let limits = Limits::new(at.plan, &self.offered, &self.progress.unavailable);
         let coordinator = at.coordinator.clone();
         let plan = at.plan.clone();
         self.set_task(number, |task| {
@@ -803,11 +1021,12 @@ impl PlanRun {
                     effort,
                     why: why.clone(),
                 })?;
-                self.note(&format!(
-                    "Learned: task {number} kept failing, so it runs again on {model} at {} \
-                     effort: {why}",
-                    effort.as_str()
-                ));
+                self.note_with(
+                    ProgressKind::Learned,
+                    &format!("task {number} runs again"),
+                    Some(&format!("{model} · {}", effort.as_str())),
+                    Some(&why),
+                );
                 waiting.push_back((number, Why::Fresh));
                 self.set_task(number, |task| {
                     task.state = TaskRunState::Waiting;
@@ -816,9 +1035,12 @@ impl PlanRun {
             }
             Ok(Recovery::Replan(why)) => {
                 let why = redact_text(&why);
-                self.note(&format!(
-                    "Learned: task {number} can't work as the plan has it: {why}"
-                ));
+                self.note_with(
+                    ProgressKind::Learned,
+                    &format!("task {number} can't work as the plan has it"),
+                    None,
+                    Some(&why),
+                );
                 self.want_replan(number, &error, false)?;
             }
             Ok(Recovery::Ask(why)) => {
@@ -865,8 +1087,12 @@ impl PlanRun {
         }
         if self.replan.is_none() {
             self.replan = Some(PendingReplan {
-                task: number,
-                asked,
+                task: Some(number),
+                cause: if asked {
+                    ReplanCause::Asked
+                } else {
+                    ReplanCause::Failed
+                },
             });
         }
         self.set_task(number, |task| {
@@ -884,13 +1110,24 @@ impl PlanRun {
         pending: PendingReplan,
     ) -> Result<Option<Flow>> {
         let number = pending.task;
-        let progress = self
-            .progress
-            .tasks
-            .get(&number)
-            .cloned()
+        let progress = number
+            .and_then(|number| self.progress.tasks.get(&number).cloned())
             .unwrap_or_default();
-        let error = progress.last_error.clone().unwrap_or_default();
+        // What led here, as the log and the notes say it.
+        let error = match &pending.cause {
+            ReplanCause::Failed | ReplanCause::Asked => {
+                progress.last_error.clone().unwrap_or_default()
+            }
+            ReplanCause::Dropped(numbers) => format!(
+                "task {} dropped",
+                numbers
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            ReplanCause::GoalNotMet(missing) => format!("goal not met: {missing}"),
+        };
         let markdown = std::fs::read_to_string(&self.markdown)
             .with_context(|| format!("Could not read {}", self.markdown.display()))?;
         let script = std::fs::read_to_string(&self.script)
@@ -898,7 +1135,7 @@ impl PlanRun {
         // The plan as it stands now, with the notes and marks of this run.
         let current =
             parse(&markdown).map_err(|error| anyhow!("The plan doesn't parse: {error}"))?;
-        let limits = Limits::new(&current, &self.offered);
+        let limits = Limits::new(&current, &self.offered, &self.progress.unavailable);
         let request = Replan {
             plan: current,
             markdown,
@@ -909,7 +1146,7 @@ impl PlanRun {
                 .recovery
                 .as_ref()
                 .map(|recovery| recovery.why.clone()),
-            asked: pending.asked,
+            cause: pending.cause.clone(),
             root: at.plan_tree.join(&at.crew.prefix),
         };
         self.publish();
@@ -925,13 +1162,18 @@ impl PlanRun {
         let waits_for_new_plan = |task: &mut RunTask| {
             task.note = Some("The coordinator rewrites the plan when it carries on".to_owned());
         };
+        let set_waiting = |run: &mut Self| {
+            if let Some(number) = number {
+                run.set_task(number, waits_for_new_plan);
+            }
+        };
         let outcome = loop {
             tokio::select! {
                 outcome = &mut work => break outcome,
                 Some(control) = self.control.recv() => {
                     self.handle(control, &mut VecDeque::new())?;
                     if self.stopping || self.pausing {
-                        self.set_task(number, waits_for_new_plan);
+                        set_waiting(self);
                         return Ok(Some(self.halted()));
                     }
                 }
@@ -943,21 +1185,42 @@ impl PlanRun {
             while let Ok(control) = self.control.try_recv() {
                 self.handle(control, &mut VecDeque::new())?;
             }
-            self.set_task(number, waits_for_new_plan);
+            set_waiting(self);
             return Ok(Some(self.halted()));
         }
         let replanned = match outcome {
             Ok(replanned) => replanned,
             Err(failure) => {
                 let message = redact_text(&format!("{failure:#}"));
-                self.note(&format!(
-                    "Failed: no new plan after task {number} failed: {message}"
-                ));
-                self.failed_card(
-                    number,
-                    format!("Task {number} needs you"),
-                    &format!("{error}\n\nThe plan's tasks couldn't be rewritten: {message}"),
-                )?;
+                self.note_with(
+                    ProgressKind::Failed,
+                    &format!("no new plan after {error}"),
+                    None,
+                    Some(&message),
+                );
+                match (number, &pending.cause) {
+                    (Some(number), ReplanCause::Failed | ReplanCause::Asked) => {
+                        self.failed_card(
+                            number,
+                            format!("Task {number} needs you"),
+                            &format!(
+                                "{error}\n\nThe plan's tasks couldn't be rewritten: {message}"
+                            ),
+                        )?;
+                    }
+                    // Nothing waits on a dropped task: the tasks after it
+                    // run as they are, and their own failures say more.
+                    (_, ReplanCause::Dropped(_)) => return Ok(Some(Flow::Continue)),
+                    _ => {
+                        return self
+                            .goal_card(
+                                "The plan's goal isn't met, and the tasks couldn't change",
+                                &format!("{error}\n\n{message}"),
+                            )
+                            .await
+                            .map(Some);
+                    }
+                }
                 self.publish();
                 return Ok(None);
             }
@@ -987,7 +1250,12 @@ impl PlanRun {
             .collect();
         self.record(RunEvent::Replanned {
             task: number,
-            after: error,
+            kind: match pending.cause {
+                ReplanCause::Failed | ReplanCause::Asked => ReplanKind::Failed,
+                ReplanCause::Dropped(_) => ReplanKind::Dropped,
+                ReplanCause::GoalNotMet(_) => ReplanKind::GoalNotMet,
+            },
+            after: error.clone(),
             why: why.clone(),
             waits,
         })?;
@@ -1002,9 +1270,15 @@ impl PlanRun {
         }
         self.cards.clear();
         self.status.cards.clear();
-        self.note(&format!(
-            "Learned: task {number} failed, so the plan's tasks changed: {why}"
-        ));
+        let headline = match &pending.cause {
+            ReplanCause::Failed | ReplanCause::Asked => number.map_or_else(
+                || "the tasks changed".to_owned(),
+                |number| format!("the tasks changed after task {number} failed"),
+            ),
+            ReplanCause::Dropped(_) => format!("the tasks changed after {error}"),
+            ReplanCause::GoalNotMet(_) => "the tasks changed: the goal isn't met yet".to_owned(),
+        };
+        self.note_with(ProgressKind::Learned, &headline, None, Some(&why));
         if waits {
             self.status.note.clone_from(&self.progress.note);
             return Ok(Some(Flow::Paused));
@@ -1049,11 +1323,24 @@ impl PlanRun {
         name: &str,
         group: &[ScriptTask],
     ) -> Result<Flow> {
+        // Tasks whose work conflicts with the rest of the group: the rest is
+        // taken first, and they run again on top of it.
+        let mut aside: Vec<(u32, Vec<String>)> = Vec::new();
         loop {
+            let before = self
+                .progress
+                .taken_tasks
+                .get(name)
+                .cloned()
+                .unwrap_or_default();
             let kept: Vec<u32> = group
                 .iter()
                 .map(|task| task.number)
-                .filter(|number| !self.dropped(*number))
+                .filter(|number| {
+                    !self.dropped(*number)
+                        && !before.contains(number)
+                        && !aside.iter().any(|(task, _)| task == number)
+                })
                 .collect();
             let mut work = Vec::new();
             for number in &kept {
@@ -1073,19 +1360,13 @@ impl PlanRun {
                 format!("Group {name}: {}", titles.join("; "))
             };
             match git::take_group(plan_tree, &work, &message).await? {
-                Taken::Committed(commit) => {
+                Taken::Committed(commit) if aside.is_empty() => {
                     self.record(RunEvent::GroupTaken {
                         group: name.to_owned(),
                         commit: commit.clone(),
                         tasks: kept.clone(),
                     })?;
-                    for number in &kept {
-                        let number = *number;
-                        self.edit_plan(|text| {
-                            set_task_mark_in_text(text, number, TaskStatus::Taken)
-                        });
-                        self.set_task(number, |task| task.state = TaskRunState::Taken);
-                    }
+                    self.mark_taken(&kept);
                     for step in &mut self.status.steps {
                         if let RunStep::Group {
                             name: group,
@@ -1100,29 +1381,100 @@ impl PlanRun {
                         || "no changes".to_owned(),
                         |commit| git::short(commit).to_owned(),
                     );
-                    self.note(&format!("Taken: group {name}, {taken}."));
+                    self.note(&format!("Taken: group {name}{NOTE_META}{taken}"));
                     self.publish();
-                    if let Ok((repo, _)) = git::locate(&self.request.workspace).await {
-                        for task in group {
-                            let worktree = setup.worktrees.join(format!("t{}", task.number));
-                            let branch = task_branch(&setup.branch, task.number);
-                            if let Err(error) =
-                                git::remove_worktree(&repo, &worktree, Some(&branch)).await
-                            {
-                                tracing::warn!(%error, "could not remove a task's worktree");
-                            }
-                        }
-                    }
+                    self.clear_worktrees(setup, group).await;
                     return Ok(Flow::Continue);
                 }
+                Taken::Committed(commit) => {
+                    self.record(RunEvent::GroupPartTaken {
+                        group: name.to_owned(),
+                        commit: commit.clone(),
+                        tasks: kept.clone(),
+                    })?;
+                    self.mark_taken(&kept);
+                    let taken: Vec<ScriptTask> = group
+                        .iter()
+                        .filter(|task| kept.contains(&task.number))
+                        .cloned()
+                        .collect();
+                    self.clear_worktrees(setup, &taken).await;
+                    let repo = git::locate(&self.request.workspace).await.ok();
+                    for (number, files) in std::mem::take(&mut aside) {
+                        let tries = self
+                            .progress
+                            .tasks
+                            .get(&number)
+                            .map_or(0, |progress| progress.set_aside_count)
+                            + 1;
+                        let branch = task_branch(&setup.branch, number);
+                        let saved = format!("{branch}.try{tries}");
+                        self.record(RunEvent::TaskSetAside {
+                            task: number,
+                            saved: Some(saved.clone()),
+                            files: files.clone(),
+                        })?;
+                        if let Some((repo, _)) = &repo {
+                            let worktree = setup.worktrees.join(format!("t{number}"));
+                            if let Err(error) =
+                                git::set_aside(repo, &worktree, &branch, &saved).await
+                            {
+                                tracing::warn!(%error, "could not set a task's work aside");
+                            }
+                        }
+                        let shown = if files.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" on {}", files.join(", "))
+                        };
+                        let part = commit.as_deref().map_or_else(
+                            || "no changes".to_owned(),
+                            |commit| git::short(commit).to_owned(),
+                        );
+                        self.note_with(
+                            ProgressKind::Moved,
+                            &format!("task {number} runs again on top of the rest of group {name}"),
+                            Some(&part),
+                            Some(&format!(
+                                "Its work conflicted with the others'{shown}. Its first try is \
+                                 kept on {saved}."
+                            )),
+                        );
+                        self.set_task(number, |task| {
+                            task.state = TaskRunState::Waiting;
+                            task.note =
+                                Some(format!("Runs again on top of the rest of group {name}"));
+                        });
+                    }
+                    self.publish();
+                    return Ok(Flow::Again);
+                }
                 Taken::Conflict { task, files } => {
+                    let tried = self
+                        .progress
+                        .tasks
+                        .get(&task)
+                        .is_some_and(|progress| progress.set_aside_count > 0);
+                    if !tried {
+                        aside.push((task, files));
+                        continue;
+                    }
+                    // It already ran again on top of the others' work, and
+                    // still conflicts: the person decides.
                     let card = self.add_card(
                         Some(task),
                         Question {
                             title: format!(
                                 "Task {task}'s work conflicts with the rest of group {name}"
                             ),
-                            detail: (!files.is_empty()).then(|| files.join("\n")),
+                            detail: Some(format!(
+                                "It ran again on top of the others' work and still conflicts{}",
+                                if files.is_empty() {
+                                    ".".to_owned()
+                                } else {
+                                    format!(" on:\n{}", files.join("\n"))
+                                }
+                            )),
                             choices: vec![format!("Drop task {task}"), STOP.to_owned()],
                         },
                         CardAction::Blocking,
@@ -1134,6 +1486,32 @@ impl PlanRun {
                         Some(_) => return Ok(Flow::Stopped),
                     }
                 }
+            }
+        }
+    }
+
+    /// Mark `tasks` taken in the plan and its status.
+    fn mark_taken(&mut self, tasks: &[u32]) {
+        for number in tasks {
+            let number = *number;
+            self.edit_plan(|text| set_task_mark_in_text(text, number, TaskStatus::Taken));
+            self.set_task(number, |task| task.state = TaskRunState::Taken);
+        }
+    }
+
+    /// Take away the worktrees of `tasks`, whose work is on the plan's
+    /// branch now, and their branches. A dropped task keeps its branch: its
+    /// work isn't anywhere else.
+    async fn clear_worktrees(&self, setup: &Setup, tasks: &[ScriptTask]) {
+        let Ok((repo, _)) = git::locate(&self.request.workspace).await else {
+            return;
+        };
+        for task in tasks {
+            let worktree = setup.worktrees.join(format!("t{}", task.number));
+            let branch = task_branch(&setup.branch, task.number);
+            let branch = (!self.dropped(task.number)).then_some(branch.as_str());
+            if let Err(error) = git::remove_worktree(&repo, &worktree, branch).await {
+                tracing::warn!(%error, "could not remove a task's worktree");
             }
         }
     }
@@ -1259,9 +1637,12 @@ impl PlanRun {
     ) -> Result<Option<Flow>> {
         let (index, command) = (job.step, job.command.clone());
         self.set_check(index, CheckRunState::Fixing, Some(log));
-        self.note(&format!(
-            "Failed: the check {command}. An agent works on a fix."
-        ));
+        self.note_with(
+            ProgressKind::Failed,
+            &format!("the check `{command}`"),
+            None,
+            Some("An agent works on a fix."),
+        );
         self.publish();
         let fix = task::fix(crew.clone(), job);
         tokio::pin!(fix);
@@ -1295,14 +1676,19 @@ impl PlanRun {
                     || "no changes".to_owned(),
                     |commit| git::short(commit).to_owned(),
                 );
-                self.note(&format!("Taken: a fix for the check {command}, {fixed}."));
+                self.note(&format!(
+                    "Taken: a fix for the check `{command}`{NOTE_META}{fixed}"
+                ));
                 Ok(Some(Flow::Continue))
             }
             Err(error) => {
                 let message = redact_text(&format!("{error:#}"));
-                self.note(&format!(
-                    "Failed: no fix for the check {command}: {message}"
-                ));
+                self.note_with(
+                    ProgressKind::Failed,
+                    &format!("no fix for the check `{command}`"),
+                    None,
+                    Some(&message),
+                );
                 Ok(None)
             }
         }
@@ -1447,6 +1833,7 @@ impl PlanRun {
 
     fn drop_task(&mut self, number: u32) -> Result<()> {
         self.record(RunEvent::TaskDropped { task: number })?;
+        self.dropped_lately.push(number);
         self.edit_plan(|text| set_task_mark_in_text(text, number, TaskStatus::Dropped));
         self.set_task(number, |task| task.state = TaskRunState::Dropped);
         Ok(())
@@ -1570,6 +1957,37 @@ impl PlanRun {
         let note = format!("- {time} {text}");
         self.edit_plan(|plan| add_progress_in_text(plan, &note));
     }
+
+    /// A note as board 19 reads it: a headline, what stands to its right,
+    /// such as a model and effort or a commit, and the reasons under it.
+    fn note_with(
+        &self,
+        kind: ProgressKind,
+        headline: &str,
+        meta: Option<&str>,
+        reasons: Option<&str>,
+    ) {
+        let mut text = format!("{}: {}", kind.as_str(), one_line(headline));
+        if let Some(meta) = meta.map(one_line).filter(|meta| !meta.is_empty()) {
+            text.push_str(NOTE_META);
+            text.push_str(&meta);
+        }
+        for line in reasons
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+        {
+            text.push_str("\n  ");
+            text.push_str(line);
+        }
+        self.note(&text);
+    }
+}
+
+/// `text` on one line, its line breaks as spaces.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The branch a task works on. Not under `plan/<slug>/`: git can't have a

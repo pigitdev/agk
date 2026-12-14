@@ -39,7 +39,12 @@ Plan document rules:
   and no model or agent names on the task line. Put the task brief on 2-space
   indented lines beneath it, ending with a sentence that starts with
   `Done when`: the worker keeps going until it holds.
+- Never write a fixed cap into a brief, such as a count, size, entry or time
+  limit the work picks for itself. Where a bound is needed, make it a setting
+  with no limit by default.
 - Tasks in the same group run at once and must not edit the same files.
+- A task that uses another task's work, such as a function it adds, goes in
+  a later group than that task.
 - Put only questions the repository cannot answer under `## Open questions`,
   numbered `1. <question>` with indented `1. <choice>`, `2. <choice>` options.
 
@@ -246,6 +251,8 @@ pub(crate) async fn run_draft(
     };
     let slug = unique_slug(&base_slug, &existing_slugs);
     plan.front_matter.plan = slug.clone();
+    // The plan belongs to the session that asked for it (RFC-123).
+    plan.front_matter.session.clone_from(&request.session_id);
 
     let printed = print(&plan);
     let normalized_script = if script.ends_with('\n') {

@@ -12,7 +12,7 @@ use futures::future::BoxFuture;
 
 use crate::policy::ToolApprover;
 use crate::settings::ConfigChange;
-use crate::supervisor::{AgentRunOptions, FrameworkRunner};
+use crate::supervisor::{AgentRunOptions, AgentRunReport, FrameworkRunner};
 use crate::tools::default_fs_read_only_tool_ids;
 use crate::tools::session::redact_text;
 
@@ -118,6 +118,15 @@ impl AgentHarness for AgkHarness {
                             .flatten()
                     })
                     .unwrap_or_else(|| "The agent's turn failed".to_owned());
+                // A model its provider doesn't know answers 404 before it
+                // writes a word: the same turn again would fail the same way.
+                if never_answered(&report) && message.contains(" 404") {
+                    return Err(Unstarted(format!(
+                        "{} isn't available from its provider: {message}",
+                        turn.model
+                    ))
+                    .into());
+                }
                 bail!("{message}");
             }
             Ok(AgentReply {
@@ -231,4 +240,18 @@ impl ToolApprover for AskingApprover {
             }
         })
     }
+}
+
+/// Whether a failed turn ended before its model wrote anything or used a
+/// tool.
+fn never_answered(report: &AgentRunReport) -> bool {
+    !report.events.iter().any(|event| {
+        matches!(
+            event.kind,
+            FrameworkEventKind::AssistantText
+                | FrameworkEventKind::ToolStarted
+                | FrameworkEventKind::ToolCompleted
+                | FrameworkEventKind::ToolFileChanges
+        )
+    })
 }

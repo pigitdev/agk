@@ -64,6 +64,7 @@ impl Coordinator {
         root: &Path,
         thread: Option<String>,
         prompt: String,
+        rules: &str,
     ) -> Result<AgentReply> {
         let turn = AgentTurn {
             workspace: self.workspace.clone(),
@@ -74,7 +75,7 @@ impl Coordinator {
             model: self.model.clone(),
             effort: thinking(self.effort),
             profile: ToolProfile::ReadOnly,
-            instructions: RULES.to_owned(),
+            instructions: rules.to_owned(),
             prompt,
             goal: None,
         };
@@ -85,9 +86,11 @@ impl Coordinator {
 /// One question to the coordinator, asked again on the same thread until
 /// an answer reads, for as long as each answer fails in a new way: the same
 /// failure twice means it isn't getting closer.
-struct Asking<'a> {
+pub(super) struct Asking<'a> {
     coordinator: &'a Coordinator,
     root: &'a Path,
+    /// What the coordinator is told it is, and may do.
+    rules: &'static str,
     /// What to send next: the question, then what was wrong with the answer.
     prompt: Option<String>,
     /// How an answer is to look, for asking again.
@@ -97,7 +100,7 @@ struct Asking<'a> {
 }
 
 impl<'a> Asking<'a> {
-    fn new(
+    pub(super) fn new(
         coordinator: &'a Coordinator,
         root: &'a Path,
         prompt: String,
@@ -106,6 +109,7 @@ impl<'a> Asking<'a> {
         Self {
             coordinator,
             root,
+            rules: RULES,
             prompt: Some(prompt),
             format,
             thread: None,
@@ -113,12 +117,19 @@ impl<'a> Asking<'a> {
         }
     }
 
+    /// The coordinator, told it is something else than what steps in for a
+    /// failing task.
+    pub(super) fn with_rules(mut self, rules: &'static str) -> Self {
+        self.rules = rules;
+        self
+    }
+
     /// The coordinator's next answer.
-    async fn answer(&mut self) -> Result<String> {
+    pub(super) async fn answer(&mut self) -> Result<String> {
         let prompt = self.prompt.take().unwrap_or_default();
         let reply = self
             .coordinator
-            .turn(self.root, self.thread.clone(), prompt)
+            .turn(self.root, self.thread.clone(), prompt, self.rules)
             .await?;
         self.thread = Some(reply.thread);
         Ok(reply.text)
@@ -126,7 +137,7 @@ impl<'a> Asking<'a> {
 
     /// The last answer didn't read: ask again, unless it failed the same
     /// way before.
-    fn wrong(&mut self, error: anyhow::Error) -> Result<()> {
+    pub(super) fn wrong(&mut self, error: anyhow::Error) -> Result<()> {
         let message = format!("{error:#}");
         if self.seen.contains(&message) {
             return Err(error.context("The coordinator's answer kept failing the same way"));
@@ -159,27 +170,48 @@ pub(super) struct Limits {
     offered: Option<Vec<String>>,
     /// The plan's worker models, as the plan writes them.
     patterns: Vec<String>,
+    /// Models a task's agent couldn't start on in this run.
+    unavailable: BTreeSet<String>,
     effort: PlanEffort,
 }
 
 impl Limits {
-    pub(super) fn new(plan: &Plan, offered: &[String]) -> Self {
+    pub(super) fn new(plan: &Plan, offered: &[String], unavailable: &BTreeSet<String>) -> Self {
         let patterns = plan.front_matter.workers.models.clone();
         let offered = (!offered.is_empty()).then(|| {
             offered
                 .iter()
                 .filter(|model| patterns.iter().any(|pattern| glob_matches(pattern, model)))
+                .filter(|model| !unavailable.contains(*model))
                 .cloned()
                 .collect()
         });
         Self {
             offered,
             patterns,
+            unavailable: unavailable.clone(),
             effort: plan.front_matter.workers.effort,
         }
     }
 
+    /// A model a task can move to when the one it names can't run: the
+    /// first the plan allows that the account offers, or, when the
+    /// account doesn't say, the first the plan names outright.
+    pub(super) fn substitute(&self) -> Option<String> {
+        match &self.offered {
+            Some(offered) => offered.first().cloned(),
+            None => self
+                .patterns
+                .iter()
+                .find(|pattern| !pattern.contains('*') && !self.unavailable.contains(*pattern))
+                .cloned(),
+        }
+    }
+
     pub(super) fn allows(&self, model: &str) -> bool {
+        if self.unavailable.contains(model) {
+            return false;
+        }
         match &self.offered {
             Some(offered) => offered.iter().any(|known| known == model),
             None => self
@@ -196,7 +228,16 @@ impl Limits {
                 self.patterns.join(", ")
             ),
             Some(offered) => offered.join(", "),
-            None => self.patterns.join(", "),
+            None if self.unavailable.is_empty() => self.patterns.join(", "),
+            None => format!(
+                "{}, but not {}, which couldn't start",
+                self.patterns.join(", "),
+                self.unavailable
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         }
     }
 }
@@ -348,7 +389,7 @@ fn read_recovery(text: &str, limits: &Limits) -> Result<Recovery> {
 
 /// The JSON object in `text`: the first ```json fence that holds one, or
 /// else everything from the first `{` to the last `}`.
-fn json_in(text: &str) -> Option<Value> {
+pub(super) fn json_in(text: &str) -> Option<Value> {
     let fenced = text
         .split("```")
         .skip(1)
@@ -375,15 +416,29 @@ pub(super) struct Replan {
     /// The plan's document and script as they stand.
     pub markdown: String,
     pub script: String,
-    /// The task whose failure led here, and its failures.
-    pub number: u32,
+    /// The task whose failure or drop led here, when one did, and its
+    /// failures.
+    pub number: Option<u32>,
     pub errors: Vec<String>,
     /// Why the coordinator changed it before, when it did.
     pub recovered: Option<String>,
-    /// The person asked for it.
-    pub asked: bool,
+    /// What led here.
+    pub cause: ReplanCause,
     /// The plan's worktree, with the work taken so far.
     pub root: PathBuf,
+}
+
+/// What a replan answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ReplanCause {
+    /// A task kept failing after the coordinator changed it.
+    Failed,
+    /// The person asked for it after a task failed.
+    Asked,
+    /// These tasks were dropped, and groups after them may need their work.
+    Dropped(Vec<u32>),
+    /// The plan's goal check found its goal not met: what is missing.
+    GoalNotMet(String),
 }
 
 /// The plan as the coordinator rewrote it, checked.
@@ -417,18 +472,33 @@ pub(super) async fn replan(
 }
 
 fn replan_prompt(replan: &Replan, progress: &Progress, limits: &Limits) -> String {
-    let mut prompt = if replan.asked {
-        format!(
-            "The person asked for a new plan after task {} failed. What went wrong, oldest \
-             first:\n",
-            replan.number
-        )
-    } else {
-        format!(
-            "Task {} kept failing, and running it again with a new brief didn't help. What \
-             went wrong, oldest first:\n",
-            replan.number
-        )
+    let task = replan
+        .number
+        .map_or_else(|| "a task".to_owned(), |number| format!("task {number}"));
+    let mut prompt = match &replan.cause {
+        ReplanCause::Asked => format!(
+            "The person asked for a new plan after {task} failed. What went wrong, oldest first:\n"
+        ),
+        ReplanCause::Failed => format!(
+            "{} kept failing, and running it again with a new brief didn't help. What went \
+             wrong, oldest first:\n",
+            capitalized(&task)
+        ),
+        ReplanCause::Dropped(numbers) => format!(
+            "Task {} was dropped, so its work isn't on the plan's branch. Tasks after it may \
+             have counted on that work: give them what they need another way, such as a new \
+             task that does it again, or change them. A dropped task's work stays on its own \
+             branch, named like the plan's branch with .t<number> on the end.\n",
+            numbers
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", task ")
+        ),
+        ReplanCause::GoalNotMet(missing) => format!(
+            "Every group is taken, but the plan's goal isn't met yet. What the goal check \
+             found missing:\n{missing}\n\nAdd the tasks that get it there.\n"
+        ),
     };
     for (index, error) in replan.errors.iter().enumerate() {
         prompt.push_str(&format!("{}. {error}\n", index + 1));
@@ -458,6 +528,9 @@ fn replan_prompt(replan: &Replan, progress: &Progress, limits: &Limits) -> Strin
     numbers.sort_unstable();
     for number in numbers {
         let task = &progress.tasks[&number];
+        if let Some(report) = task.report.as_deref().filter(|report| !report.is_empty()) {
+            done.push(format!("- Task {number} reported: {report}"));
+        }
         if task.dropped {
             done.push(format!("- Task {number} was dropped."));
         } else if task.finished.is_some()
@@ -569,7 +642,13 @@ pub(crate) async fn check_runnable(
         "The coordinator uses {coordinator}, which this account doesn't offer. Use one of: {}",
         offered.join(", ")
     );
-    check_steps(plan, script, &Limits::new(plan, offered), stop).await
+    check_steps(
+        plan,
+        script,
+        &Limits::new(plan, offered, &BTreeSet::new()),
+        stop,
+    )
+    .await
 }
 
 async fn check_steps(
@@ -684,3 +763,10 @@ pub(super) fn write_plan(markdown: &Path, script: &Path, replanned: &Replanned) 
 #[cfg(test)]
 #[path = "recover_tests.rs"]
 mod tests;
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}

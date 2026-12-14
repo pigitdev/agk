@@ -55,6 +55,7 @@ impl Viewport {
         self.tail = tail;
         self.height = height;
         self.bottom = total.saturating_sub(height);
+        let was_at_top = self.top == 0;
         self.top = self.anchor.map_or(self.bottom, |anchor| {
             if self.blocks.is_empty() && self.tail.is_none() {
                 return anchor.offset.min(self.bottom);
@@ -71,12 +72,12 @@ impl Viewport {
                 })
                 .map_or(self.bottom, |block| {
                     if block.entry != anchor.entry {
-                        // The anchored entry is gone (evicted at the entry cap, or
-                        // the live block settled into a different entry). The
-                        // reader's position no longer refers to anything, so keep
-                        // following the tail rather than snapping to the first
-                        // surviving row, which would strand the view at the top.
-                        return self.bottom;
+                        // The anchored entry is gone, such as a live block that
+                        // settled into a different entry. The reader's position
+                        // no longer refers to anything: a reader at the very top
+                        // stays there, and any other follows the tail rather
+                        // than being stranded at the first surviving row.
+                        return if was_at_top { 0 } else { self.bottom };
                     }
                     (block.start + anchor.offset)
                         .min(block.end.saturating_sub(1))
@@ -219,14 +220,32 @@ mod tests {
     }
 
     #[test]
-    fn viewport_follows_the_tail_again_once_its_anchor_is_evicted() {
+    fn viewport_keeps_its_entry_when_the_entries_above_it_go() {
         let mut view = Viewport::default();
         let (first, len) = blocks(&[4, 5, 8]);
         view.show(first, len, 5, None);
         view.scroll(-2);
         assert_eq!(view.top, 10);
         assert!(view.is_away());
-        // Entries 0 and 1 are evicted; only entry 2 survives, now at row 0.
+        // Entries 0 and 1 go; entry 2, which the reader is in, is now at
+        // row 0, and the reader stays on the same row of it.
+        let retained = [RowBlock {
+            entry: 2,
+            start: 0,
+            end: 8,
+        }];
+        assert_eq!(view.show(Arc::from(retained), 8, 5, None), 1..6);
+        assert!(view.is_away());
+    }
+
+    #[test]
+    fn viewport_follows_the_tail_once_its_entry_is_gone() {
+        let mut view = Viewport::default();
+        let (first, len) = blocks(&[4, 5, 8]);
+        view.show(first, len, 5, None);
+        view.scroll(-9);
+        assert_eq!(view.top, 3);
+        // The reader was in entry 0, which is gone.
         let retained = [RowBlock {
             entry: 2,
             start: 0,

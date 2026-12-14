@@ -11,6 +11,7 @@ mod check;
 mod delete;
 mod engine;
 mod git;
+mod goal_check;
 mod harness;
 mod hub;
 mod log;

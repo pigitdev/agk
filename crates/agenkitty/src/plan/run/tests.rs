@@ -117,9 +117,16 @@ fn fixture() -> Fixture {
     }
 }
 
+/// What the plan's goal check asks, and the coordinator's answer that the
+/// goal is met.
+const GOAL_CHECK: &str = "Every group of the plan is taken";
+const GOAL_MET: &str = r#"{"verdict": "met", "why": "Each task's file is on the branch."}"#;
+
 /// Each task writes its file; task 2 can be made to fail every time.
 fn provider(task_two_fails: bool) -> MockProvider {
-    let mut provider = MockProvider::new("local").default_text("Done.");
+    let mut provider = MockProvider::new("local")
+        .default_text("Done.")
+        .on_prompt_text(GOAL_CHECK, GOAL_MET);
     if task_two_fails {
         provider = provider
             .on_prompt_text("Your task, 2:", "FAILED: two.txt is locked")
@@ -345,6 +352,11 @@ async fn a_three_group_plan_runs_to_done_on_its_own_branch() {
     let plan = parse(&text).expect("the plan still parses");
     assert_eq!(plan.front_matter.state.to_string(), "done");
     assert_eq!(plan.front_matter.branch.as_deref(), Some("plan/three"));
+    assert_eq!(
+        plan.front_matter.session.as_deref(),
+        Some("session-1"),
+        "a plan written by hand belongs to the session that starts it"
+    );
     assert!(plan.front_matter.base.is_some());
     assert!(
         plan.groups
@@ -352,8 +364,12 @@ async fn a_three_group_plan_runs_to_done_on_its_own_branch() {
             .flat_map(|group| &group.tasks)
             .all(|task| task.status == TaskStatus::Taken)
     );
-    assert!(text.contains("Started on plan/three from"), "{text}");
-    assert!(text.contains("Taken: group A, "), "{text}");
+    assert!(text.contains("Started on plan/three — "), "{text}");
+    assert!(
+        text.contains("Checked: the goal is met\n  Each task's file is on the branch."),
+        "{text}"
+    );
+    assert!(text.contains("Taken: group A — "), "{text}");
     assert!(text.contains(" Done.\n"), "{text}");
     for task in 1..=4 {
         assert_eq!(task_starts(&fixture, task), 1);
@@ -470,6 +486,7 @@ async fn a_blocked_task_waits_on_a_card_without_running_again() {
     // Rules match in order, so the block comes before task 2's write.
     let mut provider = MockProvider::new("local")
         .default_text("Done.")
+        .on_prompt_text(GOAL_CHECK, GOAL_MET)
         .on_prompt_text(
             "keeps failing",
             "```json\n{\"action\": \"ask\", \"why\": \"Only you can mount the disk.\"}\n```",
@@ -529,6 +546,13 @@ impl AgentHarness for Recorder {
             let mut turns = self.0.lock().expect("the turns");
             let thread = format!("thread-{}", turns.len());
             events.started(&thread);
+            if turn.prompt.contains(GOAL_CHECK) {
+                return Ok(AgentReply {
+                    thread,
+                    text: GOAL_MET.to_owned(),
+                    goal: None,
+                });
+            }
             let first_of_two = turn.prompt.contains("Your task, 2:");
             turns.push(turn);
             Ok(AgentReply {
@@ -570,6 +594,17 @@ async fn a_task_works_toward_its_brief_and_a_retry_thinks_harder() {
     .await;
     assert_eq!(status.state, RunState::Done, "{status:#?}");
     let turns = recorder.0.lock().expect("the turns");
+    let three = turns
+        .iter()
+        .find(|turn| turn.prompt.contains("Your task, 3:"))
+        .expect("task 3 ran");
+    assert!(
+        three
+            .prompt
+            .contains("What the tasks before yours reported:\n- Task 1, Write one: Done.\n"),
+        "an earlier task's report reaches it: {}",
+        three.prompt
+    );
     let one = turns
         .iter()
         .find(|turn| turn.prompt.contains("Your task, 1:"))
@@ -592,6 +627,7 @@ async fn a_failed_check_goes_to_an_agent_to_fix_before_the_person() {
     let fixture = fixture();
     // The goal checker reads the fixer's work and finds the check passes.
     let provider = MockProvider::new("local")
+        .on_prompt_text(GOAL_CHECK, GOAL_MET)
         .on_prompt_structured(
             "Conversation:",
             json!({"verdict": "met", "reason": "It passes now", "next": ""}),
@@ -642,11 +678,11 @@ async fn a_failed_check_goes_to_an_agent_to_fix_before_the_person() {
     );
     let text = plan_text(&fixture);
     assert!(
-        text.contains("Failed: the check test -f one.txt. An agent works on a fix."),
+        text.contains("Failed: the check `test -f one.txt`\n  An agent works on a fix."),
         "{text}"
     );
     assert!(
-        text.contains("Taken: a fix for the check test -f one.txt, no changes."),
+        text.contains("Taken: a fix for the check `test -f one.txt` — no changes"),
         "{text}"
     );
 }
@@ -703,7 +739,9 @@ impl AgentHarness for Silent {
             let silent = turn.prompt.contains("task 2") || turn.prompt.contains("task, 2:");
             Ok(AgentReply {
                 thread: "thread".to_owned(),
-                text: if silent {
+                text: if turn.prompt.contains(GOAL_CHECK) {
+                    GOAL_MET.to_owned()
+                } else if silent {
                     String::new()
                 } else {
                     "Done.".to_owned()
@@ -753,6 +791,7 @@ fn provider_with(rules: &[(&str, &str)]) -> MockProvider {
     // checked. The check quotes the task, so it answers first.
     let mut provider = MockProvider::new("local")
         .default_text("Done.")
+        .on_prompt_text(GOAL_CHECK, GOAL_MET)
         .on_prompt_structured(
             "\n\nConversation:\n",
             json!({"verdict": "met", "reason": "two.txt is there"}),
@@ -829,7 +868,7 @@ async fn a_task_that_keeps_failing_runs_again_as_the_coordinator_changes_it() {
         "the changed task's work is taken"
     );
     assert!(
-        plan_text(&fixture).contains("Learned: task 2 kept failing"),
+        plan_text(&fixture).contains("Learned: task 2 runs again — "),
         "{}",
         plan_text(&fixture)
     );
@@ -871,7 +910,7 @@ async fn a_task_the_coordinator_cant_fix_gets_a_new_plan_to_read_before_it_carri
     let text = plan_text(&fixture);
     assert!(text.contains("  Copy one.txt to two.txt."), "{text}");
     assert!(
-        text.contains("Learned: task 2 failed, so the plan's tasks changed"),
+        text.contains("Learned: the tasks changed after task 2 failed"),
         "{text}"
     );
     assert!(
@@ -1094,4 +1133,236 @@ async fn a_pause_lets_go_of_a_coordinator_that_never_answers() {
         2
     );
     assert_eq!(git(&fixture.repo, &["show", "plan/three:one.txt"]), "one");
+}
+
+/// Tasks 1 and 2 both write `shared.txt`, so task 2's work conflicts with
+/// task 1's when group A is taken.
+fn conflicting_provider() -> MockProvider {
+    let mut provider = MockProvider::new("local")
+        .default_text("Done.")
+        .on_prompt_text(GOAL_CHECK, GOAL_MET)
+        .on_prompt_tool(
+            "Your task, 1:",
+            "fs.write",
+            json!({"path": "shared.txt", "content": "one\n"}),
+        )
+        .on_prompt_tool(
+            "Your task, 2:",
+            "fs.write",
+            json!({"path": "shared.txt", "content": "one\ntwo\n"}),
+        );
+    for (number, name) in [(3, "three"), (4, "four")] {
+        provider = provider.on_prompt_tool(
+            format!("Your task, {number}:"),
+            "fs.write",
+            json!({"path": format!("{name}.txt"), "content": format!("{name}\n")}),
+        );
+    }
+    provider
+}
+
+#[tokio::test]
+async fn a_task_whose_work_conflicts_with_its_group_runs_again_on_top_of_the_rest() {
+    let fixture = fixture();
+    std::fs::write(
+        fixture.repo.join(".agenkitty/plans/three.js"),
+        SCRIPT.replace("await check(\"test -f one.txt\")\n", ""),
+    )
+    .expect("the script");
+    let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");
+    let (status, cards, _) = run_to_end(
+        &fixture,
+        request(&fixture, ToolProfile::Auto),
+        harness_with(&fixture, conflicting_provider()),
+        Arc::new(SandboxChecker),
+        lock,
+        allow_everything,
+    )
+    .await;
+    assert_eq!(status.state, RunState::Done, "{status:#?}");
+    assert!(cards.is_empty(), "no card asks to drop it: {cards:?}");
+    // Task 1's work was taken first, and task 2 ran again on top of it.
+    assert_eq!(
+        git(&fixture.repo, &["show", "plan/three:shared.txt"]),
+        "one\ntwo"
+    );
+    assert_eq!(task_starts(&fixture, 2), 2);
+    let events = events(&fixture);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RunEvent::GroupPartTaken { group, tasks, .. } if group == "A" && tasks == &[1]
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RunEvent::TaskSetAside { task: 2, saved: Some(saved), files }
+            if saved == "plan/three.t2.try1" && files == &["shared.txt"]
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RunEvent::GroupTaken { group, tasks, .. } if group == "A" && tasks == &[2]
+    )));
+    // Its first try stays on a branch of its own.
+    assert_eq!(
+        git(&fixture.repo, &["show", "plan/three.t2.try1:shared.txt"]),
+        "one\ntwo"
+    );
+    let text = plan_text(&fixture);
+    assert!(
+        text.contains("Moved: task 2 runs again on top of the rest of group A — "),
+        "{text}"
+    );
+    assert!(
+        text.contains("  Its work conflicted with the others' on shared.txt. Its first try is kept on plan/three.t2.try1.\n"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn dropping_a_task_has_the_coordinator_look_at_the_groups_after_it() {
+    let fixture = fixture();
+    let replanned = PLAN.replace(
+        "- [ ] 3 Write three\n",
+        "- [ ] 3 Write three\n  Write three.txt without two.txt.\n",
+    );
+    let answer = format!(
+        "Why: Task 3 doesn't need two.txt.\n```markdown\n{replanned}```\n```js\n{SCRIPT}```"
+    );
+    let rules = [
+        ("was dropped, so its work isn't on", answer.as_str()),
+        (
+            "keeps failing",
+            "{\"action\": \"ask\", \"why\": \"Only you can unlock two.txt.\"}",
+        ),
+    ];
+    let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");
+    let (status, _, _) = run_to_end(
+        &fixture,
+        request(&fixture, ToolProfile::Auto),
+        harness_with(&fixture, provider_with(&rules)),
+        Arc::new(SandboxChecker),
+        lock,
+        |card| {
+            if card.title == "Task 2 needs you" {
+                Reply::Choose(2)
+            } else {
+                allow_everything(card)
+            }
+        },
+    )
+    .await;
+    // The plan answers only what isn't critical, so the person reads the
+    // new plan first.
+    assert_eq!(status.state, RunState::Paused, "{status:#?}");
+    let note = status.note.clone().unwrap_or_default();
+    assert!(
+        note.starts_with("Replanned after task 2 was dropped: Task 3 doesn't need two.txt."),
+        "{note}"
+    );
+    assert!(events(&fixture).iter().any(|event| matches!(
+        event,
+        RunEvent::Replanned {
+            task: Some(2),
+            kind: super::log::ReplanKind::Dropped,
+            ..
+        }
+    )));
+    assert!(plan_text(&fixture).contains("  Write three.txt without two.txt."));
+    // A dropped task's branch stays: its work is nowhere else.
+    assert_eq!(
+        git(&fixture.repo, &["branch", "--list", "plan/three.t2"]),
+        "plan/three.t2"
+    );
+}
+
+#[tokio::test]
+async fn a_plan_whose_goal_isnt_met_gets_new_tasks_and_ends_when_it_is() {
+    let fixture = fixture();
+    std::fs::write(
+        fixture.repo.join(".agenkitty/plans/three.md"),
+        PLAN.replace("answers: not-critical", "answers: all"),
+    )
+    .expect("the plan");
+    let replanned = format!(
+        "{}\n### D · starts when C is taken\n- [ ] 5 Write five\n",
+        PLAN.replace("answers: not-critical", "answers: all")
+    );
+    let script = format!("{SCRIPT}await group(\"D\", [task(5, \"local/default\", \"low\")])\n");
+    let answer =
+        format!("Why: five.txt is missing.\n```markdown\n{replanned}```\n```js\n{script}```");
+    let not_yet = r#"{"verdict": "not_yet", "why": "Four of five.", "missing": "five.txt"}"#;
+    let provider = MockProvider::new("local")
+        .default_text("Done.")
+        .on_prompt_text("Rewrite the plan's tasks", answer.as_str())
+        // The second check reads the note the first one left.
+        .on_prompt_text("Checked: the goal isn't met yet", GOAL_MET)
+        .on_prompt_text(GOAL_CHECK, not_yet);
+    let mut provider = provider;
+    for (number, name) in [
+        (1, "one"),
+        (2, "two"),
+        (3, "three"),
+        (4, "four"),
+        (5, "five"),
+    ] {
+        provider = provider.on_prompt_tool(
+            format!("Your task, {number}:"),
+            "fs.write",
+            json!({"path": format!("{name}.txt"), "content": format!("{name}\n")}),
+        );
+    }
+    let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");
+    let (status, cards, _) = run_to_end(
+        &fixture,
+        request(&fixture, ToolProfile::Auto),
+        harness_with(&fixture, provider),
+        Arc::new(SandboxChecker),
+        lock,
+        allow_everything,
+    )
+    .await;
+    assert_eq!(status.state, RunState::Done, "{status:#?}");
+    assert!(cards.is_empty(), "{cards:?}");
+    assert_eq!(git(&fixture.repo, &["show", "plan/three:five.txt"]), "five");
+    let text = plan_text(&fixture);
+    assert!(
+        text.contains("Checked: the goal isn't met yet\n  Four of five.\n  five.txt"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Learned: the tasks changed: the goal isn't met yet"),
+        "{text}"
+    );
+    assert!(text.contains("Checked: the goal is met"), "{text}");
+    assert!(text.contains("- [x] 5 Write five"), "{text}");
+}
+
+#[tokio::test]
+async fn a_task_on_a_model_the_account_cant_run_moves_to_one_it_can() {
+    let fixture = fixture();
+    std::fs::write(
+        fixture.repo.join(".agenkitty/plans/three.js"),
+        SCRIPT.replace(
+            "task(1, \"local/default\", \"low\")",
+            "task(1, \"local/gone\", \"low\")",
+        ),
+    )
+    .expect("the script");
+    let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");
+    let (status, cards, _) = run_to_end(
+        &fixture,
+        request(&fixture, ToolProfile::Auto),
+        harness(&fixture, false),
+        Arc::new(SandboxChecker),
+        lock,
+        allow_everything,
+    )
+    .await;
+    assert_eq!(status.state, RunState::Done, "{status:#?}");
+    assert!(cards.is_empty(), "{cards:?}");
+    assert_eq!(task_starts(&fixture, 1), 1, "it never fails to start");
+    let text = plan_text(&fixture);
+    assert!(
+        text.contains("Moved: task 1 to local/default\n  local/gone can't run for this account."),
+        "{text}"
+    );
 }

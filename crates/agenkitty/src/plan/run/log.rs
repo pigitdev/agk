@@ -1,7 +1,7 @@
 //! The run's event log, `.agenkitty/plans/<slug>.log.jsonl`: one line per
 //! thing that happened, which a restart reads to carry on where the run was.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -39,6 +39,9 @@ pub(super) enum RunEvent {
     TaskFinished {
         task: u32,
         commit: Option<String>,
+        /// What its agent said it did or found, for the tasks after it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        report: Option<String>,
     },
     TaskFailed {
         task: u32,
@@ -50,6 +53,10 @@ pub(super) enum RunEvent {
         /// Its agent never started, so the same turn again can't help.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unstarted: bool,
+        /// The model it tried, when it never started: no task of the run
+        /// is sent to that model again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     /// The plan's coordinator looked at a task that kept failing, and it
     /// runs again from a fresh thread with this brief, model and effort.
@@ -63,8 +70,13 @@ pub(super) enum RunEvent {
     /// The coordinator rewrote the plan's tasks and script after a task
     /// failed. Tasks not yet done start again from nothing.
     Replanned {
-        task: u32,
-        /// The failure that led to it.
+        /// The task whose failure or drop led to it, when one did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<u32>,
+        /// What kind of thing led to it.
+        #[serde(default, skip_serializing_if = "ReplanKind::is_failed")]
+        kind: ReplanKind,
+        /// What led to it.
         after: String,
         why: String,
         /// The person reads the new plan before the run carries on.
@@ -83,6 +95,23 @@ pub(super) enum RunEvent {
     },
     TaskDropped {
         task: u32,
+    },
+    /// A task's work conflicted with the rest of its group, so the rest
+    /// was taken first and the task runs again on top of it, from nothing.
+    TaskSetAside {
+        task: u32,
+        /// The branch that keeps its first attempt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saved: Option<String>,
+        /// The files it conflicted on.
+        #[serde(default)]
+        files: Vec<String>,
+    },
+    /// Part of a group, taken onto the plan's branch before the rest of it.
+    GroupPartTaken {
+        group: String,
+        commit: Option<String>,
+        tasks: Vec<u32>,
     },
     GroupTaken {
         group: String,
@@ -199,6 +228,25 @@ impl TaskProgress {
     }
 }
 
+/// What led to a replan.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ReplanKind {
+    /// A task kept failing, or the person asked after it failed.
+    #[default]
+    Failed,
+    /// A task was dropped, and later groups may have counted on it.
+    Dropped,
+    /// The plan's goal check found the goal not met.
+    GoalNotMet,
+}
+
+impl ReplanKind {
+    fn is_failed(&self) -> bool {
+        *self == Self::Failed
+    }
+}
+
 /// How the coordinator changed a task that kept failing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct TaskRecovery {
@@ -206,6 +254,13 @@ pub(super) struct TaskRecovery {
     pub model: String,
     pub effort: PlanEffort,
     pub why: String,
+}
+
+/// A task whose work conflicted with the rest of its group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SetAside {
+    pub saved: Option<String>,
+    pub files: Vec<String>,
 }
 
 /// Where a task got to.
@@ -230,6 +285,12 @@ pub(super) struct TaskProgress {
     /// changed nothing.
     pub finished: Option<Option<String>>,
     pub dropped: bool,
+    /// What its agent said it did or found, once it finished.
+    pub report: Option<String>,
+    /// Why it runs again on top of the rest of its group, when it does.
+    pub set_aside: Option<SetAside>,
+    /// How many times it was set aside, which a reset keeps.
+    pub set_aside_count: u32,
     pub started_at_ms: Option<u64>,
     pub finished_at_ms: Option<u64>,
     /// Each change of state the log shows, for its agent's timeline.
@@ -275,6 +336,9 @@ pub(super) struct Progress {
     pub replans: Vec<String>,
     /// Why the run waits on the person before it carries on.
     pub note: Option<String>,
+    /// Models a task's agent couldn't start on: none of the run's tasks
+    /// goes to them again.
+    pub unavailable: BTreeSet<String>,
 }
 
 impl Progress {
@@ -345,9 +409,14 @@ impl Progress {
                 task.started_at_ms.get_or_insert(at_ms);
                 task.mark(at_ms, TaskRunState::Working);
             }
-            RunEvent::TaskFinished { task, commit } => {
+            RunEvent::TaskFinished {
+                task,
+                commit,
+                report,
+            } => {
                 let task = self.tasks.entry(task).or_default();
                 task.finished = Some(commit);
+                task.report = report;
                 task.failed = false;
                 task.finished_at_ms = Some(at_ms);
                 task.mark(at_ms, TaskRunState::Finished);
@@ -357,7 +426,11 @@ impl Progress {
                 error,
                 blocked,
                 unstarted,
+                model,
             } => {
+                if unstarted && let Some(model) = model {
+                    self.unavailable.insert(model);
+                }
                 let task = self.tasks.entry(task).or_default();
                 task.failures += 1;
                 task.failed = true;
@@ -389,6 +462,7 @@ impl Progress {
             }
             RunEvent::Replanned {
                 task,
+                kind,
                 after,
                 why,
                 waits,
@@ -405,9 +479,42 @@ impl Progress {
                 }
                 self.replans.push(after);
                 if waits {
+                    let after = match (kind, task) {
+                        (ReplanKind::Failed, Some(task)) => format!("after task {task} failed"),
+                        (ReplanKind::Dropped, Some(task)) => {
+                            format!("after task {task} was dropped")
+                        }
+                        (ReplanKind::GoalNotMet, _) => "because the goal isn't met yet".to_owned(),
+                        _ => "after a task failed".to_owned(),
+                    };
                     self.note = Some(format!(
-                        "Replanned after task {task} failed: {why} Read the plan, then carry on."
+                        "Replanned {after}: {why} Read the plan, then carry on."
                     ));
+                }
+            }
+            RunEvent::TaskSetAside { task, saved, files } => {
+                let progress = self.tasks.entry(task).or_default();
+                let marks = std::mem::take(&mut progress.marks);
+                let count = progress.set_aside_count + 1;
+                *progress = TaskProgress {
+                    marks,
+                    set_aside: Some(SetAside { saved, files }),
+                    set_aside_count: count,
+                    ..TaskProgress::default()
+                };
+                progress.mark(at_ms, TaskRunState::Waiting);
+            }
+            RunEvent::GroupPartTaken { group, tasks, .. } => {
+                for number in &tasks {
+                    if let Some(task) = self.tasks.get_mut(number) {
+                        task.mark(at_ms, TaskRunState::Taken);
+                    }
+                }
+                let taken = self.taken_tasks.entry(group).or_default();
+                for number in tasks {
+                    if !taken.contains(&number) {
+                        taken.push(number);
+                    }
                 }
             }
             RunEvent::CheckFixed { step, thread, .. } => {
@@ -432,7 +539,12 @@ impl Progress {
                         task.mark(at_ms, TaskRunState::Taken);
                     }
                 }
-                self.taken_tasks.insert(group.clone(), tasks);
+                let taken = self.taken_tasks.entry(group.clone()).or_default();
+                for number in tasks {
+                    if !taken.contains(&number) {
+                        taken.push(number);
+                    }
+                }
                 self.taken.insert(group, commit);
             }
             RunEvent::CheckPassed { step, command } | RunEvent::CheckSkipped { step, command } => {
@@ -480,6 +592,7 @@ mod tests {
                 error: "it broke".to_owned(),
                 blocked: false,
                 unstarted: false,
+                model: None,
             },
             RunEvent::TaskStarted {
                 task: 1,
@@ -488,6 +601,7 @@ mod tests {
             RunEvent::TaskFinished {
                 task: 1,
                 commit: Some("def".to_owned()),
+                report: None,
             },
             RunEvent::TaskDropped { task: 2 },
             RunEvent::GroupTaken {
@@ -543,6 +657,7 @@ mod tests {
             error: error.to_owned(),
             blocked: false,
             unstarted: task == 2,
+            model: None,
         };
         let mut progress = Progress::from_events(vec![
             (1, failed(1, "locked")),
@@ -553,6 +668,7 @@ mod tests {
                 RunEvent::TaskFinished {
                     task: 3,
                     commit: None,
+                    report: None,
                 },
             ),
         ]);
@@ -583,7 +699,8 @@ mod tests {
         progress.apply(
             6,
             RunEvent::Replanned {
-                task: 1,
+                task: Some(1),
+                kind: ReplanKind::Failed,
                 after: "still locked".to_owned(),
                 why: "Task 1 copies instead.".to_owned(),
                 waits: true,
@@ -621,5 +738,129 @@ mod tests {
         std::fs::write(&path, format!("not json\n{text}\n")).expect("the log is written");
         let error = log.read().expect_err("a broken line is an error");
         assert!(format!("{error:#}").contains("Line 1"), "{error:#}");
+    }
+
+    #[test]
+    fn a_model_that_never_started_is_left_out_for_the_rest_of_the_run() {
+        let mut progress = Progress::default();
+        progress.apply(
+            1,
+            RunEvent::TaskFailed {
+                task: 1,
+                error: "local/gone isn't available".to_owned(),
+                blocked: false,
+                unstarted: true,
+                model: Some("local/gone".to_owned()),
+            },
+        );
+        // A failure after the agent started says nothing about its model.
+        progress.apply(
+            2,
+            RunEvent::TaskFailed {
+                task: 2,
+                error: "the test fails".to_owned(),
+                blocked: false,
+                unstarted: false,
+                model: Some("local/default".to_owned()),
+            },
+        );
+        assert_eq!(
+            progress.unavailable.iter().collect::<Vec<_>>(),
+            ["local/gone"]
+        );
+    }
+
+    #[test]
+    fn a_task_set_aside_starts_again_and_its_group_is_taken_in_parts() {
+        let mut progress = Progress::default();
+        for task in [1, 2] {
+            progress.apply(
+                1,
+                RunEvent::TaskStarted {
+                    task,
+                    thread: format!("thread-{task}"),
+                },
+            );
+            progress.apply(
+                2,
+                RunEvent::TaskFinished {
+                    task,
+                    commit: Some(format!("c{task}")),
+                    report: Some(format!("Task {task} did it.")),
+                },
+            );
+        }
+        progress.apply(
+            3,
+            RunEvent::GroupPartTaken {
+                group: "A".to_owned(),
+                commit: Some("p1".to_owned()),
+                tasks: vec![1],
+            },
+        );
+        progress.apply(
+            3,
+            RunEvent::TaskSetAside {
+                task: 2,
+                saved: Some("plan/x.t2.try1".to_owned()),
+                files: vec!["shared.txt".to_owned()],
+            },
+        );
+        let two = &progress.tasks[&2];
+        assert_eq!(two.finished, None, "it runs again");
+        assert_eq!(two.thread, None, "from a fresh thread");
+        assert_eq!(two.report, None);
+        assert_eq!(two.set_aside_count, 1);
+        assert_eq!(
+            two.set_aside,
+            Some(SetAside {
+                saved: Some("plan/x.t2.try1".to_owned()),
+                files: vec!["shared.txt".to_owned()],
+            })
+        );
+        assert_eq!(progress.tasks[&1].report.as_deref(), Some("Task 1 did it."));
+        assert!(
+            !progress.taken.contains_key("A"),
+            "the group isn't taken yet"
+        );
+        progress.apply(
+            4,
+            RunEvent::GroupTaken {
+                group: "A".to_owned(),
+                commit: Some("p2".to_owned()),
+                tasks: vec![2],
+            },
+        );
+        assert_eq!(progress.taken_tasks["A"], [1, 2]);
+        assert_eq!(progress.taken["A"].as_deref(), Some("p2"));
+    }
+
+    #[test]
+    fn a_log_written_before_reports_and_replan_kinds_still_reads() {
+        let finished: RunEvent =
+            serde_json::from_str(r#"{"event":"task_finished","task":1,"commit":null}"#)
+                .expect("an old finish reads");
+        assert_eq!(
+            finished,
+            RunEvent::TaskFinished {
+                task: 1,
+                commit: None,
+                report: None
+            }
+        );
+        let replanned: RunEvent = serde_json::from_str(
+            r#"{"event":"replanned","task":2,"after":"locked","why":"Copy it.","waits":true}"#,
+        )
+        .expect("an old replan reads");
+        assert_eq!(
+            replanned,
+            RunEvent::Replanned {
+                task: Some(2),
+                kind: ReplanKind::Failed,
+                after: "locked".to_owned(),
+                why: "Copy it.".to_owned(),
+                waits: true,
+            }
+        );
     }
 }

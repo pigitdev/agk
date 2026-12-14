@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -48,7 +49,7 @@ await group(\"B\", [task(3, \"local/default\", \"low\")])
 fn limits(offered: &[&str]) -> Limits {
     let plan = parse(PLAN).expect("the plan parses");
     let offered: Vec<String> = offered.iter().map(|model| (*model).to_owned()).collect();
-    Limits::new(&plan, &offered)
+    Limits::new(&plan, &offered, &BTreeSet::new())
 }
 
 #[test]
@@ -125,6 +126,7 @@ fn progress() -> Progress {
             RunEvent::TaskFinished {
                 task: 1,
                 commit: Some("a".to_owned()),
+                report: None,
             },
         ),
         (
@@ -132,6 +134,7 @@ fn progress() -> Progress {
             RunEvent::TaskFinished {
                 task: 2,
                 commit: None,
+                report: None,
             },
         ),
         (
@@ -149,6 +152,7 @@ fn progress() -> Progress {
                 error: "three.txt is locked".to_owned(),
                 blocked: false,
                 unstarted: false,
+                model: None,
             },
         ),
     ])
@@ -159,10 +163,10 @@ fn replan_request() -> Replan {
         plan: parse(PLAN).expect("the plan parses"),
         markdown: PLAN.to_owned(),
         script: SCRIPT.to_owned(),
-        number: 3,
+        number: Some(3),
         errors: vec!["three.txt is locked".to_owned()],
         recovered: None,
-        asked: false,
+        cause: ReplanCause::Failed,
         root: std::env::temp_dir(),
     }
 }
@@ -268,4 +272,48 @@ async fn a_replan_that_moves_taken_work_or_reuses_a_number_is_refused() {
     )
     .await;
     assert!(error.contains("local/gone"), "{error}");
+}
+
+#[test]
+fn a_model_that_couldnt_start_is_no_longer_one_a_task_can_use() {
+    let plan = parse(PLAN).expect("the plan parses");
+    let offered = vec!["local/default".to_owned(), "local/other".to_owned()];
+    let unavailable = BTreeSet::from(["local/default".to_owned()]);
+    let limits = Limits::new(&plan, &offered, &unavailable);
+    assert!(!limits.allows("local/default"));
+    assert!(limits.allows("local/other"));
+    assert_eq!(limits.substitute().as_deref(), Some("local/other"));
+    // When the account doesn't say what it offers, a model the plan names
+    // outright stands in, unless it couldn't start either.
+    let limits = Limits::new(&plan, &[], &unavailable);
+    assert!(!limits.allows("local/default"));
+    assert!(limits.allows("local/anything"));
+    assert!(
+        limits.models().contains("but not local/default"),
+        "{}",
+        limits.models()
+    );
+}
+
+#[test]
+fn a_replan_after_a_drop_or_an_unmet_goal_says_so() {
+    let mut request = replan_request();
+    request.number = Some(2);
+    request.errors.clear();
+    request.cause = ReplanCause::Dropped(vec![2]);
+    let progress = progress();
+    let limits = limits(&["local/default"]);
+    let prompt = replan_prompt(&request, &progress, &limits);
+    assert!(
+        prompt.starts_with("Task 2 was dropped, so its work isn't on the plan's branch."),
+        "{prompt}"
+    );
+    request.cause = ReplanCause::GoalNotMet("five.txt".to_owned());
+    let prompt = replan_prompt(&request, &progress, &limits);
+    assert!(
+        prompt.contains(
+            "the plan's goal isn't met yet. What the goal check found missing:\nfive.txt"
+        ),
+        "{prompt}"
+    );
 }

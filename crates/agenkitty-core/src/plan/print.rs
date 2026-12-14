@@ -31,6 +31,9 @@ pub fn print(plan: &Plan) -> String {
     if let Some(base) = &fm.base {
         let _ = writeln!(out, "base: {base}");
     }
+    if let Some(session) = &fm.session {
+        let _ = writeln!(out, "session: {session}");
+    }
     let _ = writeln!(out, "---");
     let _ = writeln!(out);
     let _ = writeln!(out, "# {}", plan.title);
@@ -88,6 +91,9 @@ pub fn print(plan: &Plan) -> String {
                 let _ = write!(out, "{time} ");
             }
             let _ = writeln!(out, "{}{}", note.kind.as_str(), note.rest);
+            for line in &note.body {
+                let _ = writeln!(out, "  {line}");
+            }
         }
     }
     out

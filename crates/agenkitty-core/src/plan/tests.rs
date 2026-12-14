@@ -425,3 +425,38 @@ fn a_raised_effort_stays_within_the_plan() {
     // A task already past the plan's limit keeps its own.
     assert_eq!(PlanEffort::High.raised(PlanEffort::Low), PlanEffort::High);
 }
+
+#[test]
+fn a_progress_note_keeps_its_reasons_on_the_lines_under_it() {
+    let text = RFC_EXAMPLE.to_owned()
+        + "- 10:42 Learned: task 2 runs again — local/other · high\n  The file was locked.\n  It copies now.\n- 10:50 Taken: group A — 4e1a9c2\n";
+    let plan = parse(&text).expect("the plan parses");
+    let notes = &plan.progress[plan.progress.len() - 2..];
+    assert_eq!(notes[0].kind, ProgressKind::Learned);
+    assert_eq!(notes[0].headline(), "task 2 runs again");
+    assert_eq!(notes[0].meta(), Some("local/other · high"));
+    assert_eq!(notes[0].body, ["The file was locked.", "It copies now."]);
+    assert_eq!(notes[0].reasons(), "The file was locked.\nIt copies now.");
+    assert_eq!(notes[1].headline(), "group A");
+    assert_eq!(notes[1].meta(), Some("4e1a9c2"));
+    assert!(notes[1].body.is_empty());
+    // Printed, it reads back the same.
+    assert_eq!(
+        parse(&print(&plan)).expect("it reads back").progress,
+        plan.progress
+    );
+}
+
+#[test]
+fn a_note_written_on_one_line_splits_at_its_first_colon() {
+    let text = RFC_EXAMPLE.to_owned()
+        + "- 10:42 Learned: task 2 failed, so the plan's tasks changed: Copy it.\n";
+    let plan = parse(&text).expect("the plan parses");
+    let note = plan.progress.last().expect("a note");
+    assert_eq!(
+        note.headline(),
+        "task 2 failed, so the plan's tasks changed"
+    );
+    assert_eq!(note.reasons(), "Copy it.");
+    assert_eq!(note.meta(), None);
+}

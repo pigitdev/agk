@@ -47,9 +47,16 @@ You write both. Nothing runs until the user starts the plan.
    Name the files. The worker keeps going until its "Done when" holds: a
    checker reads its work against that sentence each time it would stop.
    So make it something the work can show, such as a command that passes.
+
+   Never write a fixed cap into a brief: no count, size, entry or time
+   limit the work picks for itself, such as "at most 16 entries" or "a
+   ceiling of one hour". Where a bound is needed, make it a setting with no
+   limit by default.
 4. **Put tasks in groups.** Tasks in a group run at the same time, so they must
    not edit the same files. Groups run in order; a later group builds on the
-   commits of the ones before it. Prefer fewer, wider groups.
+   commits of the ones before it. A task that uses another task's work, such
+   as a function it adds, goes in a later group than that task. Prefer
+   fewer, wider groups.
 5. **Add a check after each group that edits code:** the narrowest command that
    proves the group worked. End with the full check.
 6. **Ask only what the repository cannot answer.** Put each question under Open
@@ -168,6 +175,10 @@ Your part ends with the draft: agk runs the script. Plan for what it does.
   and the task's work, then gives the task a new brief, model or effort
   within the plan's limits, and the task starts again from a fresh thread.
   It can ask for a new plan instead, or for the user.
+- A task that only reads still reports: what it said when it finished goes
+  into the briefs of the tasks after it.
+- A task on a model the account can't run moves to one the plan allows,
+  and a model that fails before it answers isn't used again in the run.
 - When the changed task fails too, the coordinator rewrites the tasks the
   plan has left. Groups already taken stay as they are, and new tasks get
   numbers above any used. Unless `answers` is `all`, the run then pauses
@@ -176,7 +187,15 @@ Your part ends with the draft: agk runs the script. Plan for what it does.
 - A failed check goes to an agent, on the coordinator's model, with all of
   its output; the check runs again after the fix. If it fails again, or the
   fix can't be made, the user decides on a card.
-- A merge conflict, and an approval a worker needs, wait on a card too.
+- When a task's work conflicts with the rest of its group, agk takes the
+  rest, keeps the task's first try on a branch, and runs the task again on
+  top. A second conflict waits on a card.
+- Dropping a task while groups after it are left has the coordinator
+  rewrite them, since they may have counted on its work.
+- When the last group is taken, the coordinator checks the plan's goal on
+  its branch. The plan is done only when the goal is met; otherwise the
+  coordinator adds tasks for what is missing.
+- An approval a worker needs waits on a card too.
 
 So write briefs a worker can finish without asking, and checks narrow
 enough to show which task broke.

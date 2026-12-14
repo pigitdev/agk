@@ -248,6 +248,9 @@ pub const SESSION_GOAL_META: &str = "agk/sessionGoal";
 /// `"session"` while the session works it, or `{"plan": "<slug>"}` while a
 /// plan carries it.
 pub const SESSION_GOAL_OWNER_META: &str = "agk/sessionGoalOwner";
+/// What `plan.write` wrote, on its result: `slug`, `title`, `tasks`,
+/// `groups`, `questions` and `revised` (RFC-123).
+pub const PLAN_WRITE_META: &str = "agk/planWrite";
 /// A goal check, sent when the agent was about to stop: `sessionId`,
 /// `verdict` (`met`, `not_yet`, `stuck` or `unchecked`) and `reason`. When a
 /// plan carried the goal and ended, `plan` names it and `title` gives its

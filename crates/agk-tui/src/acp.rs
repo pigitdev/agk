@@ -32,6 +32,8 @@ pub(crate) struct Client {
     /// The plan that carries the goal, by its name, while one does
     /// (RFC-123). The session is then free of it.
     pub goal_plan: Option<String>,
+    /// Planning (RFC-123): the session's turns read and draft a plan.
+    pub planning: bool,
     pub model: String,
     pub usage: Option<SessionUsage>,
     /// Each turn finished while this client was open, oldest first.
@@ -68,6 +70,7 @@ impl Client {
             title: None,
             goal: None,
             goal_plan: None,
+            planning: false,
             model: model.to_owned(),
             usage: None,
             turns: Vec::new(),
@@ -107,6 +110,7 @@ impl Client {
                 title: None,
                 goal: None,
             goal_plan: None,
+            planning: false,
                 model: String::new(),
                 usage: None,
                 turns: Vec::new(),
@@ -156,6 +160,7 @@ impl Client {
             client.title = result["_meta"][SESSION_TITLE_META].as_str().map(str::to_owned);
             client.goal = result["_meta"][SESSION_GOAL_META].as_str().map(str::to_owned);
             client.goal_plan = goal_plan(&result["_meta"]);
+            client.planning = result["_meta"][agenkitty_core::plan::PLAN_PLANNING_META].is_object();
             Ok(client)
         })
         .await
@@ -218,14 +223,6 @@ impl Client {
         self.request(
             STEER_REQUEST,
             json!({"sessionId": self.session, "text": text}),
-        )
-        .await
-    }
-
-    pub async fn draft_plan(&mut self, prompt: &str) -> Result<u64> {
-        self.request(
-            agenkitty_core::plan::PLAN_DRAFT_REQUEST,
-            json!({"sessionId": self.session, "prompt": prompt}),
         )
         .await
     }

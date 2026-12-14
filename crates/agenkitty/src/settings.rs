@@ -20,6 +20,8 @@ pub(crate) struct ConfigChange {
     pub profile: Option<ToolProfile>,
     /// `Some(None)` clears the goal.
     pub goal: Option<Option<String>>,
+    /// Puts the session into planning, or takes it out.
+    pub planning: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -55,6 +57,7 @@ impl SessionSettings {
             tool_ids: identity.tool_ids.clone(),
             goal: None,
             goal_owner: None,
+            planning: false,
         }
     }
 
@@ -112,6 +115,9 @@ impl SessionSettings {
                 .map(str::to_owned),
             None => saved.as_ref().and_then(|config| config.goal.clone()),
         };
+        let planning = change
+            .planning
+            .unwrap_or_else(|| saved.as_ref().is_some_and(|config| config.planning));
         // Setting or clearing the goal takes it back from a plan.
         let goal_owner = match &change.goal {
             Some(_) => None,
@@ -132,6 +138,7 @@ impl SessionSettings {
             tool_ids,
             goal,
             goal_owner,
+            planning,
         })
     }
 

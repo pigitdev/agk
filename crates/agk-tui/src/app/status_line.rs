@@ -165,6 +165,10 @@ fn account_name(app: &App<'_>) -> Option<String> {
 }
 
 fn mode_lamp(client: &Client, flashed: bool) -> Option<Span<'static>> {
+    // Planning takes the mode's place: nothing changes until it starts.
+    if client.planning {
+        return Some(planning_lamp());
+    }
     let (label, tone) = permission(client)?;
     let mut lamp = lamp(label, tone);
     if flashed {
@@ -173,7 +177,28 @@ fn mode_lamp(client: &Client, flashed: bool) -> Option<Span<'static>> {
     Some(lamp)
 }
 
+/// PLANNING, in the plans' colour on its own tint.
+fn planning_lamp() -> Span<'static> {
+    let style = plan_glyph_style();
+    let style = match style.fg {
+        Some(ratatui::style::Color::Rgb(red, green, blue)) => {
+            let ground = surface::blend((red, green, blue), surface::palette().background, 0.18);
+            style.bg(surface::rgb(ground))
+        }
+        _ => style.add_modifier(Modifier::REVERSED),
+    };
+    Span::styled(" PLANNING ", style.add_modifier(Modifier::BOLD))
+}
+
 fn effort_spans(client: &Client, label: bool) -> Vec<Span<'static>> {
+    if client.planning {
+        let hint = if label {
+            "reads only · nothing changes until you start"
+        } else {
+            "reads only"
+        };
+        return vec![Span::styled(hint, surface::quiet())];
+    }
     let (name, filled) = effort(client);
     let mut spans = vec![Span::styled("effort ", surface::quiet())];
     spans.extend(pips(filled, 5));

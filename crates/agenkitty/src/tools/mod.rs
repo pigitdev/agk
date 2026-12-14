@@ -7,6 +7,7 @@ pub mod mcp;
 pub mod memory;
 pub mod network;
 pub mod patch;
+mod plan_write;
 #[cfg(unix)]
 pub mod process;
 pub(crate) mod provider_web;
@@ -60,6 +61,7 @@ pub use patch::{
     PATCH_APPLY_TOOL_ID, PATCH_PREVIEW_TOOL_ID, PatchApplyTool, PatchFileSummary, PatchInput,
     PatchOperation, PatchOutput, PatchPreviewTool, known_patch_tool_ids, register_patch_tools,
 };
+pub use plan_write::{PlanWriteInput, PlanWriteOutput, PlanWriteTool};
 #[cfg(unix)]
 pub use process::{
     CapturedStream, PROCESS_KILL_TOOL_ID, PROCESS_READ_TOOL_ID, PROCESS_RUN_TOOL_ID,

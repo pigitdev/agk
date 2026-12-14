@@ -17,7 +17,7 @@ use crate::settings::ConfigChange;
 use crate::supervisor::{AgentRunOptions, FrameworkRunner};
 use crate::tools::default_fs_read_only_tool_ids;
 
-const DEFAULT_PLAN_SKILL: &str = "\
+pub(super) const DEFAULT_PLAN_SKILL: &str = "\
 You are the coordinator. Turn one request into a plan that other agents carry out.
 A plan is two files under .agenkitty/plans/:
 - <slug>.md: the plan document;
@@ -104,6 +104,7 @@ fn coordinator(runner: &FrameworkRunner, request: &DraftRequest) -> FrameworkRun
         effort: Some(request.effort),
         profile: Some(ToolProfile::ReadOnly),
         goal: None,
+        planning: None,
     })
 }
 
@@ -431,7 +432,7 @@ async fn summarize_conversation(runner: &FrameworkRunner, session_id: &str) -> S
 /// Names taken in the plans folder, by either file of a plan. Only valid
 /// names count: they are shown to the coordinator, and a file name from a
 /// pulled branch must not carry text into its instructions.
-fn list_existing_slugs(workspace: &Path) -> HashSet<String> {
+pub(super) fn list_existing_slugs(workspace: &Path) -> HashSet<String> {
     let dir = workspace.join(PLANS_DIR);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return HashSet::new();
@@ -480,7 +481,7 @@ pub(super) fn plans_dir_inside(workspace: &Path) -> Result<PathBuf> {
 }
 
 /// Write a file that must not exist yet. A symlink in its place fails too.
-fn write_new(path: &Path, contents: &str) -> Result<()> {
+pub(super) fn write_new(path: &Path, contents: &str) -> Result<()> {
     use std::io::Write as _;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -491,7 +492,7 @@ fn write_new(path: &Path, contents: &str) -> Result<()> {
         .with_context(|| format!("Could not write {}", path.display()))
 }
 
-fn unique_slug(base: &str, existing: &HashSet<String>) -> String {
+pub(super) fn unique_slug(base: &str, existing: &HashSet<String>) -> String {
     if !existing.contains(base) {
         return base.to_owned();
     }

@@ -12,7 +12,6 @@ use crate::selection::Selector;
 
 use super::click::PaneClick;
 use super::divider::DividerDrag;
-use super::drafting::DraftKey;
 use super::progress::NoteCursor;
 use super::store::{PlanCounts, PlanEntry, PlanListStatus, load_plan, scan_plans};
 
@@ -46,7 +45,8 @@ pub(crate) enum PaneTab {
         prompt: String,
         started_at: Instant,
         error: Option<String>,
-        key: DraftKey,
+        /// The draft agk saved and runs.
+        draft: String,
     },
     Plan {
         slug: String,
@@ -458,23 +458,16 @@ impl PlanPane {
                 }
                 _ => PlanKeyAction::None,
             },
-            Some(PaneTab::Drafting {
-                error, key: draft, ..
-            }) => {
+            Some(PaneTab::Drafting { error, draft, .. }) => {
                 let has_error = error.is_some();
-                // A draft agk saved can run again, or be let go of for good.
-                let saved = match draft {
-                    DraftKey::Draft(id) => Some(id.clone()),
-                    DraftKey::Request(_) => None,
-                };
+                // A failed draft can run again, or be let go of for good.
+                let draft = draft.clone();
                 match key.code {
                     KeyCode::Char('x') if plain && has_error => {
                         self.close_active_tab();
-                        saved.map_or(PlanKeyAction::None, PlanKeyAction::DismissDraft)
+                        PlanKeyAction::DismissDraft(draft)
                     }
-                    KeyCode::Char('r') if plain && has_error => {
-                        saved.map_or(PlanKeyAction::None, PlanKeyAction::RetryDraft)
-                    }
+                    KeyCode::Char('r') if plain && has_error => PlanKeyAction::RetryDraft(draft),
                     KeyCode::Char('l') if plain => {
                         self.open_list(workspace);
                         PlanKeyAction::None

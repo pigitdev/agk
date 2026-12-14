@@ -31,6 +31,7 @@ pub(super) enum BuiltIn {
     Usage,
     New,
     Plan,
+    Start,
     Goal,
     Clear,
     Resume,
@@ -56,13 +57,14 @@ pub(super) enum BuiltIn {
 }
 
 impl BuiltIn {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::Accounts,
         Self::Permissions,
         Self::Effort,
         Self::Usage,
         Self::New,
         Self::Plan,
+        Self::Start,
         Self::Goal,
         Self::Clear,
         Self::Resume,
@@ -95,6 +97,7 @@ impl BuiltIn {
             Self::Usage => "/usage",
             Self::New => "/new",
             Self::Plan => "/plan",
+            Self::Start => "/start",
             Self::Goal => "/goal",
             Self::Clear => "/clear",
             Self::Resume => "/resume",
@@ -127,7 +130,8 @@ impl BuiltIn {
             Self::Effort => "Set reasoning effort",
             Self::Usage => "Token use and estimated cost",
             Self::New => "Start a fresh session",
-            Self::Plan => "Draft a plan or list plans in this repository",
+            Self::Plan => "Plan in this session, or list plans in this repository",
+            Self::Start => "Start the plan you're planning",
             Self::Goal => "Keep working until a condition holds",
             Self::Clear => "Clear the screen and start a fresh session",
             Self::Resume => "Reopen an earlier conversation",
@@ -154,9 +158,10 @@ impl BuiltIn {
     }
 
     /// Every command in the order the list shows them, section by section.
-    pub const LISTED: [Self; 28] = [
+    pub const LISTED: [Self; 29] = [
         Self::New,
         Self::Plan,
+        Self::Start,
         Self::Goal,
         Self::Resume,
         Self::Rename,
@@ -190,6 +195,7 @@ impl BuiltIn {
         match self {
             Self::New
             | Self::Plan
+            | Self::Start
             | Self::Goal
             | Self::Resume
             | Self::Rename

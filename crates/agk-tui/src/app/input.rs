@@ -228,6 +228,13 @@ impl App<'_> {
                 self.transcript.clear_activity_focus();
                 self.scroll.latest();
             }
+            Some(TranscriptClick::Plan(crate::transcript::PlanButton::Start)) => {
+                self.start_planned().await?;
+            }
+            Some(TranscriptClick::Plan(crate::transcript::PlanButton::Open(slug))) => {
+                let workspace = self.options.workspace.clone();
+                self.plans.open_plan(&workspace, &slug);
+            }
             None => {}
         }
         Ok(false)

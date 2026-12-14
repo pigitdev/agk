@@ -135,8 +135,11 @@ fn draw_themed(frame: &mut Frame<'_>, app: &mut App<'_>, links: &mut Links) {
 
     if !modal {
         let draft = if app.composer.text().is_empty() {
+            let planning = app.client.as_ref().is_some_and(|client| client.planning);
             let placeholder = if app.is_turn() {
                 "Add to the task, or queue a follow-up"
+            } else if planning {
+                "What should change in the plan?"
             } else {
                 "What should we work on?"
             };
@@ -399,6 +402,23 @@ fn conversation(
                 app.transcript_hits
                     .push((target, TranscriptClick::Tool(id.clone())));
             }
+        }
+    }
+    if interactive {
+        for button in &transcript.plan_buttons {
+            if !window.contains(&button.row) {
+                continue;
+            }
+            let row = button.row - window.start;
+            let start = button.columns.start.min(area.width);
+            let target = Rect::new(
+                area.x + start,
+                area.y + row as u16,
+                button.columns.end.min(area.width).saturating_sub(start),
+                1,
+            );
+            app.transcript_hits
+                .push((target, TranscriptClick::Plan(button.button.clone())));
         }
     }
     app.transcript_first = window.start;

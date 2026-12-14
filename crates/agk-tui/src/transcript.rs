@@ -26,6 +26,8 @@ use crate::theme::Theme;
 
 use self::diff::FileDiff;
 use self::markdown::MarkdownStreamCollector;
+use self::plan_card::PlanCard;
+pub(crate) use self::plan_card::{ButtonAt, PlanButton};
 use self::viewport::{RowBlock, Viewport};
 
 pub(crate) mod diff;
@@ -34,6 +36,7 @@ pub(crate) mod highlight;
 pub(crate) mod markdown;
 pub(crate) mod pager;
 mod pager_text;
+mod plan_card;
 mod shell;
 mod tool;
 pub(crate) mod viewport;
@@ -95,6 +98,8 @@ pub(crate) struct TranscriptRows {
     pub copies: Vec<RowCopy>,
     pub focused_row: Option<usize>,
     pub tools: Vec<ToolRow>,
+    /// The buttons on plan cards, by row.
+    pub plan_buttons: Vec<ButtonAt>,
     /// The first text row of each user message, with its entry.
     prompts: Vec<(usize, usize)>,
     blocks: Arc<[RowBlock]>,
@@ -161,6 +166,7 @@ fn goal_label(verdict: &str) -> (&'static str, ratatui::style::Style) {
         "not_yet" => ("Not there yet", surface::accent_plain()),
         "stuck" => ("Goal needs you", surface::fault()),
         "cleared" => ("Goal cleared", surface::quiet()),
+        "set" => ("Goal set", surface::accent_plain()),
         _ => ("Goal not checked", surface::dim()),
     }
 }
@@ -209,6 +215,8 @@ enum Entry {
         files: Vec<FileDiff>,
         expanded: bool,
     },
+    /// A revision of a plan draft, from `plan.write` (board 21).
+    PlanCard(Box<PlanCard>),
 }
 
 /// An attachment a sent message keeps, for the row under its text.
@@ -254,7 +262,8 @@ impl Transcript {
                 | Entry::Notice { .. }
                 | Entry::Goal { .. }
                 | Entry::Summary(_)
-                | Entry::PlanDrafted { .. } => {}
+                | Entry::PlanDrafted { .. }
+                | Entry::PlanCard(_) => {}
             }
         }
     }
@@ -740,6 +749,68 @@ impl Transcript {
                 expanded: false,
             });
         }
+        self.plan_written(id, update);
+    }
+
+    /// A `plan.write` that went through becomes a revision of its draft's
+    /// card, and the revision before folds to a line.
+    fn plan_written(&mut self, id: &str, update: &Value) {
+        let written = &update["_meta"][agk_core::stream::PLAN_WRITE_META];
+        if !written.is_object() {
+            return;
+        }
+        let Some(index) = self.entries.iter().rposition(|entry| {
+            matches!(entry, Entry::Tool { id: existing, title, status, .. }
+                if existing == id
+                    && title == agenkitty_core::plan::PLAN_WRITE_TOOL
+                    && status == "completed")
+        }) else {
+            return;
+        };
+        let Entry::Tool { arguments, .. } = &self.entries[index] else {
+            return;
+        };
+        let Some(plan) = arguments
+            .as_deref()
+            .and_then(|arguments| arguments["plan"].as_str())
+            .and_then(|text| agenkitty_core::plan::parse(text).ok())
+        else {
+            return;
+        };
+        let slug = written["slug"]
+            .as_str()
+            .filter(|slug| agenkitty_core::plan::is_valid_slug(slug))
+            .map_or_else(|| plan.front_matter.plan.clone(), str::to_owned);
+        let previous = self
+            .entries
+            .iter()
+            .take(index)
+            .rposition(|entry| matches!(entry, Entry::PlanCard(card) if card.slug == slug));
+        let card = match previous.map(|at| &self.entries[at]) {
+            Some(Entry::PlanCard(before)) => PlanCard::new(slug, plan, Some(before)),
+            _ => PlanCard::new(slug, plan, None),
+        };
+        if let Some(at) = previous
+            && let Entry::PlanCard(before) = &mut self.entries[at]
+        {
+            before.latest = false;
+            self.invalidate(at);
+        }
+        self.entries[index] = Entry::PlanCard(Box::new(card));
+        self.invalidate(index);
+    }
+
+    /// The draft `slug` started: its newest card folds to a line.
+    pub(crate) fn plan_started(&mut self, slug: &str) {
+        if let Some(at) = self
+            .entries
+            .iter()
+            .rposition(|entry| matches!(entry, Entry::PlanCard(card) if card.slug == slug))
+            && let Entry::PlanCard(card) = &mut self.entries[at]
+        {
+            card.started = true;
+            self.invalidate(at);
+        }
     }
 
     pub fn viewport(&mut self, width: u16, detailed: bool) -> &TranscriptRows {
@@ -803,47 +874,59 @@ impl Transcript {
         detailed: bool,
         previous: Option<(TranscriptRows, usize)>,
     ) -> TranscriptRows {
-        let (mut out, mut copies, mut focused_row, mut tools, mut prompts, mut blocks, mut index) =
-            if let Some((mut rows, dirty)) = previous {
-                let settled = &rows.blocks;
-                let (keep, next, row) = if dirty >= rows.settled_end_entry {
-                    (settled.len(), rows.settled_end_entry, rows.settled_rows)
-                } else {
-                    let first = settled
-                        .partition_point(|block| block.entry <= dirty)
-                        .saturating_sub(1);
-                    settled
-                        .get(first)
-                        .map_or((0, self.first_entry, 0), |block| {
-                            (first, block.entry, block.start)
-                        })
-                };
-                rows.lines.truncate(row);
-                rows.copies.truncate(row);
-                rows.tools
-                    .truncate(rows.tools.partition_point(|tool| tool.row < row));
-                rows.prompts
-                    .truncate(rows.prompts.partition_point(|&(prompt, _)| prompt < row));
-                (
-                    rows.lines,
-                    rows.copies,
-                    rows.focused_row.filter(|&focused| focused < row),
-                    rows.tools,
-                    rows.prompts,
-                    settled[..keep].to_vec(),
-                    next - self.first_entry,
-                )
+        let (
+            mut out,
+            mut copies,
+            mut focused_row,
+            mut tools,
+            mut plan_buttons,
+            mut prompts,
+            mut blocks,
+            mut index,
+        ) = if let Some((mut rows, dirty)) = previous {
+            let settled = &rows.blocks;
+            let (keep, next, row) = if dirty >= rows.settled_end_entry {
+                (settled.len(), rows.settled_end_entry, rows.settled_rows)
             } else {
-                (
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::with_capacity(self.entries.len() + 1),
-                    0,
-                )
+                let first = settled
+                    .partition_point(|block| block.entry <= dirty)
+                    .saturating_sub(1);
+                settled
+                    .get(first)
+                    .map_or((0, self.first_entry, 0), |block| {
+                        (first, block.entry, block.start)
+                    })
             };
+            rows.lines.truncate(row);
+            rows.copies.truncate(row);
+            rows.tools
+                .truncate(rows.tools.partition_point(|tool| tool.row < row));
+            rows.plan_buttons
+                .truncate(rows.plan_buttons.partition_point(|button| button.row < row));
+            rows.prompts
+                .truncate(rows.prompts.partition_point(|&(prompt, _)| prompt < row));
+            (
+                rows.lines,
+                rows.copies,
+                rows.focused_row.filter(|&focused| focused < row),
+                rows.tools,
+                rows.plan_buttons,
+                rows.prompts,
+                settled[..keep].to_vec(),
+                next - self.first_entry,
+            )
+        } else {
+            (
+                Vec::new(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::with_capacity(self.entries.len() + 1),
+                0,
+            )
+        };
         let viewport_width = width;
         let width = usize::from(width);
         let content_width = width.saturating_sub(MESSAGE_INDENT + 1).max(1);
@@ -1038,6 +1121,15 @@ impl Transcript {
                             out.push(truncated_row(width));
                         }
                     }
+                    Entry::PlanCard(card) => {
+                        let row = out.len();
+                        let (lines, buttons) = card.rows(width);
+                        plan_buttons.extend(buttons.into_iter().map(|mut button| {
+                            button.row += row;
+                            button
+                        }));
+                        out.extend(lines);
+                    }
                     Entry::Tool {
                         id,
                         parent,
@@ -1132,6 +1224,7 @@ impl Transcript {
             copies,
             focused_row,
             tools,
+            plan_buttons,
             prompts,
             blocks: blocks.into(),
         };

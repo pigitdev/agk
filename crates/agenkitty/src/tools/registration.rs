@@ -139,6 +139,8 @@ fn register_project_tools(
     let builder = register_session_tools(builder, session_runtime);
     let builder = register_memory_tools(builder, memory_runtime);
     let builder = register_artifact_tools(builder, artifact_runtime);
+    // Offered only on planning turns, which pick it by name.
+    let builder = builder.tool(super::PlanWriteTool::new(root));
     #[cfg(unix)]
     let processes = ProcessTable::new();
     #[cfg(unix)]

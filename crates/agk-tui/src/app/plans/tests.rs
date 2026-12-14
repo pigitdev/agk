@@ -12,7 +12,6 @@ use crate::machines::LocalMachine;
 use crate::terminal::links::Links;
 use crate::theme::Theme;
 
-use super::drafting::DraftKey;
 use super::layout::{MIN_MAIN_WIDTH, MIN_SIDE_WIDTH, MIN_SPLIT_WIDTH, PaneLayout};
 use super::state::{PaneTab, PlanKeyAction, PlanPane};
 use super::store::{PlanListStatus, scan_plans};
@@ -500,10 +499,8 @@ fn drafting_view_transitions_to_doc_view_and_adds_transcript_notice() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = app_in(dir.path());
     app.client.as_mut().unwrap().session = "session-1".to_owned();
-    app.transcript
-        .submit("/plan Show a stack of pull requests as one row");
-    app.plans
-        .start_drafting("Show a stack of pull requests as one row".to_owned(), 42);
+    // A background draft from another host, of the session on screen.
+    app.receive(&status("draft-1", "session-1", "drafting"));
 
     let (drafting_rows, _) = render_text(&mut app, 120, 36);
     let drafting_screen = drafting_rows.join("\n");
@@ -516,12 +513,11 @@ fn drafting_view_transitions_to_doc_view_and_adds_transcript_notice() {
         "{drafting_screen}"
     );
     assert!(
-        drafting_screen.contains("Show a stack of pull requests as one row"),
+        drafting_screen.contains("Stacked reviews"),
         "{drafting_screen}"
     );
 
-    // agk names the draft at once, and later tells how it went.
-    app.receive(&json!({"id": 42, "result": {"draftId": "draft-1", "state": "drafting"}}));
+    // agk tells how it went.
     assert!(app.plans.is_drafting());
     write_plan_file(dir.path(), "stacked-reviews.md", STACKED_REVIEWS_MD);
     app.receive(&drafted("draft-1", "session-1"));
@@ -551,10 +547,10 @@ fn drafting_view_transitions_to_doc_view_and_adds_transcript_notice() {
 async fn a_finished_draft_leaves_the_keys_with_the_conversation() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = app_in(dir.path());
+    app.client.as_mut().unwrap().session = "session-1".to_owned();
     app.composer.replace("my next message");
-    app.plans.start_drafting("Stacked reviews".to_owned(), 7);
+    app.receive(&status("draft-1", "session-1", "drafting"));
     assert!(!app.plans.focused);
-    app.receive(&json!({"id": 7, "result": {"draftId": "draft-1"}}));
     write_plan_file(dir.path(), "stacked-reviews.md", STACKED_REVIEWS_MD);
     app.receive(&drafted("draft-1", "session-1"));
     assert!(!app.plans.focused);
@@ -570,50 +566,17 @@ async fn a_finished_draft_leaves_the_keys_with_the_conversation() {
     assert_eq!(parse(&raw).unwrap().open_questions.len(), 1);
 }
 
-#[test]
-fn a_new_connection_frees_an_unanswered_request_but_a_named_draft_runs_on() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut app = app_in(dir.path());
-    app.plans.start_drafting("Stacked reviews".to_owned(), 3);
-    app.plans.start_drafting("Release notes".to_owned(), 4);
-    app.receive(&json!({"id": 4, "result": {"draftId": "draft-2"}}));
-    app.plans.connection_changed();
-
-    let errors: Vec<_> = app
-        .plans
-        .tabs
-        .iter()
-        .filter_map(|tab| match tab {
-            PaneTab::Drafting { error, .. } => Some(error.clone()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(errors.len(), 2);
-    assert!(errors[0].as_deref().unwrap().contains("Run /plan again"));
-    // agk named the second draft, so it runs whatever the connection does.
-    assert_eq!(errors[1], None);
-    assert!(app.plans.is_drafting());
-
-    // The new connection's request 3 is not the first draft's answer.
-    app.receive(&json!({"id": 3, "result": {"draftId": "elsewhere"}}));
-    assert!(!app.plans.awaits_draft(3));
-    assert!(app.plans.tabs.iter().all(|tab| !matches!(
-        tab,
-        PaneTab::Drafting { key: DraftKey::Draft(id), .. } if id == "elsewhere"
-    )));
-}
-
 #[tokio::test]
 async fn a_failed_draft_offers_a_retry_and_running_again_clears_it() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = app_in(dir.path());
     app.client.as_mut().unwrap().session = "session-1".to_owned();
     app.receive(&status("draft-1", "session-1", "failed"));
-    let Some(PaneTab::Drafting { error, key, .. }) = app.plans.active() else {
+    let Some(PaneTab::Drafting { error, draft, .. }) = app.plans.active() else {
         panic!("a failed draft of the session on screen gets a tab");
     };
     assert_eq!(error.as_deref(), Some("The model stopped"));
-    assert_eq!(key, &DraftKey::Draft("draft-1".to_owned()));
+    assert_eq!(draft, "draft-1");
     assert!(app.plans.open);
 
     app.plans.focused = true;

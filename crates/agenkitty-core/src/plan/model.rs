@@ -22,6 +22,24 @@ pub const PLAN_DRAFT_DISMISS_REQUEST: &str = "_agk/plan/draft_dismiss";
 /// ACP extension method to start a plan, or carry on a paused or stopped one.
 pub const PLAN_RUN_REQUEST: &str = "_agk/plan/run";
 
+/// ACP extension method to put a session into planning or take it out:
+/// `sessionId` and `on`. The answer gives `planning` and `draft`, the name of
+/// the session's draft when it has one (RFC-123).
+pub const PLAN_PLANNING_REQUEST: &str = "_agk/plan/planning";
+
+/// A planning session, in its open result's `_meta`: `{"draft": <slug or
+/// null>}`, absent when the session isn't planning.
+pub const PLAN_PLANNING_META: &str = "agk/planning";
+
+/// ACP extension method to kick off the goal of a session's draft:
+/// `sessionId`, and `slug` for a draft other than its newest. A draft of one
+/// task becomes the session's goal (`mode: "here"`, with the task's `brief`);
+/// a larger one starts as a plan that carries the goal (`mode: "plan"`).
+pub const PLAN_START_REQUEST: &str = "_agk/plan/start";
+
+/// The tool a planning session writes its draft with.
+pub const PLAN_WRITE_TOOL: &str = "plan.write";
+
 /// ACP extension method to answer a running plan's card with a choice.
 pub const PLAN_RUN_ANSWER_REQUEST: &str = "_agk/plan/run_answer";
 

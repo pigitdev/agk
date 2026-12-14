@@ -103,6 +103,15 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         write_allow(SESSION_NOTE_TOOL_ID, "Record a session note"),
         write_allow(SESSION_SUMMARY_TOOL_ID, "Record a session summary"),
         write_allow(SESSION_CHECKPOINT_TOOL_ID, "Record a session checkpoint"),
+        // plan.write — the only change a planning turn can make: the
+        // session's own draft under .agenkitty/plans. Classed `Other`, so a
+        // write-mode override never makes planning ask.
+        other(
+            agenkitty_core::plan::PLAN_WRITE_TOOL,
+            "Write the session's plan draft",
+            ToolMode::Allow,
+        )
+        .side_effecting(),
         // skills — progressive disclosure of Agent Skills (RFC-121): reads
         // confined to discovered skill directories; the family's own
         // visibility/activation gates run inside the tools.
@@ -455,6 +464,7 @@ mod tests {
                     || id == NET_RESOLVE_TOOL_ID
                     || id == NET_DOWNLOAD_TOOL_ID
                     || [WEB_SEARCH, RESEARCH_START, RESEARCH_STATUS].contains(&id.as_str())
+                    || id == agenkitty_core::plan::PLAN_WRITE_TOOL
                     || id.starts_with("mcp."),
                 "spec `{id}` has no known registration path"
             );

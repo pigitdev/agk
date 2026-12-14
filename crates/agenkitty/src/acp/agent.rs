@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use agenkitty_core::plan::{
     PLAN_DELETE_REQUEST, PLAN_DRAFT_DISMISS_REQUEST, PLAN_DRAFT_REQUEST, PLAN_DRAFT_RETRY_REQUEST,
-    PLAN_RUN_ANSWER_REQUEST, PLAN_RUN_PAUSE_REQUEST, PLAN_RUN_REQUEST, PLAN_RUN_STOP_REQUEST,
-    PLAN_RUN_TRANSCRIPT_REQUEST, PLAN_TRUST_REQUEST, PlanRunStatus, RunState,
+    PLAN_PLANNING_META, PLAN_PLANNING_REQUEST, PLAN_RUN_ANSWER_REQUEST, PLAN_RUN_PAUSE_REQUEST,
+    PLAN_RUN_REQUEST, PLAN_RUN_STOP_REQUEST, PLAN_RUN_TRANSCRIPT_REQUEST, PLAN_START_REQUEST,
+    PLAN_TRUST_REQUEST, PlanRunStatus, RunState,
 };
 use agk_core::ThinkingLevel;
 use agk_core::stream::{
@@ -33,6 +34,7 @@ use crate::supervisor::{AgentRunOptions, FrameworkRunner};
 use super::approvals::{ClientApprover, RememberedApprovals};
 use super::plan_drafts::{self, DraftStart};
 use super::plan_runs;
+use super::planning;
 use super::replay;
 use super::rpc::{self, Request, error, success, update, write_frame};
 use super::turn::{Turn, Update};
@@ -603,6 +605,36 @@ impl Agent {
         frames
     }
 
+    /// Put a session into planning or take it out, or start its draft.
+    async fn planning_action(&mut self, method: &str, id: Value, params: &Value) -> Value {
+        let Some(session_id) = params["sessionId"].as_str() else {
+            return error(id, -32602, "A session ID is required");
+        };
+        if self.opening.contains(session_id) || self.active_turn(session_id).is_some() {
+            return error(id, -32010, "Wait for the active turn first");
+        }
+        let Some(session) = self.sessions.get_mut(session_id) else {
+            return error(id, -32602, "Create or load the session first");
+        };
+        let answer = if method == PLAN_PLANNING_REQUEST {
+            planning::set_planning(&session.runner, &session.options, session_id, id, params).await
+        } else {
+            planning::start(
+                &self.options,
+                &session.runner,
+                &session.options,
+                session_id,
+                id,
+                params,
+            )
+            .await
+        };
+        if let Some(config) = answer["result"].get("configOptions") {
+            session.configuration = Some(config.clone());
+        }
+        answer
+    }
+
     /// Start, pause, stop or carry on a plan run, answer one of its cards,
     /// or delete a plan.
     async fn plan_run_action(&self, method: &str, id: Value, params: &Value) -> Value {
@@ -725,6 +757,9 @@ impl Agent {
             | PLAN_RUN_ANSWER_REQUEST
             | PLAN_DELETE_REQUEST => self.plan_run_action(&request.method, id, &params).await,
             PLAN_DRAFT_DISMISS_REQUEST => self.plan_draft_action(id, &params, false),
+            PLAN_PLANNING_REQUEST | PLAN_START_REQUEST => {
+                self.planning_action(&request.method, id, &params).await
+            }
             PLAN_RUN_TRANSCRIPT_REQUEST => self.plan_run_transcript(id, &params).await,
             PLAN_TRUST_REQUEST => match params["sessionId"]
                 .as_str()
@@ -922,6 +957,9 @@ impl Agent {
             .and_then(agenkitty_core::SessionIdentity::display_title);
         if let Some(title) = title {
             result["_meta"][SESSION_TITLE_META] = json!(title);
+        }
+        if let Some(planning) = planning::planning_meta(&runner, &session_id).await {
+            result["_meta"][PLAN_PLANNING_META] = planning;
         }
         if let Ok(Some(goal)) = runner.session_goal(&session_id).await {
             result["_meta"][SESSION_GOAL_META] = json!(redact_text(&goal));
@@ -1438,8 +1476,6 @@ impl Agent {
     }
 }
 
-/// How long a session's turns and tools get to close, from its workspace's
-/// settings. A config agk couldn't read already kept the session from opening.
 /// Who owns a session's goal, as [`SESSION_GOAL_OWNER_META`] says it.
 fn goal_owner(plan: Option<&str>) -> Value {
     match plan {
@@ -1448,6 +1484,8 @@ fn goal_owner(plan: Option<&str>) -> Value {
     }
 }
 
+/// How long a session's turns and tools get to close, from its workspace's
+/// settings. A config agk couldn't read already kept the session from opening.
 fn shutdown_wait(runner: &FrameworkRunner) -> Option<Duration> {
     let workspace = runner.session_workspace()?;
     let config = crate::project::load_project_config(workspace).ok()?;

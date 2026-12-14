@@ -1,9 +1,10 @@
-//! Drafting tabs: one for each plan draft, from `/plan <prompt>` until the
-//! plan is written or the draft is let go of.
+//! Drafting tabs: one for each plan draft agk runs in the background, until
+//! the plan is written or the draft is let go of.
 //!
-//! agk runs a draft apart from the session that asked for it, so a draft
-//! carries on across interrupts, session switches and restarts. A tab is
-//! keyed by its request until agk names the draft, then by the draft.
+//! `/plan` now plans in the session (RFC-123); a background draft comes from
+//! another host or an earlier agk. agk runs it apart from the session that
+//! asked for it, so it carries on across interrupts, session switches and
+//! restarts, and its tab is keyed by the draft agk names.
 
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,15 +13,6 @@ use serde_json::Value;
 
 use super::state::{PaneTab, PlanPane, PlanViewTab};
 use super::store::load_plan;
-
-/// Which draft a drafting tab shows.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DraftKey {
-    /// The `/plan` request, before agk answers it.
-    Request(u64),
-    /// The draft agk saved and runs.
-    Draft(String),
-}
 
 /// What the conversation hears of a draft's news.
 #[derive(Debug, PartialEq, Eq)]
@@ -45,59 +37,16 @@ impl PlanPane {
             .any(|tab| matches!(tab, PaneTab::Drafting { error: None, .. }))
     }
 
-    /// Whether `request` asked for a draft that agk hasn't named yet. A
-    /// request that has failed waits for nothing.
-    pub(crate) fn awaits_draft(&self, request: u64) -> bool {
-        self.awaiting(request).is_some()
-    }
-
-    fn awaiting(&self, request: u64) -> Option<usize> {
-        self.tabs.iter().position(|tab| {
-            matches!(tab, PaneTab::Drafting { key: DraftKey::Request(id), error: None, .. } if *id == request)
-        })
-    }
-
-    fn drafting_tab(&self, wanted: &DraftKey) -> Option<usize> {
+    fn drafting_tab(&self, wanted: &str) -> Option<usize> {
         self.tabs
             .iter()
-            .position(|tab| matches!(tab, PaneTab::Drafting { key, .. } if key == wanted))
+            .position(|tab| matches!(tab, PaneTab::Drafting { draft, .. } if draft == wanted))
     }
 
     fn push_tab(&mut self, tab: PaneTab) {
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
         self.open = true;
-    }
-
-    /// Open the side pane on a new drafting tab while `/plan <prompt>` runs.
-    /// Focus stays where it was: drafting is slow, and the conversation keeps
-    /// its keys until the person moves to the pane.
-    pub(crate) fn start_drafting(&mut self, prompt: String, request: u64) {
-        self.push_tab(PaneTab::Drafting {
-            prompt,
-            started_at: Instant::now(),
-            error: None,
-            key: DraftKey::Request(request),
-        });
-    }
-
-    /// agk answered the request for a draft: it names the draft, or says
-    /// why it couldn't start. Returns the reason it couldn't.
-    pub(crate) fn draft_answered(&mut self, request: u64, frame: &Value) -> Option<String> {
-        let index = self.awaiting(request)?;
-        let PaneTab::Drafting { error, key, .. } = &mut self.tabs[index] else {
-            return None;
-        };
-        if let Some(draft) = frame["result"]["draftId"].as_str() {
-            *key = DraftKey::Draft(draft.to_owned());
-            return None;
-        }
-        let message = frame["error"]["message"]
-            .as_str()
-            .unwrap_or("Plan drafting returned an unexpected response")
-            .to_owned();
-        *error = Some(message.clone());
-        Some(message)
     }
 
     /// Take in a draft's state from agk. A draft of the session on screen
@@ -113,12 +62,12 @@ impl PlanPane {
             return DraftNews::None;
         };
         let ours = session.is_some() && status["sessionId"].as_str() == session;
-        let index = self.drafting_tab(&DraftKey::Draft(draft.to_owned()));
+        let index = self.drafting_tab(draft);
         let new_tab = |error: Option<String>| PaneTab::Drafting {
             prompt: status["prompt"].as_str().unwrap_or_default().to_owned(),
             started_at: started_at(status["startedAtMs"].as_u64()),
             error,
-            key: DraftKey::Draft(draft.to_owned()),
+            draft: draft.to_owned(),
         };
         match status["state"].as_str() {
             Some("drafting") => {
@@ -209,24 +158,6 @@ impl PlanPane {
                 self.open = true;
             }
             None => self.push_tab(tab),
-        }
-    }
-
-    /// The connection to agk was replaced, and the new one numbers its
-    /// requests from the start again: a draft asked for but not yet named
-    /// never will be, and a reply there must not be taken for its.
-    pub(crate) fn connection_changed(&mut self) {
-        for tab in &mut self.tabs {
-            if let PaneTab::Drafting {
-                error: error @ None,
-                key: DraftKey::Request(_),
-                ..
-            } = tab
-            {
-                *error = Some(
-                    "The session changed before the draft started. Run /plan again.".to_owned(),
-                );
-            }
         }
     }
 

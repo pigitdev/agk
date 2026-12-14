@@ -1076,6 +1076,7 @@ async fn run_prompt(args: RunArgs) -> Result<()> {
         effort: session.effort,
         profile: session.tool_options.tool_profile,
         goal: None,
+        planning: None,
     });
     let mut context = PromptContent::default();
     context.text(args.prompt);

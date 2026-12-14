@@ -200,6 +200,12 @@ pub(super) fn with_tool_result(mut update: Value, tool: &str, output: &Value) ->
             return with_tool_text(update, &text);
         }
     }
+    // The client draws the draft as a card from the call's input.
+    if tool == agenkitty_core::plan::PLAN_WRITE_TOOL && output.is_object() {
+        update["_meta"][agk_core::stream::PLAN_WRITE_META] =
+            crate::tools::session::redact_json(output);
+        return update;
+    }
     if tool == "mcp.call"
         || tool
             .strip_prefix("mcp.")

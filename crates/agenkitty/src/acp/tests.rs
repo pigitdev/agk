@@ -1632,3 +1632,221 @@ async fn a_plan_carries_the_session_goal_and_takes_it_when_it_ends() {
     );
     assert_eq!(set["result"]["_meta"][SESSION_GOAL_OWNER_META], "session");
 }
+
+/// An agent whose model drafts `plan` with `plan.write` when asked to plan,
+/// and tries to write a file when asked to.
+async fn planning_agent(dir: &Path, plan: &str, script: &str) -> (Agent, String) {
+    let builder = Agenkit::builder()
+        .provider(
+            MockProvider::new("local")
+                .on_prompt_tool(
+                    "plan the jitter",
+                    agenkitty_core::plan::PLAN_WRITE_TOOL,
+                    json!({"plan": plan, "script": script}),
+                )
+                .on_prompt_tool(
+                    "write a fixture",
+                    "fs.write",
+                    json!({"path": "fixture.txt", "content": "written while planning"}),
+                )
+                .default_text("Drafted."),
+        )
+        .default_model(ModelRef::new("local/default"));
+    let runner = FrameworkRunner::from_builder_with_repo_tools_and_session_root(
+        builder,
+        dir,
+        dir.join("sessions"),
+    )
+    .unwrap()
+    .with_session_settings(SessionSettings {
+        registry: Default::default(),
+        workspace: dir.to_path_buf(),
+        models: vec!["local/default".into()],
+        default_effort: None,
+        thought_summaries: false,
+        default_profile: agenkitty_core::ToolProfile::Auto,
+        overrides: Default::default(),
+    });
+    let mut options = AgentRunOptions {
+        agent_id: "fixture".into(),
+        model: "local/default".into(),
+        system: String::new(),
+        prompt: String::new(),
+        thread_id: None,
+        max_steps_per_turn: 0,
+        tool_ids: vec!["fs.read".into(), "fs.write".into()],
+    };
+    let id = runner.create_session(&options).await.unwrap();
+    options.thread_id = Some(id.clone());
+    let agent = Agent {
+        options: TestArgs::parse_from(["agk acp", "--session-root", "sessions"]).session,
+        initialized: true,
+        sessions: HashMap::from([(
+            id.clone(),
+            Session {
+                shutdown_wait: None,
+                runner,
+                options,
+                configuration: None,
+                approvals: Arc::default(),
+                naming: Naming::default(),
+            },
+        )]),
+        active: VecDeque::new(),
+        opening: HashSet::new(),
+        steering: false,
+        usage_extension: false,
+        turn_details: false,
+        automatic_titles: false,
+        turn_sequence: 0,
+    };
+    (agent, id)
+}
+
+async fn ask(agent: &mut Agent, method: &str, params: Value) -> Value {
+    let mut wire = Vec::new();
+    agent
+        .handle(
+            Request {
+                jsonrpc: "2.0".into(),
+                id: Some(json!(1)),
+                method: method.into(),
+                params,
+            },
+            &mut wire,
+        )
+        .await
+        .unwrap();
+    serde_json::from_str(String::from_utf8(wire).unwrap().lines().last().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn planning_drafts_with_plan_write_and_start_works_a_one_task_goal_here() {
+    use crate::plan::planning_tests::{DRAFT, DRAFT_SCRIPT};
+    use agenkitty_core::plan::{PLAN_PLANNING_REQUEST, PLAN_START_REQUEST, PLANS_DIR};
+    use agk_core::stream::SESSION_GOAL_META;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let (mut agent, id) = planning_agent(&root, DRAFT, DRAFT_SCRIPT).await;
+
+    let nothing = ask(&mut agent, PLAN_START_REQUEST, json!({"sessionId": id})).await;
+    assert!(
+        nothing["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no draft"),
+        "{nothing}"
+    );
+
+    let on = ask(
+        &mut agent,
+        PLAN_PLANNING_REQUEST,
+        json!({"sessionId": id, "on": true}),
+    )
+    .await;
+    assert_eq!(on["result"]["planning"], true, "{on}");
+    assert!(on["result"]["draft"].is_null());
+
+    // A planning turn writes the draft, and nothing else.
+    for words in ["write a fixture", "plan the jitter"] {
+        assert!(
+            agent
+                .prompt(
+                    json!(2),
+                    json!({"sessionId": id, "prompt": [{"type": "text", "text": words}]})
+                )
+                .is_none()
+        );
+        let (_, terminal) = finish_with_updates(agent.active.pop_front().unwrap()).await;
+        assert_eq!(terminal["result"]["stopReason"], "end_turn", "{terminal}");
+    }
+    assert!(
+        !root.join("fixture.txt").exists(),
+        "planning changes nothing"
+    );
+    let saved = std::fs::read_to_string(root.join(PLANS_DIR).join("retry-jitter.md")).unwrap();
+    assert!(saved.contains("state: planning"), "{saved}");
+    assert!(saved.contains(&format!("session: {id}")), "{saved}");
+
+    // Leaving planning keeps the draft; the session's tools come back.
+    let off = ask(
+        &mut agent,
+        PLAN_PLANNING_REQUEST,
+        json!({"sessionId": id, "on": false}),
+    )
+    .await;
+    assert_eq!(off["result"]["planning"], false);
+    assert_eq!(off["result"]["draft"], "retry-jitter");
+    let runner = agent.sessions[&id].runner.clone();
+    assert!(!runner.session_planning(&id).await.unwrap());
+
+    // A draft of one task becomes the session's goal, and its brief the turn.
+    let started = ask(&mut agent, PLAN_START_REQUEST, json!({"sessionId": id})).await;
+    assert_eq!(started["result"]["mode"], "here", "{started}");
+    assert_eq!(started["result"]["goal"], "Retries spread out.");
+    assert!(
+        started["result"]["brief"]
+            .as_str()
+            .unwrap()
+            .starts_with("Add jitter to the retry delay"),
+        "{started}"
+    );
+    assert_eq!(
+        started["result"]["_meta"][SESSION_GOAL_META],
+        "Retries spread out."
+    );
+    assert_eq!(
+        runner.session_goal(&id).await.unwrap().as_deref(),
+        Some("Retries spread out.")
+    );
+    assert!(!root.join(PLANS_DIR).join("retry-jitter.md").exists());
+
+    // One goal per session: another start waits for it.
+    let again = ask(&mut agent, PLAN_START_REQUEST, json!({"sessionId": id})).await;
+    assert!(again["error"].is_object(), "{again}");
+}
+
+#[tokio::test]
+async fn a_draft_of_several_tasks_starts_as_a_plan_that_carries_the_goal() {
+    use agenkitty_core::plan::{PLAN_PLANNING_REQUEST, PLAN_START_REQUEST, PLANS_DIR};
+    use agk_core::stream::SESSION_GOAL_OWNER_META;
+
+    let plan = format!(
+        "{}\n### B · starts when A is taken\n- [ ] 2 Test the jitter\n  Done when the test passes.\n",
+        crate::plan::planning_tests::DRAFT.trim_end()
+    );
+    let script = "await group(\"A\", [task(1, \"local/default\", \"low\")])\nawait group(\"B\", [task(2, \"local/default\", \"low\")])";
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let (mut agent, id) = planning_agent(&root, &plan, script).await;
+    ask(
+        &mut agent,
+        PLAN_PLANNING_REQUEST,
+        json!({"sessionId": id, "on": true}),
+    )
+    .await;
+    agent.prompt(
+        json!(2),
+        json!({"sessionId": id, "prompt": [{"type": "text", "text": "plan the jitter"}]}),
+    );
+    finish_with_updates(agent.active.pop_front().unwrap()).await;
+    assert!(root.join(PLANS_DIR).join("retry-jitter.md").exists());
+
+    let started = ask(&mut agent, PLAN_START_REQUEST, json!({"sessionId": id})).await;
+    assert_eq!(started["result"]["mode"], "plan", "{started}");
+    assert_eq!(started["result"]["tasks"], 2);
+    assert_eq!(
+        started["result"]["_meta"][SESSION_GOAL_OWNER_META],
+        json!({"plan": "retry-jitter"})
+    );
+    let runner = agent.sessions[&id].runner.clone();
+    assert!(
+        !runner.session_planning(&id).await.unwrap(),
+        "planning ends"
+    );
+    assert_eq!(
+        runner.session_goal_owner(&id).await.unwrap().as_deref(),
+        Some("retry-jitter")
+    );
+}

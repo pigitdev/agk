@@ -69,6 +69,7 @@ impl AgentHarness for AgkHarness {
                     effort: Some(effort),
                     profile: Some(turn.profile),
                     goal: None,
+                    planning: None,
                 })
                 .with_turn_goal(turn.goal.clone())
                 .with_approver(Arc::new(AskingApprover(events.clone())));

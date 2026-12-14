@@ -678,7 +678,25 @@ impl FrameworkRunner {
         let configuration = if let Some(settings) = &self.settings {
             let config = settings.resolve(&options, saved, &settings.overrides, &policy)?;
             options.model.clone_from(&config.model);
-            options.tool_ids.clone_from(&config.tool_ids);
+            match (
+                config.planning,
+                options.thread_id.as_deref(),
+                self.session_workspace(),
+            ) {
+                // Planning reads, and writes only the draft (RFC-123). The
+                // session's saved tools stay as they are for after it.
+                (true, Some(id), Some(workspace)) => {
+                    options.tool_ids = crate::plan::planning_tools(&config.tool_ids, &policy);
+                    options.system = crate::plan::planning_system(
+                        self,
+                        workspace,
+                        id,
+                        &settings.models,
+                        &options.system,
+                    );
+                }
+                _ => options.tool_ids.clone_from(&config.tool_ids),
+            }
             options.system = self.compose_system_prompt(&options.system, &options.tool_ids);
             Some(config)
         } else {
@@ -861,10 +879,10 @@ impl FrameworkRunner {
         // The goal this turn works toward: the runner's own, such as a plan
         // task's, or the one the session set with `/goal`.
         // A goal a plan carries is checked against the plan's branch: the
-        // session's own turns are free of it.
+        // session's own turns are free of it, as are planning turns.
         let session_goal = configuration
             .as_ref()
-            .filter(|config| config.goal_owner.is_none())
+            .filter(|config| config.goal_owner.is_none() && !config.planning)
             .and_then(|config| config.goal.clone())
             .filter(|_| self.turn_goal.is_none());
         let goal = self.turn_goal.clone().or_else(|| session_goal.clone());
@@ -1446,6 +1464,15 @@ impl FrameworkRunner {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Whether the session is planning (RFC-123).
+    pub(crate) async fn session_planning(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .owned_session_configuration(id)
+            .await?
+            .1
+            .is_some_and(|config| config.planning))
     }
 
     /// The plan that carries the session's goal, if a plan does.
@@ -2292,6 +2319,7 @@ mod tests {
                     effort: Some(ThinkingLevel::High),
                     profile: None,
                     goal: None,
+                    planning: None,
                 }),
             )
             .await

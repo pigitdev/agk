@@ -17,6 +17,10 @@ pub struct SessionConfiguration {
     /// session's own turns aren't held to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_owner: Option<String>,
+    /// Planning (RFC-123): the session's turns read but change nothing, and
+    /// draft a plan with `plan.write` until it starts or planning is left.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub planning: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -33,5 +33,5 @@ pub(crate) use state::{PlanKeyAction, PlanPane};
 pub(crate) use store::PlanCounts;
 pub(crate) use trust::Trust;
 pub(crate) use view::{
-    plan_glyph_style, render as render_side_pane, render_divider, running_square_style,
+    group_style, plan_glyph_style, render as render_side_pane, render_divider, running_square_style,
 };

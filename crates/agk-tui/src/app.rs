@@ -60,6 +60,9 @@ mod permission;
 mod picker;
 mod plan_drafts;
 mod plan_runs;
+mod planning;
+#[cfg(test)]
+mod planning_tests;
 pub(crate) mod plans;
 mod pointer;
 mod search;
@@ -651,6 +654,7 @@ enum RequestKind {
 enum TranscriptClick {
     Tool(String),
     Latest,
+    Plan(crate::transcript::PlanButton),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -739,6 +743,8 @@ struct App<'a> {
     request: Option<(u64, RequestKind)>,
     /// Setting or clearing the goal, until agk answers.
     goal_request: Option<u64>,
+    /// Planning on or off, or starting the draft, until agk answers.
+    planning_request: Option<(u64, planning::PlanningAsk)>,
     welcome_request: Option<u64>,
     welcome_sessions: Sessions,
     welcome_tip: usize,
@@ -881,6 +887,7 @@ impl<'a> App<'a> {
             permissions: VecDeque::new(),
             request: None,
             goal_request: None,
+            planning_request: None,
             welcome_request: None,
             welcome_sessions: Sessions::default(),
             welcome_tip: 0,
@@ -953,7 +960,6 @@ impl<'a> App<'a> {
                 self.welcome_sessions = Sessions::default();
                 self.welcome_tip = 0;
                 self.welcome_next_tip = Instant::now() + Duration::from_secs(9);
-                self.plans.connection_changed();
                 self.client = Some(client);
                 self.active = account;
                 self.keys[account] = key;
@@ -1219,12 +1225,6 @@ impl<'a> App<'a> {
         if let Some(request) = frame["id"].as_u64()
             && frame.get("method").is_none()
         {
-            if self.plans.awaits_draft(request) {
-                if let Some(error) = self.plans.draft_answered(request, frame) {
-                    self.show_notice(Notice::error(&error));
-                }
-                return;
-            }
             if let Some(index) = self
                 .plans
                 .draft_actions
@@ -1282,7 +1282,7 @@ impl<'a> App<'a> {
         {
             return;
         }
-        if self.goal_answered(frame) {
+        if self.goal_answered(frame) || self.planning_answered(frame) {
             return;
         }
         if frame["method"] == PLAN_DRAFT_STATUS_EVENT {
@@ -1998,18 +1998,9 @@ impl<'a> App<'a> {
                 self.plans.open_list(&self.options.workspace);
             }
             BuiltIn::Goal => self.goal_command(args).await?,
-            BuiltIn::Plan => {
-                if let Some(client) = self.client.as_mut() {
-                    let id = client.draft_plan(args).await?;
-                    let display_prompt = format!("/plan {args}");
-                    self.remember_prompt(&display_prompt);
-                    self.transcript.submit(&display_prompt);
-                    self.scroll.latest();
-                    self.plans.start_drafting(args.to_owned(), id);
-                } else {
-                    self.flash("Open a session from /accounts to draft a plan");
-                }
-            }
+            BuiltIn::Plan if args.eq_ignore_ascii_case("off") => self.leave_planning().await?,
+            BuiltIn::Plan => self.plan_words(args).await?,
+            BuiltIn::Start => self.start_planned().await?,
             BuiltIn::Resume if args.is_empty() => {
                 if let Some(client) = self.client.as_mut() {
                     let id = client.list_sessions(&self.options.workspace, None).await?;

@@ -18,7 +18,6 @@ use crate::transcript::markdown;
 use crate::ui::section::pad_between;
 
 use super::click::PaneClick;
-use super::drafting::DraftKey;
 use super::progress::NoteCursor;
 use super::state::{DocView, PaneTab, PlanPane, PlanViewTab};
 use super::store::{PlanEntry, PlanListStatus};
@@ -63,7 +62,7 @@ pub(crate) fn plan_glyph_style() -> Style {
     }
 }
 
-pub(super) fn group_style(letter: char) -> Style {
+pub(crate) fn group_style(letter: char) -> Style {
     if !surface::color_enabled() {
         return Style::default();
     }
@@ -178,7 +177,7 @@ pub(crate) fn render(
             prompt,
             started_at,
             error,
-            key,
+            ..
         }) => {
             render_drafting(
                 frame,
@@ -191,7 +190,6 @@ pub(crate) fn render(
                 frame,
                 FooterMode::Drafting {
                     has_error: error.is_some(),
-                    saved: matches!(key, DraftKey::Draft(_)),
                 },
                 pane.zoomed,
                 split,
@@ -1140,7 +1138,6 @@ enum FooterMode {
     List,
     Drafting {
         has_error: bool,
-        saved: bool,
     },
     Plan {
         view: PlanViewTab,
@@ -1228,21 +1225,10 @@ fn render_footer(
             ("d", "delete"),
             ("^/", switch_label),
         ],
-        FooterMode::Drafting {
-            has_error: true,
-            saved: true,
-        } => {
+        FooterMode::Drafting { has_error: true } => {
             vec![("r", "retry"), ("x", "let go"), ("^/", switch_label)]
         }
-        FooterMode::Drafting {
-            has_error: true,
-            saved: false,
-        } => {
-            vec![("x", "close"), ("^/", switch_label)]
-        }
-        FooterMode::Drafting {
-            has_error: false, ..
-        } => vec![("^/", switch_label)],
+        FooterMode::Drafting { has_error: false } => vec![("^/", switch_label)],
         FooterMode::Agent { answers } => {
             let mut keys = Vec::new();
             if answers {

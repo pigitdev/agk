@@ -160,8 +160,9 @@ pub struct GoalsConfigSection {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TuiConfigSection {
-    /// `reduced` keeps spinners still and drops the light that runs across
-    /// a working task's title. `NO_COLOR` does the same.
+    /// `reduced` keeps spinners still, stops running squares blinking, and
+    /// drops the light that runs across a working task's title. `NO_COLOR`
+    /// does the same.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub motion: Option<Motion>,
 }

@@ -95,10 +95,10 @@ fn task_square_style(status: TaskStatus) -> Style {
     }
 }
 
-/// The square of a plan at work.
+/// The square of a plan at work, which blinks.
 pub(crate) fn running_square_style() -> Style {
     if surface::color_enabled() {
-        Style::new().fg(surface::rgb(RUNNING_SQUARE))
+        super::blink::blinking(Style::new().fg(surface::rgb(RUNNING_SQUARE)))
     } else {
         Style::default()
     }

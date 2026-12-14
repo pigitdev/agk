@@ -37,7 +37,7 @@ fn spinner() -> char {
     SPINNER_FRAMES[usize::try_from(tenths % SPINNER_FRAMES.len() as u64).unwrap_or_default()]
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
@@ -68,6 +68,17 @@ pub(super) fn square_style(state: TaskRunState, group: char) -> Style {
                 Style::new().fg(surface::rgb(TASK_PENDING_DARK))
             }
         }
+    }
+}
+
+/// A task's square in the list: like [`square_style`], blinking while its
+/// agent works.
+fn bullet_style(state: TaskRunState, group: char) -> Style {
+    let style = square_style(state, group);
+    if state == TaskRunState::Working {
+        super::blink::blinking(style)
+    } else {
+        style
     }
 }
 
@@ -287,7 +298,7 @@ fn group_lines(
         Span::raw("  "),
     ];
     for task in tasks {
-        header.push(Span::styled("▪", square_style(task.state, group)));
+        header.push(Span::styled("▪", bullet_style(task.state, group)));
     }
     if let Some(commit) = commit {
         let short: String = safe_text(commit).chars().take(7).collect();
@@ -335,7 +346,7 @@ fn group_lines(
         let mut spans = vec![
             Span::styled("▌", group_style(group)),
             Span::raw(" "),
-            Span::styled("▪", square_style(task.state, group)),
+            Span::styled("▪", bullet_style(task.state, group)),
             Span::raw(" "),
             Span::styled(number, surface::quiet()),
             Span::raw(" "),

@@ -1,6 +1,7 @@
 //! Plan side pane: layout width rules, `.agenkitty/plans/` store, state, and rendering (RFC-122).
 
 mod agent_view;
+mod blink;
 mod click;
 mod compose;
 mod divider;
@@ -21,6 +22,7 @@ mod timeline;
 mod trust;
 mod view;
 
+pub(crate) use blink::until_blink;
 pub(crate) use click::PaneClick;
 pub(crate) use divider::DividerEvent;
 pub(crate) use drafting::DraftNews;

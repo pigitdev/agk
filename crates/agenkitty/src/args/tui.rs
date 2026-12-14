@@ -247,7 +247,7 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
             &mut checked_notices.borrow_mut(),
         )
     };
-    // `[tui] motion = "reduced"` keeps spinners still and titles unlit.
+    // `[tui] motion = "reduced"` keeps spinners still, squares steady and titles unlit.
     if crate::project::load_project_config(&workspace)
         .is_ok_and(|config| config.tui.motion == Some(agenkitty_core::config::Motion::Reduced))
     {

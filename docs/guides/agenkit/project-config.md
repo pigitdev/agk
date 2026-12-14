@@ -88,7 +88,7 @@ When `search_model` is unset, `web.search` starts with the session's model. With
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `motion` | `full` | `reduced` keeps spinners still and turns off the light that moves across working plan tasks. `NO_COLOR` does the same. |
+| `motion` | `full` | `reduced` keeps spinners still, stops the squares of plans at work and working tasks from blinking, and turns off the light that moves across working plan tasks. `NO_COLOR` does the same. |
 
 ## `[agent]`
 

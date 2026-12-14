@@ -468,6 +468,9 @@ async fn run_observed(
                 }
             },
             () = tokio::time::sleep(status::frame_interval()), if working => {},
+            // Turns a running square on or off when nothing else redraws.
+            () = tokio::time::sleep(plans::until_blink()),
+                if app.plans.blinking() && app.permissions.is_empty() => {},
             // Turns the tab title's glyph when nothing else wakes the loop,
             // such as with a panel open or colour off.
             () = tokio::time::sleep(status::TITLE_FRAME),

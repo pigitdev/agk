@@ -110,6 +110,13 @@ fn access_label(app: &App<'_>, account: usize) -> String {
     }
 }
 
+/// Where AGK saves keys on this computer, as the person reads it.
+pub(super) fn key_place(app: &App<'_>) -> String {
+    app.key_file
+        .clone()
+        .unwrap_or_else(|| "the system keyring".to_owned())
+}
+
 /// Where the account's key comes from, for the key column.
 fn key_label(app: &App<'_>, account: usize) -> String {
     let details = &app.options.accounts[account];
@@ -124,6 +131,7 @@ fn key_label(app: &App<'_>, account: usize) -> String {
             .clone()
             .unwrap_or_else(|| "environment".to_owned()),
         AccountAccess::Configured => "env file".to_owned(),
+        AccountAccess::Keyring if app.key_file.is_some() => "key file".to_owned(),
         AccountAccess::Keyring => "keyring".to_owned(),
         AccountAccess::Session => "this session".to_owned(),
         AccountAccess::MissingKey => "add a key".to_owned(),
@@ -514,11 +522,13 @@ pub(super) fn render_key(frame: &mut Frame<'_>, app: &App<'_>, input: &KeyEntry)
             } else {
                 ""
             };
+            let saved = match &app.key_file {
+                Some(path) => format!("Saved in {path}{place}, as this computer has no keyring"),
+                None => format!("Saved in the system keyring{place}"),
+            };
             match &account.key_variable {
-                Some(variable) => {
-                    format!("Saved in the system keyring{place}. {variable} wins when it is set.")
-                }
-                None => format!("Saved in the system keyring{place}."),
+                Some(variable) => format!("{saved}. {variable} wins when it is set."),
+                None => format!("{saved}."),
             }
         } else {
             "Held in memory until AGK exits.".to_owned()
@@ -773,13 +783,17 @@ impl App<'_> {
             return Ok(());
         }
         if let (Some(save), Some(key)) = (self.save_key, self.keys[account].as_ref()) {
-            if save(account, key).is_ok() {
-                self.options.accounts[account].access = AccountAccess::Keyring;
-                self.flash("Key checked and saved in the system keyring");
-            } else {
-                self.show_notice(Notice::warning(
-                    "Could not save to the system keyring. Key kept for this AGK process.",
-                ));
+            match save(account, key) {
+                Ok(()) => {
+                    self.options.accounts[account].access = AccountAccess::Keyring;
+                    let place = key_place(self);
+                    self.flash(format!("Key checked and saved in {place}"));
+                }
+                Err(error) => {
+                    self.show_notice(Notice::warning(&format!(
+                        "Key kept for this AGK process only. Could not save it: {error:#}"
+                    )));
+                }
             }
         }
         Ok(())
@@ -855,6 +869,25 @@ mod tests {
         // The mock provider shows only while it is the account in use.
         app.active = 0;
         assert_eq!(groups_names(&app)[0], "Mock");
+    }
+
+    #[test]
+    fn a_computer_without_a_keyring_names_the_file_its_keys_go_to() {
+        let mut app = super::super::tests::test_app_with(vec![account(
+            "Gemini",
+            AccountAccess::Keyring,
+            None,
+        )]);
+        assert_eq!(access_label(&app, 0), "keyring");
+        assert_eq!(key_place(&app), "the system keyring");
+
+        app.key_file = Some("~/.config/agk/keys.toml".to_owned());
+        assert_eq!(access_label(&app, 0), "key file");
+        assert_eq!(key_place(&app), "~/.config/agk/keys.toml");
+        assert_eq!(
+            super::super::status_panel::access_label(AccountAccess::Keyring, true),
+            "key file"
+        );
     }
 
     fn groups_names(app: &App<'_>) -> Vec<String> {

@@ -252,7 +252,7 @@ pub(in crate::args) fn options_for_run(
     let key = match auth::Scope::account(&saved.id) {
         Some(scope) => scope
             .load()
-            .with_context(|| format!("read the key of {} from the system keyring", saved.name))?,
+            .with_context(|| format!("read the saved key of {}", saved.name))?,
         None => None,
     };
     ensure!(

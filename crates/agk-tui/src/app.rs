@@ -83,6 +83,9 @@ pub struct Options {
     pub thread: Option<String>,
     pub accounts: Vec<Account>,
     pub initial_account: usize,
+    /// Where AGK saves keys when this computer has no system keyring, such
+    /// as a server reached over SSH. `None` when keys go to the keyring.
+    pub key_file: Option<PathBuf>,
     /// Asks a provider whether it accepts a key before AGK saves it.
     pub check_key: Option<Box<KeyChecker>>,
     /// The APIs `/accounts` can add accounts for. Empty hides adding.
@@ -753,6 +756,8 @@ struct App<'a> {
     turn_usage_baseline: agk_core::Usage,
     branch: Option<String>,
     workspace_label: String,
+    /// [`Options::key_file`] as the person reads it, with `~` for home.
+    key_file: Option<String>,
     summary: status::LiveSummary,
     status: String,
     flash: Option<Flash>,
@@ -857,6 +862,7 @@ impl<'a> App<'a> {
             keys: vec![None; options.accounts.len()],
             branch: header::branch(&options.workspace),
             workspace_label: header::workspace_label(&options.workspace),
+            key_file: options.key_file.as_deref().map(header::workspace_label),
             save_key,
             models,
             status_line: workflows::StatusLinePreferences::default(),
@@ -2171,6 +2177,7 @@ mod tests {
                 thread: None,
                 accounts,
                 initial_account: 0,
+                key_file: None,
                 check_key: None,
                 providers: Vec::new(),
                 local_machine: LocalMachine::default(),

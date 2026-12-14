@@ -29,6 +29,7 @@ use crate::tools::{
 
 mod accounts_file;
 mod auth;
+mod key_file;
 mod launcher;
 mod mcp;
 mod model_catalogue;

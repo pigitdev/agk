@@ -9,6 +9,8 @@ pub enum AccountAccess {
     NoKeyRequired,
     Environment,
     Configured,
+    /// Saved by AGK: in the system keyring, or in AGK's key file on a
+    /// computer without one.
     Keyring,
     Session,
     MissingKey,

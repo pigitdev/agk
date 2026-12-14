@@ -128,6 +128,7 @@ pub(crate) fn app_in(workspace: &Path) -> App<'static> {
                 saved: false,
             }],
             initial_account: 0,
+            key_file: None,
             check_key: None,
             providers: Vec::new(),
             local_machine: LocalMachine::default(),

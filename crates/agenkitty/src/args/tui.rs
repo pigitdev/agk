@@ -259,6 +259,10 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
             thread: args.thread_id,
             accounts,
             initial_account,
+            key_file: match auth::KeyPlace::here() {
+                Ok(auth::KeyPlace::File(path)) => Some(path),
+                _ => None,
+            },
             check_key: Some(Box::new({
                 let shared = shared.clone();
                 move |target, key| accounts::check(&shared, &target, key)
@@ -350,8 +354,9 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
                 ),
             };
             scope
-                .context("This provider endpoint cannot use the system keyring")?
+                .context("AGK cannot save a key for this provider endpoint")?
                 .save(key)
+                .map(drop)
         },
         model_history_file
             .as_deref()

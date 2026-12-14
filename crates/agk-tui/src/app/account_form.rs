@@ -11,7 +11,7 @@ use ratatui::{
 };
 use zeroize::Zeroizing;
 
-use super::account_panels::{Accounts, group_of, groups};
+use super::account_panels::{Accounts, group_of, groups, key_place};
 use super::picker::{Input, Picker};
 use super::{App, MenuClick, Panel, PickerPanel};
 use crate::accounts::{
@@ -476,9 +476,12 @@ impl AccountForm {
             return Line::from(spans);
         }
         let (text, hint) = match app.options.accounts[index].access {
-            AccountAccess::NoKeyRequired => ("none · this server did not ask for one", "add a key"),
-            AccountAccess::Keyring => ("saved in the system keyring", "replace"),
-            _ => ("none saved", "add a key"),
+            AccountAccess::NoKeyRequired => (
+                "none · this server did not ask for one".to_owned(),
+                "add a key",
+            ),
+            AccountAccess::Keyring => (format!("saved in {}", key_place(app)), "replace"),
+            _ => ("none saved".to_owned(), "add a key"),
         };
         spans.push(Span::styled(text, surface::foreground()));
         pad_between(

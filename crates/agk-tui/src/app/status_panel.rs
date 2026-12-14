@@ -20,11 +20,12 @@ use crate::ui::{
     table::cell,
 };
 
-pub(super) fn access_label(access: AccountAccess) -> &'static str {
+pub(super) fn access_label(access: AccountAccess, key_file: bool) -> &'static str {
     match access {
         AccountAccess::NoKeyRequired => "no key needed",
         AccountAccess::Environment => "environment",
         AccountAccess::Configured => "env file",
+        AccountAccess::Keyring if key_file => "key file",
         AccountAccess::Keyring => "keyring",
         AccountAccess::Session => "this session",
         AccountAccess::MissingKey => "no key",
@@ -108,7 +109,7 @@ pub(super) fn lines(app: &App<'_>, width: u16) -> Vec<Line<'static>> {
                 format!(
                     " · {} · {}",
                     safe_text(&account.name),
-                    access_label(account.access)
+                    access_label(account.access, app.key_file.is_some())
                 ),
                 surface::quiet(),
             ),

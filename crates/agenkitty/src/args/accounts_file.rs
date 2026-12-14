@@ -1,6 +1,7 @@
 //! `accounts.toml`: the accounts added in the terminal. Each has a name, a
-//! provider, a base URL and a model. Keys stay in the system keyring under the
-//! account's id, never in this file.
+//! provider, a base URL and a model. Keys stay in the system keyring, or in
+//! `keys.toml` on a computer without one, under the account's id, never in
+//! this file.
 
 use std::fs;
 use std::path::Path;
@@ -11,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::preferences;
 
 const HEADER: &str = "# Accounts added in AGK's /accounts. Keys are kept in the system keyring, \
-under each account's id, not in this file.\n\n";
+or in keys.toml on a computer without one, under each account's id, not in this file.\n\n";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct SavedAccount {

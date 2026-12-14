@@ -9,11 +9,38 @@ use keyring::v1::{Entry, Error};
 use url::{Host, Url};
 use zeroize::Zeroizing;
 
-use super::{ProviderArg, ProviderEnvFile, read_provider_env_file};
+use super::{ProviderArg, ProviderEnvFile, key_file, read_provider_env_file};
 
 const SERVICE: &str = "io.github.pigitdev.agk.provider";
 const MAX_KEY_BYTES: usize = 4096;
 const UNAVAILABLE: &str = "System keyring is unavailable. Unlock it or use the provider's environment variable or --env-file.";
+
+/// Where AGK saves keys on this computer: the system keyring, or its own
+/// key file when the computer has no keyring, such as a server over SSH.
+pub(super) enum KeyPlace {
+    Keyring,
+    File(PathBuf),
+}
+
+impl KeyPlace {
+    /// A computer without a keyring has no keyring service to connect to, so
+    /// the keyring library never sets up its store. A keyring that is only
+    /// locked still counts as there.
+    pub(super) fn here() -> Result<Self> {
+        if Entry::store_status().is_ok() {
+            Ok(Self::Keyring)
+        } else {
+            key_file::path().map(Self::File).context(UNAVAILABLE)
+        }
+    }
+
+    pub(super) fn describe(&self) -> String {
+        match self {
+            Self::Keyring => "the system keyring".to_owned(),
+            Self::File(path) => format!("`{}`", path.display()),
+        }
+    }
+}
 
 /// AGK credentials belong to a provider and the endpoint that receives them.
 pub(super) struct Scope(String);
@@ -66,35 +93,48 @@ impl Scope {
     }
 
     pub(super) fn load(&self) -> Result<Option<SecretString>> {
-        match self.entry()?.get_password() {
-            Ok(value) => {
-                let key = SecretString::new(value);
-                ensure!(
-                    valid_key(key.expose()),
-                    "The saved API key is invalid. Replace it in /accounts or with agk auth set."
-                );
-                Ok(Some(key))
-            }
-            Err(Error::NoEntry) => Ok(None),
-            Err(_) => bail!(UNAVAILABLE),
+        let key = match KeyPlace::here()? {
+            KeyPlace::Keyring => match self.entry()?.get_password() {
+                Ok(value) => Some(SecretString::new(value)),
+                Err(Error::NoEntry) => None,
+                Err(_) => bail!(UNAVAILABLE),
+            },
+            KeyPlace::File(path) => key_file::load(&path, &self.0)?,
+        };
+        if let Some(key) = &key {
+            ensure!(
+                valid_key(key.expose()),
+                "The saved API key is invalid. Replace it in /accounts or with agk auth set."
+            );
         }
+        Ok(key)
     }
 
-    pub(super) fn save(&self, key: &SecretString) -> Result<()> {
+    /// Save the key, and say where it went.
+    pub(super) fn save(&self, key: &SecretString) -> Result<KeyPlace> {
         ensure!(
             valid_key(key.expose()),
             "Enter a single API key without whitespace."
         );
-        self.entry()?
-            .set_password(key.expose())
-            .map_err(|_| anyhow::anyhow!(UNAVAILABLE))
+        let place = KeyPlace::here()?;
+        match &place {
+            KeyPlace::Keyring => self
+                .entry()?
+                .set_password(key.expose())
+                .map_err(|_| anyhow::anyhow!(UNAVAILABLE))?,
+            KeyPlace::File(path) => key_file::save(path, &self.0, key)?,
+        }
+        Ok(place)
     }
 
     pub(super) fn remove(&self) -> Result<bool> {
-        match self.entry()?.delete_credential() {
-            Ok(()) => Ok(true),
-            Err(Error::NoEntry) => Ok(false),
-            Err(_) => bail!(UNAVAILABLE),
+        match KeyPlace::here()? {
+            KeyPlace::Keyring => match self.entry()?.delete_credential() {
+                Ok(()) => Ok(true),
+                Err(Error::NoEntry) => Ok(false),
+                Err(_) => bail!(UNAVAILABLE),
+            },
+            KeyPlace::File(path) => key_file::remove(&path, &self.0),
         }
     }
 }
@@ -139,23 +179,24 @@ fn execute(args: AuthArgs) -> Result<()> {
         Ok(Scope::configured(provider, &env))
     };
     let require_scope = |provider| {
-        scope(provider)?.context("Set a valid HTTPS provider endpoint before using the system keyring (HTTP loopback is also supported).")
+        scope(provider)?.context("Set a valid HTTPS provider endpoint before saving a key (HTTP loopback is also supported).")
     };
     match args.command {
         AuthCommand::Set { provider } => {
             let scope = require_scope(provider)?;
             let key = read_key()?;
-            scope.save(&key)?;
+            let place = scope.save(&key)?;
             println!(
-                "{} key saved in the system keyring",
-                provider.model_namespace()
+                "{} key saved in {}",
+                provider.model_namespace(),
+                place.describe()
             );
         }
         AuthCommand::Remove { provider } => {
             let status = if require_scope(provider)?.remove()? {
-                "key removed from the system keyring"
+                format!("key removed from {}", KeyPlace::here()?.describe())
             } else {
-                "no saved key"
+                "no saved key".to_owned()
             };
             println!("{}  {status}", provider.model_namespace());
         }
@@ -170,11 +211,12 @@ fn execute(args: AuthArgs) -> Result<()> {
                 },
                 |provider| vec![provider],
             );
+            let saved = format!("Saved in {}", KeyPlace::here()?.describe());
             for provider in providers {
                 let status = match scope(provider)? {
                     None => "Configure a supported HTTPS endpoint",
                     Some(scope) => match scope.load()? {
-                        Some(_) => "Saved in system keyring",
+                        Some(_) => saved.as_str(),
                         None => "No saved key",
                     },
                 };

@@ -1,6 +1,7 @@
 # RFC-122: plans — `/plan`, the coordinator, and `/machines`
 
 **Status:** Draft (design only; nothing below is built yet)
+**Amended by:** RFC-123 (one goal per session, carried by a plan when it is big; `/plan` drafts in the session; a plan is done when its goal is met)
 **Crates:** `agk-tui` (side pane, `/plan`, `/machines`), `agenkitty` (plan runner, coordinator tools, machine checks), `agk` (child threads, a script runtime), `agenkitty-core` (plan and machine config types)
 **Design:** Paper file "Agk Cli", boards 14 Plans and 15 Machines
 **Skill:** `.agents/skills/plan/SKILL.md` (how the coordinator drafts and runs a plan)

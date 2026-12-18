@@ -45,6 +45,7 @@ keyring = "4.2"
 rand = "0.8"
 # Reads a plan's script (RFC-122) in a context with no OS access.
 rquickjs = "0.15"
+agenkitty-run = { workspace = true }
 agk = { workspace = true }
 agk-anthropic = { workspace = true }
 agk-core = { workspace = true }

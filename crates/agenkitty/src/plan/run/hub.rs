@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use super::delete::{self, Deleted};
 use super::engine::{PlanRun, RunControl, RunHost, RunLock, RunRequest};
-use super::harness::RunWatcher;
+use agenkitty_run::RunWatcher;
 
 #[derive(Clone, Default)]
 pub(crate) struct PlanRuns(Arc<Mutex<Hub>>);

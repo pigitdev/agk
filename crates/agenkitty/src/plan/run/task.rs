@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::engine::Control;
 use super::git;
-use super::harness::{AgentHarness, AgentTurn, GoalOutcome, Question, TurnEvents};
+use agenkitty_run::{AgentHarness, AgentTurn, GoalOutcome, Question, TurnEvents};
 
 /// What worker threads are saved as.
 pub const WORKER: &str = "plan-worker";
@@ -215,7 +215,7 @@ pub(super) async fn fix(crew: Arc<Crew>, fix: Fix) -> Result<Option<String>> {
 
 /// What an agent's reply says about how its turn went: an error when it
 /// failed or is blocked.
-fn reply_outcome(reply: &super::harness::AgentReply) -> Result<()> {
+fn reply_outcome(reply: &agenkitty_run::AgentReply) -> Result<()> {
     let text = reply.text.trim_start();
     if let Some(reason) = text.strip_prefix("BLOCKED:") {
         return Err(Blocked(reason.trim().to_owned()).into());

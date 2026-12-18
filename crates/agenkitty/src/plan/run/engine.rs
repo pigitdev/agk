@@ -26,11 +26,11 @@ use crate::tools::session::redact_text;
 
 use super::git::{self, Taken};
 use super::goal_check::{self, GoalCheck, GoalVerdict};
-use super::harness::{AgentHarness, CheckJob, Checker, Question, RunWatcher, Unstarted};
 use super::log::{Ended, Progress, ReplanKind, RunEvent, RunLog, Setup};
 use super::recover::{self, Coordinator, Failing, Limits, Recovery, Replan, ReplanCause};
 use super::script::{ScriptTask, Step, plan_steps};
 use super::task::{self, Crew, Finished, Job, Why};
+use agenkitty_run::{AgentHarness, CheckJob, Checker, Question, RunWatcher, Unstarted};
 
 /// What a run hears while it goes.
 pub(super) enum Control {

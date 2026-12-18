@@ -19,10 +19,10 @@ use serde_json::Value;
 use crate::plan::COORDINATOR;
 use crate::plan::extract_plan_and_script;
 
-use super::harness::{AgentHarness, AgentReply, AgentTurn, Question, TurnEvents};
 use super::log::Progress;
 use super::script::{Step, glob_matches, plan_steps};
 use super::task::thinking;
+use agenkitty_run::{AgentHarness, AgentReply, AgentTurn, Question, TurnEvents};
 
 const RULES: &str = "\
 You are the coordinator of a plan that is running. Workers do its tasks, \

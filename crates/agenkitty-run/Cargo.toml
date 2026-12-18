@@ -1,0 +1,18 @@
+[package]
+name = "agenkitty-run"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "What a plan run needs from its host: a harness that runs agent turns and checks, and the workspaces its tasks work in and land from."
+
+# Everything here runs agents, processes and Git, so on wasm32 the crate is
+# empty, as agenkitty is.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+agenkitty-core = { workspace = true }
+agk-core = { workspace = true }
+anyhow = "1"
+futures = "0.3"
+
+[lints]
+workspace = true

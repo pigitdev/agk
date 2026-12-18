@@ -16,7 +16,7 @@ use crate::supervisor::{AgentRunOptions, AgentRunReport, FrameworkRunner};
 use crate::tools::default_fs_read_only_tool_ids;
 use crate::tools::session::redact_text;
 
-use super::harness::{
+use agenkitty_run::{
     AgentHarness, AgentReply, AgentTurn, GoalOutcome, Question, TurnEvents, Unstarted,
 };
 

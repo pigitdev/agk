@@ -7,7 +7,7 @@ use std::path::Path;
 use anyhow::Result;
 use futures::future::BoxFuture;
 
-use super::harness::{CheckJob, CheckRun, Checker};
+use agenkitty_run::{CheckJob, CheckRun, Checker};
 
 pub(crate) struct SandboxChecker;
 

@@ -17,12 +17,12 @@ use tokio::sync::mpsc;
 use super::SandboxChecker;
 use super::agk::{AgkHarness, Runners};
 use super::engine::{PlanRun, RunControl, RunHost, RunLock, RunRequest};
-use super::harness::{
-    AgentHarness, AgentReply, AgentTurn, CheckJob, CheckRun, Checker, RunWatcher, TurnEvents,
-};
 use super::log::{RunEvent, RunLog};
 use crate::settings::SessionSettings;
 use crate::supervisor::{AgentRunOptions, FrameworkRunner};
+use agenkitty_run::{
+    AgentHarness, AgentReply, AgentTurn, CheckJob, CheckRun, Checker, RunWatcher, TurnEvents,
+};
 
 const PLAN: &str = "---
 plan: three
@@ -1066,7 +1066,7 @@ impl AgentHarness for SilentCoordinator {
                 let _ = self.0.send(());
                 return futures::future::pending().await;
             }
-            Err(super::harness::Unstarted("its model is gone".to_owned()).into())
+            Err(agenkitty_run::Unstarted("its model is gone".to_owned()).into())
         })
     }
 }

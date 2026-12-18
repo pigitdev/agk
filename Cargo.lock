@@ -24,6 +24,7 @@ name = "agenkitty"
 version = "0.2.0"
 dependencies = [
  "agenkitty-core",
+ "agenkitty-run",
  "agenkitty-skills",
  "agk",
  "agk-anthropic",
@@ -79,6 +80,16 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+]
+
+[[package]]
+name = "agenkitty-run"
+version = "0.2.0"
+dependencies = [
+ "agenkitty-core",
+ "agk-core",
+ "anyhow",
+ "futures",
 ]
 
 [[package]]

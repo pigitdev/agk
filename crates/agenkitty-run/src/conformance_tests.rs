@@ -146,3 +146,73 @@ async fn git_worktrees_pass_every_check() {
 async fn the_answer_in_memory_passes_every_check() {
     every_check(&MemoryBench).await.expect("every check passes");
 }
+
+#[tokio::test]
+async fn a_branch_the_person_has_out_is_not_adopted() {
+    use crate::{HostLog, LineStart, Workspaces};
+    let (_keep, workspace, folders) = checkout(true).expect("a checkout");
+    let answer = GitWorktrees::new(Some(folders));
+    let refused = answer
+        .adopt(&LineStart {
+            workspace: workspace.clone(),
+            name: "main".to_owned(),
+            base: None,
+            key: "main".to_owned(),
+            log: HostLog::discard(),
+        })
+        .await
+        .expect_err("the person's own branch is refused");
+    let reason = refused.to_string();
+    assert!(
+        reason.contains(&workspace.display().to_string()),
+        "the reason names the person's folder: {reason}"
+    );
+}
+
+#[tokio::test]
+async fn a_branch_made_outside_any_run_is_adopted_with_its_history() {
+    use crate::{Attempt, HostLog, Keep, Landed, LineStart, Workspaces};
+    let (_keep, workspace, folders) = checkout(true).expect("a checkout");
+    git(&workspace, &["branch", "thread/one"]).expect("a branch");
+    let answer = GitWorktrees::new(Some(folders));
+    let line = answer
+        .adopt(&LineStart {
+            workspace: workspace.clone(),
+            name: "thread/one".to_owned(),
+            base: None,
+            key: "one".to_owned(),
+            log: HostLog::discard(),
+        })
+        .await
+        .expect("the branch is adopted");
+    let attempt = Attempt {
+        agent: Some(1),
+        ..Attempt::new(1, 1)
+    };
+    let place = answer.open(&line, attempt).await.expect("a folder");
+    std::fs::write(place.root.join("work.txt"), "work\n").expect("work");
+    answer
+        .complete(&line, attempt, "Task 1")
+        .await
+        .expect("kept");
+    let landed = answer
+        .land(&line, &[attempt], "Task 1: Do the work")
+        .await
+        .expect("landed");
+    assert!(matches!(landed, Landed::Taken(Some(_))), "{landed:?}");
+    answer
+        .close(&line, attempt, Keep::Nothing)
+        .await
+        .expect("closed");
+    let log = git(&workspace, &["log", "--format=%s", "thread/one"]).expect("a log");
+    assert_eq!(log, "Task 1: Do the work\ninit");
+    assert_eq!(
+        git(&workspace, &["symbolic-ref", "--short", "HEAD"]).expect("HEAD"),
+        "main"
+    );
+    assert!(
+        git(&workspace, &["status", "--porcelain"])
+            .expect("status")
+            .is_empty()
+    );
+}

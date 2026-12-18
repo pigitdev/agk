@@ -2,7 +2,7 @@
 //! of changes, each a map from path to contents, and a try's folder is a
 //! real folder an agent can write in. It records every call it receives.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -28,6 +28,9 @@ const OWN: &str = ".agenkitty";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Call {
     Begin {
+        name: String,
+    },
+    Adopt {
         name: String,
     },
     Checkout,
@@ -70,6 +73,9 @@ pub struct MemoryWorkspaces {
 #[derive(Default)]
 struct State {
     lines: HashMap<String, LineState>,
+    /// Lines that exist before any run, to adopt: each starts from the files
+    /// of the workspace that first adopts it.
+    existing: HashSet<String>,
     calls: Vec<Call>,
     /// The last change id given out.
     last: u64,
@@ -142,6 +148,14 @@ impl MemoryWorkspaces {
         self
     }
 
+    /// A line named `name` exists before any run begins it, so a run can
+    /// adopt it. It holds the files of the workspace that first adopts it.
+    #[must_use]
+    pub fn with_existing_line(self, name: impl Into<String>) -> Self {
+        self.state().existing.insert(name.into());
+        self
+    }
+
     /// Every call received so far, in order.
     pub fn calls(&self) -> Vec<Call> {
         self.state().calls.clone()
@@ -172,7 +186,10 @@ impl MemoryWorkspaces {
     }
 
     fn try_tree(line: &Line, attempt: Attempt) -> PathBuf {
-        line.folder.join(format!("t{}", attempt.task))
+        match attempt.agent {
+            Some(agent) => line.folder.join(format!("a{agent}")),
+            None => line.folder.join(format!("t{}", attempt.task)),
+        }
     }
 }
 
@@ -212,12 +229,56 @@ impl Workspaces for MemoryWorkspaces {
         })
     }
 
+    fn adopt<'a>(&'a self, start: &'a LineStart) -> BoxFuture<'a, Result<Line>> {
+        Box::pin(async move {
+            self.record(Call::Adopt {
+                name: start.name.clone(),
+            });
+            let folder = self.root.join(&start.key);
+            let mut state = self.state();
+            if !state.lines.contains_key(&start.name) {
+                if !state.existing.remove(&start.name) {
+                    bail!(
+                        "The line {} doesn't exist, so there is nothing to adopt",
+                        start.name
+                    );
+                }
+                state.lines.insert(
+                    start.name.clone(),
+                    LineState {
+                        base: read(&start.workspace)?,
+                        landed: Vec::new(),
+                        tries: HashMap::new(),
+                        aside: HashMap::new(),
+                        closed: HashMap::new(),
+                    },
+                );
+            }
+            if folder.exists() {
+                bail!("{} is left from an earlier run", folder.display());
+            }
+            std::fs::create_dir_all(&folder)
+                .with_context(|| format!("Could not create {}", folder.display()))?;
+            let base = state.lines[&start.name]
+                .landed
+                .last()
+                .map_or_else(|| "base".to_owned(), |(id, _, _)| id.clone());
+            Ok(Line {
+                workspace: start.workspace.clone(),
+                name: start.name.clone(),
+                base,
+                folder,
+                log: start.log.clone(),
+            })
+        })
+    }
+
     fn checkout<'a>(&'a self, line: &'a Line) -> BoxFuture<'a, Result<Workspace>> {
         Box::pin(async move {
             self.record(Call::Checkout);
             let tree = Self::line_tree(line);
             if !tree.exists() {
-                let files = self.with_line(line, LineState::files)?;
+                let files = self.read_line(line, LineState::files)?;
                 write(&tree, &files)?;
             }
             let tree = tree.canonicalize()?;
@@ -231,7 +292,7 @@ impl Workspaces for MemoryWorkspaces {
     fn history<'a>(&'a self, line: &'a Line) -> BoxFuture<'a, Result<History>> {
         Box::pin(async move {
             self.record(Call::History);
-            self.with_line(line, |state| {
+            self.read_line(line, |state| {
                 let changes = state
                     .landed
                     .iter()
@@ -296,6 +357,11 @@ impl Workspaces for MemoryWorkspaces {
             let mut state = self.state();
             let line = state.lines.get_mut(&line.name).context("No such line")?;
             let files = line.files();
+            // An agent's folder, kept from its last try, stands on the line
+            // as it is now.
+            if attempt.agent.is_some() && !line.tries.contains_key(&attempt.task) {
+                remove(&folder)?;
+            }
             let tried = line.tries.entry(attempt.task).or_insert_with(|| Try {
                 folder: folder.clone(),
                 start: files.clone(),
@@ -319,6 +385,18 @@ impl Workspaces for MemoryWorkspaces {
         Box::pin(async move {
             self.record(Call::Find(attempt));
             let folder = Self::try_tree(line, attempt);
+            // An agent's folder is the try's only while the try is open.
+            if attempt.agent.is_some() {
+                let open = self.read_line(line, |state| {
+                    state
+                        .tries
+                        .get(&attempt.task)
+                        .is_some_and(|tried| tried.folder == folder)
+                })?;
+                if !open {
+                    return Ok(None);
+                }
+            }
             Ok(folder.is_dir().then(|| Workspace {
                 root: folder.clone(),
                 folder,
@@ -412,7 +490,9 @@ impl Workspaces for MemoryWorkspaces {
                 bail!("{name} already exists");
             }
             if let Some(tried) = line.tries.remove(&attempt.task) {
-                remove(&tried.folder)?;
+                if attempt.agent.is_none() {
+                    remove(&tried.folder)?;
+                }
                 line.aside.insert(name, diff(&tried.start, &tried.last));
             }
             Ok(())
@@ -430,7 +510,10 @@ impl Workspaces for MemoryWorkspaces {
             let mut state = self.state();
             let line = state.lines.get_mut(&line.name).context("No such line")?;
             if let Some(tried) = line.tries.remove(&attempt.task) {
-                remove(&tried.folder)?;
+                // An agent's folder stays for its next try.
+                if attempt.agent.is_none() {
+                    remove(&tried.folder)?;
+                }
                 if keep == Keep::Work {
                     line.closed
                         .insert(attempt.task, diff(&tried.start, &tried.last));
@@ -499,7 +582,7 @@ impl Workspaces for MemoryWorkspaces {
 }
 
 impl MemoryWorkspaces {
-    fn with_line<T>(&self, line: &Line, read: impl FnOnce(&LineState) -> T) -> Result<T> {
+    fn read_line<T>(&self, line: &Line, read: impl FnOnce(&LineState) -> T) -> Result<T> {
         let state = self.state();
         let line = state.lines.get(&line.name).context("No such line")?;
         Ok(read(line))

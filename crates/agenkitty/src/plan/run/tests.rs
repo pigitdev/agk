@@ -1597,10 +1597,10 @@ async fn on_the_answer_in_memory_a_conflicting_task_runs_again_on_top_of_the_res
     let calls = memory.calls();
     let aside = calls
         .iter()
-        .position(|call| *call == Call::SetAside(Attempt { task: 2, number: 1 }))
+        .position(|call| *call == Call::SetAside(Attempt::new(2, 1)))
         .expect("task 2 was set aside");
     assert!(
-        calls[aside..].contains(&Call::Open(Attempt { task: 2, number: 2 })),
+        calls[aside..].contains(&Call::Open(Attempt::new(2, 2))),
         "its second try opened after: {calls:?}"
     );
     assert_git_untouched(&fixture);
@@ -1759,7 +1759,7 @@ async fn a_tries_hooks_hear_each_tool_call_and_batch_and_lead_its_prompt() {
     ];
     let log = log.lock().expect("the log").clone();
     assert_eq!(log, one_turn.repeat(4), "{log:#?}");
-    let first = Attempt { task: 1, number: 1 };
+    let first = Attempt::new(1, 1);
     let calls: Vec<Call> = memory
         .calls()
         .into_iter()
@@ -1823,7 +1823,7 @@ async fn agks_own_harness_hands_a_tries_tool_calls_to_its_answer() {
     )
     .await;
     assert_eq!(status.state, RunState::Done, "{status:#?}");
-    let first = Attempt { task: 1, number: 1 };
+    let first = Attempt::new(1, 1);
     let calls = memory.calls();
     let at = |wanted: &Call| calls.iter().position(|call| call == wanted);
     let before = at(&Call::BeforeTool {

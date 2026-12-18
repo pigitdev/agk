@@ -1,6 +1,7 @@
 //! The default answer to [`Workspaces`]: a Git branch for a run's line, a
-//! worktree for the line and one for each task, and commits that keep and
-//! land the work. It is the Git a plan run always did, behind the trait.
+//! worktree for the line and one for each task or agent, and commits that
+//! keep and land the work. It is the Git a plan run always did, behind the
+//! trait.
 
 use std::path::{Path, PathBuf};
 
@@ -33,18 +34,24 @@ impl GitWorktrees {
         line.folder.join("plan")
     }
 
-    /// The line's worktree, made when missing, for Git to work in.
+    /// The line's worktree, made when missing, for Git to work in. Refused
+    /// while the person has the line's branch out in a folder of their own.
     async fn made_line_tree(line: &Line) -> Result<PathBuf> {
         let tree = Self::line_tree(line);
         if !tree.join(".git").exists() {
             let (repo, _) = git::locate(&line.workspace).await?;
+            refuse_if_out(&repo, &line.name).await?;
             git::worktree(&repo, &tree, &line.name, &line.base).await?;
         }
         Ok(tree)
     }
 
+    /// A try's folder: its agent's, or its task's own.
     fn try_tree(line: &Line, attempt: Attempt) -> PathBuf {
-        line.folder.join(format!("t{}", attempt.task))
+        match attempt.agent {
+            Some(agent) => line.folder.join(format!("a{agent}")),
+            None => line.folder.join(format!("t{}", attempt.task)),
+        }
     }
 
     /// The branch a task's tries work on. A try set aside takes its work to
@@ -93,11 +100,53 @@ impl Workspaces for GitWorktrees {
         })
     }
 
+    fn adopt<'a>(&'a self, start: &'a LineStart) -> BoxFuture<'a, Result<Line>> {
+        Box::pin(async move {
+            let root = self
+                .root
+                .clone()
+                .context("agk has no folder for run worktrees; set AGK_DATA_DIR")?;
+            let (repo, _) = git::locate(&start.workspace).await?;
+            if !git::branch_exists(&repo, &start.name).await? {
+                bail!(
+                    "The branch {} doesn't exist, so there is nothing to adopt",
+                    start.name
+                );
+            }
+            refuse_if_out(&repo, &start.name).await?;
+            let base = git::git(
+                &repo,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    &format!("refs/heads/{}^{{commit}}", start.name),
+                ],
+            )
+            .await?;
+            let folder = root.join(repo_key(&repo)).join(&start.key);
+            if folder.exists() {
+                bail!(
+                    "{} is left from an earlier run on {}; remove it to start again",
+                    folder.display(),
+                    start.name
+                );
+            }
+            std::fs::create_dir_all(&folder)
+                .with_context(|| format!("Could not create {}", folder.display()))?;
+            Ok(Line {
+                workspace: start.workspace.clone(),
+                name: start.name.clone(),
+                base,
+                folder,
+                log: start.log.clone(),
+            })
+        })
+    }
+
     fn checkout<'a>(&'a self, line: &'a Line) -> BoxFuture<'a, Result<Workspace>> {
         Box::pin(async move {
-            let (repo, prefix) = git::locate(&line.workspace).await?;
-            let tree = Self::line_tree(line);
-            git::worktree(&repo, &tree, &line.name, &line.base).await?;
+            let (_, prefix) = git::locate(&line.workspace).await?;
+            let tree = Self::made_line_tree(line).await?;
             let tree = tree
                 .canonicalize()
                 .with_context(|| format!("Could not find {}", tree.display()))?;
@@ -134,7 +183,11 @@ impl Workspaces for GitWorktrees {
     fn end<'a>(&'a self, line: &'a Line) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let (repo, _) = git::locate(&line.workspace).await?;
-            git::remove_worktree(&repo, &Self::line_tree(line), None).await
+            git::remove_worktree(&repo, &Self::line_tree(line), None).await?;
+            for folder in agent_trees(line)? {
+                git::remove_worktree(&repo, &folder, None).await?;
+            }
+            Ok(())
         })
     }
 
@@ -142,7 +195,24 @@ impl Workspaces for GitWorktrees {
         Box::pin(async move {
             let (repo, prefix) = git::locate(&line.workspace).await?;
             let tree = Self::try_tree(line, attempt);
-            git::worktree(&repo, &tree, &Self::try_branch(line, attempt), &line.name).await?;
+            let branch = Self::try_branch(line, attempt);
+            if attempt.agent.is_some() && tree.join(".git").exists() {
+                // The agent's folder, freed by its last try: it takes this
+                // try's branch, or carries on with it.
+                if git::current_branch(&tree).await?.as_deref() != Some(branch.as_str()) {
+                    if git::branch_exists(&repo, &branch).await? {
+                        git::git(&tree, &["switch", "--quiet", &branch]).await?;
+                    } else {
+                        git::git(
+                            &tree,
+                            &["switch", "--quiet", "--no-track", "-c", &branch, &line.name],
+                        )
+                        .await?;
+                    }
+                }
+            } else {
+                git::worktree(&repo, &tree, &branch, &line.name).await?;
+            }
             Ok(Workspace {
                 root: tree.join(prefix),
                 folder: tree,
@@ -159,7 +229,17 @@ impl Workspaces for GitWorktrees {
             let (_, prefix) = git::locate(&line.workspace).await?;
             let tree = Self::try_tree(line, attempt);
             let root = tree.join(prefix);
-            Ok(root.is_dir().then_some(Workspace { root, folder: tree }))
+            if !root.is_dir() {
+                return Ok(None);
+            }
+            // An agent's folder is the try's only while it has the try's
+            // branch out.
+            if attempt.agent.is_some()
+                && git::current_branch(&tree).await? != Some(Self::try_branch(line, attempt))
+            {
+                return Ok(None);
+            }
+            Ok(Some(Workspace { root, folder: tree }))
         })
     }
 
@@ -212,13 +292,16 @@ impl Workspaces for GitWorktrees {
     fn set_aside<'a>(&'a self, line: &'a Line, attempt: Attempt) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let (repo, _) = git::locate(&line.workspace).await?;
-            git::set_aside(
-                &repo,
-                &Self::try_tree(line, attempt),
-                &Self::try_branch(line, attempt),
-                &self.aside_name(line, attempt),
-            )
-            .await
+            let tree = Self::try_tree(line, attempt);
+            let branch = Self::try_branch(line, attempt);
+            let saved = self.aside_name(line, attempt);
+            if attempt.agent.is_some() {
+                if tree.join(".git").exists() {
+                    git::free_worktree(&tree, &line.name).await?;
+                }
+                return git::rename_branch(&repo, &branch, &saved).await;
+            }
+            git::set_aside(&repo, &tree, &branch, &saved).await
         })
     }
 
@@ -230,11 +313,59 @@ impl Workspaces for GitWorktrees {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let (repo, _) = git::locate(&line.workspace).await?;
+            let tree = Self::try_tree(line, attempt);
             let branch = Self::try_branch(line, attempt);
+            if attempt.agent.is_some() {
+                // The folder is the agent's and stays, freed from the try.
+                if git::current_branch(&tree).await.ok().flatten() == Some(branch.clone()) {
+                    git::free_worktree(&tree, &line.name).await?;
+                }
+                if keep == Keep::Nothing {
+                    git::delete_branch(&repo, &branch).await?;
+                }
+                return Ok(());
+            }
             let branch = (keep == Keep::Nothing).then_some(branch.as_str());
-            git::remove_worktree(&repo, &Self::try_tree(line, attempt), branch).await
+            git::remove_worktree(&repo, &tree, branch).await
         })
     }
+}
+
+/// Refuse while some worktree of `repo` has `branch` out: Git lets a branch
+/// be out in one folder only, and the run never moves a branch under the
+/// person's own checkout.
+async fn refuse_if_out(repo: &Path, branch: &str) -> Result<()> {
+    if let Some(folder) = git::checked_out_at(repo, branch).await? {
+        bail!(
+            "The branch {branch} is checked out in {}; the run lands in a folder of its own, so switch that folder to another branch first",
+            folder.display()
+        );
+    }
+    Ok(())
+}
+
+/// The agents' worktrees under the line's folder.
+fn agent_trees(line: &Line) -> Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(&line.folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Could not read {}", line.folder.display()));
+        }
+    };
+    let mut trees = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if let Some(number) = name.strip_prefix('a')
+            && !number.is_empty()
+            && number.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            trees.push(entry.path());
+        }
+    }
+    Ok(trees)
 }
 
 /// A folder name for a repository's worktrees: its own name, and a hash of

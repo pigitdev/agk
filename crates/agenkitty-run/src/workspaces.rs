@@ -22,6 +22,12 @@ pub trait Workspaces: Send + Sync {
     /// earlier run.
     fn begin<'a>(&'a self, start: &'a LineStart) -> BoxFuture<'a, Result<Line>>;
 
+    /// Take a line that already exists as the run's, keeping what is on it:
+    /// the run's work lands on top. Fails when the line is missing, when its
+    /// folder is left from an earlier run, or when the person has it out in
+    /// a folder of their own, which the reason names.
+    fn adopt<'a>(&'a self, start: &'a LineStart) -> BoxFuture<'a, Result<Line>>;
+
     /// The line's own folder, where checks and fixes run. Made when missing,
     /// kept when there. Called each time a run starts or carries on.
     fn checkout<'a>(&'a self, line: &'a Line) -> BoxFuture<'a, Result<Workspace>>;
@@ -44,7 +50,9 @@ pub trait Workspaces: Send + Sync {
     // One try at a task.
 
     /// A folder for this try, standing on the line. Made when missing, kept
-    /// with its work when there.
+    /// with its work when there. A try with an agent works in that agent's
+    /// folder, which its earlier tries used and closing a try doesn't take
+    /// away; it stands on the line as it is now.
     fn open<'a>(&'a self, line: &'a Line, attempt: Attempt) -> BoxFuture<'a, Result<Workspace>>;
 
     /// The try's folder as it stands, without making one: `None` when it has
@@ -82,8 +90,8 @@ pub trait Workspaces: Send + Sync {
     /// folder, so the next try starts from the line.
     fn set_aside<'a>(&'a self, line: &'a Line, attempt: Attempt) -> BoxFuture<'a, Result<()>>;
 
-    /// The try's folder goes. With [`Keep::Work`] its kept work stays
-    /// reachable.
+    /// The try's folder goes, or, for a try with an agent, is freed for that
+    /// agent's next try. With [`Keep::Work`] its kept work stays reachable.
     fn close<'a>(
         &'a self,
         line: &'a Line,
@@ -145,10 +153,11 @@ pub trait Workspaces: Send + Sync {
 pub struct LineStart {
     /// The person's own checkout.
     pub workspace: PathBuf,
-    /// The line's name, such as `plan/<slug>`.
+    /// The line's name, such as `plan/<slug>`, or the name of the line to
+    /// adopt.
     pub name: String,
     /// A commit id to start from, or `None` for the workspace's current
-    /// commit.
+    /// commit. An adopted line starts from where it is.
     pub base: Option<String>,
     /// What names the run among the workspace's runs, such as its slug; its
     /// folders are made under it.
@@ -164,7 +173,7 @@ pub struct Line {
     /// The person's own checkout.
     pub workspace: PathBuf,
     pub name: String,
-    /// The commit the line started from.
+    /// The commit the line started from, or where it stood when adopted.
     pub base: String,
     /// Where the run's folders are.
     pub folder: PathBuf,
@@ -216,12 +225,29 @@ impl std::fmt::Debug for HostLog {
     }
 }
 
-/// One try at a task: its number in the plan, and which try it is, counted
+/// One try at a task: its number in the run, and which try it is, counted
 /// from 1. A new try starts when the last one's work is set aside.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Attempt {
     pub task: u32,
     pub number: u32,
+    /// The agent that makes the try, for a run whose agents outlive their
+    /// tasks: the try works in that agent's folder, since an agent's
+    /// conversation belongs to the folder it ran in. `None` gives the task a
+    /// folder of its own.
+    pub agent: Option<u32>,
+}
+
+impl Attempt {
+    /// Try `number` at `task`, in a folder of the task's own.
+    #[must_use]
+    pub fn new(task: u32, number: u32) -> Self {
+        Self {
+            task,
+            number,
+            agent: None,
+        }
+    }
 }
 
 /// A folder an agent or a check works in.

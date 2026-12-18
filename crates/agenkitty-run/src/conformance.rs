@@ -63,6 +63,15 @@ pub async fn every_check<B: Bench>(bench: &B) -> Result<()> {
     a_folder_left_from_an_earlier_run_refuses_to_begin(bench)
         .await
         .context("A folder left from an earlier run refuses to begin")?;
+    a_missing_line_refuses_to_be_adopted(bench)
+        .await
+        .context("A line that doesn't exist refuses to be adopted")?;
+    work_landed_on_an_adopted_line_sits_on_what_was_there(bench)
+        .await
+        .context("Work landed on an adopted line sits on top of what was there")?;
+    an_agents_folder_carries_from_one_try_to_the_next(bench)
+        .await
+        .context("An agent's folder carries from one try to the next, on the line as it is")?;
     opening_a_try_twice_keeps_its_folder_and_work(bench)
         .await
         .context("Opening a try twice gives the same folder with its work kept")?;
@@ -107,7 +116,15 @@ fn start(workspace: &Path, name: &str, key: &str) -> LineStart {
 }
 
 fn first(task: u32) -> Attempt {
-    Attempt { task, number: 1 }
+    Attempt::new(task, 1)
+}
+
+/// The first try at `task`, made by `agent`.
+fn by(agent: u32, task: u32) -> Attempt {
+    Attempt {
+        agent: Some(agent),
+        ..first(task)
+    }
 }
 
 async fn begun<B: Bench>(bench: &B) -> Result<(Subject<B::Answer, B::Keep>, Line)> {
@@ -164,6 +181,75 @@ async fn a_folder_left_from_an_earlier_run_refuses_to_begin<B: Bench>(bench: &B)
         .begin(&start(&subject.workspace, "plan/other", "test"))
         .await;
     ensure!(again.is_err(), "a line began in a folder already used");
+    Ok(())
+}
+
+async fn a_missing_line_refuses_to_be_adopted<B: Bench>(bench: &B) -> Result<()> {
+    let subject = bench.fresh().await?;
+    let adopted = subject
+        .answer
+        .adopt(&start(&subject.workspace, "plan/missing", "missing"))
+        .await;
+    ensure!(adopted.is_err(), "a line that doesn't exist was adopted");
+    Ok(())
+}
+
+async fn work_landed_on_an_adopted_line_sits_on_what_was_there<B: Bench>(bench: &B) -> Result<()> {
+    let (subject, line) = begun(bench).await?;
+    tried(&subject.answer, &line, first(1), &[("one.txt", "one\n")]).await?;
+    subject.answer.land(&line, &[first(1)], "One").await?;
+    subject.answer.close(&line, first(1), Keep::Nothing).await?;
+    subject.answer.end(&line).await?;
+    let adopted = subject
+        .answer
+        .adopt(&start(&subject.workspace, "plan/test", "again"))
+        .await?;
+    ensure!(adopted.name == line.name, "it adopted {}", adopted.name);
+    let place = subject.answer.open(&adopted, first(2)).await?;
+    ensure!(
+        read(&place.root, "one.txt").as_deref() == Some("one\n"),
+        "a try on the adopted line doesn't stand on what was there"
+    );
+    tried(&subject.answer, &adopted, first(2), &[("two.txt", "two\n")]).await?;
+    let landed = subject.answer.land(&adopted, &[first(2)], "Two").await?;
+    ensure!(
+        matches!(landed, Landed::Taken(Some(_))),
+        "it landed as {landed:?}"
+    );
+    let tip = subject.answer.checkout(&adopted).await?;
+    ensure!(
+        read(&tip.root, "one.txt").as_deref() == Some("one\n")
+            && read(&tip.root, "two.txt").as_deref() == Some("two\n"),
+        "the adopted line lost what was on it, or didn't take the new work"
+    );
+    Ok(())
+}
+
+async fn an_agents_folder_carries_from_one_try_to_the_next<B: Bench>(bench: &B) -> Result<()> {
+    let (subject, line) = begun(bench).await?;
+    let place = subject.answer.open(&line, by(7, 1)).await?;
+    let other = subject.answer.open(&line, by(8, 2)).await?;
+    ensure!(place != other, "two agents share a folder");
+    tried(&subject.answer, &line, by(7, 1), &[("one.txt", "one\n")]).await?;
+    subject.answer.land(&line, &[by(7, 1)], "One").await?;
+    subject.answer.close(&line, by(7, 1), Keep::Nothing).await?;
+    ensure!(
+        subject.answer.find(&line, by(7, 1)).await?.is_none(),
+        "a closed try is still found in its agent's folder"
+    );
+    let next = subject.answer.open(&line, by(7, 3)).await?;
+    ensure!(
+        next == place,
+        "the agent's folder moved: {place:?}, then {next:?}"
+    );
+    ensure!(
+        read(&next.root, "one.txt").as_deref() == Some("one\n"),
+        "the agent's next try doesn't stand on the line as it is"
+    );
+    ensure!(
+        subject.answer.find(&line, by(7, 3)).await? == Some(next),
+        "the open try isn't found in its agent's folder"
+    );
     Ok(())
 }
 
@@ -272,7 +358,7 @@ async fn a_try_set_aside_is_kept_and_the_next_starts_from_the_line<B: Bench>(
         kept.as_deref() == Some("first\n"),
         "the try set aside isn't under {name}"
     );
-    let next = Attempt { task: 1, number: 2 };
+    let next = Attempt::new(1, 2);
     ensure!(
         subject.answer.aside_name(&line, next) != name,
         "two tries are set aside under one name"
@@ -388,6 +474,13 @@ async fn the_persons_checkout_is_untouched<B: Bench>(bench: &B) -> Result<()> {
     answer.keep_fix(&line, "Fix").await?;
     answer.history(&line).await?;
     answer.end(&line).await?;
+    let adopted = answer
+        .adopt(&start(&subject.workspace, "plan/test", "again"))
+        .await?;
+    tried(answer, &adopted, by(1, 3), &[("three.txt", "three\n")]).await?;
+    answer.land(&adopted, &[by(1, 3)], "Three").await?;
+    answer.close(&adopted, by(1, 3), Keep::Nothing).await?;
+    answer.end(&adopted).await?;
     let after = (
         files(&subject.workspace)?,
         bench.state(&subject.workspace).await?,

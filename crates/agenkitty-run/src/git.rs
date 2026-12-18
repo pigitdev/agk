@@ -224,12 +224,63 @@ pub(crate) async fn set_aside(repo: &Path, path: &Path, branch: &str, saved: &st
         )
         .await?;
     }
+    rename_branch(repo, branch, saved).await
+}
+
+/// Move `branch` to `saved`, when it is there. A branch already named
+/// `saved` is an error, and `branch` stays.
+pub(crate) async fn rename_branch(repo: &Path, branch: &str, saved: &str) -> Result<()> {
     if branch_exists(repo, branch).await? {
         if branch_exists(repo, saved).await? {
             bail!("The branch {saved} already exists, so {branch} stays as it is");
         }
         git(repo, &["branch", "-m", branch, saved]).await?;
     }
+    Ok(())
+}
+
+/// Delete `branch`, when it is there.
+pub(crate) async fn delete_branch(repo: &Path, branch: &str) -> Result<()> {
+    if branch_exists(repo, branch).await? {
+        git(repo, &["branch", "-D", branch]).await?;
+    }
+    Ok(())
+}
+
+/// The branch the worktree at `dir` has out, or `None` when its `HEAD` is
+/// detached.
+pub(crate) async fn current_branch(dir: &Path) -> Result<Option<String>> {
+    let mut command = command(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    command.stderr(Stdio::null());
+    let output = command.output().await.context("Could not run git")?;
+    Ok(output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned()))
+}
+
+/// The worktree of `repo` that has `branch` out, when one does: the
+/// repository's own folder included.
+pub(crate) async fn checked_out_at(repo: &Path, branch: &str) -> Result<Option<PathBuf>> {
+    let list = git(repo, &["worktree", "list", "--porcelain"]).await?;
+    let wanted = format!("branch refs/heads/{branch}");
+    let mut tree = None;
+    for line in list.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            tree = Some(PathBuf::from(path));
+        } else if line == wanted {
+            return Ok(tree);
+        }
+    }
+    Ok(None)
+}
+
+/// Free the agent's worktree at `dir` from its try: its `HEAD` detached at
+/// `at`, its tracked files as there and its untracked ones gone, ignored
+/// ones kept.
+pub(crate) async fn free_worktree(dir: &Path, at: &str) -> Result<()> {
+    git(dir, &["checkout", "--quiet", "--force", "--detach", at]).await?;
+    git(dir, &["clean", "--quiet", "--force", "-d"]).await?;
     Ok(())
 }
 

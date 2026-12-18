@@ -1505,10 +1505,7 @@ impl PlanRun {
             .tasks
             .get(&number)
             .map_or(0, |progress| progress.set_aside_count);
-        Attempt {
-            task: number,
-            number: set_aside + 1,
-        }
+        Attempt::new(number, set_aside + 1)
     }
 
     /// Mark `tasks` taken in the plan and its status.

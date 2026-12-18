@@ -88,6 +88,7 @@ impl Workspaces for GitWorktrees {
                 name: start.name.clone(),
                 base,
                 folder,
+                log: start.log.clone(),
             })
         })
     }

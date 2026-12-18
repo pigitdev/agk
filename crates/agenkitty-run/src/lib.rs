@@ -38,5 +38,6 @@ pub use harness::{
 pub use memory::{Call, MemoryWorkspaces};
 #[cfg(not(target_arch = "wasm32"))]
 pub use workspaces::{
-    Attempt, Completed, History, Keep, Landed, Line, LineStart, Workspace, Workspaces,
+    Attempt, Completed, History, HostLog, HostRecord, Keep, Landed, Line, LineStart, Workspace,
+    Workspaces,
 };

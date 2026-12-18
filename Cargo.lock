@@ -91,6 +91,7 @@ dependencies = [
  "agk-core",
  "anyhow",
  "futures",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",

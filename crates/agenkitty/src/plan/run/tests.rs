@@ -1492,6 +1492,7 @@ fn memory_line(fixture: &Fixture) -> Line {
         name: "plan/three".to_owned(),
         base: "base".to_owned(),
         folder: fixture.worktrees.join("three"),
+        log: agenkitty_run::HostLog::discard(),
     }
 }
 
@@ -1878,5 +1879,139 @@ async fn a_call_the_person_refused_never_reaches_the_answer() {
             .iter()
             .any(|call| matches!(call, Call::BeforeTool { .. })),
         "a refused call reached the answer"
+    );
+}
+
+/// The records the run's log holds, in order.
+fn host_records(fixture: &Fixture) -> Vec<agenkitty_run::HostRecord> {
+    events(fixture)
+        .into_iter()
+        .filter_map(|event| match event {
+            RunEvent::Host { kind, body } => Some(agenkitty_run::HostRecord { kind, body }),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn an_answers_records_come_back_to_it_once_when_the_run_starts_again() {
+    let fixture = fixture();
+    let memory = Arc::new(MemoryWorkspaces::new(fixture.worktrees.clone()).journaling());
+    let checker = Arc::new(FlakyChecker(AtomicUsize::new(0)));
+    let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");
+    let (status, _, lock) = run_on(
+        &fixture,
+        memory.clone(),
+        request(&fixture, ToolProfile::Auto),
+        harness(&fixture, false),
+        checker.clone(),
+        lock,
+        |card| {
+            if card.title.starts_with("The check") {
+                Reply::Pause
+            } else {
+                allow_everything(card)
+            }
+        },
+    )
+    .await;
+    assert_eq!(status.state, RunState::Paused, "{status:#?}");
+    // A fresh run has nothing to hear, and hears it before its first try.
+    let first_start = memory.calls();
+    let recovered = |calls: &[Call]| {
+        calls
+            .iter()
+            .filter(|call| matches!(call, Call::Recover(_)))
+            .count()
+    };
+    assert_eq!(recovered(&first_start), 1, "{first_start:#?}");
+    let heard = first_start
+        .iter()
+        .position(|call| *call == Call::Recover(Vec::new()))
+        .expect("the fresh run had no records");
+    let opened = first_start
+        .iter()
+        .position(|call| matches!(call, Call::Open(_)))
+        .expect("a try opened");
+    assert!(heard < opened, "{first_start:#?}");
+    let written = host_records(&fixture);
+    let mut tasks: Vec<u64> = written
+        .iter()
+        .map(|record| {
+            assert_eq!(record.kind, "opened");
+            record.body["task"].as_u64().expect("a task")
+        })
+        .collect();
+    tasks.sort_unstable();
+    assert_eq!(tasks, [1, 2], "group A's two tries were written down");
+
+    let (status, _, _) = run_on(
+        &fixture,
+        memory.clone(),
+        request(&fixture, ToolProfile::Auto),
+        harness(&fixture, false),
+        checker,
+        lock,
+        allow_everything,
+    )
+    .await;
+    assert_eq!(status.state, RunState::Done, "{status:#?}");
+    let second_start = memory.calls()[first_start.len()..].to_vec();
+    assert_eq!(recovered(&second_start), 1, "{second_start:#?}");
+    assert_eq!(
+        second_start.first(),
+        Some(&Call::Recover(written.clone())),
+        "the second start hears the first's records, in order, first"
+    );
+    // The run went past its records as it read its log back.
+    for task in 1..=4 {
+        assert_eq!(task_starts(&fixture, task), 1, "task {task} ran once");
+    }
+    assert_eq!(
+        host_records(&fixture).len(),
+        4,
+        "every try was written down"
+    );
+}
+
+#[tokio::test]
+async fn a_log_from_before_host_records_carries_on_to_the_end() {
+    let fixture = fixture();
+    let base = git(&fixture.repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    git(&fixture.repo, &["branch", "plan/three", &base]);
+    let worktrees = fixture.worktrees.join("repo-old/three");
+    // As the run wrote it before it kept host records: its line made, then
+    // paused before its first task.
+    let old = format!(
+        concat!(
+            "{{\"at_ms\":1,\"base\":\"{base}\",\"branch\":\"plan/three\",\"event\":\"started\",",
+            "\"profile\":\"auto\",\"session\":\"session-1\",\"worktrees\":{worktrees}}}\n",
+            "{{\"at_ms\":2,\"event\":\"paused\"}}\n",
+        ),
+        base = base,
+        worktrees = serde_json::to_string(&worktrees).expect("a path"),
+    );
+    std::fs::write(fixture.repo.join(".agenkitty/plans/three.log.jsonl"), old).expect("the log");
+    let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");
+    let (status, _, _) = run_to_end(
+        &fixture,
+        request(&fixture, ToolProfile::Auto),
+        harness(&fixture, false),
+        Arc::new(SandboxChecker),
+        lock,
+        allow_everything,
+    )
+    .await;
+    assert_eq!(status.state, RunState::Done, "{status:#?}");
+    for task in 1..=4 {
+        assert_eq!(task_starts(&fixture, task), 1, "task {task} ran once");
+    }
+    for name in ["one", "two", "three", "four"] {
+        let shown = git(&fixture.repo, &["show", &format!("plan/three:{name}.txt")]);
+        assert_eq!(shown, name);
+    }
+    assert!(
+        host_records(&fixture).is_empty(),
+        "Git's answer keeps no records"
     );
 }

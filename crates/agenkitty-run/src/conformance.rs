@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, ensure};
 use futures::future::BoxFuture;
 
-use crate::workspaces::{Attempt, Completed, Keep, Landed, Line, LineStart, Workspaces};
+use crate::workspaces::{Attempt, Completed, HostLog, Keep, Landed, Line, LineStart, Workspaces};
 
 /// Work an answer kept, to read back.
 #[derive(Clone, Copy, Debug)]
@@ -102,6 +102,7 @@ fn start(workspace: &Path, name: &str, key: &str) -> LineStart {
         name: name.to_owned(),
         base: None,
         key: key.to_owned(),
+        log: HostLog::discard(),
     }
 }
 

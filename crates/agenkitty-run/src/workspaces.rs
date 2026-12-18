@@ -3,6 +3,7 @@
 //! decides how.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use agk::server::{ToolCall, ToolDecision, ToolEnded};
 use anyhow::Result;
@@ -125,10 +126,22 @@ pub trait Workspaces: Send + Sync {
         let _ = (line, attempt);
         Box::pin(async { Ok(None) })
     }
+
+    /// The run starts, its log read: called once, before its first step,
+    /// with the records the answer wrote through [`Line::log`] in earlier
+    /// starts, in order. A fresh run has none.
+    fn recover<'a>(
+        &'a self,
+        line: &'a Line,
+        records: &'a [HostRecord],
+    ) -> BoxFuture<'a, Result<()>> {
+        let _ = (line, records);
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// How to start a run's line.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct LineStart {
     /// The person's own checkout.
     pub workspace: PathBuf,
@@ -140,10 +153,13 @@ pub struct LineStart {
     /// What names the run among the workspace's runs, such as its slug; its
     /// folders are made under it.
     pub key: String,
+    /// The run's log, which the line [`begin`](Workspaces::begin) makes
+    /// carries.
+    pub log: HostLog,
 }
 
 /// A run's line, as its log keeps it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Line {
     /// The person's own checkout.
     pub workspace: PathBuf,
@@ -152,6 +168,52 @@ pub struct Line {
     pub base: String,
     /// Where the run's folders are.
     pub folder: PathBuf,
+    /// Where the answer writes down steps of its own, to read back through
+    /// [`Workspaces::recover`] when the run starts again.
+    pub log: HostLog,
+}
+
+/// A line of the run's log an answer wrote. The run keeps it and never
+/// reads its body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostRecord {
+    pub kind: String,
+    pub body: serde_json::Value,
+}
+
+/// Writes an answer's records into the run's log.
+#[derive(Clone)]
+pub struct HostLog(Arc<WriteRecord>);
+
+/// Writes one record and returns once it is kept.
+type WriteRecord = dyn Fn(&HostRecord) -> Result<()> + Send + Sync;
+
+impl HostLog {
+    /// A log that writes each record with `write`, which returns once the
+    /// record is kept.
+    pub fn new(write: impl Fn(&HostRecord) -> Result<()> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(write))
+    }
+
+    /// A log that keeps nothing, for a line outside a run.
+    #[must_use]
+    pub fn discard() -> Self {
+        Self::new(|_| Ok(()))
+    }
+
+    /// Append a record and sync it, like any other line of the run's log.
+    pub fn record(&self, kind: impl Into<String>, body: serde_json::Value) -> Result<()> {
+        (self.0)(&HostRecord {
+            kind: kind.into(),
+            body,
+        })
+    }
+}
+
+impl std::fmt::Debug for HostLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HostLog")
+    }
 }
 
 /// One try at a task: its number in the plan, and which try it is, counted

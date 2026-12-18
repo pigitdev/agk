@@ -4,9 +4,11 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use agenkitty_core::ToolProfile;
 use agenkitty_core::plan::{PlanEffort, TaskMark, TaskRunState};
+use agenkitty_run::HostRecord;
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
@@ -141,6 +143,12 @@ pub(super) enum RunEvent {
         card: u64,
         choice: String,
     },
+    /// A record the run's workspaces answer wrote, which it reads back when
+    /// the run starts again. The run never reads its body.
+    Host {
+        kind: String,
+        body: serde_json::Value,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -150,16 +158,23 @@ struct Line {
     event: RunEvent,
 }
 
+/// The log's file. Its clones write one line at a time between them.
+#[derive(Clone)]
 pub(super) struct RunLog {
     path: PathBuf,
+    writing: Arc<Mutex<()>>,
 }
 
 impl RunLog {
     pub(super) fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            writing: Arc::default(),
+        }
     }
 
     pub(super) fn add(&self, event: RunEvent) -> Result<()> {
+        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
         let mut line = serde_json::to_string(&Line {
             at_ms: crate::plan::now_ms(),
             event,
@@ -339,6 +354,8 @@ pub(super) struct Progress {
     /// Models a task's agent couldn't start on: none of the run's tasks
     /// goes to them again.
     pub unavailable: BTreeSet<String>,
+    /// The records the workspaces answer wrote, in order.
+    pub host: Vec<HostRecord>,
 }
 
 impl Progress {
@@ -557,6 +574,7 @@ impl Progress {
             }
             RunEvent::Asked { card, .. } => self.last_card = self.last_card.max(card),
             RunEvent::Answered { .. } => {}
+            RunEvent::Host { kind, body } => self.host.push(HostRecord { kind, body }),
         }
     }
 

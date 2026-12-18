@@ -11,7 +11,7 @@ use anyhow::{Context as _, Result, bail};
 use futures::future::BoxFuture;
 
 use crate::workspaces::{
-    Attempt, Completed, History, Keep, Landed, Line, LineStart, Workspace, Workspaces,
+    Attempt, Completed, History, HostRecord, Keep, Landed, Line, LineStart, Workspace, Workspaces,
 };
 
 /// Files by path, relative to a folder's root, `/` between parts.
@@ -51,6 +51,8 @@ pub enum Call {
         tools: Vec<String>,
     },
     TurnContext(Attempt),
+    /// The run started with these records of earlier starts.
+    Recover(Vec<HostRecord>),
 }
 
 /// Lines as lists of changes in memory, with their folders under one root.
@@ -61,6 +63,8 @@ pub struct MemoryWorkspaces {
     blocked: HashMap<String, String>,
     /// Text for the head of every try's prompt.
     context: Option<String>,
+    /// Write an `opened` record in the run's log for each try opened.
+    journal: bool,
 }
 
 #[derive(Default)]
@@ -111,7 +115,16 @@ impl MemoryWorkspaces {
             state: Mutex::new(State::default()),
             blocked: HashMap::new(),
             context: None,
+            journal: false,
         }
+    }
+
+    /// Write an `opened` record, with the task and the try's number, in the
+    /// run's log each time a try is opened.
+    #[must_use]
+    pub fn journaling(mut self) -> Self {
+        self.journal = true;
+        self
     }
 
     /// Block every call of `tool` in a try's folder, telling the agent
@@ -194,6 +207,7 @@ impl Workspaces for MemoryWorkspaces {
                 name: start.name.clone(),
                 base: start.base.clone().unwrap_or_else(|| "base".to_owned()),
                 folder,
+                log: start.log.clone(),
             })
         })
     }
@@ -272,6 +286,12 @@ impl Workspaces for MemoryWorkspaces {
     fn open<'a>(&'a self, line: &'a Line, attempt: Attempt) -> BoxFuture<'a, Result<Workspace>> {
         Box::pin(async move {
             self.record(Call::Open(attempt));
+            if self.journal {
+                line.log.record(
+                    "opened",
+                    serde_json::json!({ "task": attempt.task, "number": attempt.number }),
+                )?;
+            }
             let folder = Self::try_tree(line, attempt);
             let mut state = self.state();
             let line = state.lines.get_mut(&line.name).context("No such line")?;
@@ -463,6 +483,17 @@ impl Workspaces for MemoryWorkspaces {
         Box::pin(async move {
             self.record(Call::TurnContext(attempt));
             Ok(self.context.clone())
+        })
+    }
+
+    fn recover<'a>(
+        &'a self,
+        _line: &'a Line,
+        records: &'a [HostRecord],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.record(Call::Recover(records.to_vec()));
+            Ok(())
         })
     }
 }

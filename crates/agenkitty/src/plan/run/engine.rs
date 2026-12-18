@@ -30,8 +30,8 @@ use super::recover::{self, Coordinator, Failing, Limits, Recovery, Replan, Repla
 use super::script::{ScriptTask, Step, plan_steps};
 use super::task::{self, Crew, Finished, Job, Why};
 use agenkitty_run::{
-    AgentHarness, Attempt, CheckJob, Checker, Keep, Landed, Line, LineStart, Question, RunWatcher,
-    Unstarted, Workspace, Workspaces,
+    AgentHarness, Attempt, CheckJob, Checker, HostLog, Keep, Landed, Line, LineStart, Question,
+    RunWatcher, Unstarted, Workspace, Workspaces,
 };
 
 /// What a run hears while it goes.
@@ -233,6 +233,8 @@ pub struct PlanRun {
     /// Tasks dropped in the group under way, which groups after it may
     /// have counted on.
     dropped_lately: Vec<u32>,
+    /// The workspaces answer heard its records of earlier starts.
+    recovered: bool,
 }
 
 /// Where a plan's files are.
@@ -288,6 +290,7 @@ impl PlanRun {
             replan: None,
             looking: BTreeSet::new(),
             dropped_lately: Vec::new(),
+            recovered: false,
         };
         Ok((run, handle))
     }
@@ -338,7 +341,7 @@ impl PlanRun {
         if state == RunState::Done
             && let Some(setup) = &self.progress.setup
         {
-            let line = line_of(&self.request.workspace, setup);
+            let line = line_of(&self.request.workspace, setup, self.host_log());
             if let Err(error) = self.host.workspaces.end(&line).await {
                 tracing::warn!(%error, "could not remove the plan's worktree");
             }
@@ -398,7 +401,16 @@ impl PlanRun {
         };
         self.status.branch = Some(setup.branch.clone());
         self.edit_plan(|text| set_field_in_text(text, "state", "running"));
-        let line = line_of(&self.request.workspace, &setup);
+        let line = line_of(&self.request.workspace, &setup, self.host_log());
+        // The answer hears what it wrote down in earlier starts once, before
+        // the first step.
+        if !self.recovered {
+            self.host
+                .workspaces
+                .recover(&line, &self.progress.host)
+                .await?;
+            self.recovered = true;
+        }
         let plan_tree = self.host.workspaces.checkout(&line).await?;
         self.offered = self.host.harness.models(&self.request.workspace).await;
         let coordinator = Arc::new(Coordinator {
@@ -644,6 +656,7 @@ impl PlanRun {
                 name: format!("plan/{}", self.request.slug),
                 base,
                 key: self.request.slug.clone(),
+                log: self.host_log(),
             })
             .await?;
         let branch = line.name.clone();
@@ -1876,6 +1889,17 @@ impl PlanRun {
         Ok(id)
     }
 
+    /// Where the workspaces answer writes its records: the run's own log.
+    fn host_log(&self) -> HostLog {
+        let log = self.log.clone();
+        HostLog::new(move |record| {
+            log.add(RunEvent::Host {
+                kind: record.kind.clone(),
+                body: record.body.clone(),
+            })
+        })
+    }
+
     fn record(&mut self, event: RunEvent) -> Result<()> {
         self.log.add(event.clone())?;
         self.progress.apply(crate::plan::now_ms(), event);
@@ -2139,12 +2163,13 @@ fn status_of(
 }
 
 /// The run's line, as its log's first line keeps it.
-fn line_of(workspace: &Path, setup: &Setup) -> Line {
+fn line_of(workspace: &Path, setup: &Setup, log: HostLog) -> Line {
     Line {
         workspace: workspace.to_path_buf(),
         name: setup.branch.clone(),
         base: setup.base.clone(),
         folder: setup.worktrees.clone(),
+        log,
     }
 }
 

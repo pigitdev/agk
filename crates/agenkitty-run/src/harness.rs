@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use agenkitty_core::ToolProfile;
 use agenkitty_core::plan::PlanRunStatus;
+use agk::server::{ToolCall, ToolDecision, ToolEnded};
 use agk_core::ThinkingLevel;
 use anyhow::Result;
 use futures::future::BoxFuture;
@@ -85,6 +86,24 @@ pub trait TurnEvents: Send + Sync {
     /// their choice, or `None` when it can't be answered, such as when the
     /// plan stops first.
     fn ask(&self, question: Question) -> BoxFuture<'static, Option<usize>>;
+
+    /// A tool is about to run in the turn's folder, once the person or the
+    /// policy allowed it. Resolves to whether it runs; a block's reason goes
+    /// to the agent. A harness that holds its agent's loop awaits it; one
+    /// that can't calls it as soon as it knows of the call, which may be too
+    /// late to stop it, and says so in its documentation.
+    fn before_tool<'a>(&'a self, call: &'a ToolCall) -> BoxFuture<'a, ToolDecision> {
+        let _ = call;
+        Box::pin(async { ToolDecision::Proceed })
+    }
+
+    /// A batch of tool calls ended. A harness that holds its agent's loop
+    /// awaits it before the model is asked again; one that can't reports
+    /// each batch, in order, as soon as it knows.
+    fn tools_ended<'a>(&'a self, ended: &'a [ToolEnded]) -> BoxFuture<'a, ()> {
+        let _ = ended;
+        Box::pin(async {})
+    }
 }
 
 /// A turn that never started, such as one on a model its host doesn't

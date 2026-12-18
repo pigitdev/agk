@@ -57,6 +57,46 @@ pub enum ToolDecision {
     },
 }
 
+/// One call of a tool batch, as it ended, for an `after_tool_batch` hook.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct ToolEnded {
+    /// The call as it ran, with any arguments a `before_tool_call` hook put
+    /// in place.
+    pub call: ToolCall,
+    pub outcome: ToolOutcome,
+    /// The files it changed, when the session captures them
+    /// ([`capture_tool_file_changes`](super::AgentSessionBuilder::capture_tool_file_changes)).
+    pub files: Vec<ToolFileChange>,
+}
+
+impl ToolEnded {
+    /// A call that ended as `outcome`, having changed `files`.
+    #[must_use]
+    pub fn new(call: ToolCall, outcome: ToolOutcome, files: Vec<ToolFileChange>) -> Self {
+        Self {
+            call,
+            outcome,
+            files,
+        }
+    }
+}
+
+/// How a tool call ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ToolOutcome {
+    Completed,
+    /// The tool returned an error, which the model was told.
+    Failed,
+    /// A `before_tool_call` hook blocked it, and the model was told why.
+    Blocked,
+}
+
+/// An `after_tool_batch` hook: hears every call of a batch once the batch's
+/// results are saved, and is awaited before the model is asked again.
+pub(crate) type ToolBatchHook = dyn for<'a> Fn(&'a [ToolEnded]) -> BoxFuture<'a, ()> + Send + Sync;
+
 /// How the loop reacts to a tool returning an error.
 #[derive(Clone, Copy)]
 pub(crate) enum ToolErrorMode {

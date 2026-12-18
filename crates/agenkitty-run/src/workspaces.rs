@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+use agk::server::{ToolCall, ToolDecision, ToolEnded};
 use anyhow::Result;
 use futures::future::BoxFuture;
 
@@ -88,6 +89,42 @@ pub trait Workspaces: Send + Sync {
         attempt: Attempt,
         keep: Keep,
     ) -> BoxFuture<'a, Result<()>>;
+
+    // Hooks at moments in a try's turn. The default answers do nothing.
+
+    /// A tool is about to run in this try's folder, once allowed. A block's
+    /// reason goes to the agent.
+    fn before_tool<'a>(
+        &'a self,
+        line: &'a Line,
+        attempt: Attempt,
+        call: &'a ToolCall,
+    ) -> BoxFuture<'a, ToolDecision> {
+        let _ = (line, attempt, call);
+        Box::pin(async { ToolDecision::Proceed })
+    }
+
+    /// A batch of tool calls in this try's folder ended. Awaited before the
+    /// agent goes on when its harness holds its loop.
+    fn tools_ended<'a>(
+        &'a self,
+        line: &'a Line,
+        attempt: Attempt,
+        ended: &'a [ToolEnded],
+    ) -> BoxFuture<'a, Result<()>> {
+        let _ = (line, attempt, ended);
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Text to put before this try's next prompt.
+    fn turn_context<'a>(
+        &'a self,
+        line: &'a Line,
+        attempt: Attempt,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        let _ = (line, attempt);
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// How to start a run's line.

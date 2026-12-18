@@ -87,6 +87,7 @@ name = "agenkitty-run"
 version = "0.2.0"
 dependencies = [
  "agenkitty-core",
+ "agk",
  "agk-core",
  "anyhow",
  "futures",

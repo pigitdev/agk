@@ -42,10 +42,10 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use super::agenkit::{Agenkit, AgenkitInner};
 use super::artifact::{ArtifactDispatch, ArtifactEvents};
 use super::context::AiContext;
-pub use super::loop_core::ToolDecision;
 use super::loop_core::{
     LoopObserver, ToolErrorMode, TraceObserver, dispatch_tool_calls, run_model_step_streamed,
 };
+pub use super::loop_core::{ToolDecision, ToolEnded, ToolOutcome};
 use super::provider::{GenerateRequest, Provider, ProviderContext};
 use super::run::RunState;
 use super::thread::{AgentThreadHandle, ThreadOwner};
@@ -789,6 +789,7 @@ fn replace_history_images(messages: &mut [Message]) {
 #[derive(Clone, Default)]
 pub(crate) struct Hooks {
     before_tool_call: Option<Arc<super::loop_core::ToolCallHook>>,
+    after_tool_batch: Option<Arc<super::loop_core::ToolBatchHook>>,
     goal: Option<Arc<GoalHook>>,
     invocation_ids: Option<Arc<super::loop_core::ToolInvocationIds>>,
     capture_file_changes: bool,
@@ -1057,6 +1058,11 @@ impl AgentLoop {
             },
             events,
             turn_usage: &turn_usage,
+            ended: controls
+                .hooks
+                .after_tool_batch
+                .is_some()
+                .then(std::sync::Mutex::default),
         };
 
         // The artifact capture wiring for this turn (RFC-122 §2), when the
@@ -1258,6 +1264,19 @@ impl AgentLoop {
                     .await?,
                 );
                 self.save_steps(messages, &mut saved).await?;
+                // The host hears the batch once its results are saved, before
+                // a steer is delivered or the model is asked again.
+                if let (Some(hook), Some(ended)) = (
+                    controls.hooks.after_tool_batch.as_deref(),
+                    observer.ended.as_ref(),
+                ) {
+                    let batch = std::mem::take(
+                        &mut *ended
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    );
+                    hook(&batch).await;
+                }
                 after_tools = true;
             }
             Ok(StopReason::MaxSteps)
@@ -1313,6 +1332,20 @@ struct RuntimeObserver<'a> {
     /// Accumulates token usage across the turn's model calls, so the turn can be
     /// recorded as one usage provenance entry (P5 cost auditing).
     turn_usage: &'a std::sync::Mutex<TurnCharge>,
+    /// The calls of the batch under way, as they end, while an
+    /// `after_tool_batch` hook listens.
+    ended: Option<std::sync::Mutex<Vec<ToolEnded>>>,
+}
+
+impl RuntimeObserver<'_> {
+    fn ended(&self, call: &ToolCall, outcome: ToolOutcome) {
+        if let Some(ended) = &self.ended {
+            ended
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(ToolEnded::new(call.clone(), outcome, Vec::new()));
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1397,10 +1430,21 @@ impl LoopObserver for RuntimeObserver<'_> {
             tool: call.tool_id.clone(),
             output: output.clone(),
         });
+        self.ended(call, ToolOutcome::Completed);
         self.trace.tool_completed(step, call, output, parent);
     }
 
     fn tool_file_changes(&self, call: &ToolCall, changes: Vec<ToolFileChange>) {
+        if let Some(ended) = &self.ended
+            && let Some(entry) = ended
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter_mut()
+                .rev()
+                .find(|entry| entry.call.id == call.id)
+        {
+            entry.files.extend(changes.iter().cloned());
+        }
         let _ = self.events.send(AgentEvent::ToolFileChanges {
             id: call.id.clone(),
             tool: call.tool_id.clone(),
@@ -1409,6 +1453,7 @@ impl LoopObserver for RuntimeObserver<'_> {
     }
 
     fn tool_failed(&self, call: &ToolCall, error: &str) {
+        self.ended(call, ToolOutcome::Failed);
         let _ = self.events.send(AgentEvent::ToolFailed {
             id: call.id.clone(),
             tool: call.tool_id.clone(),
@@ -1417,6 +1462,7 @@ impl LoopObserver for RuntimeObserver<'_> {
     }
 
     fn tool_blocked(&self, call: &ToolCall, reason: &str) {
+        self.ended(call, ToolOutcome::Blocked);
         let _ = self.events.send(AgentEvent::ToolBlocked {
             id: call.id.clone(),
             tool: call.tool_id.clone(),
@@ -2107,6 +2153,19 @@ impl AgentSessionBuilder {
         F: for<'a> Fn(&'a ToolCall) -> BoxFuture<'a, ToolDecision> + Send + Sync + 'static,
     {
         self.hooks.before_tool_call = Some(Arc::new(hook));
+        self
+    }
+
+    /// Set an `after_tool_batch` hook: called once per batch of tool calls,
+    /// with each call and how it ended, after the batch's results are saved
+    /// and before a steer is delivered or the model is asked again. The loop
+    /// awaits it, so a host can keep what the batch changed before the agent
+    /// goes on.
+    pub fn after_tool_batch<F>(mut self, hook: F) -> Self
+    where
+        F: for<'a> Fn(&'a [ToolEnded]) -> BoxFuture<'a, ()> + Send + Sync + 'static,
+    {
+        self.hooks.after_tool_batch = Some(Arc::new(hook));
         self
     }
 
@@ -3191,6 +3250,79 @@ mod tests {
         assert_eq!(
             history[1].tool_calls[0].id.as_str(),
             history[2].tool_call_id.as_deref().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_after_tool_batch_hook_hears_each_batch_before_the_model_goes_on() {
+        // Each tool result names the next call, so the turn makes three
+        // batches, one after another.
+        struct Logged(Arc<std::sync::Mutex<Vec<String>>>);
+        impl AiTool for Logged {
+            const ID: &'static str = "logged";
+            type Input = EchoIn;
+            type Output = EchoOut;
+            fn descriptor() -> Td {
+                Td::new("logged", "Writes its text in a log")
+            }
+            fn call(
+                &self,
+                input: EchoIn,
+                _c: AiToolContext,
+            ) -> BoxFuture<'_, AgenkitResult<EchoOut>> {
+                self.0.lock().unwrap().push(format!("tool {}", input.text));
+                Box::pin(async move { Ok(EchoOut { echoed: input.text }) })
+            }
+        }
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let agenkit = Agenkit::builder()
+            .provider(
+                MockProvider::new("local")
+                    .on_prompt_tool("go", "logged", serde_json::json!({ "text": "second" }))
+                    .on_prompt_tool("second", "logged", serde_json::json!({ "text": "third" }))
+                    .on_prompt_tool("third", "logged", serde_json::json!({ "text": "last" }))
+                    .default_text("done"),
+            )
+            .default_model(ModelRef::new("local/default"))
+            .tool(Logged(log.clone()))
+            .build()
+            .unwrap();
+        let heard = log.clone();
+        let session = AgentSession::builder(&agenkit)
+            .config(AgentConfig::new().tools(["logged"]))
+            .after_tool_batch(move |ended| {
+                let heard = heard.clone();
+                let calls: Vec<String> = ended
+                    .iter()
+                    .map(|end| format!("{} {:?}", end.call.args["text"], end.outcome))
+                    .collect();
+                Box::pin(async move {
+                    heard
+                        .lock()
+                        .unwrap()
+                        .push(format!("batch {}", calls.join(", ")));
+                })
+            })
+            .open(None)
+            .await
+            .unwrap();
+        let events: Vec<_> = session.prompt("go").collect().await;
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Stopped {
+                reason: StopReason::Idle
+            })
+        ));
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "tool second",
+                "batch \"second\" Completed",
+                "tool third",
+                "batch \"third\" Completed",
+                "tool last",
+                "batch \"last\" Completed",
+            ]
         );
     }
 

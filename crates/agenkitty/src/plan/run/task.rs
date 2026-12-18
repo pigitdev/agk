@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use agenkitty_core::ToolProfile;
 use agenkitty_core::plan::PlanEffort;
+use agk::server::{ToolCall, ToolDecision, ToolEnded};
 use agk_core::ThinkingLevel;
 use anyhow::{Result, bail};
 use futures::future::BoxFuture;
@@ -125,6 +126,15 @@ pub(super) struct Finished {
 /// Do `job` and keep its work.
 pub(super) async fn work(crew: Arc<Crew>, job: Job) -> Result<Finished> {
     let place = crew.workspaces.open(&crew.line, job.attempt).await?;
+    // What the answer has to say goes at the head of the prompt.
+    let prompt = match crew
+        .workspaces
+        .turn_context(&crew.line, job.attempt)
+        .await?
+    {
+        Some(context) => format!("{}\n\n{}", context.trim_end(), prompt(&crew, &job)),
+        None => prompt(&crew, &job),
+    };
     let turn = AgentTurn {
         workspace: crew.workspace.clone(),
         root: place.root,
@@ -135,13 +145,16 @@ pub(super) async fn work(crew: Arc<Crew>, job: Job) -> Result<Finished> {
         effort: thinking(job.effort),
         profile: crew.profile,
         instructions: RULES.to_owned(),
-        prompt: prompt(&crew, &job),
+        prompt,
         goal: job.goal.clone(),
     };
     let events = Arc::new(TaskEvents {
         task: Some(job.number),
         step: None,
         control: crew.control.clone(),
+        workspaces: crew.workspaces.clone(),
+        line: crew.line.clone(),
+        attempt: Some(job.attempt),
     });
     let reply = crew.harness.run(turn, events).await?;
     reply_outcome(&reply)?;
@@ -212,6 +225,9 @@ pub(super) async fn fix(crew: Arc<Crew>, fix: Fix) -> Result<Option<String>> {
         task: None,
         step: Some(fix.step),
         control: crew.control.clone(),
+        workspaces: crew.workspaces.clone(),
+        line: crew.line.clone(),
+        attempt: None,
     });
     let reply = crew.harness.run(turn, events).await?;
     reply_outcome(&reply)?;
@@ -321,12 +337,18 @@ pub(super) fn thinking(effort: PlanEffort) -> ThinkingLevel {
 }
 
 /// Sends what a task's turn, or a check fixer's, says to the run, which
-/// turns questions into cards.
+/// turns questions into cards, and a task's tool calls to the answer whose
+/// folder it works in.
 struct TaskEvents {
     task: Option<u32>,
     /// The check step a fixer works for.
     step: Option<usize>,
     control: mpsc::UnboundedSender<Control>,
+    workspaces: Arc<dyn Workspaces>,
+    line: Line,
+    /// The try a task's turn is, which the hooks name. A fixer works in the
+    /// line's own folder, which has no hooks.
+    attempt: Option<Attempt>,
 }
 
 impl TurnEvents for TaskEvents {
@@ -354,6 +376,28 @@ impl TurnEvents for TaskEvents {
                 return None;
             }
             answer.await.ok()
+        })
+    }
+
+    fn before_tool<'a>(&'a self, call: &'a ToolCall) -> BoxFuture<'a, ToolDecision> {
+        match self.attempt {
+            Some(attempt) => self.workspaces.before_tool(&self.line, attempt, call),
+            None => Box::pin(async { ToolDecision::Proceed }),
+        }
+    }
+
+    fn tools_ended<'a>(&'a self, ended: &'a [ToolEnded]) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let Some(attempt) = self.attempt else {
+                return;
+            };
+            if let Err(error) = self
+                .workspaces
+                .tools_ended(&self.line, attempt, ended)
+                .await
+            {
+                tracing::warn!(%error, "the workspaces answer couldn't take a tool batch");
+            }
         })
     }
 }

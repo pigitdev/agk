@@ -8,13 +8,14 @@ use agk::server::SecretString;
 use agk::server::session::JsonlSessionStore;
 use agk::server::{
     AgentConfig, AgentEvent, AgentEventRedactor, AgentSession, AuthUser, GoalVerdict, MockProvider,
-    Principal, SessionThreadStore, StopReason, ToolCall, ToolDecision,
+    Principal, SessionThreadStore, StopReason, ToolCall, ToolDecision, ToolEnded,
 };
 use agk_core::{AgentThreadId, AgentWireEvent, Content, Message, Redactor};
 use agk_oai::OpenAiProvider;
 use agk_qwen::QwenProvider;
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
+use futures::future::BoxFuture;
 
 use crate::attachments::{UnsupportedImageModel, has_images, model_accepts_images};
 use crate::events::{FrameworkEvent, RunStatus};
@@ -123,9 +124,23 @@ pub struct FrameworkRunner {
     /// The host approver for `Ask` decisions (M1d). `None` = headless: every
     /// Ask fails closed.
     approver: Option<Arc<dyn ToolApprover>>,
+    /// What a host hears around each tool call of a turn, after approval.
+    tool_hooks: Option<Arc<dyn ToolHooks>>,
     settings: Option<SessionSettings>,
     #[cfg(unix)]
     mcp: Option<Arc<McpRuntime>>,
+}
+
+/// What a host hears around the tool calls of a runner's turns, beside the
+/// approver. A call the person refused never reaches it.
+pub trait ToolHooks: Send + Sync {
+    /// A tool is about to run. Blocking it tells the model why; any other
+    /// decision lets it run.
+    fn before_tool<'a>(&'a self, call: &'a ToolCall) -> BoxFuture<'a, ToolDecision>;
+
+    /// A batch of tool calls ended, its results saved. Awaited before the
+    /// model is asked again.
+    fn tools_ended<'a>(&'a self, ended: &'a [ToolEnded]) -> BoxFuture<'a, ()>;
 }
 
 #[cfg(unix)]
@@ -199,6 +214,7 @@ impl FrameworkRunner {
             plan_defaults: Default::default(),
             turn_goal: None,
             approver: None,
+            tool_hooks: None,
             settings: None,
             #[cfg(unix)]
             mcp: None,
@@ -280,6 +296,7 @@ impl FrameworkRunner {
             plan_defaults: Default::default(),
             turn_goal: None,
             approver: None,
+            tool_hooks: None,
             settings: None,
             #[cfg(unix)]
             mcp: None,
@@ -363,6 +380,7 @@ impl FrameworkRunner {
             plan_defaults: config.plan.clone(),
             turn_goal: None,
             approver: None,
+            tool_hooks: None,
             settings: None,
             #[cfg(unix)]
             mcp: None,
@@ -472,6 +490,7 @@ impl FrameworkRunner {
             plan_defaults: config.plan.clone(),
             turn_goal: None,
             approver: None,
+            tool_hooks: None,
             settings: None,
             #[cfg(unix)]
             mcp,
@@ -527,6 +546,13 @@ impl FrameworkRunner {
         self.artifact_runtime.set_approver(approver.clone());
         self.secret_runtime.set_approver(approver.clone());
         self.approver = Some(approver);
+        self
+    }
+
+    /// Let `hooks` hear each tool call of this runner's turns before it runs,
+    /// once approved, and each batch of calls once it ended.
+    pub fn with_tool_hooks(mut self, hooks: Arc<dyn ToolHooks>) -> Self {
+        self.tool_hooks = Some(hooks);
         self
     }
 
@@ -813,6 +839,7 @@ impl FrameworkRunner {
                 .is_some_and(|spec| policy.effective_mode(spec) == ToolMode::Allow);
         let policy_for_hook = policy;
         let approver_for_hook = self.approver.clone();
+        let tool_hooks_for_hook = self.tool_hooks.clone();
         let tool_profile = configuration.as_ref().map(|config| config.tool_profile);
         let workspace = self
             .settings
@@ -826,6 +853,7 @@ impl FrameworkRunner {
             .before_tool_call(move |call: &ToolCall| {
                 let policy = policy_for_hook.clone();
                 let approver = approver_for_hook.clone();
+                let tool_hooks = tool_hooks_for_hook.clone();
                 let workspace = workspace.clone();
                 let session_runtime = session_runtime_for_hook.clone();
                 let memory_runtime = memory_runtime_for_hook.clone();
@@ -864,6 +892,12 @@ impl FrameworkRunner {
                             }
                         }
                         PolicyDecision::Allow => {}
+                    }
+                    // The host hears the call once it is approved.
+                    if let Some(hooks) = tool_hooks
+                        && let ToolDecision::Block { reason } = hooks.before_tool(call).await
+                    {
+                        return ToolDecision::Block { reason };
                     }
                     let args = &call.args;
                     // Session and memory tools each need their own
@@ -926,6 +960,13 @@ impl FrameworkRunner {
                     ToolDecision::Proceed
                 })
             });
+        let builder = match self.tool_hooks.clone() {
+            Some(hooks) => builder.after_tool_batch(move |ended| {
+                let hooks = hooks.clone();
+                Box::pin(async move { hooks.tools_ended(ended).await })
+            }),
+            None => builder,
+        };
         let builder = if self.settings.is_some() {
             builder.tool_invocation_ids(|| format!("agk-{:032x}", rand::random::<u128>()))
         } else {

@@ -95,7 +95,7 @@ pub use reduce::ReduceBuilder;
 pub use retrieval::{AiRetriever, DynRetriever, RetrieverRegistry, retriever_as_tool};
 pub use runtime::{
     AbortHandle, AgentConfig, AgentEvent, AgentEventRedactor, AgentSession, AgentSessionBuilder,
-    CapturePolicy, GoalCheck, StopReason, ToolDecision,
+    CapturePolicy, GoalCheck, StopReason, ToolDecision, ToolEnded, ToolOutcome,
 };
 // Beside [`AgentEventRedactor`]: the policy it applies and the wire type it
 // produces (both live in the wasm-safe core crate so clients can decode).

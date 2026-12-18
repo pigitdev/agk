@@ -14,6 +14,7 @@ testing = []
 # empty, as agenkitty is.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 agenkitty-core = { workspace = true }
+agk = { workspace = true }
 agk-core = { workspace = true }
 anyhow = "1"
 futures = "0.3"

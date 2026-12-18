@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use agenkitty_core::ToolProfile;
 use agenkitty_core::plan::{PlanRunStatus, RunCard, RunState, TaskRunState, TaskStatus, parse};
 use agk::prelude::{Agenkit, ModelRef};
-use agk::server::MockProvider;
+use agk::server::{MockProvider, ToolCall, ToolDecision, ToolEnded, ToolOutcome};
 use anyhow::Result;
 use futures::future::BoxFuture;
 use serde_json::json;
@@ -1643,4 +1643,240 @@ async fn on_the_answer_in_memory_a_failed_check_is_fixed_on_the_line() {
         "{history:?}"
     );
     assert_git_untouched(&fixture);
+}
+
+/// Runs a worker's turn as three tool batches of one call each, writing down
+/// what its agent would see: the prompt's first line, each request to the
+/// model, each block's reason, and each batch heard. It answers a
+/// coordinator's goal check with the goal met.
+struct BatchHarness {
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+    turns: AtomicUsize,
+}
+
+impl BatchHarness {
+    fn write(&self, line: String) {
+        self.log.lock().expect("the log").push(line);
+    }
+}
+
+impl AgentHarness for BatchHarness {
+    fn run<'a>(
+        &'a self,
+        turn: AgentTurn,
+        events: Arc<dyn TurnEvents>,
+    ) -> BoxFuture<'a, Result<AgentReply>> {
+        Box::pin(async move {
+            if turn.role != super::WORKER {
+                return Ok(AgentReply {
+                    thread: "coordinator".to_owned(),
+                    text: GOAL_MET.to_owned(),
+                    goal: None,
+                });
+            }
+            let number = self.turns.fetch_add(1, Ordering::SeqCst) + 1;
+            let thread = format!("worker-{number}");
+            events.started(&thread);
+            self.write(format!(
+                "prompt {}",
+                turn.prompt.lines().next().unwrap_or_default()
+            ));
+            for (batch, tool) in ["fs.write", "process.run", "fs.write"]
+                .into_iter()
+                .enumerate()
+            {
+                self.write(format!("request {batch}"));
+                let call = ToolCall::new(format!("call-{batch}"), tool, json!({}));
+                let outcome = match events.before_tool(&call).await {
+                    ToolDecision::Block { reason } => {
+                        self.write(format!("blocked: {reason}"));
+                        ToolOutcome::Blocked
+                    }
+                    _ => ToolOutcome::Completed,
+                };
+                events
+                    .tools_ended(&[ToolEnded::new(call, outcome, Vec::new())])
+                    .await;
+                self.write(format!("heard {batch}"));
+            }
+            std::fs::write(turn.root.join(format!("work-{number}.txt")), "work\n")?;
+            Ok(AgentReply {
+                thread,
+                text: "Done.".to_owned(),
+                goal: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_tries_hooks_hear_each_tool_call_and_batch_and_lead_its_prompt() {
+    let fixture = fixture();
+    std::fs::write(
+        fixture.repo.join(".agenkitty/plans/three.md"),
+        PLAN.replace("at_once: 2", "at_once: 1"),
+    )
+    .expect("the plan");
+    std::fs::write(
+        fixture.repo.join(".agenkitty/plans/three.js"),
+        SCRIPT.replace("await check(\"test -f one.txt\")\n", ""),
+    )
+    .expect("the script");
+    let memory = Arc::new(
+        MemoryWorkspaces::new(fixture.worktrees.clone())
+            .blocking("process.run", "Commands don't run in this folder")
+            .with_turn_context("Others changed: nothing yet."),
+    );
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let harness = Arc::new(BatchHarness {
+        log: log.clone(),
+        turns: AtomicUsize::new(0),
+    });
+    let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");
+    let (status, _, _) = run_on(
+        &fixture,
+        memory.clone(),
+        request(&fixture, ToolProfile::Auto),
+        harness,
+        Arc::new(SandboxChecker),
+        lock,
+        allow_everything,
+    )
+    .await;
+    assert_eq!(status.state, RunState::Done, "{status:#?}");
+    // Each turn: the context first, each batch heard before the next
+    // request, and the block's reason where the model would read it.
+    let one_turn = [
+        "prompt Others changed: nothing yet.",
+        "request 0",
+        "heard 0",
+        "request 1",
+        "blocked: Commands don't run in this folder",
+        "heard 1",
+        "request 2",
+        "heard 2",
+    ];
+    let log = log.lock().expect("the log").clone();
+    assert_eq!(log, one_turn.repeat(4), "{log:#?}");
+    let first = Attempt { task: 1, number: 1 };
+    let calls: Vec<Call> = memory
+        .calls()
+        .into_iter()
+        .filter(|call| match call {
+            Call::Open(attempt)
+            | Call::TurnContext(attempt)
+            | Call::Complete(attempt)
+            | Call::BeforeTool { attempt, .. }
+            | Call::ToolsEnded { attempt, .. } => *attempt == first,
+            _ => false,
+        })
+        .collect();
+    let tools = |tools: &[&str]| tools.iter().map(|tool| (*tool).to_owned()).collect();
+    assert_eq!(
+        calls,
+        [
+            Call::Open(first),
+            Call::TurnContext(first),
+            Call::BeforeTool {
+                attempt: first,
+                tool: "fs.write".to_owned()
+            },
+            Call::ToolsEnded {
+                attempt: first,
+                tools: tools(&["fs.write"])
+            },
+            Call::BeforeTool {
+                attempt: first,
+                tool: "process.run".to_owned()
+            },
+            Call::ToolsEnded {
+                attempt: first,
+                tools: tools(&["process.run"])
+            },
+            Call::BeforeTool {
+                attempt: first,
+                tool: "fs.write".to_owned()
+            },
+            Call::ToolsEnded {
+                attempt: first,
+                tools: tools(&["fs.write"])
+            },
+            Call::Complete(first),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn agks_own_harness_hands_a_tries_tool_calls_to_its_answer() {
+    let fixture = fixture();
+    let memory = Arc::new(MemoryWorkspaces::new(fixture.worktrees.clone()));
+    let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");
+    let (status, _, _) = run_on(
+        &fixture,
+        memory.clone(),
+        request(&fixture, ToolProfile::Auto),
+        harness(&fixture, false),
+        Arc::new(SandboxChecker),
+        lock,
+        allow_everything,
+    )
+    .await;
+    assert_eq!(status.state, RunState::Done, "{status:#?}");
+    let first = Attempt { task: 1, number: 1 };
+    let calls = memory.calls();
+    let at = |wanted: &Call| calls.iter().position(|call| call == wanted);
+    let before = at(&Call::BeforeTool {
+        attempt: first,
+        tool: "fs.write".to_owned(),
+    })
+    .expect("task 1's write was heard before it ran");
+    let ended = at(&Call::ToolsEnded {
+        attempt: first,
+        tools: vec!["fs.write".to_owned()],
+    })
+    .expect("task 1's batch was heard when it ended");
+    let completed = at(&Call::Complete(first)).expect("task 1 completed");
+    assert!(before < ended && ended < completed, "{calls:#?}");
+}
+
+#[tokio::test]
+async fn a_call_the_person_refused_never_reaches_the_answer() {
+    let fixture = fixture();
+    // Nothing gets written, so there is nothing for a check to find.
+    std::fs::write(
+        fixture.repo.join(".agenkitty/plans/three.js"),
+        SCRIPT.replace("await check(\"test -f one.txt\")\n", ""),
+    )
+    .expect("the script");
+    let memory = Arc::new(MemoryWorkspaces::new(fixture.worktrees.clone()));
+    let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");
+    let (status, cards, _) = run_on(
+        &fixture,
+        memory.clone(),
+        request(&fixture, ToolProfile::Configured),
+        harness(&fixture, false),
+        Arc::new(SandboxChecker),
+        lock,
+        |card| {
+            assert_eq!(
+                card.choices,
+                ["Allow", "Deny"],
+                "an unexpected card: {card:?}"
+            );
+            Reply::Choose(1)
+        },
+    )
+    .await;
+    assert_eq!(status.state, RunState::Done, "{status:#?}");
+    assert!(
+        !cards.is_empty(),
+        "writes under the configured profile ask first"
+    );
+    assert!(
+        !memory
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::BeforeTool { .. })),
+        "a refused call reached the answer"
+    );
 }

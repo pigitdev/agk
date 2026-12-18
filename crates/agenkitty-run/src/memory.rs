@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use agk::server::{ToolCall, ToolDecision, ToolEnded};
 use anyhow::{Context as _, Result, bail};
 use futures::future::BoxFuture;
 
@@ -26,7 +27,9 @@ const OWN: &str = ".agenkitty";
 /// A call the answer received, in the order received.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Call {
-    Begin { name: String },
+    Begin {
+        name: String,
+    },
     Checkout,
     History,
     KeepFix,
@@ -37,12 +40,27 @@ pub enum Call {
     Land(Vec<Attempt>),
     SetAside(Attempt),
     Close(Attempt, Keep),
+    /// A tool was about to run in a try's folder.
+    BeforeTool {
+        attempt: Attempt,
+        tool: String,
+    },
+    /// A batch of tool calls ended in a try's folder: each call's tool.
+    ToolsEnded {
+        attempt: Attempt,
+        tools: Vec<String>,
+    },
+    TurnContext(Attempt),
 }
 
 /// Lines as lists of changes in memory, with their folders under one root.
 pub struct MemoryWorkspaces {
     root: PathBuf,
     state: Mutex<State>,
+    /// Tools to block, with the reason the agent is told.
+    blocked: HashMap<String, String>,
+    /// Text for the head of every try's prompt.
+    context: Option<String>,
 }
 
 #[derive(Default)]
@@ -91,7 +109,24 @@ impl MemoryWorkspaces {
         Self {
             root: root.into(),
             state: Mutex::new(State::default()),
+            blocked: HashMap::new(),
+            context: None,
         }
+    }
+
+    /// Block every call of `tool` in a try's folder, telling the agent
+    /// `reason`.
+    #[must_use]
+    pub fn blocking(mut self, tool: impl Into<String>, reason: impl Into<String>) -> Self {
+        self.blocked.insert(tool.into(), reason.into());
+        self
+    }
+
+    /// Put `context` at the head of every try's prompt.
+    #[must_use]
+    pub fn with_turn_context(mut self, context: impl Into<String>) -> Self {
+        self.context = Some(context.into());
+        self
     }
 
     /// Every call received so far, in order.
@@ -382,6 +417,52 @@ impl Workspaces for MemoryWorkspaces {
                 }
             }
             Ok(())
+        })
+    }
+
+    fn before_tool<'a>(
+        &'a self,
+        _line: &'a Line,
+        attempt: Attempt,
+        call: &'a ToolCall,
+    ) -> BoxFuture<'a, ToolDecision> {
+        Box::pin(async move {
+            self.record(Call::BeforeTool {
+                attempt,
+                tool: call.tool_id.clone(),
+            });
+            match self.blocked.get(&call.tool_id) {
+                Some(reason) => ToolDecision::Block {
+                    reason: reason.clone(),
+                },
+                None => ToolDecision::Proceed,
+            }
+        })
+    }
+
+    fn tools_ended<'a>(
+        &'a self,
+        _line: &'a Line,
+        attempt: Attempt,
+        ended: &'a [ToolEnded],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.record(Call::ToolsEnded {
+                attempt,
+                tools: ended.iter().map(|end| end.call.tool_id.clone()).collect(),
+            });
+            Ok(())
+        })
+    }
+
+    fn turn_context<'a>(
+        &'a self,
+        _line: &'a Line,
+        attempt: Attempt,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            self.record(Call::TurnContext(attempt));
+            Ok(self.context.clone())
         })
     }
 }

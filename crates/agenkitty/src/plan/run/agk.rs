@@ -6,13 +6,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use agenkitty_core::{ApprovalDecision, ApprovalRequest, FrameworkEventKind, ToolProfile};
+use agk::server::{ToolCall, ToolDecision, ToolEnded};
 use agk_core::ThinkingLevel;
 use anyhow::{Context as _, Result, bail};
 use futures::future::BoxFuture;
 
 use crate::policy::ToolApprover;
 use crate::settings::ConfigChange;
-use crate::supervisor::{AgentRunOptions, AgentRunReport, FrameworkRunner};
+use crate::supervisor::{AgentRunOptions, AgentRunReport, FrameworkRunner, ToolHooks};
 use crate::tools::default_fs_read_only_tool_ids;
 use crate::tools::session::redact_text;
 
@@ -72,7 +73,8 @@ impl AgentHarness for AgkHarness {
                     planning: None,
                 })
                 .with_turn_goal(turn.goal.clone())
-                .with_approver(Arc::new(AskingApprover(events.clone())));
+                .with_approver(Arc::new(AskingApprover(events.clone())))
+                .with_tool_hooks(Arc::new(EventHooks(events.clone())));
             let tool_ids = if turn.profile == ToolProfile::ReadOnly {
                 default_fs_read_only_tool_ids()
             } else {
@@ -255,4 +257,18 @@ fn never_answered(report: &AgentRunReport) -> bool {
                 | FrameworkEventKind::ToolFileChanges
         )
     })
+}
+
+/// The run's tool hooks, as the runner hears them: each call once approved,
+/// and each batch once it ended.
+struct EventHooks(Arc<dyn TurnEvents>);
+
+impl ToolHooks for EventHooks {
+    fn before_tool<'a>(&'a self, call: &'a ToolCall) -> BoxFuture<'a, ToolDecision> {
+        self.0.before_tool(call)
+    }
+
+    fn tools_ended<'a>(&'a self, ended: &'a [ToolEnded]) -> BoxFuture<'a, ()> {
+        self.0.tools_ended(ended)
+    }
 }

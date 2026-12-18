@@ -74,9 +74,12 @@ async fn mcp_lists_models_and_only_sessions_in_its_workspace() {
 
     let discovery = wiremock::MockServer::start().await;
     wiremock::Mock::given(wiremock::matchers::path("/v1beta/models"))
-        .respond_with(
-            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"models":[]})),
-        )
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"models":[{
+                "name": "models/gemini-3.8-pro",
+                "supportedGenerationMethods": ["generateContent"],
+            }]}),
+        ))
         .mount(&discovery)
         .await;
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_agk"))
@@ -86,6 +89,9 @@ async fn mcp_lists_models_and_only_sessions_in_its_workspace() {
         .arg(sessions.path())
         .args(["--provider", "gemini", "--allow-model", "gemini-3.8-flash"])
         .env("AGK_CACHE_DIR", sessions.path().join("model-cache"))
+        // With no model chosen, the default comes from the served list, not
+        // from the models the developer last used.
+        .env("AGK_CONFIG_DIR", sessions.path().join("config"))
         .env("AGK_MODELS_DEV", "0")
         .env_remove("GEMINI_MODEL")
         .env(
@@ -116,10 +122,9 @@ async fn mcp_lists_models_and_only_sessions_in_its_workspace() {
         .call_tool(CallToolRequestParams::new("agk_models"))
         .await
         .unwrap();
-    assert_eq!(
-        models.structured_content.unwrap()["models"][1]["id"],
-        "gemini/gemini-3.8-flash"
-    );
+    let models = models.structured_content.unwrap();
+    assert_eq!(models["models"][0]["id"], "gemini/gemini-3.8-pro");
+    assert_eq!(models["models"][1]["id"], "gemini/gemini-3.8-flash");
     let sessions = client
         .call_tool(CallToolRequestParams::new("agk_sessions"))
         .await

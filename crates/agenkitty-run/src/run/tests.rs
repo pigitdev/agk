@@ -383,6 +383,11 @@ async fn an_empty_run_takes_an_agent_and_a_task_and_lands_it() {
     );
     let turns = bench.harness.turns();
     assert_eq!(turns.len(), 1);
+    assert_eq!(
+        (turns[0].role.as_str(), turns[0].name.as_str()),
+        ("run-agent", "Ada"),
+        "the turn names the agent it is for"
+    );
     assert!(
         turns[0]
             .prompt

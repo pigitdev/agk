@@ -72,6 +72,7 @@ impl Coordinator {
             session: Some(self.session.clone()),
             thread,
             role: COORDINATOR.to_owned(),
+            name: String::new(),
             model: self.model.clone(),
             effort: thinking(self.effort),
             profile: ToolProfile::ReadOnly,

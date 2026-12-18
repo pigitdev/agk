@@ -302,6 +302,7 @@ struct TurnPlan {
     /// The try set aside before this one, to finish setting aside.
     aside: Option<Attempt>,
     harness: String,
+    name: String,
     model: String,
     effort: agk_core::ThinkingLevel,
     profile: agenkitty_core::ToolProfile,
@@ -323,6 +324,7 @@ async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
                 ..attempt
             }),
             harness: book_agent.new.harness.clone(),
+            name: book_agent.new.name.clone(),
             model: book_agent.new.model.clone(),
             effort: book_agent.new.effort,
             profile: book_agent.new.profile,
@@ -363,6 +365,7 @@ async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
                 session: inner.session.clone(),
                 thread: plan.thread,
                 role: ROLE.to_owned(),
+                name: plan.name,
                 model: plan.model,
                 effort: plan.effort,
                 profile: plan.profile,

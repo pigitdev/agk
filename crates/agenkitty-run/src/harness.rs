@@ -34,6 +34,9 @@ pub struct AgentTurn {
     /// What the agent is to the plan, such as `plan-worker`. Saved with its
     /// thread.
     pub role: String,
+    /// The agent's own name, as a person knows it: a run's agent's name.
+    /// Empty where the plan gives its agents none; a host shows the role.
+    pub name: String,
     pub model: String,
     pub effort: ThinkingLevel,
     /// What the agent may do: [`ToolProfile::ReadOnly`] for one that only

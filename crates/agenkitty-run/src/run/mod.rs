@@ -6,6 +6,8 @@
 
 mod book;
 mod engine;
+#[cfg(test)]
+mod git_tests;
 mod handle;
 mod log;
 mod prompt;

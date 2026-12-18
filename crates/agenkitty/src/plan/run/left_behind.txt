@@ -1,0 +1,33 @@
+refs/heads/main
+  847bc7c2201fa2b479e746064c96abad42a22f98 init
+refs/heads/plan/three
+  cccfadd0fe53dfc54858f50162d8dc0f9be805d1 Group C: Write four
+  89e56d76567f45f74ff9ee91cdb175d1f4514558 Group B: Write three
+  d10ff0008dc971056671f65e9367473218a85a67 Fix the check: test -f one.txt
+  57137ce3fab99251c2f2c1921df94956b8c60365 Group A: Write two
+  0f91e21d98ae4b32ffd1cb412755d4459246ec2b Group A: Write one
+  847bc7c2201fa2b479e746064c96abad42a22f98 init
+refs/heads/plan/three.t2.try1
+  57137ce3fab99251c2f2c1921df94956b8c60365 Task 2: Write two
+  847bc7c2201fa2b479e746064c96abad42a22f98 init
+The log:
+{"base":"<commit>","branch":"plan/three","event":"started","profile":"auto","session":"session-1","worktrees":"<root>/data/worktrees/repo-<key>/three"}
+{"event":"task_started","task":1,"thread":"<thread>"}
+{"commit":"<commit>","event":"task_finished","report":"Done.","task":1}
+{"event":"task_started","task":2,"thread":"<thread>"}
+{"commit":"<commit>","event":"task_finished","report":"Done.","task":2}
+{"commit":"<commit>","event":"group_part_taken","group":"A","tasks":[1]}
+{"event":"task_set_aside","files":["shared.txt"],"saved":"plan/three.t2.try1","task":2}
+{"event":"task_started","task":2,"thread":"<thread>"}
+{"commit":"<commit>","event":"task_finished","report":"Done.","task":2}
+{"commit":"<commit>","event":"group_taken","group":"A","tasks":[2]}
+{"command":"test -f one.txt","event":"check_failed","log":"<root>/data/worktrees/repo-<key>/three/check-2.log","step":1}
+{"command":"test -f one.txt","commit":"<commit>","event":"check_fixed","step":1,"thread":"<thread>"}
+{"command":"test -f one.txt","event":"check_passed","step":1}
+{"event":"task_started","task":3,"thread":"<thread>"}
+{"commit":"<commit>","event":"task_finished","report":"Done.","task":3}
+{"commit":"<commit>","event":"group_taken","group":"B","tasks":[3]}
+{"event":"task_started","task":4,"thread":"<thread>"}
+{"commit":"<commit>","event":"task_finished","report":"Done.","task":4}
+{"commit":"<commit>","event":"group_taken","group":"C","tasks":[4]}
+{"event":"done"}

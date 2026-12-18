@@ -1366,3 +1366,106 @@ async fn a_task_on_a_model_the_account_cant_run_moves_to_one_it_can() {
         "{text}"
     );
 }
+
+/// What a run left in the repository and its log, without what differs from
+/// one run to the next: every ref with the tree and subject of each commit
+/// on it, then the log's lines with no times, commit or thread ids, or
+/// temporary folder.
+fn left_behind(fixture: &Fixture) -> String {
+    fn plain(value: &mut serde_json::Value, root: &str) {
+        match value {
+            serde_json::Value::String(text) => {
+                if text.len() == 40 && text.chars().all(|c| c.is_ascii_hexdigit()) {
+                    *text = "<commit>".to_owned();
+                } else if text.contains(root) {
+                    *text = text.replace(root, "<root>");
+                    // The worktrees' folder is named for a hash of where the
+                    // repository is.
+                    if let Some(at) = text.find("/repo-") {
+                        let key = at + "/repo-".len();
+                        text.replace_range(key..(key + 8).min(text.len()), "<key>");
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(|item| plain(item, root)),
+            serde_json::Value::Object(fields) => {
+                fields.remove("at_ms");
+                for (key, field) in fields.iter_mut() {
+                    if key == "thread" && field.is_string() {
+                        *field = json!("<thread>");
+                    } else {
+                        plain(field, root);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut left = String::new();
+    for name in git(&fixture.repo, &["for-each-ref", "--format=%(refname)"]).lines() {
+        left.push_str(name);
+        left.push('\n');
+        for commit in git(&fixture.repo, &["log", "--format=%T %s", name]).lines() {
+            left.push_str("  ");
+            left.push_str(commit);
+            left.push('\n');
+        }
+    }
+    left.push_str("The log:\n");
+    let root = fixture
+        .repo
+        .parent()
+        .expect("the repository is in a folder")
+        .display()
+        .to_string();
+    let log = std::fs::read_to_string(fixture.repo.join(".agenkitty/plans/three.log.jsonl"))
+        .expect("the log reads");
+    for line in log.lines() {
+        let mut value: serde_json::Value = serde_json::from_str(line).expect("a line reads");
+        plain(&mut value, &root);
+        left.push_str(&value.to_string());
+        left.push('\n');
+    }
+    left
+}
+
+/// One run with a group whose second task conflicts with its first, a check
+/// that fails until an agent fixes it, and two groups after: what it leaves
+/// in Git and in its log stays the same while the run's Git moves behind
+/// its seams.
+#[tokio::test]
+async fn a_scripted_run_leaves_the_same_refs_commits_and_log() {
+    let fixture = fixture();
+    // One task at a time, so the log's lines come in one order.
+    std::fs::write(
+        fixture.repo.join(".agenkitty/plans/three.md"),
+        PLAN.replace("at_once: 2", "at_once: 1"),
+    )
+    .expect("the plan");
+    let provider = conflicting_provider()
+        .on_prompt_structured(
+            "Conversation:",
+            json!({"verdict": "met", "reason": "It passes now", "next": ""}),
+        )
+        .on_prompt_tool(
+            "The check `test -f one.txt` failed",
+            "fs.write",
+            json!({"path": "one.txt", "content": "one\n"}),
+        );
+    let checker = Arc::new(FlakyChecker(AtomicUsize::new(0)));
+    let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");
+    let (status, cards, _) = run_to_end(
+        &fixture,
+        request(&fixture, ToolProfile::Auto),
+        harness_with(&fixture, provider),
+        checker.clone(),
+        lock,
+        allow_everything,
+    )
+    .await;
+    assert_eq!(status.state, RunState::Done, "{status:#?}");
+    assert!(cards.is_empty(), "{cards:#?}");
+    assert_eq!(checker.0.load(Ordering::SeqCst), 2, "fixed, then run again");
+    let left = left_behind(&fixture);
+    assert_eq!(left, include_str!("left_behind.txt"), "{left}");
+}

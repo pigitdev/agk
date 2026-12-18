@@ -1,4 +1,3 @@
-mod goal;
 mod runtime;
 mod session_title;
 

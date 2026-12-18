@@ -1,7 +1,11 @@
-//! Goals: what a session, or a plan task, works toward until it holds. When
+//! Goals: what a session, or a run's task, works toward until it holds. When
 //! the agent is about to stop, a model reads the conversation and says
 //! whether the goal holds yet; while it doesn't, the agent carries on with
 //! what is missing.
+//!
+//! agk's own agent loop calls [`check`] before each stop. A host whose agent
+//! runs outside agk calls it when that agent's turn ends, with the turn's
+//! conversation as agk messages.
 
 use std::fmt::Write as _;
 
@@ -45,7 +49,7 @@ struct Verdict {
 /// The model that checks goals for a session on `session_model`: the
 /// `[goals] model` setting, from the session's provider, or the session's
 /// own model.
-pub(super) fn checker_model(setting: Option<&str>, session_model: &str) -> String {
+pub fn checker_model(setting: Option<&str>, session_model: &str) -> String {
     match (setting, ModelRef::new(session_model).provider()) {
         (Some(model), Some(provider)) if !model.starts_with(&format!("{provider}/")) => {
             format!("{provider}/{model}")
@@ -56,7 +60,7 @@ pub(super) fn checker_model(setting: Option<&str>, session_model: &str) -> Strin
 }
 
 /// Check `goal` against the conversation in `messages`.
-pub(super) async fn check(
+pub async fn check(
     kit: &Agenkit,
     model: &str,
     goal: &str,
@@ -106,7 +110,7 @@ fn judged(goal: &str, verdict: Verdict) -> GoalCheck {
 }
 
 /// What the agent hears when its goal doesn't hold yet.
-pub(crate) fn follow_up(goal: &str, next: &str) -> String {
+fn follow_up(goal: &str, next: &str) -> String {
     format!(
         "The goal isn't met yet: {next}\n\nKeep working until it holds: {}",
         goal.trim()

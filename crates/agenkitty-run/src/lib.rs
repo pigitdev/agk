@@ -6,6 +6,9 @@
 //! tasks work in folders, and their work lands, through [`Workspaces`]:
 //! [`GitWorktrees`] answers with a branch and a worktree each.
 //!
+//! [`goal::check`] says whether a turn's goal holds, for a host whose agent
+//! runs outside agk as for agk's own loop.
+//!
 //! With the `testing` feature, `MemoryWorkspaces` answers in memory, and
 //! `conformance` holds the checks every answer must pass.
 //!
@@ -20,6 +23,8 @@ mod conformance_tests;
 pub mod git;
 #[cfg(not(target_arch = "wasm32"))]
 mod git_worktrees;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod goal;
 #[cfg(not(target_arch = "wasm32"))]
 mod harness;
 #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]

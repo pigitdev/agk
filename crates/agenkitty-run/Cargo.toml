@@ -18,6 +18,8 @@ agk = { workspace = true }
 agk-core = { workspace = true }
 anyhow = "1"
 futures = "0.3"
+schemars = "1"
+serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { version = "1", features = ["process"] }
 tracing = { workspace = true }

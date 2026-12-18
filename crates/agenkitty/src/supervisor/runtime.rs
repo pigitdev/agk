@@ -985,7 +985,8 @@ impl FrameworkRunner {
         let builder = match goal {
             Some(goal) => {
                 let kit = self.agenkit.clone();
-                let model = super::goal::checker_model(self.goal_model.as_deref(), &options.model);
+                let model =
+                    agenkitty_run::goal::checker_model(self.goal_model.as_deref(), &options.model);
                 // A goal handed to a plan in this turn isn't the turn's to
                 // meet any more: the plan is drafted next.
                 let handed = session_goal
@@ -1007,7 +1008,7 @@ impl FrameworkRunner {
                                 follow_up: String::new(),
                             });
                         }
-                        super::goal::check(&kit, &model, &goal, messages).await
+                        agenkitty_run::goal::check(&kit, &model, &goal, messages).await
                     })
                 })
             }

@@ -1,0 +1,168 @@
+//! What a run that starts empty is made of: tasks with a goal and an eval
+//! each, agents that outlive their tasks, and cards for the person. A host
+//! adds them through the run's handle and reads them back in its status.
+
+use agenkitty_core::ToolProfile;
+use agk_core::ThinkingLevel;
+use serde::{Deserialize, Serialize};
+
+/// A task's number, stable for the life of its run, counted from 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TaskId(pub u32);
+
+/// An agent's number, stable for the life of its run, counted from 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AgentId(pub u32);
+
+impl std::fmt::Display for TaskId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::fmt::Display for AgentId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// A task to add to a run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewTask {
+    /// What to do, written for the agent.
+    pub sentence: String,
+    /// What is true when it is done. Never empty.
+    pub goal: String,
+    /// How the goal is judged.
+    pub eval: Eval,
+    /// The host's own words for where the task came from. The run never
+    /// reads it.
+    #[serde(default)]
+    pub origin: String,
+}
+
+/// How a task's goal is judged.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Eval {
+    /// Statements judged by reading the work. The run keeps and shows them;
+    /// it doesn't judge them yet.
+    #[serde(default)]
+    pub reading: Vec<String>,
+    /// Commands run in the try's folder. Every one must pass.
+    #[serde(default)]
+    pub commands: Vec<String>,
+}
+
+/// An agent to add to a run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewAgent {
+    pub name: String,
+    /// A key of the host's harnesses, which runs this agent's turns.
+    pub harness: String,
+    pub model: String,
+    pub effort: ThinkingLevel,
+    pub profile: ToolProfile,
+}
+
+/// A change to a task. What is `None` stays as it was.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskChange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sentence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval: Option<Eval>,
+}
+
+/// Where a task stands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TaskState {
+    /// Not started: it has no agent, or its agent is on another task.
+    Queued,
+    /// Its agent works on it, or its work is being judged or landed.
+    Working,
+    /// It can't go on without the person, who has a card for it.
+    Waiting {
+        reason: String,
+    },
+    /// Its work is on the line, in this commit, or it changed nothing.
+    Landed {
+        commit: Option<String>,
+    },
+    /// It failed, and waits on the person's card.
+    Failed {
+        reason: String,
+    },
+    Dropped,
+}
+
+impl TaskState {
+    /// Whether nothing more happens to the task.
+    #[must_use]
+    pub fn is_over(&self) -> bool {
+        matches!(self, Self::Landed { .. } | Self::Dropped)
+    }
+}
+
+/// A task as its run's status shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskStatus {
+    pub id: TaskId,
+    pub sentence: String,
+    pub goal: String,
+    pub eval: Eval,
+    pub origin: String,
+    pub agent: Option<AgentId>,
+    pub state: TaskState,
+    /// Which try it is on, counted from 1.
+    pub attempt: u32,
+}
+
+/// An agent as its run's status shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStatus {
+    pub id: AgentId,
+    pub name: String,
+    pub harness: String,
+    pub model: String,
+    /// The task it works on, or `None` while it is idle.
+    pub task: Option<TaskId>,
+    /// Its conversation's thread, once it has one.
+    pub thread: Option<String>,
+}
+
+/// A question for the person, open until they answer it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Card {
+    pub id: u64,
+    /// The task it is about, when it is about one.
+    pub task: Option<TaskId>,
+    pub title: String,
+    pub detail: Option<String>,
+    pub choices: Vec<String>,
+}
+
+/// Whether a run goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    Running,
+    /// No new turn starts; the run stops once the turns under way end.
+    Paused,
+    Stopped,
+}
+
+/// The whole state of a run, which its watcher hears on every change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    /// The line the run lands on.
+    pub line: String,
+    pub state: RunState,
+    pub tasks: Vec<TaskStatus>,
+    pub agents: Vec<AgentStatus>,
+    pub cards: Vec<Card>,
+}

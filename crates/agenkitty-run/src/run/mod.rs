@@ -1,0 +1,20 @@
+//! A run that starts empty: its host adds agents and tasks as it goes, each
+//! task with a goal and an eval, and assigns tasks to agents that outlive
+//! them, through a set of harnesses. A task's loop is open, turn, goal,
+//! complete, eval, land, close; every step is a line of the run's log, and a
+//! restart carries on from it.
+
+mod book;
+mod engine;
+mod handle;
+mod log;
+mod prompt;
+mod records;
+#[cfg(test)]
+mod tests;
+
+pub use handle::{RunHandle, RunHost, RunStart, start};
+pub use records::{
+    AgentId, AgentStatus, Card, Eval, NewAgent, NewTask, RunState, Status, TaskChange, TaskId,
+    TaskState, TaskStatus,
+};

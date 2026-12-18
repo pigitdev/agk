@@ -6,6 +6,9 @@
 //! tasks work in folders, and their work lands, through [`Workspaces`]:
 //! [`GitWorktrees`] answers with a branch and a worktree each.
 //!
+//! [`run`] is a run that starts empty and takes tasks one at a time, each
+//! with a goal and an eval, done by agents that outlive their tasks.
+//!
 //! [`goal::check`] says whether a turn's goal holds, for a host whose agent
 //! runs outside agk as for agk's own loop.
 //!
@@ -29,6 +32,8 @@ pub mod goal;
 mod harness;
 #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
 mod memory;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod run;
 #[cfg(not(target_arch = "wasm32"))]
 mod workspaces;
 

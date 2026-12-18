@@ -1,0 +1,725 @@
+//! A run's state as its log leaves it: read back from the log when the run
+//! starts, and kept as the run writes each new line, so the two never
+//! differ.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+
+use super::log::{CardKind, Goal, RunEvent};
+use super::records::{
+    AgentId, AgentStatus, Card, NewAgent, NewTask, RunState, Status, TaskId, TaskState, TaskStatus,
+};
+use crate::workspaces::{Attempt, HostRecord};
+
+/// What the run's first start wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Begun {
+    pub workspace: PathBuf,
+    pub line: String,
+    pub key: String,
+    pub session: Option<String>,
+}
+
+/// A run's state.
+#[derive(Debug, Default)]
+pub(crate) struct Book {
+    pub begun: Option<Begun>,
+    /// Where the line stood when adopted, and where the run's folders are.
+    pub adopted: Option<(String, PathBuf)>,
+    pub state: Option<RunState>,
+    agents: BTreeMap<AgentId, AgentBook>,
+    tasks: BTreeMap<TaskId, TaskBook>,
+    cards: BTreeMap<u64, (Card, CardKind)>,
+    /// The workspaces answer's records, in order.
+    pub host: Vec<HostRecord>,
+    last_card: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct AgentBook {
+    pub new: NewAgent,
+    pub thread: Option<String>,
+    /// Its tasks, in the order they were assigned.
+    queue: Vec<TaskId>,
+}
+
+#[derive(Debug)]
+pub(crate) struct TaskBook {
+    pub new: NewTask,
+    pub agent: Option<AgentId>,
+    /// Which try it is on, counted from 1.
+    pub attempt: u32,
+    pub phase: Phase,
+    /// How often each eval command failed in this try.
+    failures: BTreeMap<String, u32>,
+    /// What its agent hears at its next turn, besides the task.
+    pub notes: Vec<Note>,
+    /// It changed during the turn under way, which hears of it next.
+    changed: bool,
+    /// Its last try was set aside and the next hasn't started. Setting it
+    /// aside is done again first, in case the run stopped in between.
+    pub aside: bool,
+    /// Its agent has been told the task in full; later turns carry on.
+    pub told: bool,
+    /// The card it waits on.
+    pub card: Option<u64>,
+}
+
+/// Where a task is in its loop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+    /// No turn yet.
+    Queued,
+    /// A turn is due; its notes say why.
+    Turn,
+    /// A turn is under way.
+    Working,
+    /// The turn ended; its work is to be kept.
+    Completing,
+    /// Its work is kept; the eval's commands are to run.
+    Evaluating,
+    /// The eval passed; its work is to land.
+    Landing,
+    /// Stuck, for this reason, on a card.
+    Waiting(String),
+    /// Failed, for this reason, on a card.
+    Failed(String),
+    Landed(Option<String>),
+    Dropped,
+}
+
+/// Why a task's agent has another turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Note {
+    /// The run stopped while it worked.
+    CarryOn,
+    /// An eval command failed.
+    EvalFailed {
+        command: String,
+        ending: String,
+        log: PathBuf,
+    },
+    /// Its work conflicted with what landed meanwhile.
+    SetAside { saved: String, files: Vec<String> },
+    /// The workspaces answer handed it this first.
+    Back(String),
+    /// The task changed.
+    Changed,
+    /// The person asked for another go.
+    Retried,
+}
+
+/// What a task's worker does next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    Turn,
+    Complete,
+    Eval,
+    Land,
+}
+
+impl Book {
+    pub(crate) fn read(events: impl IntoIterator<Item = RunEvent>) -> Self {
+        let mut book = Self::default();
+        for event in events {
+            book.apply(&event);
+        }
+        book
+    }
+
+    pub(crate) fn apply(&mut self, event: &RunEvent) {
+        match event {
+            RunEvent::Started {
+                workspace,
+                line,
+                key,
+                session,
+            } => {
+                self.begun = Some(Begun {
+                    workspace: workspace.clone(),
+                    line: line.clone(),
+                    key: key.clone(),
+                    session: session.clone(),
+                });
+                self.state = Some(RunState::Running);
+            }
+            RunEvent::Adopted { base, folder } => {
+                self.adopted = Some((base.clone(), folder.clone()));
+            }
+            RunEvent::Resumed => {
+                self.state = Some(RunState::Running);
+                // A turn under way when the run stopped starts again, and
+                // what it asked goes with it.
+                for task in self.tasks.values_mut() {
+                    if task.phase == Phase::Working {
+                        task.phase = Phase::Turn;
+                        task.notes.push(Note::CarryOn);
+                    }
+                }
+                self.cards.retain(|_, (_, kind)| *kind != CardKind::Turn);
+            }
+            RunEvent::Paused => self.state = Some(RunState::Paused),
+            RunEvent::Stopped => self.state = Some(RunState::Stopped),
+            RunEvent::AgentAdded { agent, new } => {
+                self.agents.insert(
+                    *agent,
+                    AgentBook {
+                        new: new.clone(),
+                        thread: None,
+                        queue: Vec::new(),
+                    },
+                );
+            }
+            RunEvent::TaskAdded { task, new } => {
+                self.tasks.insert(
+                    *task,
+                    TaskBook {
+                        new: new.clone(),
+                        agent: None,
+                        attempt: 1,
+                        phase: Phase::Queued,
+                        failures: BTreeMap::new(),
+                        notes: Vec::new(),
+                        changed: false,
+                        aside: false,
+                        told: false,
+                        card: None,
+                    },
+                );
+            }
+            RunEvent::TaskChanged { task, change } => {
+                let Some(task) = self.tasks.get_mut(task) else {
+                    return;
+                };
+                if let Some(sentence) = &change.sentence {
+                    task.new.sentence.clone_from(sentence);
+                }
+                if let Some(goal) = &change.goal {
+                    task.new.goal.clone_from(goal);
+                }
+                if let Some(eval) = &change.eval {
+                    task.new.eval = eval.clone();
+                }
+                match task.phase {
+                    Phase::Working => task.changed = true,
+                    Phase::Completing | Phase::Evaluating => {
+                        task.phase = Phase::Turn;
+                        task.notes.push(Note::Changed);
+                    }
+                    Phase::Turn | Phase::Waiting(_) | Phase::Failed(_) if task.told => {
+                        task.notes.push(Note::Changed);
+                    }
+                    _ => {}
+                }
+            }
+            RunEvent::TaskDropped { task } => {
+                if let Some(book) = self.tasks.get_mut(task) {
+                    book.phase = Phase::Dropped;
+                    book.card = None;
+                }
+                self.cards.retain(|_, (card, _)| card.task != Some(*task));
+            }
+            RunEvent::Assigned { task, agent } => {
+                let Some(book) = self.tasks.get_mut(task) else {
+                    return;
+                };
+                if let Some(before) = book.agent.replace(*agent)
+                    && let Some(before) = self.agents.get_mut(&before)
+                {
+                    before.queue.retain(|queued| queued != task);
+                }
+                if let Some(agent) = self.agents.get_mut(agent)
+                    && !agent.queue.contains(task)
+                {
+                    agent.queue.push(*task);
+                }
+            }
+            RunEvent::TurnStarted {
+                task,
+                attempt,
+                agent,
+                thread,
+            } => {
+                if let Some(agent) = self.agents.get_mut(agent) {
+                    agent.thread = Some(thread.clone());
+                }
+                if let Some(task) = self.tasks.get_mut(task) {
+                    task.phase = Phase::Working;
+                    task.attempt = *attempt;
+                    task.notes.clear();
+                    task.changed = false;
+                    task.aside = false;
+                    task.told = true;
+                }
+            }
+            RunEvent::TurnEnded { task, goal } => {
+                let Some(task) = self.tasks.get_mut(task) else {
+                    return;
+                };
+                if std::mem::take(&mut task.changed) {
+                    task.phase = Phase::Turn;
+                    task.notes.push(Note::Changed);
+                } else if let Goal::Stuck { reason } = goal {
+                    task.phase = Phase::Waiting(reason.clone());
+                } else {
+                    task.phase = Phase::Completing;
+                }
+            }
+            RunEvent::Back { task, message } => {
+                if let Some(task) = self.tasks.get_mut(task) {
+                    task.phase = Phase::Turn;
+                    task.notes.push(Note::Back(message.clone()));
+                }
+            }
+            RunEvent::Completed { task, .. } => {
+                if let Some(task) = self.tasks.get_mut(task) {
+                    task.phase = Phase::Evaluating;
+                }
+            }
+            RunEvent::EvalPassed { task } => {
+                if let Some(task) = self.tasks.get_mut(task) {
+                    task.phase = Phase::Landing;
+                }
+            }
+            RunEvent::EvalFailed {
+                task,
+                command,
+                ending,
+                log,
+            } => {
+                if let Some(task) = self.tasks.get_mut(task) {
+                    *task.failures.entry(command.clone()).or_default() += 1;
+                    task.phase = Phase::Turn;
+                    task.notes.push(Note::EvalFailed {
+                        command: command.clone(),
+                        ending: ending.clone(),
+                        log: log.clone(),
+                    });
+                }
+            }
+            RunEvent::Landed { task, commit } => {
+                if let Some(task) = self.tasks.get_mut(task) {
+                    task.phase = Phase::Landed(commit.clone());
+                    task.card = None;
+                }
+            }
+            RunEvent::SetAside { task, saved, files } => {
+                if let Some(task) = self.tasks.get_mut(task) {
+                    task.attempt += 1;
+                    task.failures.clear();
+                    task.phase = Phase::Turn;
+                    task.aside = true;
+                    task.notes.push(Note::SetAside {
+                        saved: saved.clone(),
+                        files: files.clone(),
+                    });
+                }
+            }
+            RunEvent::TaskFailed { task, reason } => {
+                if let Some(task) = self.tasks.get_mut(task) {
+                    task.phase = Phase::Failed(reason.clone());
+                }
+            }
+            RunEvent::Retried { task } => {
+                if let Some(task) = self.tasks.get_mut(task) {
+                    task.phase = Phase::Turn;
+                    task.failures.clear();
+                    task.card = None;
+                    task.notes.push(Note::Retried);
+                }
+            }
+            RunEvent::Asked {
+                card,
+                task,
+                kind,
+                title,
+                detail,
+                choices,
+            } => {
+                self.last_card = self.last_card.max(*card);
+                self.cards.insert(
+                    *card,
+                    (
+                        Card {
+                            id: *card,
+                            task: *task,
+                            title: title.clone(),
+                            detail: detail.clone(),
+                            choices: choices.clone(),
+                        },
+                        *kind,
+                    ),
+                );
+                if *kind != CardKind::Turn
+                    && let Some(task) = task.and_then(|task| self.tasks.get_mut(&task))
+                {
+                    task.card = Some(*card);
+                }
+            }
+            RunEvent::Answered { card, .. } => {
+                if let Some((card, _)) = self.cards.remove(card)
+                    && let Some(task) = card.task.and_then(|task| self.tasks.get_mut(&task))
+                    && task.card == Some(card.id)
+                {
+                    task.card = None;
+                }
+            }
+            RunEvent::Host { kind, body } => self.host.push(HostRecord {
+                kind: kind.clone(),
+                body: body.clone(),
+            }),
+        }
+    }
+
+    pub(crate) fn next_task(&self) -> TaskId {
+        TaskId(self.tasks.keys().next_back().map_or(0, |task| task.0) + 1)
+    }
+
+    pub(crate) fn next_agent(&self) -> AgentId {
+        AgentId(self.agents.keys().next_back().map_or(0, |agent| agent.0) + 1)
+    }
+
+    pub(crate) fn next_card(&self) -> u64 {
+        self.last_card + 1
+    }
+
+    pub(crate) fn task(&self, task: TaskId) -> Option<&TaskBook> {
+        self.tasks.get(&task)
+    }
+
+    pub(crate) fn agent(&self, agent: AgentId) -> Option<&AgentBook> {
+        self.agents.get(&agent)
+    }
+
+    pub(crate) fn card(&self, card: u64) -> Option<(&Card, CardKind)> {
+        self.cards.get(&card).map(|(card, kind)| (card, *kind))
+    }
+
+    /// How often `command` failed in the task's try.
+    pub(crate) fn failures(&self, task: TaskId, command: &str) -> u32 {
+        self.tasks
+            .get(&task)
+            .and_then(|task| task.failures.get(command).copied())
+            .unwrap_or(0)
+    }
+
+    /// The try the task is on.
+    pub(crate) fn attempt(&self, task: TaskId) -> Option<Attempt> {
+        let book = self.tasks.get(&task)?;
+        Some(Attempt {
+            task: task.0,
+            number: book.attempt,
+            agent: book.agent.map(|agent| agent.0),
+        })
+    }
+
+    /// The task the agent is on: the first assigned to it that isn't over.
+    pub(crate) fn current(&self, agent: AgentId) -> Option<TaskId> {
+        self.agents.get(&agent)?.queue.iter().copied().find(|task| {
+            self.tasks
+                .get(task)
+                .is_some_and(|task| !matches!(task.phase, Phase::Landed(_) | Phase::Dropped))
+        })
+    }
+
+    /// What the task's worker does next, or `None` when it waits or is over.
+    pub(crate) fn step(&self, task: TaskId) -> Option<Step> {
+        match self.tasks.get(&task)?.phase {
+            Phase::Queued | Phase::Turn | Phase::Working => Some(Step::Turn),
+            Phase::Completing => Some(Step::Complete),
+            Phase::Evaluating => Some(Step::Eval),
+            Phase::Landing => Some(Step::Land),
+            Phase::Waiting(_) | Phase::Failed(_) | Phase::Landed(_) | Phase::Dropped => None,
+        }
+    }
+
+    /// The agents with work to do that no worker has yet, each with its task.
+    pub(crate) fn ready(&self, running: &HashSet<AgentId>) -> Vec<(AgentId, TaskId)> {
+        self.agents
+            .keys()
+            .filter(|agent| !running.contains(agent))
+            .filter_map(|agent| {
+                let task = self.current(*agent)?;
+                self.step(task).map(|_| (*agent, task))
+            })
+            .collect()
+    }
+
+    pub(crate) fn status(&self, line: &str) -> Status {
+        Status {
+            line: line.to_owned(),
+            state: self.state.unwrap_or(RunState::Running),
+            tasks: self
+                .tasks
+                .iter()
+                .map(|(id, task)| TaskStatus {
+                    id: *id,
+                    sentence: task.new.sentence.clone(),
+                    goal: task.new.goal.clone(),
+                    eval: task.new.eval.clone(),
+                    origin: task.new.origin.clone(),
+                    agent: task.agent,
+                    state: match &task.phase {
+                        Phase::Queued => TaskState::Queued,
+                        Phase::Turn
+                        | Phase::Working
+                        | Phase::Completing
+                        | Phase::Evaluating
+                        | Phase::Landing => TaskState::Working,
+                        Phase::Waiting(reason) => TaskState::Waiting {
+                            reason: reason.clone(),
+                        },
+                        Phase::Failed(reason) => TaskState::Failed {
+                            reason: reason.clone(),
+                        },
+                        Phase::Landed(commit) => TaskState::Landed {
+                            commit: commit.clone(),
+                        },
+                        Phase::Dropped => TaskState::Dropped,
+                    },
+                    attempt: task.attempt,
+                })
+                .collect(),
+            agents: self
+                .agents
+                .iter()
+                .map(|(id, agent)| AgentStatus {
+                    id: *id,
+                    name: agent.new.name.clone(),
+                    harness: agent.new.harness.clone(),
+                    model: agent.new.model.clone(),
+                    task: self.current(*id),
+                    thread: agent.thread.clone(),
+                })
+                .collect(),
+            cards: self.cards.values().map(|(card, _)| card.clone()).collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agenkitty_core::ToolProfile;
+    use agk_core::ThinkingLevel;
+
+    use super::*;
+    use crate::run::log::{DROP_IT, task_choices};
+    use crate::run::records::{Eval, TaskChange};
+
+    fn agent() -> RunEvent {
+        RunEvent::AgentAdded {
+            agent: AgentId(1),
+            new: NewAgent {
+                name: "Ada".to_owned(),
+                harness: "claude".to_owned(),
+                model: "opus".to_owned(),
+                effort: ThinkingLevel::Medium,
+                profile: ToolProfile::default(),
+            },
+        }
+    }
+
+    fn task(id: u32) -> RunEvent {
+        RunEvent::TaskAdded {
+            task: TaskId(id),
+            new: NewTask {
+                sentence: format!("Do thing {id}"),
+                goal: format!("Thing {id} is done"),
+                eval: Eval {
+                    reading: Vec::new(),
+                    commands: vec!["true".to_owned()],
+                },
+                origin: String::new(),
+            },
+        }
+    }
+
+    fn started(task: u32, attempt: u32) -> RunEvent {
+        RunEvent::TurnStarted {
+            task: TaskId(task),
+            attempt,
+            agent: AgentId(1),
+            thread: "thread-1".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_task_goes_from_its_turn_through_its_eval_to_landing() {
+        let mut book = Book::read([
+            agent(),
+            task(1),
+            RunEvent::Assigned {
+                task: TaskId(1),
+                agent: AgentId(1),
+            },
+        ]);
+        assert_eq!(book.ready(&HashSet::new()), vec![(AgentId(1), TaskId(1))]);
+        assert_eq!(book.step(TaskId(1)), Some(Step::Turn));
+        book.apply(&started(1, 1));
+        book.apply(&RunEvent::TurnEnded {
+            task: TaskId(1),
+            goal: Goal::Met,
+        });
+        assert_eq!(book.step(TaskId(1)), Some(Step::Complete));
+        book.apply(&RunEvent::Completed {
+            task: TaskId(1),
+            commit: Some("abc".to_owned()),
+        });
+        assert_eq!(book.step(TaskId(1)), Some(Step::Eval));
+        book.apply(&RunEvent::EvalPassed { task: TaskId(1) });
+        assert_eq!(book.step(TaskId(1)), Some(Step::Land));
+        book.apply(&RunEvent::Landed {
+            task: TaskId(1),
+            commit: Some("def".to_owned()),
+        });
+        assert_eq!(book.step(TaskId(1)), None);
+        assert_eq!(book.current(AgentId(1)), None);
+        let status = book.status("thread/one");
+        assert_eq!(
+            status.tasks[0].state,
+            TaskState::Landed {
+                commit: Some("def".to_owned())
+            }
+        );
+        assert_eq!(status.agents[0].thread.as_deref(), Some("thread-1"));
+    }
+
+    #[test]
+    fn a_failed_command_and_a_change_mid_turn_are_the_next_turns_notes() {
+        let mut book = Book::read([
+            agent(),
+            task(1),
+            RunEvent::Assigned {
+                task: TaskId(1),
+                agent: AgentId(1),
+            },
+            started(1, 1),
+            RunEvent::TaskChanged {
+                task: TaskId(1),
+                change: TaskChange {
+                    goal: Some("Thing 1 is done well".to_owned()),
+                    ..TaskChange::default()
+                },
+            },
+            RunEvent::TurnEnded {
+                task: TaskId(1),
+                goal: Goal::Met,
+            },
+        ]);
+        let task1 = book.task(TaskId(1)).expect("task 1");
+        assert_eq!(task1.phase, Phase::Turn);
+        assert_eq!(task1.notes, vec![Note::Changed]);
+        assert_eq!(task1.new.goal, "Thing 1 is done well");
+        book.apply(&started(1, 1));
+        book.apply(&RunEvent::TurnEnded {
+            task: TaskId(1),
+            goal: Goal::Met,
+        });
+        book.apply(&RunEvent::Completed {
+            task: TaskId(1),
+            commit: None,
+        });
+        book.apply(&RunEvent::EvalFailed {
+            task: TaskId(1),
+            command: "true".to_owned(),
+            ending: "exit 1".to_owned(),
+            log: PathBuf::from("eval.log"),
+        });
+        assert_eq!(book.step(TaskId(1)), Some(Step::Turn));
+        assert_eq!(book.failures(TaskId(1), "true"), 1);
+    }
+
+    #[test]
+    fn a_restart_mid_turn_carries_on_and_drops_the_turns_questions() {
+        let book = Book::read([
+            agent(),
+            task(1),
+            RunEvent::Assigned {
+                task: TaskId(1),
+                agent: AgentId(1),
+            },
+            started(1, 1),
+            RunEvent::Asked {
+                card: 1,
+                task: Some(TaskId(1)),
+                kind: CardKind::Turn,
+                title: "May I?".to_owned(),
+                detail: None,
+                choices: vec!["Yes".to_owned()],
+            },
+            RunEvent::Resumed,
+        ]);
+        let task1 = book.task(TaskId(1)).expect("task 1");
+        assert_eq!(task1.phase, Phase::Turn);
+        assert_eq!(task1.notes, vec![Note::CarryOn]);
+        assert!(task1.told);
+        assert!(book.status("line").cards.is_empty());
+        assert_eq!(book.next_card(), 2);
+    }
+
+    #[test]
+    fn a_set_aside_try_starts_a_new_one_and_a_waiting_task_holds_its_agent() {
+        let mut book = Book::read([
+            agent(),
+            task(1),
+            task(2),
+            RunEvent::Assigned {
+                task: TaskId(1),
+                agent: AgentId(1),
+            },
+            RunEvent::Assigned {
+                task: TaskId(2),
+                agent: AgentId(1),
+            },
+            started(1, 1),
+            RunEvent::TurnEnded {
+                task: TaskId(1),
+                goal: Goal::Met,
+            },
+            RunEvent::Completed {
+                task: TaskId(1),
+                commit: Some("abc".to_owned()),
+            },
+            RunEvent::EvalPassed { task: TaskId(1) },
+            RunEvent::SetAside {
+                task: TaskId(1),
+                saved: "line.t1.try1".to_owned(),
+                files: vec!["a.txt".to_owned()],
+            },
+        ]);
+        assert_eq!(
+            book.attempt(TaskId(1)),
+            Some(Attempt {
+                task: 1,
+                number: 2,
+                agent: Some(1),
+            })
+        );
+        assert!(book.task(TaskId(1)).expect("task 1").aside);
+        book.apply(&started(1, 2));
+        book.apply(&RunEvent::TurnEnded {
+            task: TaskId(1),
+            goal: Goal::Stuck {
+                reason: "No access".to_owned(),
+            },
+        });
+        book.apply(&RunEvent::Asked {
+            card: 1,
+            task: Some(TaskId(1)),
+            kind: CardKind::Stuck,
+            title: "Task 1 is stuck".to_owned(),
+            detail: Some("No access".to_owned()),
+            choices: task_choices(),
+        });
+        assert!(
+            book.ready(&HashSet::new()).is_empty(),
+            "task 2 waits behind"
+        );
+        book.apply(&RunEvent::Answered {
+            card: 1,
+            choice: DROP_IT,
+        });
+        book.apply(&RunEvent::TaskDropped { task: TaskId(1) });
+        assert_eq!(book.ready(&HashSet::new()), vec![(AgentId(1), TaskId(2))]);
+    }
+}

@@ -1,0 +1,266 @@
+//! A run's log, in a file its host names: one JSON line for each thing that
+//! happened, which a restart reads to carry on where the run was.
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use anyhow::{Context as _, Result};
+use serde::{Deserialize, Serialize};
+
+use super::records::{AgentId, NewAgent, NewTask, TaskChange, TaskId};
+
+/// One thing that happened in a run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub(crate) enum RunEvent {
+    /// The run's first start: what it works for.
+    Started {
+        /// The person's own checkout.
+        workspace: PathBuf,
+        /// The line it lands on.
+        line: String,
+        /// What names the run among the workspace's runs.
+        key: String,
+        /// The session its agents' work belongs to, when it has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+    },
+    /// The line was adopted: where it stood, and where the run's folders are.
+    Adopted {
+        base: String,
+        folder: PathBuf,
+    },
+    /// The run started again after it stopped.
+    Resumed,
+    Paused,
+    Stopped,
+    AgentAdded {
+        agent: AgentId,
+        #[serde(flatten)]
+        new: NewAgent,
+    },
+    TaskAdded {
+        task: TaskId,
+        #[serde(flatten)]
+        new: NewTask,
+    },
+    TaskChanged {
+        task: TaskId,
+        #[serde(flatten)]
+        change: TaskChange,
+    },
+    TaskDropped {
+        task: TaskId,
+    },
+    Assigned {
+        task: TaskId,
+        agent: AgentId,
+    },
+    /// An agent's turn on a task has its thread.
+    TurnStarted {
+        task: TaskId,
+        attempt: u32,
+        agent: AgentId,
+        thread: String,
+    },
+    TurnEnded {
+        task: TaskId,
+        /// How its goal stood.
+        goal: Goal,
+    },
+    /// The workspaces answer handed the agent something to do before its
+    /// work is kept.
+    Back {
+        task: TaskId,
+        message: String,
+    },
+    /// The try's work is kept, in this commit, or it changed nothing.
+    Completed {
+        task: TaskId,
+        commit: Option<String>,
+    },
+    EvalPassed {
+        task: TaskId,
+    },
+    EvalFailed {
+        task: TaskId,
+        command: String,
+        /// How it ended, such as "exit 1".
+        ending: String,
+        /// All of its output.
+        log: PathBuf,
+    },
+    Landed {
+        task: TaskId,
+        commit: Option<String>,
+    },
+    /// The try's work conflicted with what landed meanwhile: it is kept under
+    /// `saved`, and a new try starts from the line's tip.
+    SetAside {
+        task: TaskId,
+        saved: String,
+        files: Vec<String>,
+    },
+    TaskFailed {
+        task: TaskId,
+        reason: String,
+    },
+    /// The person asked for another go at a task that waited on them.
+    Retried {
+        task: TaskId,
+    },
+    Asked {
+        card: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<TaskId>,
+        kind: CardKind,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        choices: Vec<String>,
+    },
+    Answered {
+        card: u64,
+        choice: usize,
+    },
+    /// A record the run's workspaces answer wrote, which it reads back when
+    /// the run starts again. The run never reads its body.
+    Host {
+        kind: String,
+        body: serde_json::Value,
+    },
+}
+
+/// How a turn's goal stood when it ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub(crate) enum Goal {
+    Met,
+    /// It can't hold without the person.
+    Stuck {
+        reason: String,
+    },
+    /// It couldn't be checked; the eval judges the work.
+    Unchecked {
+        reason: String,
+    },
+    /// The harness didn't check it.
+    None,
+}
+
+/// What a card is for, which decides what its answer does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CardKind {
+    /// A task that can't go on without the person: try again, or drop it.
+    Stuck,
+    /// A task that failed: try again, or drop it.
+    Failed,
+    /// A question an agent's turn asked, answered back into the turn. It
+    /// goes when the run starts again, since the turn starts again.
+    Turn,
+}
+
+/// The choices on a card about a task.
+pub(crate) const TRY_AGAIN: usize = 0;
+pub(crate) const DROP_IT: usize = 1;
+
+pub(crate) fn task_choices() -> Vec<String> {
+    vec!["Try again".to_owned(), "Drop it".to_owned()]
+}
+
+#[derive(Serialize, Deserialize)]
+struct Line {
+    at_ms: u64,
+    #[serde(flatten)]
+    event: RunEvent,
+}
+
+/// The log's file. Its clones write one line at a time between them.
+#[derive(Clone)]
+pub(crate) struct RunLog {
+    path: PathBuf,
+    writing: Arc<Mutex<()>>,
+}
+
+impl RunLog {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            writing: Arc::default(),
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Append `event` and sync it, so a restart reads it.
+    pub(crate) fn add(&self, event: &RunEvent) -> Result<()> {
+        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut line = serde_json::to_string(&LineRef {
+            at_ms: now_ms(),
+            event,
+        })?;
+        line.push('\n');
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("Could not create {}", parent.display()))?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .with_context(|| format!("Could not open {}", self.path.display()))?;
+        file.write_all(line.as_bytes())
+            .and_then(|()| file.sync_data())
+            .with_context(|| format!("Could not write {}", self.path.display()))
+    }
+
+    /// Every event so far. A last line cut short, as a crash can leave it, is
+    /// left out; a line that doesn't read anywhere else is an error.
+    pub(crate) fn read(&self) -> Result<Vec<RunEvent>> {
+        let text = match std::fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Could not read {}", self.path.display()));
+            }
+        };
+        let complete = text.ends_with('\n');
+        let lines: Vec<&str> = text.lines().collect();
+        let mut events = Vec::with_capacity(lines.len());
+        for (index, line) in lines.iter().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<Line>(line) {
+                Ok(line) => events.push(line.event),
+                Err(_) if index + 1 == lines.len() && !complete => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("Line {} of {} doesn't read", index + 1, self.path.display())
+                    });
+                }
+            }
+        }
+        Ok(events)
+    }
+}
+
+#[derive(Serialize)]
+struct LineRef<'a> {
+    at_ms: u64,
+    #[serde(flatten)]
+    event: &'a RunEvent,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}

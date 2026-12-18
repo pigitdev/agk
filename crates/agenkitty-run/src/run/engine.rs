@@ -1,0 +1,602 @@
+//! A run's loop: for each agent with a task, a worker that takes the task
+//! from where it stands, one step at a time, writing each step in the log
+//! before the next. The log is the truth; a restart carries on from it.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use agk::server::{ToolCall, ToolDecision, ToolEnded};
+use anyhow::{Context as _, Result};
+use futures::channel::{mpsc, oneshot};
+use futures::future::{AbortHandle, BoxFuture, Either};
+use futures::lock::Mutex as Turn;
+use futures::stream::FuturesUnordered;
+use futures::{FutureExt as _, StreamExt as _};
+
+use super::book::{Book, Phase, Step};
+use super::handle::RunHost;
+use super::log::{CardKind, Goal, RunEvent, RunLog, task_choices};
+use super::prompt::{ROLE, RULES, commit_message, prompt};
+use super::records::{AgentId, TaskId};
+use crate::harness::{AgentReply, AgentTurn, CheckJob, GoalOutcome, Question, TurnEvents};
+use crate::workspaces::{Attempt, Completed, Keep, Landed, Line};
+
+/// How often one eval command may fail in a try before the task fails.
+const FAILURES: u32 = 3;
+
+/// What a run's handle and its loop share.
+pub(crate) struct Inner {
+    pub host: RunHost,
+    pub line: Line,
+    pub session: Option<String>,
+    pub log: RunLog,
+    /// Where the eval's output goes.
+    pub evals: PathBuf,
+    book: Mutex<Told>,
+    /// One eval runs at a time across the run.
+    evaluating: Turn<()>,
+    /// One landing at a time across the run.
+    landing: Turn<()>,
+    /// Questions turns asked, by card, waiting for the person.
+    asks: Mutex<HashMap<u64, oneshot::Sender<usize>>>,
+    /// The workers under way, by task, to stop them.
+    workers: Mutex<HashMap<TaskId, AbortHandle>>,
+    /// The last status the watcher heard, so an older one never follows it.
+    heard: Mutex<u64>,
+    pausing: AtomicBool,
+    stopping: AtomicBool,
+}
+
+/// The book, and how many changes it has had.
+struct Told {
+    book: Book,
+    changes: u64,
+}
+
+impl Inner {
+    pub(crate) fn new(
+        host: RunHost,
+        line: Line,
+        session: Option<String>,
+        log: RunLog,
+        evals: PathBuf,
+        book: Book,
+    ) -> Self {
+        Self {
+            host,
+            line,
+            session,
+            log,
+            evals,
+            book: Mutex::new(Told { book, changes: 0 }),
+            evaluating: Turn::new(()),
+            landing: Turn::new(()),
+            asks: Mutex::default(),
+            workers: Mutex::default(),
+            heard: Mutex::new(0),
+            pausing: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+        }
+    }
+
+    /// The run's state, for as long as the guard lives. Never held across an
+    /// await.
+    pub(crate) fn book(&self) -> BookGuard<'_> {
+        BookGuard(self.book.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Write the event `make` gives, which it reads the book to make, and
+    /// keep it; then tell the watcher. Refused when `make` refuses.
+    pub(crate) fn record_with<T>(
+        &self,
+        make: impl FnOnce(&Book) -> Result<(RunEvent, T)>,
+    ) -> Result<T> {
+        let (value, changes, status) = {
+            let mut told = self.book.lock().unwrap_or_else(PoisonError::into_inner);
+            let (event, value) = make(&told.book)?;
+            self.log.add(&event)?;
+            told.book.apply(&event);
+            told.changes += 1;
+            (value, told.changes, told.book.status(&self.line.name))
+        };
+        let mut heard = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
+        if changes > *heard {
+            *heard = changes;
+            self.host.watcher.run_status(&status);
+        }
+        Ok(value)
+    }
+
+    pub(crate) fn record(&self, event: RunEvent) -> Result<()> {
+        self.record_with(|_| Ok((event, ())))
+    }
+
+    /// Tell the watcher how the run stands now.
+    pub(crate) fn tell(&self) {
+        let (changes, status) = {
+            let told = self.book.lock().unwrap_or_else(PoisonError::into_inner);
+            (told.changes, told.book.status(&self.line.name))
+        };
+        let mut heard = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
+        if changes >= *heard {
+            *heard = changes;
+            self.host.watcher.run_status(&status);
+        }
+    }
+
+    /// Put a card about `task` to the person.
+    pub(crate) fn ask(
+        &self,
+        task: Option<TaskId>,
+        kind: CardKind,
+        title: String,
+        detail: Option<String>,
+        choices: Vec<String>,
+    ) -> Result<u64> {
+        self.record_with(|book| {
+            let card = book.next_card();
+            Ok((
+                RunEvent::Asked {
+                    card,
+                    task,
+                    kind,
+                    title,
+                    detail,
+                    choices,
+                },
+                card,
+            ))
+        })
+    }
+
+    /// The task failed for `reason`: it waits on a card.
+    pub(crate) fn fail(&self, task: TaskId, reason: String) -> Result<()> {
+        self.record(RunEvent::TaskFailed {
+            task,
+            reason: reason.clone(),
+        })?;
+        self.ask(
+            Some(task),
+            CardKind::Failed,
+            format!("Task {task} failed"),
+            Some(reason),
+            task_choices(),
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn asks(&self) -> MutexGuard<'_, HashMap<u64, oneshot::Sender<usize>>> {
+        self.asks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn workers(&self) -> MutexGuard<'_, HashMap<TaskId, AbortHandle>> {
+        self.workers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn pause(&self) -> bool {
+        !self.pausing.swap(true, Ordering::SeqCst)
+    }
+
+    pub(crate) fn stop(&self) -> bool {
+        !self.stopping.swap(true, Ordering::SeqCst)
+    }
+
+    fn holding(&self) -> bool {
+        self.pausing.load(Ordering::SeqCst) || self.stopping.load(Ordering::SeqCst)
+    }
+
+    /// Keep what a dropped task's try did, and free its folder.
+    pub(crate) async fn put_away(&self, task: TaskId) -> Result<()> {
+        let (attempt, message) = {
+            let book = self.book();
+            let Some(book_task) = book.task(task) else {
+                return Ok(());
+            };
+            let Some(attempt) = book.attempt(task) else {
+                return Ok(());
+            };
+            (
+                attempt,
+                format!("{} (dropped)", commit_message(task, book_task)),
+            )
+        };
+        let workspaces = &self.host.workspaces;
+        if workspaces.find(&self.line, attempt).await?.is_some() {
+            workspaces.complete(&self.line, attempt, &message).await?;
+            workspaces.close(&self.line, attempt, Keep::Work).await?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct BookGuard<'a>(MutexGuard<'a, Told>);
+
+impl std::ops::Deref for BookGuard<'_> {
+    type Target = Book;
+
+    fn deref(&self) -> &Book {
+        &self.0.book
+    }
+}
+
+/// Run the loop until the run is paused or stopped, or its handles are gone
+/// and nothing is left to do.
+pub(crate) async fn drive(inner: Arc<Inner>, mut wake: mpsc::UnboundedReceiver<()>) -> Result<()> {
+    let mut running: HashSet<AgentId> = HashSet::new();
+    let mut workers = FuturesUnordered::new();
+    let mut handled = true;
+    loop {
+        if !inner.holding() {
+            let ready = inner.book().ready(&running);
+            for (agent, task) in ready {
+                running.insert(agent);
+                let (worker, abort) = futures::future::abortable(work(inner.clone(), agent, task));
+                inner.workers().insert(task, abort);
+                workers.push(worker.map(move |result| (agent, task, result)));
+            }
+        }
+        if workers.is_empty() && (inner.holding() || !handled) {
+            inner.asks().clear();
+            return Ok(());
+        }
+        let next = if workers.is_empty() {
+            Either::Right(wake.next().await)
+        } else if !handled {
+            Either::Left(workers.next().await)
+        } else {
+            match futures::future::select(workers.next(), wake.next()).await {
+                Either::Left((done, _)) => Either::Left(done),
+                Either::Right((woke, _)) => Either::Right(woke),
+            }
+        };
+        match next {
+            Either::Left(Some((agent, task, result))) => {
+                running.remove(&agent);
+                inner.workers().remove(&task);
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => inner.fail(task, format!("{error:#}"))?,
+                    // Stopped: a dropped task's work is kept; any other
+                    // carries on when the run starts again.
+                    Err(_) => {
+                        let dropped = inner
+                            .book()
+                            .task(task)
+                            .is_some_and(|task| task.phase == Phase::Dropped);
+                        if dropped && let Err(error) = inner.put_away(task).await {
+                            tracing::warn!(%error, task = task.0, "a dropped task's try wasn't put away");
+                        }
+                    }
+                }
+            }
+            Either::Left(None) | Either::Right(Some(())) => {}
+            Either::Right(None) => handled = false,
+        }
+    }
+}
+
+/// Take `task` from where it stands until it lands, waits on the person, or
+/// the run holds.
+async fn work(inner: Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
+    loop {
+        if inner.holding() {
+            return Ok(());
+        }
+        let Some(step) = inner.book().step(task) else {
+            return Ok(());
+        };
+        match step {
+            Step::Turn => turn(&inner, agent, task).await?,
+            Step::Complete => complete(&inner, task).await?,
+            Step::Eval => eval(&inner, task).await?,
+            Step::Land => land(&inner, task).await?,
+        }
+    }
+}
+
+/// What a turn needs from the book.
+struct TurnPlan {
+    attempt: Attempt,
+    /// The try set aside before this one, to finish setting aside.
+    aside: Option<Attempt>,
+    harness: String,
+    model: String,
+    effort: agk_core::ThinkingLevel,
+    profile: agenkitty_core::ToolProfile,
+    thread: Option<String>,
+    prompt: String,
+    goal: String,
+}
+
+async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
+    let plan = {
+        let book = inner.book();
+        let book_task = book.task(task).context("No such task")?;
+        let book_agent = book.agent(agent).context("No such agent")?;
+        let attempt = book.attempt(task).context("No such task")?;
+        TurnPlan {
+            attempt,
+            aside: (book_task.aside && attempt.number > 1).then_some(Attempt {
+                number: attempt.number - 1,
+                ..attempt
+            }),
+            harness: book_agent.new.harness.clone(),
+            model: book_agent.new.model.clone(),
+            effort: book_agent.new.effort,
+            profile: book_agent.new.profile,
+            thread: book_agent.thread.clone(),
+            prompt: prompt(task, book_task),
+            goal: book_task.new.goal.clone(),
+        }
+    };
+    let line = &inner.line;
+    let workspaces = &inner.host.workspaces;
+    if let Some(aside) = plan.aside {
+        workspaces.set_aside(line, aside).await?;
+    }
+    let place = workspaces.open(line, plan.attempt).await?;
+    let prompt = match workspaces.turn_context(line, plan.attempt).await? {
+        Some(context) => format!("{}\n\n{}", context.trim_end(), plan.prompt),
+        None => plan.prompt,
+    };
+    let harness = inner
+        .host
+        .harnesses
+        .get(&plan.harness)
+        .cloned()
+        .with_context(|| format!("There is no harness named {}", plan.harness))?;
+    let events = Arc::new(TaskEvents {
+        inner: inner.clone(),
+        task,
+        agent,
+        attempt: plan.attempt,
+        started: AtomicBool::new(false),
+        error: Mutex::new(None),
+    });
+    let reply = harness
+        .run(
+            AgentTurn {
+                workspace: line.workspace.clone(),
+                root: place.root,
+                session: inner.session.clone(),
+                thread: plan.thread,
+                role: ROLE.to_owned(),
+                model: plan.model,
+                effort: plan.effort,
+                profile: plan.profile,
+                instructions: RULES.to_owned(),
+                prompt,
+                goal: Some(plan.goal),
+            },
+            events.clone(),
+        )
+        .await?;
+    if let Some(error) = events
+        .error
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+    {
+        return Err(error);
+    }
+    if !events.started.swap(true, Ordering::SeqCst) {
+        inner.record(RunEvent::TurnStarted {
+            task,
+            attempt: plan.attempt.number,
+            agent,
+            thread: reply.thread.clone(),
+        })?;
+    }
+    let goal = goal(&reply);
+    inner.record(RunEvent::TurnEnded {
+        task,
+        goal: goal.clone(),
+    })?;
+    let waiting = matches!(
+        inner.book().task(task).map(|task| &task.phase),
+        Some(Phase::Waiting(_))
+    );
+    if waiting && let Goal::Stuck { reason } = goal {
+        inner.ask(
+            Some(task),
+            CardKind::Stuck,
+            format!("Task {task} is stuck"),
+            Some(reason),
+            task_choices(),
+        )?;
+    }
+    Ok(())
+}
+
+/// How a turn's goal stood: stuck when its agent said something outside the
+/// task stops it.
+fn goal(reply: &AgentReply) -> Goal {
+    if let Some(reason) = reply.text.trim_start().strip_prefix("BLOCKED:") {
+        return Goal::Stuck {
+            reason: reason.trim().to_owned(),
+        };
+    }
+    match &reply.goal {
+        Some(GoalOutcome::Met) => Goal::Met,
+        Some(GoalOutcome::Stuck(reason)) => Goal::Stuck {
+            reason: reason.clone(),
+        },
+        Some(GoalOutcome::Unchecked(reason)) => Goal::Unchecked {
+            reason: reason.clone(),
+        },
+        None => Goal::None,
+    }
+}
+
+async fn complete(inner: &Inner, task: TaskId) -> Result<()> {
+    let (attempt, message) = {
+        let book = inner.book();
+        let book_task = book.task(task).context("No such task")?;
+        (
+            book.attempt(task).context("No such task")?,
+            commit_message(task, book_task),
+        )
+    };
+    match inner
+        .host
+        .workspaces
+        .complete(&inner.line, attempt, &message)
+        .await?
+    {
+        Completed::Ready(commit) => inner.record(RunEvent::Completed { task, commit }),
+        Completed::Back(message) => inner.record(RunEvent::Back { task, message }),
+    }
+}
+
+async fn eval(inner: &Inner, task: TaskId) -> Result<()> {
+    let (attempt, commands) = {
+        let book = inner.book();
+        let book_task = book.task(task).context("No such task")?;
+        (
+            book.attempt(task).context("No such task")?,
+            book_task.new.eval.commands.clone(),
+        )
+    };
+    let _evaluating = inner.evaluating.lock().await;
+    let place = inner.host.workspaces.open(&inner.line, attempt).await?;
+    std::fs::create_dir_all(&inner.evals)
+        .with_context(|| format!("Could not create {}", inner.evals.display()))?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis());
+    for (index, command) in commands.iter().enumerate() {
+        let log = inner.evals.join(format!(
+            "t{task}.{}.{stamp}.{}.log",
+            attempt.number,
+            index + 1
+        ));
+        let run = inner
+            .host
+            .checker
+            .check(CheckJob {
+                command,
+                workspace: &inner.line.workspace,
+                worktree: &place.folder,
+                cwd: &place.root,
+                log: &log,
+            })
+            .await?;
+        if run.passed {
+            continue;
+        }
+        inner.record(RunEvent::EvalFailed {
+            task,
+            command: command.clone(),
+            ending: run.ending,
+            log,
+        })?;
+        if inner.book().failures(task, command) >= FAILURES {
+            inner.fail(task, format!("`{command}` failed {FAILURES} times"))?;
+        }
+        return Ok(());
+    }
+    inner.record(RunEvent::EvalPassed { task })
+}
+
+async fn land(inner: &Inner, task: TaskId) -> Result<()> {
+    let (attempt, message) = {
+        let book = inner.book();
+        let book_task = book.task(task).context("No such task")?;
+        (
+            book.attempt(task).context("No such task")?,
+            commit_message(task, book_task),
+        )
+    };
+    let _landing = inner.landing.lock().await;
+    let workspaces = &inner.host.workspaces;
+    match workspaces.land(&inner.line, &[attempt], &message).await? {
+        Landed::Taken(commit) => {
+            inner.record(RunEvent::Landed { task, commit })?;
+            workspaces.close(&inner.line, attempt, Keep::Nothing).await
+        }
+        // Written before it is done: the next turn sets the try aside, again
+        // if the run stopped in between.
+        Landed::Conflict { files, .. } => inner.record(RunEvent::SetAside {
+            task,
+            saved: workspaces.aside_name(&inner.line, attempt),
+            files,
+        }),
+    }
+}
+
+/// What a task's turn tells the run, and its tool calls sent to the answer
+/// whose folder it works in.
+struct TaskEvents {
+    inner: Arc<Inner>,
+    task: TaskId,
+    agent: AgentId,
+    attempt: Attempt,
+    started: AtomicBool,
+    /// The log couldn't be written when the turn started.
+    error: Mutex<Option<anyhow::Error>>,
+}
+
+impl TurnEvents for TaskEvents {
+    fn started(&self, thread: &str) {
+        if self.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Err(error) = self.inner.record(RunEvent::TurnStarted {
+            task: self.task,
+            attempt: self.attempt.number,
+            agent: self.agent,
+            thread: thread.to_owned(),
+        }) {
+            *self.error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+        }
+    }
+
+    fn ask(&self, question: Question) -> BoxFuture<'static, Option<usize>> {
+        let (reply, answer) = oneshot::channel();
+        let asked = self.inner.record_with(|book| {
+            let card = book.next_card();
+            self.inner.asks().insert(card, reply);
+            Ok((
+                RunEvent::Asked {
+                    card,
+                    task: Some(self.task),
+                    kind: CardKind::Turn,
+                    title: question.title,
+                    detail: question.detail,
+                    choices: question.choices,
+                },
+                (),
+            ))
+        });
+        match asked {
+            Ok(()) => Box::pin(async move { answer.await.ok() }),
+            Err(error) => {
+                tracing::warn!(%error, "a turn's question couldn't be put to the person");
+                Box::pin(async { None })
+            }
+        }
+    }
+
+    fn before_tool<'a>(&'a self, call: &'a ToolCall) -> BoxFuture<'a, ToolDecision> {
+        self.inner
+            .host
+            .workspaces
+            .before_tool(&self.inner.line, self.attempt, call)
+    }
+
+    fn tools_ended<'a>(&'a self, ended: &'a [ToolEnded]) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Err(error) = self
+                .inner
+                .host
+                .workspaces
+                .tools_ended(&self.inner.line, self.attempt, ended)
+                .await
+            {
+                tracing::warn!(%error, "the workspaces answer couldn't take a tool batch");
+            }
+        })
+    }
+}

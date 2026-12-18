@@ -1,0 +1,351 @@
+//! Starting a run, and the handle its host keeps to add agents and tasks,
+//! answer its cards, and pause or stop it.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context as _, Result, bail, ensure};
+use futures::channel::mpsc;
+use futures::future::BoxFuture;
+
+use super::book::{Book, Phase};
+use super::engine::{Inner, drive};
+use super::log::{CardKind, DROP_IT, RunEvent, RunLog, TRY_AGAIN};
+use super::records::{AgentId, NewAgent, NewTask, Status, TaskChange, TaskId};
+use crate::harness::{AgentHarness, Checker, RunWatcher};
+use crate::workspaces::{HostLog, Line, LineStart, Workspaces};
+
+/// What a run asks of its host.
+#[derive(Clone)]
+pub struct RunHost {
+    /// The harnesses that run agents' turns, by the key an agent names.
+    pub harnesses: HashMap<String, Arc<dyn AgentHarness>>,
+    /// Where tries work and how their work lands.
+    pub workspaces: Arc<dyn Workspaces>,
+    /// Runs the eval's commands.
+    pub checker: Arc<dyn Checker>,
+    /// Hears the run's status as it changes.
+    pub watcher: Arc<dyn RunWatcher>,
+}
+
+/// How to start a run, or start it again.
+#[derive(Clone, Debug)]
+pub struct RunStart {
+    /// The person's own checkout.
+    pub workspace: PathBuf,
+    /// The line the run adopts and lands on, which exists already.
+    pub line: String,
+    /// What names the run among the workspace's runs; its folders are made
+    /// under it.
+    pub key: String,
+    /// The session its agents' work belongs to, when it has one.
+    pub session: Option<String>,
+    /// The run's log. The eval's output goes in a folder `evals` beside it.
+    pub log: PathBuf,
+}
+
+/// Start a run, or carry on the one its log holds. Returns its handle and
+/// its loop, which the host drives until it ends: when the run is paused or
+/// stopped, or its handles are gone and nothing is left to do.
+pub async fn start(
+    host: RunHost,
+    start: RunStart,
+) -> Result<(RunHandle, BoxFuture<'static, Result<()>>)> {
+    let log = RunLog::new(start.log.clone());
+    let mut book = Book::read(log.read()?);
+    let add = |book: &mut Book, event: RunEvent| -> Result<()> {
+        log.add(&event)?;
+        book.apply(&event);
+        Ok(())
+    };
+    let fresh = book.begun.is_none();
+    match &book.begun {
+        Some(begun) => ensure!(
+            begun.line == start.line && begun.workspace == start.workspace,
+            "{} is the log of a run on {}, not {}",
+            log.path().display(),
+            begun.line,
+            start.line
+        ),
+        None => add(
+            &mut book,
+            RunEvent::Started {
+                workspace: start.workspace.clone(),
+                line: start.line.clone(),
+                key: start.key.clone(),
+                session: start.session.clone(),
+            },
+        )?,
+    }
+    let host_log = {
+        let log = log.clone();
+        HostLog::new(move |record| {
+            log.add(&RunEvent::Host {
+                kind: record.kind.clone(),
+                body: record.body.clone(),
+            })
+        })
+    };
+    let line = match book.adopted.clone() {
+        Some((base, folder)) => Line {
+            workspace: start.workspace.clone(),
+            name: start.line.clone(),
+            base,
+            folder,
+            log: host_log,
+        },
+        None => {
+            let line = host
+                .workspaces
+                .adopt(&LineStart {
+                    workspace: start.workspace.clone(),
+                    name: start.line.clone(),
+                    base: None,
+                    key: start.key.clone(),
+                    log: host_log,
+                })
+                .await?;
+            add(
+                &mut book,
+                RunEvent::Adopted {
+                    base: line.base.clone(),
+                    folder: line.folder.clone(),
+                },
+            )?;
+            line
+        }
+    };
+    if !fresh {
+        add(&mut book, RunEvent::Resumed)?;
+    }
+    host.workspaces.recover(&line, &book.host).await?;
+    let session = book.begun.as_ref().and_then(|begun| begun.session.clone());
+    let evals = start
+        .log
+        .parent()
+        .map_or_else(|| PathBuf::from("evals"), |folder| folder.join("evals"));
+    let inner = Arc::new(Inner::new(host, line, session, log, evals, book));
+    inner.tell();
+    let (wake, woken) = mpsc::unbounded();
+    let driver = Box::pin(drive(inner.clone(), woken));
+    Ok((RunHandle { inner, wake }, driver))
+}
+
+/// What a host keeps of a run: it adds agents and tasks, answers cards, and
+/// pauses or stops the run. Clones share the run.
+#[derive(Clone)]
+pub struct RunHandle {
+    inner: Arc<Inner>,
+    wake: mpsc::UnboundedSender<()>,
+}
+
+impl RunHandle {
+    /// How the run stands now.
+    #[must_use]
+    pub fn status(&self) -> Status {
+        self.inner.book().status(&self.inner.line.name)
+    }
+
+    /// The line the run lands on.
+    #[must_use]
+    pub fn line(&self) -> &Line {
+        &self.inner.line
+    }
+
+    /// Add an agent, idle until a task is assigned to it. Refused without a
+    /// name, or with a harness the host doesn't have.
+    pub async fn add_agent(&self, agent: NewAgent) -> Result<AgentId> {
+        ensure!(!agent.name.trim().is_empty(), "An agent needs a name");
+        ensure!(
+            self.inner.host.harnesses.contains_key(&agent.harness),
+            "There is no harness named {}",
+            agent.harness
+        );
+        ensure!(!agent.model.trim().is_empty(), "An agent needs a model");
+        let id = self.inner.record_with(|book| {
+            let id = book.next_agent();
+            Ok((
+                RunEvent::AgentAdded {
+                    agent: id,
+                    new: agent,
+                },
+                id,
+            ))
+        })?;
+        self.wake();
+        Ok(id)
+    }
+
+    /// Add a task, queued until it is assigned. Refused with no sentence or
+    /// no goal.
+    pub async fn add_task(&self, task: NewTask) -> Result<TaskId> {
+        ensure!(!task.sentence.trim().is_empty(), "A task needs a sentence");
+        ensure!(!task.goal.trim().is_empty(), "A task needs a goal");
+        let id = self.inner.record_with(|book| {
+            let id = book.next_task();
+            Ok((
+                RunEvent::TaskAdded {
+                    task: id,
+                    new: task,
+                },
+                id,
+            ))
+        })?;
+        self.wake();
+        Ok(id)
+    }
+
+    /// Change a task. Its agent hears of it once its turn under way ends.
+    /// Refused for a task that has landed, is landing or was dropped, and
+    /// for an empty goal.
+    pub async fn change_task(&self, task: TaskId, change: TaskChange) -> Result<()> {
+        if let Some(goal) = &change.goal {
+            ensure!(!goal.trim().is_empty(), "A task needs a goal");
+        }
+        if let Some(sentence) = &change.sentence {
+            ensure!(!sentence.trim().is_empty(), "A task needs a sentence");
+        }
+        self.inner.record_with(|book| {
+            let book_task = book
+                .task(task)
+                .with_context(|| format!("There is no task {task}"))?;
+            match book_task.phase {
+                Phase::Landing => bail!("Task {task} is landing"),
+                Phase::Landed(_) => bail!("Task {task} has landed"),
+                Phase::Dropped => bail!("Task {task} was dropped"),
+                _ => Ok((RunEvent::TaskChanged { task, change }, ())),
+            }
+        })?;
+        self.wake();
+        Ok(())
+    }
+
+    /// Drop a task. A turn under way on it stops, and its try is closed with
+    /// its work kept. Refused for a task that has landed or is landing.
+    pub async fn drop_task(&self, task: TaskId) -> Result<()> {
+        let dropped = self
+            .inner
+            .book()
+            .task(task)
+            .is_some_and(|book_task| book_task.phase == Phase::Dropped);
+        if dropped {
+            return Ok(());
+        }
+        let open = self.inner.record_with(|book| {
+            let book_task = book
+                .task(task)
+                .with_context(|| format!("There is no task {task}"))?;
+            let open = match book_task.phase {
+                Phase::Landing => bail!("Task {task} is landing"),
+                Phase::Landed(_) => bail!("Task {task} has landed"),
+                Phase::Queued => false,
+                _ => true,
+            };
+            Ok((RunEvent::TaskDropped { task }, open))
+        })?;
+        let worker = self.inner.workers().get(&task).cloned();
+        match worker {
+            // The loop puts its try away once it has stopped.
+            Some(worker) => worker.abort(),
+            None if open => self.inner.put_away(task).await?,
+            None => {}
+        }
+        self.wake();
+        Ok(())
+    }
+
+    /// Give a task to an agent. It waits behind the agent's earlier tasks,
+    /// in the order they were assigned. Refused for a task under way with
+    /// another agent, or one that is over.
+    pub async fn assign(&self, task: TaskId, agent: AgentId) -> Result<()> {
+        let already = self
+            .inner
+            .book()
+            .task(task)
+            .is_some_and(|book_task| book_task.agent == Some(agent));
+        if already {
+            return Ok(());
+        }
+        let working = self.inner.workers().contains_key(&task);
+        self.inner.record_with(|book| {
+            ensure!(book.agent(agent).is_some(), "There is no agent {agent}");
+            let book_task = book
+                .task(task)
+                .with_context(|| format!("There is no task {task}"))?;
+            match book_task.phase {
+                Phase::Landed(_) => bail!("Task {task} has landed"),
+                Phase::Dropped => bail!("Task {task} was dropped"),
+                Phase::Queued if !working => Ok((RunEvent::Assigned { task, agent }, ())),
+                _ => bail!(
+                    "Task {task} is under way with agent {}",
+                    book_task
+                        .agent
+                        .map_or_else(String::new, |agent| agent.to_string())
+                ),
+            }
+        })?;
+        self.wake();
+        Ok(())
+    }
+
+    /// Start no new turn. The run stops once the turns under way end, and a
+    /// later start carries on.
+    pub fn pause(&self) {
+        if self.inner.pause()
+            && let Err(error) = self.inner.record(RunEvent::Paused)
+        {
+            tracing::warn!(%error, "the run's pause wasn't written");
+        }
+        self.wake();
+    }
+
+    /// Stop the turns under way now. A later start carries on, with each
+    /// turn that was under way started again.
+    pub fn stop(&self) {
+        if self.inner.stop() {
+            for worker in self.inner.workers().values() {
+                worker.abort();
+            }
+            self.inner.asks().clear();
+            if let Err(error) = self.inner.record(RunEvent::Stopped) {
+                tracing::warn!(%error, "the run's stop wasn't written");
+            }
+        }
+        self.wake();
+    }
+
+    /// Answer a card with the index of one of its choices.
+    pub async fn answer(&self, card: u64, choice: usize) -> Result<()> {
+        let (task, kind) = self.inner.record_with(|book| {
+            let (open, kind) = book
+                .card(card)
+                .with_context(|| format!("There is no open card {card}"))?;
+            ensure!(
+                choice < open.choices.len(),
+                "Card {card} has no choice {choice}"
+            );
+            Ok((RunEvent::Answered { card, choice }, (open.task, kind)))
+        })?;
+        match (kind, task) {
+            (CardKind::Turn, _) => {
+                if let Some(reply) = self.inner.asks().remove(&card) {
+                    let _ = reply.send(choice);
+                }
+            }
+            (CardKind::Stuck | CardKind::Failed, Some(task)) if choice == TRY_AGAIN => {
+                self.inner.record(RunEvent::Retried { task })?;
+            }
+            (CardKind::Stuck | CardKind::Failed, Some(task)) if choice == DROP_IT => {
+                self.drop_task(task).await?;
+            }
+            (CardKind::Stuck | CardKind::Failed, _) => {}
+        }
+        self.wake();
+        Ok(())
+    }
+
+    fn wake(&self) {
+        let _ = self.wake.unbounded_send(());
+    }
+}

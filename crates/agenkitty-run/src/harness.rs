@@ -164,7 +164,17 @@ pub trait Checker: Send + Sync {
     fn check<'a>(&'a self, job: CheckJob<'a>) -> BoxFuture<'a, Result<CheckRun>>;
 }
 
-/// Hears the whole state of a run on every change.
+/// Hears the whole state of a run on every change: a plan run's through
+/// [`status`](Self::status), a run that starts empty
+/// ([`run`](crate::run)) through [`run_status`](Self::run_status). Each
+/// does nothing unless the watcher says otherwise. A watcher never calls
+/// back into its run.
 pub trait RunWatcher: Send + Sync {
-    fn status(&self, status: &PlanRunStatus);
+    fn status(&self, status: &PlanRunStatus) {
+        let _ = status;
+    }
+
+    fn run_status(&self, status: &crate::run::Status) {
+        let _ = status;
+    }
 }

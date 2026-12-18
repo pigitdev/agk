@@ -24,13 +24,15 @@ use tokio::sync::{mpsc, oneshot};
 use crate::plan::draft::plans_dir_inside;
 use crate::tools::session::redact_text;
 
-use super::git::{self, Taken};
 use super::goal_check::{self, GoalCheck, GoalVerdict};
 use super::log::{Ended, Progress, ReplanKind, RunEvent, RunLog, Setup};
 use super::recover::{self, Coordinator, Failing, Limits, Recovery, Replan, ReplanCause};
 use super::script::{ScriptTask, Step, plan_steps};
 use super::task::{self, Crew, Finished, Job, Why};
-use agenkitty_run::{AgentHarness, CheckJob, Checker, Question, RunWatcher, Unstarted};
+use agenkitty_run::{
+    AgentHarness, Attempt, CheckJob, Checker, Keep, Landed, Line, LineStart, Question, RunWatcher,
+    Unstarted, Workspace, Workspaces,
+};
 
 /// What a run hears while it goes.
 pub(super) enum Control {
@@ -80,9 +82,9 @@ pub struct RunHost {
     pub harness: Arc<dyn AgentHarness>,
     pub checker: Arc<dyn Checker>,
     pub watcher: Arc<dyn RunWatcher>,
-    /// The folder a new run makes its worktrees under, outside the
-    /// repository. A run that carries on keeps the folder it started with.
-    pub worktrees: Option<PathBuf>,
+    /// Where the run's tasks work and how their work lands: agk's own
+    /// answer is [`agenkitty_run::GitWorktrees`].
+    pub workspaces: Arc<dyn Workspaces>,
     /// Where agk keeps the plans it trusts. A plan its coordinator rewrote
     /// stays trusted.
     pub trust: Option<crate::plan::PlanTrust>,
@@ -177,7 +179,8 @@ struct GroupContext<'a> {
     coordinator: &'a Arc<Coordinator>,
     plan: &'a Plan,
     setup: &'a Setup,
-    plan_tree: &'a Path,
+    /// The line's own folder.
+    plan_tree: &'a Workspace,
     tasks: &'a [ScriptTask],
 }
 
@@ -334,10 +337,9 @@ impl PlanRun {
         }
         if state == RunState::Done
             && let Some(setup) = &self.progress.setup
-            && let Ok((repo, _)) = git::locate(&self.request.workspace).await
         {
-            let plan_tree = setup.worktrees.join("plan");
-            if let Err(error) = git::remove_worktree(&repo, &plan_tree, None).await {
+            let line = line_of(&self.request.workspace, setup);
+            if let Err(error) = self.host.workspaces.end(&line).await {
                 tracing::warn!(%error, "could not remove the plan's worktree");
             }
         }
@@ -386,22 +388,18 @@ impl PlanRun {
         self.status.state = RunState::Running;
         self.publish();
 
-        let (repo, prefix) = git::locate(&self.request.workspace).await?;
         let setup = match self.progress.setup.clone() {
             Some(setup) => {
                 self.record(RunEvent::Resumed)?;
                 self.status.note = None;
                 setup
             }
-            None => self.set_up(&repo).await?,
+            None => self.set_up().await?,
         };
         self.status.branch = Some(setup.branch.clone());
         self.edit_plan(|text| set_field_in_text(text, "state", "running"));
-        let plan_tree = setup.worktrees.join("plan");
-        git::worktree(&repo, &plan_tree, &setup.branch, &setup.base).await?;
-        let plan_tree = plan_tree
-            .canonicalize()
-            .with_context(|| format!("Could not find {}", plan_tree.display()))?;
+        let line = line_of(&self.request.workspace, &setup);
+        let plan_tree = self.host.workspaces.checkout(&line).await?;
         self.offered = self.host.harness.models(&self.request.workspace).await;
         let coordinator = Arc::new(Coordinator {
             harness: self.host.harness.clone(),
@@ -414,10 +412,9 @@ impl PlanRun {
             harness: self.host.harness.clone(),
             session: setup.session.clone(),
             profile: setup.profile,
-            repo,
-            prefix,
+            workspaces: self.host.workspaces.clone(),
+            line,
             workspace: self.request.workspace.clone(),
-            branch: setup.branch.clone(),
             control: self.control_tx.clone(),
             plan_title: plan.title.clone(),
             goal: plan.goal.clone(),
@@ -498,11 +495,17 @@ impl PlanRun {
             .with_context(|| format!("Could not read {}", self.markdown.display()))?;
         let current =
             parse(&markdown).map_err(|error| anyhow!("The plan doesn't parse: {error}"))?;
-        let root = at.plan_tree.join(&at.crew.prefix);
+        // What landed is told when it can be.
+        let history = at
+            .crew
+            .workspaces
+            .history(&at.crew.line)
+            .await
+            .unwrap_or_default();
         let check = GoalCheck {
             plan: &current,
-            tree: at.plan_tree,
-            root: &root,
+            history: &history,
+            root: &at.plan_tree.root,
             base: &at.setup.base,
             checks: self
                 .progress
@@ -616,14 +619,9 @@ impl PlanRun {
         Ok(())
     }
 
-    /// Start the plan's branch, from `HEAD` or from the `base` its draft
-    /// names, and record where the run keeps its worktrees.
-    async fn set_up(&mut self, repo: &Path) -> Result<Setup> {
-        let root = self
-            .host
-            .worktrees
-            .clone()
-            .context("agk has no folder for plan worktrees; set AGK_DATA_DIR")?;
+    /// Start the plan's line, from `HEAD` or from the `base` its draft
+    /// names, and record where the run keeps its folders.
+    async fn set_up(&mut self) -> Result<Setup> {
         // A goal handed from its session brings the session's work: its
         // commit, or a snapshot of it (RFC-123). A plan that ran before
         // has a branch, and starts again from `HEAD`.
@@ -636,31 +634,26 @@ impl PlanRun {
             Some(base) if base.is_empty() || !base.chars().all(|c| c.is_ascii_hexdigit()) => {
                 bail!("The plan starts from {base}, which isn't a commit id")
             }
-            Some(base) => git::git(
-                repo,
-                &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
-            )
-            .await
-            .with_context(|| format!("The plan starts from {base}, which isn't a commit here"))?,
-            None => git::head(&self.request.workspace).await?,
+            base => base,
         };
-        let branch = format!("plan/{}", self.request.slug);
-        let worktrees = root.join(repo_key(repo)).join(&self.request.slug);
-        if worktrees.exists() {
-            bail!(
-                "{} is left from an earlier run of this plan; remove it to start again",
-                worktrees.display()
-            );
-        }
-        git::create_branch(repo, &branch, &base).await?;
-        std::fs::create_dir_all(&worktrees)
-            .with_context(|| format!("Could not create {}", worktrees.display()))?;
+        let line = self
+            .host
+            .workspaces
+            .begin(&LineStart {
+                workspace: self.request.workspace.clone(),
+                name: format!("plan/{}", self.request.slug),
+                base,
+                key: self.request.slug.clone(),
+            })
+            .await?;
+        let branch = line.name.clone();
+        let base = line.base.clone();
         let setup = Setup {
             session: self.request.session.clone(),
             profile: self.request.profile,
-            branch: branch.clone(),
-            base: base.clone(),
-            worktrees,
+            branch: line.name,
+            base: line.base,
+            worktrees: line.folder,
         };
         self.record(RunEvent::Started {
             session: setup.session.clone(),
@@ -680,10 +673,7 @@ impl PlanRun {
             let session = setup.session.clone();
             self.edit_plan(|text| set_field_in_text(text, "session", &session));
         }
-        self.note(&format!(
-            "Started on {branch}{NOTE_META}{}",
-            git::short(&base)
-        ));
+        self.note(&format!("Started on {branch}{NOTE_META}{}", short(&base)));
         Ok(setup)
     }
 
@@ -692,10 +682,7 @@ impl PlanRun {
             if let Some(flow) = self.run_tasks(at).await? {
                 return Ok(flow);
             }
-            match self
-                .take_group(at.plan, at.setup, at.plan_tree, name, at.tasks)
-                .await?
-            {
+            match self.take_group(at.crew, at.plan, name, at.tasks).await? {
                 Flow::Again => {}
                 flow => return Ok(flow),
             }
@@ -739,7 +726,7 @@ impl PlanRun {
                 let Some(script) = at.tasks.iter().find(|task| task.number == number) else {
                     continue;
                 };
-                let job = self.job(at.plan, at.setup, script, why);
+                let job = self.job(at.plan, script, why);
                 let effort = job.effort.as_str();
                 let model = job.model.clone();
                 self.set_task(number, |task| {
@@ -792,7 +779,7 @@ impl PlanRun {
         Ok(None)
     }
 
-    fn job(&self, plan: &Plan, setup: &Setup, script: &ScriptTask, why: Why) -> Job {
+    fn job(&self, plan: &Plan, script: &ScriptTask, why: Why) -> Job {
         let task = plan
             .groups
             .iter()
@@ -851,8 +838,7 @@ impl PlanRun {
             goal,
             model,
             effort,
-            worktree: setup.worktrees.join(format!("t{}", script.number)),
-            branch: task_branch(&setup.branch, script.number),
+            attempt: self.attempt(script.number),
             thread: progress.and_then(|progress| progress.thread.clone()),
             why,
             recovered: recovery.map(|recovery| recovery.why),
@@ -979,14 +965,9 @@ impl PlanRun {
         let Some(script) = at.tasks.iter().find(|task| task.number == number) else {
             return;
         };
-        let job = self.job(at.plan, at.setup, script, Why::Fresh);
-        let own = job.worktree.join(&at.crew.prefix);
-        let root = if own.is_dir() {
-            own
-        } else {
-            at.plan_tree.join(&at.crew.prefix)
-        };
-        let failing = Failing {
+        let job = self.job(at.plan, script, Why::Fresh);
+        let attempt = job.attempt;
+        let mut failing = Failing {
             number,
             title: job.title,
             brief: job.brief,
@@ -995,7 +976,8 @@ impl PlanRun {
             errors: progress.errors.clone(),
             blocked: progress.blocked,
             unstarted: progress.unstarted,
-            root,
+            // The task's own folder when it has one, else the line's.
+            root: at.plan_tree.root.clone(),
         };
         let limits = Limits::new(at.plan, &self.offered, &self.progress.unavailable);
         let coordinator = at.coordinator.clone();
@@ -1005,7 +987,12 @@ impl PlanRun {
             task.note = Some("The coordinator looks at why it failed".to_owned());
         });
         self.looking.insert(number);
+        let workspaces = at.crew.workspaces.clone();
+        let line = at.crew.line.clone();
         recovering.push(Box::pin(async move {
+            if let Ok(Some(own)) = workspaces.find(&line, attempt).await {
+                failing.root = own.root;
+            }
             let outcome = recover::recover(&coordinator, &plan, &failing, &limits).await;
             (number, outcome)
         }));
@@ -1166,7 +1153,7 @@ impl PlanRun {
                 .as_ref()
                 .map(|recovery| recovery.why.clone()),
             cause: pending.cause.clone(),
-            root: at.plan_tree.join(&at.crew.prefix),
+            root: at.plan_tree.root.clone(),
         };
         self.publish();
         let coordinator = at.coordinator.clone();
@@ -1278,13 +1265,15 @@ impl PlanRun {
             why: why.clone(),
             waits,
         })?;
-        if let Ok((repo, _)) = git::locate(&self.request.workspace).await {
-            for task in unfinished {
-                let worktree = at.setup.worktrees.join(format!("t{task}"));
-                let branch = task_branch(&at.setup.branch, task);
-                if let Err(error) = git::remove_worktree(&repo, &worktree, Some(&branch)).await {
-                    tracing::warn!(%error, "could not remove a task's worktree");
-                }
+        for task in unfinished {
+            let attempt = self.attempt(task);
+            if let Err(error) = at
+                .crew
+                .workspaces
+                .close(&at.crew.line, attempt, Keep::Nothing)
+                .await
+            {
+                tracing::warn!(%error, "could not remove a task's worktree");
             }
         }
         self.cards.clear();
@@ -1333,12 +1322,11 @@ impl PlanRun {
         Ok(())
     }
 
-    /// Put the group's work on the plan's branch in one commit.
+    /// Put the group's work on the plan's line in one change.
     async fn take_group(
         &mut self,
+        crew: &Crew,
         plan: &Plan,
-        setup: &Setup,
-        plan_tree: &Path,
         name: &str,
         group: &[ScriptTask],
     ) -> Result<Flow> {
@@ -1361,14 +1349,7 @@ impl PlanRun {
                         && !aside.iter().any(|(task, _)| task == number)
                 })
                 .collect();
-            let mut work = Vec::new();
-            for number in &kept {
-                let branch = task_branch(&setup.branch, *number);
-                work.push((
-                    *number,
-                    git::task_commits(plan_tree, &setup.branch, &branch).await?,
-                ));
-            }
+            let attempts: Vec<Attempt> = kept.iter().map(|number| self.attempt(*number)).collect();
             let titles: Vec<String> = kept
                 .iter()
                 .filter_map(|number| title_of(plan, *number))
@@ -1378,8 +1359,12 @@ impl PlanRun {
             } else {
                 format!("Group {name}: {}", titles.join("; "))
             };
-            match git::take_group(plan_tree, &work, &message).await? {
-                Taken::Committed(commit) if aside.is_empty() => {
+            match crew
+                .workspaces
+                .land(&crew.line, &attempts, &message)
+                .await?
+            {
+                Landed::Taken(commit) if aside.is_empty() => {
                     self.record(RunEvent::GroupTaken {
                         group: name.to_owned(),
                         commit: commit.clone(),
@@ -1398,14 +1383,14 @@ impl PlanRun {
                     }
                     let taken = commit.as_deref().map_or_else(
                         || "no changes".to_owned(),
-                        |commit| git::short(commit).to_owned(),
+                        |commit| short(commit).to_owned(),
                     );
                     self.note(&format!("Taken: group {name}{NOTE_META}{taken}"));
                     self.publish();
-                    self.clear_worktrees(setup, group).await;
+                    self.clear_worktrees(crew, group).await;
                     return Ok(Flow::Continue);
                 }
-                Taken::Committed(commit) => {
+                Landed::Taken(commit) => {
                     self.record(RunEvent::GroupPartTaken {
                         group: name.to_owned(),
                         commit: commit.clone(),
@@ -1417,29 +1402,18 @@ impl PlanRun {
                         .filter(|task| kept.contains(&task.number))
                         .cloned()
                         .collect();
-                    self.clear_worktrees(setup, &taken).await;
-                    let repo = git::locate(&self.request.workspace).await.ok();
+                    self.clear_worktrees(crew, &taken).await;
                     for (number, files) in std::mem::take(&mut aside) {
-                        let tries = self
-                            .progress
-                            .tasks
-                            .get(&number)
-                            .map_or(0, |progress| progress.set_aside_count)
-                            + 1;
-                        let branch = task_branch(&setup.branch, number);
-                        let saved = format!("{branch}.try{tries}");
+                        // Named before it is recorded, and set aside after.
+                        let attempt = self.attempt(number);
+                        let saved = crew.workspaces.aside_name(&crew.line, attempt);
                         self.record(RunEvent::TaskSetAside {
                             task: number,
                             saved: Some(saved.clone()),
                             files: files.clone(),
                         })?;
-                        if let Some((repo, _)) = &repo {
-                            let worktree = setup.worktrees.join(format!("t{number}"));
-                            if let Err(error) =
-                                git::set_aside(repo, &worktree, &branch, &saved).await
-                            {
-                                tracing::warn!(%error, "could not set a task's work aside");
-                            }
+                        if let Err(error) = crew.workspaces.set_aside(&crew.line, attempt).await {
+                            tracing::warn!(%error, "could not set a task's work aside");
                         }
                         let shown = if files.is_empty() {
                             String::new()
@@ -1448,7 +1422,7 @@ impl PlanRun {
                         };
                         let part = commit.as_deref().map_or_else(
                             || "no changes".to_owned(),
-                            |commit| git::short(commit).to_owned(),
+                            |commit| short(commit).to_owned(),
                         );
                         self.note_with(
                             ProgressKind::Moved,
@@ -1468,7 +1442,8 @@ impl PlanRun {
                     self.publish();
                     return Ok(Flow::Again);
                 }
-                Taken::Conflict { task, files } => {
+                Landed::Conflict { attempt, files } => {
+                    let task = attempt.task;
                     let tried = self
                         .progress
                         .tasks
@@ -1509,6 +1484,20 @@ impl PlanRun {
         }
     }
 
+    /// The try task `number` is on: a new one each time its work was set
+    /// aside.
+    fn attempt(&self, number: u32) -> Attempt {
+        let set_aside = self
+            .progress
+            .tasks
+            .get(&number)
+            .map_or(0, |progress| progress.set_aside_count);
+        Attempt {
+            task: number,
+            number: set_aside + 1,
+        }
+    }
+
     /// Mark `tasks` taken in the plan and its status.
     fn mark_taken(&mut self, tasks: &[u32]) {
         for number in tasks {
@@ -1518,18 +1507,17 @@ impl PlanRun {
         }
     }
 
-    /// Take away the worktrees of `tasks`, whose work is on the plan's
-    /// branch now, and their branches. A dropped task keeps its branch: its
-    /// work isn't anywhere else.
-    async fn clear_worktrees(&self, setup: &Setup, tasks: &[ScriptTask]) {
-        let Ok((repo, _)) = git::locate(&self.request.workspace).await else {
-            return;
-        };
+    /// Take away the folders of `tasks`, whose work is on the plan's line
+    /// now. A dropped task keeps its work: it isn't anywhere else.
+    async fn clear_worktrees(&self, crew: &Crew, tasks: &[ScriptTask]) {
         for task in tasks {
-            let worktree = setup.worktrees.join(format!("t{}", task.number));
-            let branch = task_branch(&setup.branch, task.number);
-            let branch = (!self.dropped(task.number)).then_some(branch.as_str());
-            if let Err(error) = git::remove_worktree(&repo, &worktree, branch).await {
+            let keep = if self.dropped(task.number) {
+                Keep::Work
+            } else {
+                Keep::Nothing
+            };
+            let attempt = self.attempt(task.number);
+            if let Err(error) = crew.workspaces.close(&crew.line, attempt, keep).await {
                 tracing::warn!(%error, "could not remove a task's worktree");
             }
         }
@@ -1542,10 +1530,9 @@ impl PlanRun {
         index: usize,
         command: &str,
         setup: &Setup,
-        plan_tree: &Path,
+        plan_tree: &Workspace,
     ) -> Result<Flow> {
         let workspace = self.request.workspace.clone();
-        let cwd = plan_tree.join(&crew.prefix);
         let log = setup.worktrees.join(format!("check-{}.log", index + 1));
         let checker = self.host.checker.clone();
         // A failed check goes to an agent to fix once, then runs again;
@@ -1557,8 +1544,8 @@ impl PlanRun {
             let job = CheckJob {
                 command,
                 workspace: &workspace,
-                worktree: plan_tree,
-                cwd: &cwd,
+                worktree: &plan_tree.folder,
+                cwd: &plan_tree.root,
                 log: &log,
             };
             let check = checker.check(job);
@@ -1601,7 +1588,7 @@ impl PlanRun {
                     output: std::fs::read(&log)
                         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                         .unwrap_or_default(),
-                    worktree: plan_tree.to_path_buf(),
+                    place: plan_tree.clone(),
                     model: plan.front_matter.coordinator.model.clone(),
                     effort: plan.front_matter.coordinator.effort,
                 };
@@ -1693,7 +1680,7 @@ impl PlanRun {
                 })?;
                 let fixed = commit.as_deref().map_or_else(
                     || "no changes".to_owned(),
-                    |commit| git::short(commit).to_owned(),
+                    |commit| short(commit).to_owned(),
                 );
                 self.note(&format!(
                     "Taken: a fix for the check `{command}`{NOTE_META}{fixed}"
@@ -2011,35 +1998,12 @@ fn one_line(text: &str) -> String {
 
 /// The branch a task works on. Not under `plan/<slug>/`: git can't have a
 /// branch and a folder of branches by the same name.
-fn task_branch(plan_branch: &str, number: u32) -> String {
-    format!("{plan_branch}.t{number}")
-}
-
 fn title_of(plan: &Plan, number: u32) -> Option<String> {
     plan.groups
         .iter()
         .flat_map(|group| &group.tasks)
         .find(|task| task.number == number)
         .map(|task| task.title.clone())
-}
-
-/// A folder name for a repository's worktrees: its own name, and a hash of
-/// where it is so two checkouts of one name don't share.
-fn repo_key(repo: &Path) -> String {
-    let name = repo
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .unwrap_or("repo");
-    // FNV-1a: stable across builds, unlike the standard hasher.
-    let hash = repo
-        .as_os_str()
-        .as_encoded_bytes()
-        .iter()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
-        });
-    format!("{name}-{:08x}", hash as u32)
 }
 
 /// The run's state as its log tells it, without reading the script: for a
@@ -2172,4 +2136,19 @@ fn status_of(
         error: progress.error.clone(),
         note: progress.note.clone(),
     }
+}
+
+/// The run's line, as its log's first line keeps it.
+fn line_of(workspace: &Path, setup: &Setup) -> Line {
+    Line {
+        workspace: workspace.to_path_buf(),
+        name: setup.branch.clone(),
+        base: setup.base.clone(),
+        folder: setup.worktrees.clone(),
+    }
+}
+
+/// The first characters of a change's id, as people write a commit's.
+pub(super) fn short(id: &str) -> &str {
+    id.char_indices().nth(7).map_or(id, |(at, _)| &id[..at])
 }

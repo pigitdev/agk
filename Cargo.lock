@@ -90,6 +90,8 @@ dependencies = [
  "agk-core",
  "anyhow",
  "futures",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

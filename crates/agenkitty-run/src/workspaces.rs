@@ -1,0 +1,173 @@
+//! Where a run's agents work and how their work lands, named for the moments
+//! of a run rather than for a mechanism. The run decides when; the answer
+//! decides how.
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use futures::future::BoxFuture;
+
+/// Gives a run's tasks somewhere to work, keeps what they did, and lands it
+/// on the line the run builds.
+///
+/// An answer never changes the person's own checkout: its `HEAD`, its index
+/// and its working files are the same after any call as before it.
+pub trait Workspaces: Send + Sync {
+    // The line a run lands on.
+
+    /// Start a run's line from `start.base`, or from the workspace's current
+    /// commit. Fails when the line exists, or when its folder is left from an
+    /// earlier run.
+    fn begin<'a>(&'a self, start: &'a LineStart) -> BoxFuture<'a, Result<Line>>;
+
+    /// The line's own folder, where checks and fixes run. Made when missing,
+    /// kept when there. Called each time a run starts or carries on.
+    fn checkout<'a>(&'a self, line: &'a Line) -> BoxFuture<'a, Result<Workspace>>;
+
+    /// What has landed on the line since it began, for the model that checks
+    /// the run's goal.
+    fn history<'a>(&'a self, line: &'a Line) -> BoxFuture<'a, Result<History>>;
+
+    /// Keep what a fix changed in the line's folder. `None` when nothing
+    /// changed.
+    fn keep_fix<'a>(
+        &'a self,
+        line: &'a Line,
+        message: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>>>;
+
+    /// The run is done. Its own folder goes; the line stays.
+    fn end<'a>(&'a self, line: &'a Line) -> BoxFuture<'a, Result<()>>;
+
+    // One try at a task.
+
+    /// A folder for this try, standing on the line. Made when missing, kept
+    /// with its work when there.
+    fn open<'a>(&'a self, line: &'a Line, attempt: Attempt) -> BoxFuture<'a, Result<Workspace>>;
+
+    /// The try's folder as it stands, without making one: `None` when it has
+    /// none now.
+    fn find<'a>(
+        &'a self,
+        line: &'a Line,
+        attempt: Attempt,
+    ) -> BoxFuture<'a, Result<Option<Workspace>>>;
+
+    /// The try's turn ended. Keep its work. `Ready(None)` when nothing
+    /// changed. `Back` hands the agent something to do first; the default
+    /// answer never does.
+    fn complete<'a>(
+        &'a self,
+        line: &'a Line,
+        attempt: Attempt,
+        message: &'a str,
+    ) -> BoxFuture<'a, Result<Completed>>;
+
+    /// Put the kept work of these tries on the line, in order, as one change.
+    /// On a conflict nothing changes, and the try and its files are named.
+    fn land<'a>(
+        &'a self,
+        line: &'a Line,
+        attempts: &'a [Attempt],
+        message: &'a str,
+    ) -> BoxFuture<'a, Result<Landed>>;
+
+    /// The name a try's work is kept under when it is set aside. Pure, so the
+    /// run can write its log line before it acts.
+    fn aside_name(&self, line: &Line, attempt: Attempt) -> String;
+
+    /// Keep this try's work under [`Workspaces::aside_name`] and free its
+    /// folder, so the next try starts from the line.
+    fn set_aside<'a>(&'a self, line: &'a Line, attempt: Attempt) -> BoxFuture<'a, Result<()>>;
+
+    /// The try's folder goes. With [`Keep::Work`] its kept work stays
+    /// reachable.
+    fn close<'a>(
+        &'a self,
+        line: &'a Line,
+        attempt: Attempt,
+        keep: Keep,
+    ) -> BoxFuture<'a, Result<()>>;
+}
+
+/// How to start a run's line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineStart {
+    /// The person's own checkout.
+    pub workspace: PathBuf,
+    /// The line's name, such as `plan/<slug>`.
+    pub name: String,
+    /// A commit id to start from, or `None` for the workspace's current
+    /// commit.
+    pub base: Option<String>,
+    /// What names the run among the workspace's runs, such as its slug; its
+    /// folders are made under it.
+    pub key: String,
+}
+
+/// A run's line, as its log keeps it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Line {
+    /// The person's own checkout.
+    pub workspace: PathBuf,
+    pub name: String,
+    /// The commit the line started from.
+    pub base: String,
+    /// Where the run's folders are.
+    pub folder: PathBuf,
+}
+
+/// One try at a task: its number in the plan, and which try it is, counted
+/// from 1. A new try starts when the last one's work is set aside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Attempt {
+    pub task: u32,
+    pub number: u32,
+}
+
+/// A folder an agent or a check works in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Workspace {
+    /// The whole folder, which a check may write in.
+    pub folder: PathBuf,
+    /// Where the work happens: the workspace's own folder inside it.
+    pub root: PathBuf,
+}
+
+/// What a try's turn came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Completed {
+    /// Its work is kept under this id, or it changed nothing.
+    Ready(Option<String>),
+    /// The agent has this to do before its work is kept.
+    Back(String),
+}
+
+/// What landing tries came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Landed {
+    /// The change's id, or `None` when nothing changed.
+    Taken(Option<String>),
+    /// This try's work doesn't apply on top of the others'. Nothing changed.
+    Conflict {
+        attempt: Attempt,
+        files: Vec<String>,
+    },
+}
+
+/// What stays of a try when its folder goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keep {
+    Work,
+    Nothing,
+}
+
+/// What has landed on a line, as a person reads it. Either part is empty
+/// when nothing landed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct History {
+    /// The changes, one line each, newest first.
+    pub changes: String,
+    /// What they changed, file by file.
+    pub changed: String,
+}

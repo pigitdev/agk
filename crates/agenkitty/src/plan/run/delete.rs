@@ -11,9 +11,9 @@ use agenkitty_core::plan::is_valid_slug;
 use anyhow::{Context, Result, ensure};
 
 use super::engine::{RunLock, plan_files};
-use super::git;
 use super::log::Progress;
 use super::log::RunLog;
+use agenkitty_run::git;
 
 /// What deleting a plan kept.
 #[derive(Debug, Default, PartialEq, Eq)]

@@ -10,7 +10,6 @@ mod agk;
 mod check;
 mod delete;
 mod engine;
-mod git;
 mod goal_check;
 mod hub;
 mod log;
@@ -18,15 +17,15 @@ mod recover;
 mod script;
 mod task;
 
+pub(crate) use agenkitty_run::git::work_base;
 pub use agenkitty_run::{
-    AgentHarness, AgentReply, AgentTurn, CheckJob, CheckRun, Checker, GoalOutcome, Question,
-    RunWatcher, TurnEvents, Unstarted,
+    AgentHarness, AgentReply, AgentTurn, CheckJob, CheckRun, Checker, GitWorktrees, GoalOutcome,
+    Question, RunWatcher, TurnEvents, Unstarted, Workspaces,
 };
 pub(crate) use agk::{AgkHarness, Runners};
 pub(crate) use check::SandboxChecker;
 pub use delete::Deleted;
 pub use engine::{PlanRun, RunControl, RunHost, RunLock, RunRequest, idle_status};
-pub(crate) use git::work_base;
 pub(crate) use hub::PlanRuns;
 pub(crate) use recover::check_runnable;
 pub use task::WORKER;

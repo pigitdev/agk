@@ -5,9 +5,10 @@
 use std::path::Path;
 
 use agenkitty_core::plan::Plan;
+use agenkitty_run::History;
 use anyhow::{Context as _, Result, bail};
 
-use super::git;
+use super::engine::short;
 use super::recover::{Asking, Coordinator, json_in};
 
 const RULES: &str = "\
@@ -35,8 +36,8 @@ pub(super) enum GoalVerdict {
 /// What the check reads besides the branch.
 pub(super) struct GoalCheck<'a> {
     pub plan: &'a Plan,
-    /// The plan's worktree.
-    pub tree: &'a Path,
+    /// What landed on the plan's line since it began.
+    pub history: &'a History,
     /// Where in it the person's folder is.
     pub root: &'a Path,
     /// The commit the plan started from.
@@ -69,20 +70,19 @@ async fn prompt(check: &GoalCheck<'_>) -> String {
         plan.title,
         plan.goal.trim()
     );
-    let range = format!("{}..HEAD", check.base);
-    if let Ok(log) = git::git(check.tree, &["log", "--oneline", "--no-decorate", &range]).await
-        && !log.trim().is_empty()
-    {
+    let history = check.history;
+    if !history.changes.trim().is_empty() {
         prompt.push_str(&format!(
             "\nCommits since the plan started from {}:\n{}\n",
-            git::short(check.base),
-            log.trim()
+            short(check.base),
+            history.changes.trim()
         ));
     }
-    if let Ok(stat) = git::git(check.tree, &["diff", "--stat", check.base, "HEAD"]).await
-        && !stat.trim().is_empty()
-    {
-        prompt.push_str(&format!("\nWhat changed:\n{}\n", stat.trim_end()));
+    if !history.changed.trim().is_empty() {
+        prompt.push_str(&format!(
+            "\nWhat changed:\n{}\n",
+            history.changed.trim_end()
+        ));
     }
     if !check.checks.is_empty() {
         prompt.push_str("\nChecks that passed on the branch:\n");

@@ -1,7 +1,6 @@
-//! One task: its worker's turn, in the task's own worktree, and the commit
-//! that keeps its work on the task's branch.
+//! One task: its worker's turn, in the task's own folder, and keeping its
+//! work when the turn ends.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use agenkitty_core::ToolProfile;
@@ -12,8 +11,10 @@ use futures::future::BoxFuture;
 use tokio::sync::{mpsc, oneshot};
 
 use super::engine::Control;
-use super::git;
-use agenkitty_run::{AgentHarness, AgentTurn, GoalOutcome, Question, TurnEvents};
+use agenkitty_run::{
+    AgentHarness, AgentTurn, Attempt, Completed, GoalOutcome, Line, Question, TurnEvents,
+    Workspace, Workspaces,
+};
 
 /// What worker threads are saved as.
 pub const WORKER: &str = "plan-worker";
@@ -68,14 +69,12 @@ pub(super) struct Crew {
     /// The session the plan belongs to. Its workers are part of it.
     pub session: String,
     pub profile: ToolProfile,
-    /// The repository's root, where git runs.
-    pub repo: PathBuf,
-    /// The workspace's path inside the repository.
-    pub prefix: PathBuf,
+    /// Where tasks work and how their work lands.
+    pub workspaces: Arc<dyn Workspaces>,
+    /// The plan's line, which each task's folder stands on.
+    pub line: Line,
     /// The person's own checkout.
-    pub workspace: PathBuf,
-    /// The plan's branch, which each task's branch starts from.
-    pub branch: String,
+    pub workspace: std::path::PathBuf,
     pub control: mpsc::UnboundedSender<Control>,
     pub plan_title: String,
     pub goal: String,
@@ -99,8 +98,8 @@ pub(super) struct Job {
     pub brief: Vec<String>,
     pub model: String,
     pub effort: PlanEffort,
-    pub worktree: PathBuf,
-    pub branch: String,
+    /// The try it is, which names its folder.
+    pub attempt: Attempt,
     pub thread: Option<String>,
     pub why: Why,
     /// How to tell it's done, which its worker's turn works toward.
@@ -123,12 +122,12 @@ pub(super) struct Finished {
     pub report: String,
 }
 
-/// Do `job` and commit its work on the task's branch.
+/// Do `job` and keep its work.
 pub(super) async fn work(crew: Arc<Crew>, job: Job) -> Result<Finished> {
-    git::worktree(&crew.repo, &job.worktree, &job.branch, &crew.branch).await?;
+    let place = crew.workspaces.open(&crew.line, job.attempt).await?;
     let turn = AgentTurn {
         workspace: crew.workspace.clone(),
-        root: job.worktree.join(&crew.prefix),
+        root: place.root,
         session: Some(crew.session.clone()),
         thread: job.thread.clone(),
         role: WORKER.to_owned(),
@@ -146,11 +145,17 @@ pub(super) async fn work(crew: Arc<Crew>, job: Job) -> Result<Finished> {
     });
     let reply = crew.harness.run(turn, events).await?;
     reply_outcome(&reply)?;
-    let commit = git::commit_all(
-        &job.worktree,
-        &format!("Task {}: {}", job.number, job.title),
-    )
-    .await?;
+    let message = format!("Task {}: {}", job.number, job.title);
+    let commit = match crew
+        .workspaces
+        .complete(&crew.line, job.attempt, &message)
+        .await?
+    {
+        Completed::Ready(commit) => commit,
+        // Until the run gives the agent another turn for it, what stands in
+        // the way fails the try, and its next try is told.
+        Completed::Back(what) => bail!("{what}"),
+    };
     // An agent that ends saying nothing and changing nothing didn't do
     // the task, unless its goal was checked and held.
     anyhow::ensure!(
@@ -173,19 +178,19 @@ pub(super) struct Fix {
     pub ending: String,
     /// All of its output.
     pub output: String,
-    /// The plan's own worktree, on its branch.
-    pub worktree: PathBuf,
+    /// The plan's own folder, on its line.
+    pub place: Workspace,
     pub model: String,
     pub effort: PlanEffort,
 }
 
-/// Have an agent fix what a failed check shows, in the plan's worktree, and
-/// commit the fix on the plan's branch. Returns the commit, or `None` when
-/// the agent changed nothing.
+/// Have an agent fix what a failed check shows, in the plan's folder, and
+/// keep the fix on the plan's line. Returns the change, or `None` when the
+/// agent changed nothing.
 pub(super) async fn fix(crew: Arc<Crew>, fix: Fix) -> Result<Option<String>> {
     let turn = AgentTurn {
         workspace: crew.workspace.clone(),
-        root: fix.worktree.join(&crew.prefix),
+        root: fix.place.root.clone(),
         session: Some(crew.session.clone()),
         thread: None,
         role: FIXER.to_owned(),
@@ -210,7 +215,9 @@ pub(super) async fn fix(crew: Arc<Crew>, fix: Fix) -> Result<Option<String>> {
     });
     let reply = crew.harness.run(turn, events).await?;
     reply_outcome(&reply)?;
-    git::commit_all(&fix.worktree, &format!("Fix the check: {}", fix.command)).await
+    crew.workspaces
+        .keep_fix(&crew.line, &format!("Fix the check: {}", fix.command))
+        .await
 }
 
 /// What an agent's reply says about how its turn went: an error when it

@@ -1,6 +1,10 @@
-//! The git a plan run does: its branch, a worktree per task, the commits
-//! that take a task's work and a group's, and nothing else. agk pushes
-//! nothing, and never touches the user's own working tree.
+//! The Git behind [`GitWorktrees`](crate::GitWorktrees): a run's branch, a
+//! worktree per task, the commits that take a task's work and a group's, and
+//! a snapshot of a session's work. agk pushes nothing, and never touches the
+//! user's own working tree.
+//!
+//! The few commands agk also needs outside a run, to find a repository and
+//! clear up after a deleted plan, are public.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -16,7 +20,7 @@ const OWN: &str = ":(top,exclude).agenkitty";
 /// Hooks are off: a worker could write a hook into its worktree, and agk's
 /// commit would run it outside the sandbox. Variables that would point git
 /// at another repository are removed, and git never asks for a password.
-pub(super) async fn git(dir: &Path, args: &[&str]) -> Result<String> {
+pub async fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let output = command(dir, args)
         .output()
         .await
@@ -39,7 +43,7 @@ pub(super) async fn git(dir: &Path, args: &[&str]) -> Result<String> {
 /// with every change on top, untracked files too. The snapshot is made in an
 /// index of its own, so the person's working tree and index stay as they
 /// are, and a ref keeps it. Returns the commit and whether it is a snapshot.
-pub(crate) async fn work_base(workspace: &Path) -> Result<(String, bool)> {
+pub async fn work_base(workspace: &Path) -> Result<(String, bool)> {
     let (root, prefix) = locate(workspace).await?;
     let head = head(&root).await?;
     // agk's own files, at the top and in the workspace.
@@ -133,7 +137,7 @@ fn command(dir: &Path, args: &[&str]) -> tokio::process::Command {
 
 /// Where `workspace` sits in its repository: the repository's root and the
 /// workspace's path inside it, empty at the root.
-pub(super) async fn locate(workspace: &Path) -> Result<(PathBuf, PathBuf)> {
+pub async fn locate(workspace: &Path) -> Result<(PathBuf, PathBuf)> {
     let root = git(workspace, &["rev-parse", "--show-toplevel"])
         .await
         .context("A plan runs in a git repository, and this workspace isn't in one")?;
@@ -142,13 +146,13 @@ pub(super) async fn locate(workspace: &Path) -> Result<(PathBuf, PathBuf)> {
 }
 
 /// The commit `HEAD` names.
-pub(super) async fn head(dir: &Path) -> Result<String> {
+pub(crate) async fn head(dir: &Path) -> Result<String> {
     git(dir, &["rev-parse", "--verify", "HEAD^{commit}"])
         .await
         .context("The repository has no commit to start the plan from")
 }
 
-pub(super) async fn branch_exists(dir: &Path, branch: &str) -> Result<bool> {
+pub(crate) async fn branch_exists(dir: &Path, branch: &str) -> Result<bool> {
     git_status(
         dir,
         &[
@@ -163,7 +167,7 @@ pub(super) async fn branch_exists(dir: &Path, branch: &str) -> Result<bool> {
 
 /// Make `branch` at `start`. A branch already there is an error: it may hold
 /// work that isn't agk's.
-pub(super) async fn create_branch(dir: &Path, branch: &str, start: &str) -> Result<()> {
+pub(crate) async fn create_branch(dir: &Path, branch: &str, start: &str) -> Result<()> {
     if branch_exists(dir, branch).await? {
         bail!("The branch {branch} already exists; delete or rename it to start this plan");
     }
@@ -173,7 +177,7 @@ pub(super) async fn create_branch(dir: &Path, branch: &str, start: &str) -> Resu
 
 /// A worktree at `path` on `branch`, made from `start` when the branch is
 /// new. One already there is kept, with whatever work it holds.
-pub(super) async fn worktree(repo: &Path, path: &Path, branch: &str, start: &str) -> Result<()> {
+pub(crate) async fn worktree(repo: &Path, path: &Path, branch: &str, start: &str) -> Result<()> {
     if path.join(".git").exists() {
         return Ok(());
     }
@@ -194,7 +198,7 @@ pub(super) async fn worktree(repo: &Path, path: &Path, branch: &str, start: &str
 
 /// Take away a worktree, and its branch when given, once its work is kept
 /// elsewhere.
-pub(super) async fn remove_worktree(repo: &Path, path: &Path, branch: Option<&str>) -> Result<()> {
+pub async fn remove_worktree(repo: &Path, path: &Path, branch: Option<&str>) -> Result<()> {
     if path.exists() {
         git(
             repo,
@@ -212,7 +216,7 @@ pub(super) async fn remove_worktree(repo: &Path, path: &Path, branch: Option<&st
 
 /// Keep a task's first try on `saved`, and take away its worktree, so the
 /// task starts again from the plan's branch.
-pub(super) async fn set_aside(repo: &Path, path: &Path, branch: &str, saved: &str) -> Result<()> {
+pub(crate) async fn set_aside(repo: &Path, path: &Path, branch: &str, saved: &str) -> Result<()> {
     if path.exists() {
         git(
             repo,
@@ -231,7 +235,7 @@ pub(super) async fn set_aside(repo: &Path, path: &Path, branch: &str, saved: &st
 
 /// Commit everything changed in the worktree at `dir` but agk's own files.
 /// Returns the commit, or `None` when nothing changed.
-pub(super) async fn commit_all(dir: &Path, message: &str) -> Result<Option<String>> {
+pub(crate) async fn commit_all(dir: &Path, message: &str) -> Result<Option<String>> {
     git(dir, &["add", "--all", "--", ".", OWN]).await?;
     commit_staged(dir, message).await
 }
@@ -246,7 +250,7 @@ async fn commit_staged(dir: &Path, message: &str) -> Result<Option<String>> {
 
 /// What taking a group came to.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Taken {
+pub(crate) enum Taken {
     /// The commit that holds the group's work, or `None` when it changed
     /// nothing.
     Committed(Option<String>),
@@ -256,7 +260,7 @@ pub(super) enum Taken {
 
 /// The commits on `task_branch` that `plan_branch` doesn't have, oldest
 /// first: the task's work, however many commits it took.
-pub(super) async fn task_commits(
+pub(crate) async fn task_commits(
     dir: &Path,
     plan_branch: &str,
     task_branch: &str,
@@ -274,7 +278,7 @@ pub(super) async fn task_commits(
 
 /// Put each task's commits on the plan's worktree at `dir`, in order, and
 /// commit them as one.
-pub(super) async fn take_group(
+pub(crate) async fn take_group(
     dir: &Path,
     work: &[(u32, Vec<String>)],
     message: &str,
@@ -301,9 +305,4 @@ pub(super) async fn take_group(
         return Ok(Taken::Conflict { task: *task, files });
     }
     Ok(Taken::Committed(commit_staged(dir, message).await?))
-}
-
-/// The first characters of a commit, as people write it.
-pub(super) fn short(commit: &str) -> &str {
-    &commit[..commit.len().min(7)]
 }

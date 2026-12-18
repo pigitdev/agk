@@ -14,10 +14,10 @@ use futures::future::BoxFuture;
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use super::SandboxChecker;
 use super::agk::{AgkHarness, Runners};
 use super::engine::{PlanRun, RunControl, RunHost, RunLock, RunRequest};
 use super::log::{RunEvent, RunLog};
+use super::{GitWorktrees, SandboxChecker};
 use crate::settings::SessionSettings;
 use crate::supervisor::{AgentRunOptions, FrameworkRunner};
 use agenkitty_run::{
@@ -247,7 +247,7 @@ async fn run_to_end(
         harness,
         checker,
         watcher: Arc::new(Statuses(sender)),
-        worktrees: Some(fixture.worktrees.clone()),
+        workspaces: Arc::new(GitWorktrees::new(Some(fixture.worktrees.clone()))),
         trust: Some(crate::plan::PlanTrust::new(fixture.trust.clone())),
     };
     let (run, control): (PlanRun, RunControl) =
@@ -965,7 +965,7 @@ async fn stopped_run(fixture: &Fixture) -> (PlanRunStatus, RunLock) {
         harness: Arc::new(Hanging(started)),
         checker: Arc::new(SandboxChecker),
         watcher: Arc::new(Statuses(sender)),
-        worktrees: Some(fixture.worktrees.clone()),
+        workspaces: Arc::new(GitWorktrees::new(Some(fixture.worktrees.clone()))),
         trust: None,
     };
     let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");
@@ -1080,7 +1080,7 @@ async fn a_pause_lets_go_of_a_coordinator_that_never_answers() {
         harness: Arc::new(SilentCoordinator(asked)),
         checker: Arc::new(SandboxChecker),
         watcher: Arc::new(Statuses(sender)),
-        worktrees: Some(fixture.worktrees.clone()),
+        workspaces: Arc::new(GitWorktrees::new(Some(fixture.worktrees.clone()))),
         trust: None,
     };
     let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");

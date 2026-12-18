@@ -13,6 +13,8 @@ agenkitty-core = { workspace = true }
 agk-core = { workspace = true }
 anyhow = "1"
 futures = "0.3"
+tokio = { version = "1", features = ["process"] }
+tracing = { workspace = true }
 
 [lints]
 workspace = true

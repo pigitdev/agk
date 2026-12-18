@@ -892,7 +892,9 @@ impl SessionOptions {
             )))),
             checker: Arc::new(crate::plan::run::SandboxChecker),
             watcher,
-            worktrees: self.plan_worktrees.clone(),
+            workspaces: Arc::new(crate::plan::run::GitWorktrees::new(
+                self.plan_worktrees.clone(),
+            )),
             trust: self.plan_trust(),
         }
     }

@@ -33,6 +33,16 @@ impl GitWorktrees {
         line.folder.join("plan")
     }
 
+    /// The line's worktree, made when missing, for Git to work in.
+    async fn made_line_tree(line: &Line) -> Result<PathBuf> {
+        let tree = Self::line_tree(line);
+        if !tree.join(".git").exists() {
+            let (repo, _) = git::locate(&line.workspace).await?;
+            git::worktree(&repo, &tree, &line.name, &line.base).await?;
+        }
+        Ok(tree)
+    }
+
     fn try_tree(line: &Line, attempt: Attempt) -> PathBuf {
         line.folder.join(format!("t{}", attempt.task))
     }
@@ -99,7 +109,7 @@ impl Workspaces for GitWorktrees {
 
     fn history<'a>(&'a self, line: &'a Line) -> BoxFuture<'a, Result<History>> {
         Box::pin(async move {
-            let tree = Self::line_tree(line);
+            let tree = Self::made_line_tree(line).await?;
             let range = format!("{}..HEAD", line.base);
             // Each part is told when Git can tell it.
             let changes = git::git(&tree, &["log", "--oneline", "--no-decorate", &range])
@@ -117,7 +127,7 @@ impl Workspaces for GitWorktrees {
         line: &'a Line,
         message: &'a str,
     ) -> BoxFuture<'a, Result<Option<String>>> {
-        Box::pin(async move { git::commit_all(&Self::line_tree(line), message).await })
+        Box::pin(async move { git::commit_all(&Self::made_line_tree(line).await?, message).await })
     }
 
     fn end<'a>(&'a self, line: &'a Line) -> BoxFuture<'a, Result<()>> {
@@ -171,7 +181,7 @@ impl Workspaces for GitWorktrees {
         message: &'a str,
     ) -> BoxFuture<'a, Result<Landed>> {
         Box::pin(async move {
-            let tree = Self::line_tree(line);
+            let tree = Self::made_line_tree(line).await?;
             let mut work = Vec::new();
             for attempt in attempts {
                 let branch = Self::try_branch(line, *attempt);

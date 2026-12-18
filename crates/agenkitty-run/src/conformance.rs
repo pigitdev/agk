@@ -1,0 +1,416 @@
+//! The checks every answer to [`Workspaces`] must pass. A host runs
+//! [`every_check`] against its own answer, as agk runs it against
+//! [`GitWorktrees`](crate::GitWorktrees) and
+//! [`MemoryWorkspaces`](crate::MemoryWorkspaces).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result, ensure};
+use futures::future::BoxFuture;
+
+use crate::workspaces::{Attempt, Completed, Keep, Landed, Line, LineStart, Workspaces};
+
+/// Work an answer kept, to read back.
+#[derive(Clone, Copy, Debug)]
+pub enum Kept<'a> {
+    /// A try set aside under this name.
+    Aside(&'a str),
+    /// A try closed with [`Keep::Work`].
+    Closed(Attempt),
+}
+
+/// One answer under test, with the person's checkout it works for.
+pub struct Subject<W, P> {
+    pub answer: W,
+    /// The person's own checkout: a repository whose one commit holds
+    /// `README.md`, reading "A test repository.\n", and nothing else.
+    pub workspace: PathBuf,
+    /// Whatever must live as long as the subject, such as its temporary
+    /// folders.
+    pub keep: P,
+}
+
+/// What the checks need from a host: a fresh answer each time, and a way to
+/// read back what it kept.
+pub trait Bench: Send + Sync {
+    type Answer: Workspaces;
+    type Keep: Send;
+
+    /// A fresh answer and a fresh checkout for it.
+    fn fresh(&self) -> BoxFuture<'_, Result<Subject<Self::Answer, Self::Keep>>>;
+
+    /// The contents of `path` in work the answer kept, or `None` when it
+    /// isn't there.
+    fn kept<'a>(
+        &'a self,
+        subject: &'a Subject<Self::Answer, Self::Keep>,
+        line: &'a Line,
+        kept: Kept<'a>,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>>>;
+
+    /// What a call could change about the person's checkout besides its
+    /// files, such as where its `HEAD` is and what its index holds.
+    fn state<'a>(&'a self, workspace: &'a Path) -> BoxFuture<'a, Result<String>>;
+}
+
+/// Run every check, each on a fresh answer, and say which failed.
+pub async fn every_check<B: Bench>(bench: &B) -> Result<()> {
+    a_line_that_exists_refuses_to_begin_again(bench)
+        .await
+        .context("A line that exists refuses to begin again")?;
+    a_folder_left_from_an_earlier_run_refuses_to_begin(bench)
+        .await
+        .context("A folder left from an earlier run refuses to begin")?;
+    opening_a_try_twice_keeps_its_folder_and_work(bench)
+        .await
+        .context("Opening a try twice gives the same folder with its work kept")?;
+    a_try_that_changed_nothing_completes_with_nothing(bench)
+        .await
+        .context("A try that changed nothing completes with nothing")?;
+    tries_on_different_files_land_as_one_change(bench)
+        .await
+        .context("Two tries on different files land as one change that holds both")?;
+    tries_on_the_same_lines_conflict_and_change_nothing(bench)
+        .await
+        .context("Two tries on the same lines name the try and files, and change nothing")?;
+    a_try_set_aside_is_kept_and_the_next_starts_from_the_line(bench)
+        .await
+        .context("A try set aside is reachable, and the next try starts from the line")?;
+    closing_a_try_removes_its_folder(bench)
+        .await
+        .context("Closing a try removes its folder, and keeps its work when asked")?;
+    the_lines_folder_shows_what_landed(bench)
+        .await
+        .context("The line's own folder shows what has landed")?;
+    a_kept_fix_is_on_the_line(bench)
+        .await
+        .context("A fix kept in the line's folder is on the line")?;
+    agks_own_files_never_land(bench)
+        .await
+        .context("Files under .agenkitty never land")?;
+    the_persons_checkout_is_untouched(bench)
+        .await
+        .context("The person's own checkout is untouched by every call")?;
+    Ok(())
+}
+
+fn start(workspace: &Path, name: &str, key: &str) -> LineStart {
+    LineStart {
+        workspace: workspace.to_path_buf(),
+        name: name.to_owned(),
+        base: None,
+        key: key.to_owned(),
+    }
+}
+
+fn first(task: u32) -> Attempt {
+    Attempt { task, number: 1 }
+}
+
+async fn begun<B: Bench>(bench: &B) -> Result<(Subject<B::Answer, B::Keep>, Line)> {
+    let subject = bench.fresh().await?;
+    let line = subject
+        .answer
+        .begin(&start(&subject.workspace, "plan/test", "test"))
+        .await?;
+    Ok((subject, line))
+}
+
+/// Open a try, write `files` in it and complete it, returning what it kept.
+async fn tried(
+    answer: &dyn Workspaces,
+    line: &Line,
+    attempt: Attempt,
+    files: &[(&str, &str)],
+) -> Result<Completed> {
+    let place = answer.open(line, attempt).await?;
+    for (path, contents) in files {
+        let target = place.root.join(path);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(target, contents)?;
+    }
+    answer
+        .complete(line, attempt, &format!("Task {}", attempt.task))
+        .await
+}
+
+fn kept_something(completed: &Completed) -> bool {
+    matches!(completed, Completed::Ready(Some(_)))
+}
+
+fn read(root: &Path, path: &str) -> Option<String> {
+    std::fs::read_to_string(root.join(path)).ok()
+}
+
+async fn a_line_that_exists_refuses_to_begin_again<B: Bench>(bench: &B) -> Result<()> {
+    let (subject, _) = begun(bench).await?;
+    let again = subject
+        .answer
+        .begin(&start(&subject.workspace, "plan/test", "other"))
+        .await;
+    ensure!(again.is_err(), "the same line began twice");
+    Ok(())
+}
+
+async fn a_folder_left_from_an_earlier_run_refuses_to_begin<B: Bench>(bench: &B) -> Result<()> {
+    let (subject, _) = begun(bench).await?;
+    let again = subject
+        .answer
+        .begin(&start(&subject.workspace, "plan/other", "test"))
+        .await;
+    ensure!(again.is_err(), "a line began in a folder already used");
+    Ok(())
+}
+
+async fn opening_a_try_twice_keeps_its_folder_and_work<B: Bench>(bench: &B) -> Result<()> {
+    let (subject, line) = begun(bench).await?;
+    let place = subject.answer.open(&line, first(1)).await?;
+    std::fs::write(place.root.join("half.txt"), "half\n")?;
+    let again = subject.answer.open(&line, first(1)).await?;
+    ensure!(
+        again == place,
+        "the try's folder moved: {place:?}, then {again:?}"
+    );
+    ensure!(
+        read(&again.root, "half.txt").as_deref() == Some("half\n"),
+        "the try's work went"
+    );
+    Ok(())
+}
+
+async fn a_try_that_changed_nothing_completes_with_nothing<B: Bench>(bench: &B) -> Result<()> {
+    let (subject, line) = begun(bench).await?;
+    let completed = tried(&subject.answer, &line, first(1), &[]).await?;
+    ensure!(
+        completed == Completed::Ready(None),
+        "it completed with {completed:?}"
+    );
+    Ok(())
+}
+
+async fn tries_on_different_files_land_as_one_change<B: Bench>(bench: &B) -> Result<()> {
+    let (subject, line) = begun(bench).await?;
+    let one = tried(&subject.answer, &line, first(1), &[("one.txt", "one\n")]).await?;
+    let two = tried(&subject.answer, &line, first(2), &[("two.txt", "two\n")]).await?;
+    ensure!(
+        kept_something(&one) && kept_something(&two),
+        "a try kept nothing"
+    );
+    let landed = subject
+        .answer
+        .land(&line, &[first(1), first(2)], "Both")
+        .await?;
+    ensure!(
+        matches!(landed, Landed::Taken(Some(_))),
+        "it landed as {landed:?}"
+    );
+    let place = subject.answer.checkout(&line).await?;
+    ensure!(
+        read(&place.root, "one.txt").as_deref() == Some("one\n")
+            && read(&place.root, "two.txt").as_deref() == Some("two\n"),
+        "the line doesn't hold both tries' work"
+    );
+    let history = subject.answer.history(&line).await?;
+    ensure!(
+        history.changes.lines().count() == 1,
+        "it landed as more than one change: {history:?}"
+    );
+    Ok(())
+}
+
+async fn tries_on_the_same_lines_conflict_and_change_nothing<B: Bench>(bench: &B) -> Result<()> {
+    let (subject, line) = begun(bench).await?;
+    let place = subject.answer.checkout(&line).await?;
+    tried(&subject.answer, &line, first(1), &[("shared.txt", "one\n")]).await?;
+    tried(&subject.answer, &line, first(2), &[("shared.txt", "two\n")]).await?;
+    let landed = subject
+        .answer
+        .land(&line, &[first(1), first(2)], "Both")
+        .await?;
+    ensure!(
+        landed
+            == Landed::Conflict {
+                attempt: first(2),
+                files: vec!["shared.txt".to_owned()],
+            },
+        "it landed as {landed:?}"
+    );
+    ensure!(
+        read(&place.root, "shared.txt").is_none(),
+        "the line changed on a conflict"
+    );
+    let history = subject.answer.history(&line).await?;
+    ensure!(
+        history.changes.trim().is_empty(),
+        "something landed: {history:?}"
+    );
+    Ok(())
+}
+
+async fn a_try_set_aside_is_kept_and_the_next_starts_from_the_line<B: Bench>(
+    bench: &B,
+) -> Result<()> {
+    let (subject, line) = begun(bench).await?;
+    tried(
+        &subject.answer,
+        &line,
+        first(1),
+        &[("first.txt", "first\n")],
+    )
+    .await?;
+    let name = subject.answer.aside_name(&line, first(1));
+    subject.answer.set_aside(&line, first(1)).await?;
+    let kept = bench
+        .kept(&subject, &line, Kept::Aside(&name), "first.txt")
+        .await?;
+    ensure!(
+        kept.as_deref() == Some("first\n"),
+        "the try set aside isn't under {name}"
+    );
+    let next = Attempt { task: 1, number: 2 };
+    ensure!(
+        subject.answer.aside_name(&line, next) != name,
+        "two tries are set aside under one name"
+    );
+    let place = subject.answer.open(&line, next).await?;
+    ensure!(
+        read(&place.root, "first.txt").is_none(),
+        "the next try didn't start from the line"
+    );
+    Ok(())
+}
+
+async fn closing_a_try_removes_its_folder<B: Bench>(bench: &B) -> Result<()> {
+    let (subject, line) = begun(bench).await?;
+    tried(&subject.answer, &line, first(1), &[("gone.txt", "gone\n")]).await?;
+    let place = subject.answer.open(&line, first(1)).await?;
+    subject.answer.close(&line, first(1), Keep::Nothing).await?;
+    ensure!(!place.root.exists(), "the folder stayed");
+    ensure!(
+        subject.answer.find(&line, first(1)).await?.is_none(),
+        "a closed try is still found"
+    );
+    tried(&subject.answer, &line, first(2), &[("kept.txt", "kept\n")]).await?;
+    subject.answer.close(&line, first(2), Keep::Work).await?;
+    let kept = bench
+        .kept(&subject, &line, Kept::Closed(first(2)), "kept.txt")
+        .await?;
+    ensure!(
+        kept.as_deref() == Some("kept\n"),
+        "a try closed with its work lost it"
+    );
+    Ok(())
+}
+
+async fn the_lines_folder_shows_what_landed<B: Bench>(bench: &B) -> Result<()> {
+    let (subject, line) = begun(bench).await?;
+    let place = subject.answer.checkout(&line).await?;
+    tried(
+        &subject.answer,
+        &line,
+        first(1),
+        &[("landed.txt", "landed\n")],
+    )
+    .await?;
+    subject.answer.land(&line, &[first(1)], "One").await?;
+    ensure!(
+        read(&place.root, "landed.txt").as_deref() == Some("landed\n"),
+        "the line's folder doesn't show what landed"
+    );
+    Ok(())
+}
+
+async fn a_kept_fix_is_on_the_line<B: Bench>(bench: &B) -> Result<()> {
+    let (subject, line) = begun(bench).await?;
+    let place = subject.answer.checkout(&line).await?;
+    ensure!(
+        subject.answer.keep_fix(&line, "Nothing").await?.is_none(),
+        "a fix that changed nothing kept something"
+    );
+    std::fs::write(place.root.join("fixed.txt"), "fixed\n")?;
+    ensure!(
+        subject.answer.keep_fix(&line, "Fix").await?.is_some(),
+        "the fix wasn't kept"
+    );
+    let next = subject.answer.open(&line, first(1)).await?;
+    ensure!(
+        read(&next.root, "fixed.txt").as_deref() == Some("fixed\n"),
+        "a try opened after the fix doesn't have it"
+    );
+    Ok(())
+}
+
+async fn agks_own_files_never_land<B: Bench>(bench: &B) -> Result<()> {
+    let (subject, line) = begun(bench).await?;
+    let place = subject.answer.checkout(&line).await?;
+    tried(
+        &subject.answer,
+        &line,
+        first(1),
+        &[(".agenkitty/notes.md", "notes\n"), ("work.txt", "work\n")],
+    )
+    .await?;
+    subject.answer.land(&line, &[first(1)], "One").await?;
+    ensure!(
+        read(&place.root, "work.txt").as_deref() == Some("work\n"),
+        "the work didn't land"
+    );
+    ensure!(
+        read(&place.root, ".agenkitty/notes.md").is_none(),
+        "agk's own files landed"
+    );
+    Ok(())
+}
+
+async fn the_persons_checkout_is_untouched<B: Bench>(bench: &B) -> Result<()> {
+    let subject = bench.fresh().await?;
+    let before = (
+        files(&subject.workspace)?,
+        bench.state(&subject.workspace).await?,
+    );
+    let answer = &subject.answer;
+    let line = answer
+        .begin(&start(&subject.workspace, "plan/test", "test"))
+        .await?;
+    let place = answer.checkout(&line).await?;
+    tried(answer, &line, first(1), &[("one.txt", "one\n")]).await?;
+    tried(answer, &line, first(2), &[("one.txt", "two\n")]).await?;
+    answer.land(&line, &[first(1), first(2)], "Both").await?;
+    answer.set_aside(&line, first(2)).await?;
+    answer.land(&line, &[first(1)], "One").await?;
+    answer.close(&line, first(1), Keep::Nothing).await?;
+    std::fs::write(place.root.join("fixed.txt"), "fixed\n")?;
+    answer.keep_fix(&line, "Fix").await?;
+    answer.history(&line).await?;
+    answer.end(&line).await?;
+    let after = (
+        files(&subject.workspace)?,
+        bench.state(&subject.workspace).await?,
+    );
+    ensure!(before == after, "the checkout changed");
+    Ok(())
+}
+
+/// Every file of a checkout but Git's own folder, with its contents.
+fn files(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+    let mut files = BTreeMap::new();
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder)? {
+            let entry = entry?;
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                folders.push(entry.path());
+            } else {
+                files.insert(entry.path(), std::fs::read(entry.path())?);
+            }
+        }
+    }
+    Ok(files)
+}

@@ -95,6 +95,7 @@ seccompiler = "0.5"
 libc = "0.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+agenkitty-run = { workspace = true, features = ["testing"] }
 agk = { workspace = true }
 futures = "0.3"
 serde_json = { workspace = true }

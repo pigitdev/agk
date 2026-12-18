@@ -90,6 +90,7 @@ dependencies = [
  "agk-core",
  "anyhow",
  "futures",
+ "tempfile",
  "tokio",
  "tracing",
 ]

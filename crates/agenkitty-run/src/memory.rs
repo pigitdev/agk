@@ -1,0 +1,501 @@
+//! An answer to [`Workspaces`] kept in memory, for tests: a line is a list
+//! of changes, each a map from path to contents, and a try's folder is a
+//! real folder an agent can write in. It records every call it receives.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use anyhow::{Context as _, Result, bail};
+use futures::future::BoxFuture;
+
+use crate::workspaces::{
+    Attempt, Completed, History, Keep, Landed, Line, LineStart, Workspace, Workspaces,
+};
+
+/// Files by path, relative to a folder's root, `/` between parts.
+type Files = BTreeMap<String, String>;
+
+/// What a change does to each path it names: its new contents, or `None`
+/// when it removes the file.
+type Change = BTreeMap<String, Option<String>>;
+
+/// Files under this folder are never part of a line's work.
+const OWN: &str = ".agenkitty";
+
+/// A call the answer received, in the order received.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Call {
+    Begin { name: String },
+    Checkout,
+    History,
+    KeepFix,
+    End,
+    Open(Attempt),
+    Find(Attempt),
+    Complete(Attempt),
+    Land(Vec<Attempt>),
+    SetAside(Attempt),
+    Close(Attempt, Keep),
+}
+
+/// Lines as lists of changes in memory, with their folders under one root.
+pub struct MemoryWorkspaces {
+    root: PathBuf,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    lines: HashMap<String, LineState>,
+    calls: Vec<Call>,
+    /// The last change id given out.
+    last: u64,
+}
+
+struct LineState {
+    /// The files the line started from.
+    base: Files,
+    /// What landed on it, oldest first: an id, a message, the change.
+    landed: Vec<(String, String, Change)>,
+    /// The try under way for each task.
+    tries: HashMap<u32, Try>,
+    /// Tries set aside, by their names.
+    aside: HashMap<String, Change>,
+    /// The kept work of tries closed with it, by task.
+    closed: HashMap<u32, Change>,
+}
+
+struct Try {
+    folder: PathBuf,
+    /// The line's files when the try opened.
+    start: Files,
+    /// Its files when its turn last ended.
+    last: Files,
+}
+
+impl LineState {
+    fn files(&self) -> Files {
+        let mut files = self.base.clone();
+        for (_, _, change) in &self.landed {
+            apply(&mut files, change);
+        }
+        files
+    }
+}
+
+impl MemoryWorkspaces {
+    /// Lines' folders go under `root`, which is made when missing.
+    #[must_use]
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    /// Every call received so far, in order.
+    pub fn calls(&self) -> Vec<Call> {
+        self.state().calls.clone()
+    }
+
+    /// The contents of `path` in the work set aside under `name`, or kept
+    /// when task `task`'s try was closed with its work.
+    pub fn kept(&self, line: &Line, name: Option<&str>, task: u32, path: &str) -> Option<String> {
+        let state = self.state();
+        let line = state.lines.get(&line.name)?;
+        let change = match name {
+            Some(name) => line.aside.get(name)?,
+            None => line.closed.get(&task)?,
+        };
+        change.get(path).cloned().flatten()
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn record(&self, call: Call) {
+        self.state().calls.push(call);
+    }
+
+    fn line_tree(line: &Line) -> PathBuf {
+        line.folder.join("plan")
+    }
+
+    fn try_tree(line: &Line, attempt: Attempt) -> PathBuf {
+        line.folder.join(format!("t{}", attempt.task))
+    }
+}
+
+impl Workspaces for MemoryWorkspaces {
+    fn begin<'a>(&'a self, start: &'a LineStart) -> BoxFuture<'a, Result<Line>> {
+        Box::pin(async move {
+            self.record(Call::Begin {
+                name: start.name.clone(),
+            });
+            let folder = self.root.join(&start.key);
+            let mut state = self.state();
+            if state.lines.contains_key(&start.name) {
+                bail!("The line {} already exists", start.name);
+            }
+            if folder.exists() {
+                bail!("{} is left from an earlier run", folder.display());
+            }
+            std::fs::create_dir_all(&folder)
+                .with_context(|| format!("Could not create {}", folder.display()))?;
+            state.lines.insert(
+                start.name.clone(),
+                LineState {
+                    base: read(&start.workspace)?,
+                    landed: Vec::new(),
+                    tries: HashMap::new(),
+                    aside: HashMap::new(),
+                    closed: HashMap::new(),
+                },
+            );
+            Ok(Line {
+                workspace: start.workspace.clone(),
+                name: start.name.clone(),
+                base: start.base.clone().unwrap_or_else(|| "base".to_owned()),
+                folder,
+            })
+        })
+    }
+
+    fn checkout<'a>(&'a self, line: &'a Line) -> BoxFuture<'a, Result<Workspace>> {
+        Box::pin(async move {
+            self.record(Call::Checkout);
+            let tree = Self::line_tree(line);
+            if !tree.exists() {
+                let files = self.with_line(line, LineState::files)?;
+                write(&tree, &files)?;
+            }
+            let tree = tree.canonicalize()?;
+            Ok(Workspace {
+                root: tree.clone(),
+                folder: tree,
+            })
+        })
+    }
+
+    fn history<'a>(&'a self, line: &'a Line) -> BoxFuture<'a, Result<History>> {
+        Box::pin(async move {
+            self.record(Call::History);
+            self.with_line(line, |state| {
+                let changes = state
+                    .landed
+                    .iter()
+                    .rev()
+                    .map(|(id, message, _)| format!("{id} {message}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let mut touched: Vec<&String> = state
+                    .landed
+                    .iter()
+                    .flat_map(|(_, _, change)| change.keys())
+                    .collect();
+                touched.sort();
+                touched.dedup();
+                let changed = touched
+                    .into_iter()
+                    .map(|path| format!("{path} | changed"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                History { changes, changed }
+            })
+        })
+    }
+
+    fn keep_fix<'a>(
+        &'a self,
+        line: &'a Line,
+        message: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            self.record(Call::KeepFix);
+            let now = read(&Self::line_tree(line))?;
+            let mut state = self.state();
+            let id = next_id(&mut state);
+            let line = state.lines.get_mut(&line.name).context("No such line")?;
+            let change = diff(&line.files(), &now);
+            if change.is_empty() {
+                return Ok(None);
+            }
+            line.landed.push((id.clone(), message.to_owned(), change));
+            Ok(Some(id))
+        })
+    }
+
+    fn end<'a>(&'a self, line: &'a Line) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.record(Call::End);
+            remove(&Self::line_tree(line))
+        })
+    }
+
+    fn open<'a>(&'a self, line: &'a Line, attempt: Attempt) -> BoxFuture<'a, Result<Workspace>> {
+        Box::pin(async move {
+            self.record(Call::Open(attempt));
+            let folder = Self::try_tree(line, attempt);
+            let mut state = self.state();
+            let line = state.lines.get_mut(&line.name).context("No such line")?;
+            let files = line.files();
+            let tried = line.tries.entry(attempt.task).or_insert_with(|| Try {
+                folder: folder.clone(),
+                start: files.clone(),
+                last: files,
+            });
+            if !tried.folder.exists() {
+                write(&tried.folder, &tried.last)?;
+            }
+            Ok(Workspace {
+                root: tried.folder.clone(),
+                folder: tried.folder.clone(),
+            })
+        })
+    }
+
+    fn find<'a>(
+        &'a self,
+        line: &'a Line,
+        attempt: Attempt,
+    ) -> BoxFuture<'a, Result<Option<Workspace>>> {
+        Box::pin(async move {
+            self.record(Call::Find(attempt));
+            let folder = Self::try_tree(line, attempt);
+            Ok(folder.is_dir().then(|| Workspace {
+                root: folder.clone(),
+                folder,
+            }))
+        })
+    }
+
+    fn complete<'a>(
+        &'a self,
+        line: &'a Line,
+        attempt: Attempt,
+        _message: &'a str,
+    ) -> BoxFuture<'a, Result<Completed>> {
+        Box::pin(async move {
+            self.record(Call::Complete(attempt));
+            let mut state = self.state();
+            let id = next_id(&mut state);
+            let line = state.lines.get_mut(&line.name).context("No such line")?;
+            let tried = line
+                .tries
+                .get_mut(&attempt.task)
+                .context("The try isn't open")?;
+            let now = read(&tried.folder)?;
+            if diff(&tried.last, &now).is_empty() {
+                return Ok(Completed::Ready(None));
+            }
+            tried.last = now;
+            Ok(Completed::Ready(Some(id)))
+        })
+    }
+
+    fn land<'a>(
+        &'a self,
+        line: &'a Line,
+        attempts: &'a [Attempt],
+        message: &'a str,
+    ) -> BoxFuture<'a, Result<Landed>> {
+        Box::pin(async move {
+            self.record(Call::Land(attempts.to_vec()));
+            let tree = Self::line_tree(line);
+            let mut state = self.state();
+            let id = next_id(&mut state);
+            let line = state.lines.get_mut(&line.name).context("No such line")?;
+            let before = line.files();
+            let mut files = before.clone();
+            for attempt in attempts {
+                let Some(tried) = line.tries.get(&attempt.task) else {
+                    continue;
+                };
+                let change = diff(&tried.start, &tried.last);
+                let clashes: Vec<String> = change
+                    .iter()
+                    .filter(|(path, new)| {
+                        let then = tried.start.get(*path);
+                        let now = files.get(*path);
+                        now != then && now != new.as_ref()
+                    })
+                    .map(|(path, _)| path.clone())
+                    .collect();
+                if !clashes.is_empty() {
+                    return Ok(Landed::Conflict {
+                        attempt: *attempt,
+                        files: clashes,
+                    });
+                }
+                apply(&mut files, &change);
+            }
+            let change = diff(&before, &files);
+            if change.is_empty() {
+                return Ok(Landed::Taken(None));
+            }
+            if tree.exists() {
+                write_change(&tree, &change)?;
+            }
+            line.landed.push((id.clone(), message.to_owned(), change));
+            Ok(Landed::Taken(Some(id)))
+        })
+    }
+
+    fn aside_name(&self, line: &Line, attempt: Attempt) -> String {
+        format!("{}.t{}.try{}", line.name, attempt.task, attempt.number)
+    }
+
+    fn set_aside<'a>(&'a self, line: &'a Line, attempt: Attempt) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.record(Call::SetAside(attempt));
+            let name = self.aside_name(line, attempt);
+            let mut state = self.state();
+            let line = state.lines.get_mut(&line.name).context("No such line")?;
+            if line.aside.contains_key(&name) {
+                bail!("{name} already exists");
+            }
+            if let Some(tried) = line.tries.remove(&attempt.task) {
+                remove(&tried.folder)?;
+                line.aside.insert(name, diff(&tried.start, &tried.last));
+            }
+            Ok(())
+        })
+    }
+
+    fn close<'a>(
+        &'a self,
+        line: &'a Line,
+        attempt: Attempt,
+        keep: Keep,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.record(Call::Close(attempt, keep));
+            let mut state = self.state();
+            let line = state.lines.get_mut(&line.name).context("No such line")?;
+            if let Some(tried) = line.tries.remove(&attempt.task) {
+                remove(&tried.folder)?;
+                if keep == Keep::Work {
+                    line.closed
+                        .insert(attempt.task, diff(&tried.start, &tried.last));
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+impl MemoryWorkspaces {
+    fn with_line<T>(&self, line: &Line, read: impl FnOnce(&LineState) -> T) -> Result<T> {
+        let state = self.state();
+        let line = state.lines.get(&line.name).context("No such line")?;
+        Ok(read(line))
+    }
+}
+
+fn next_id(state: &mut State) -> String {
+    state.last += 1;
+    format!("change-{}", state.last)
+}
+
+/// The change that takes `from` to `to`, leaving out agk's own files.
+fn diff(from: &Files, to: &Files) -> Change {
+    let mut change = Change::new();
+    for (path, contents) in to {
+        if from.get(path) != Some(contents) {
+            change.insert(path.clone(), Some(contents.clone()));
+        }
+    }
+    for path in from.keys() {
+        if !to.contains_key(path) {
+            change.insert(path.clone(), None);
+        }
+    }
+    change.retain(|path, _| !is_own(path));
+    change
+}
+
+fn apply(files: &mut Files, change: &Change) {
+    for (path, contents) in change {
+        match contents {
+            Some(contents) => files.insert(path.clone(), contents.clone()),
+            None => files.remove(path),
+        };
+    }
+}
+
+fn is_own(path: &str) -> bool {
+    path == OWN || path.starts_with(&format!("{OWN}/"))
+}
+
+/// Every file under `root` but Git's own folder, by its path in `root`.
+fn read(root: &Path) -> Result<Files> {
+    let mut files = Files::new();
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let entries = std::fs::read_dir(&folder)
+            .with_context(|| format!("Could not read {}", folder.display()))?;
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            let name = path
+                .strip_prefix(root)?
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            let contents = std::fs::read_to_string(&path)
+                .with_context(|| format!("Could not read {}", path.display()))?;
+            files.insert(name, contents);
+        }
+    }
+    Ok(files)
+}
+
+fn write(root: &Path, files: &Files) -> Result<()> {
+    std::fs::create_dir_all(root)
+        .with_context(|| format!("Could not create {}", root.display()))?;
+    let change: Change = files
+        .iter()
+        .map(|(path, contents)| (path.clone(), Some(contents.clone())))
+        .collect();
+    write_change(root, &change)
+}
+
+fn write_change(root: &Path, change: &Change) -> Result<()> {
+    for (path, contents) in change {
+        let target = root.join(path);
+        match contents {
+            Some(contents) => {
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&target, contents)
+                    .with_context(|| format!("Could not write {}", target.display()))?;
+            }
+            None => remove(&target)?,
+        }
+    }
+    Ok(())
+}
+
+fn remove(path: &Path) -> Result<()> {
+    let removed = if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    match removed {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("Could not remove {}", path.display())),
+    }
+}

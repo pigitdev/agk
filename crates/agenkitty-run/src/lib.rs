@@ -6,15 +6,24 @@
 //! tasks work in folders, and their work lands, through [`Workspaces`]:
 //! [`GitWorktrees`] answers with a branch and a worktree each.
 //!
+//! With the `testing` feature, `MemoryWorkspaces` answers in memory, and
+//! `conformance` holds the checks every answer must pass.
+//!
 //! Everything here runs agents, processes and Git, so on wasm32 the crate is
 //! empty, as agenkitty is.
 
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
+pub mod conformance;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod conformance_tests;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod git;
 #[cfg(not(target_arch = "wasm32"))]
 mod git_worktrees;
 #[cfg(not(target_arch = "wasm32"))]
 mod harness;
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
+mod memory;
 #[cfg(not(target_arch = "wasm32"))]
 mod workspaces;
 
@@ -25,6 +34,8 @@ pub use harness::{
     AgentHarness, AgentReply, AgentTurn, CheckJob, CheckRun, Checker, GoalOutcome, Question,
     RunWatcher, TurnEvents, Unstarted,
 };
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
+pub use memory::{Call, MemoryWorkspaces};
 #[cfg(not(target_arch = "wasm32"))]
 pub use workspaces::{
     Attempt, Completed, History, Keep, Landed, Line, LineStart, Workspace, Workspaces,

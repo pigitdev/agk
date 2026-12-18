@@ -21,7 +21,8 @@ use super::{GitWorktrees, SandboxChecker};
 use crate::settings::SessionSettings;
 use crate::supervisor::{AgentRunOptions, FrameworkRunner};
 use agenkitty_run::{
-    AgentHarness, AgentReply, AgentTurn, CheckJob, CheckRun, Checker, RunWatcher, TurnEvents,
+    AgentHarness, AgentReply, AgentTurn, Attempt, Call, CheckJob, CheckRun, Checker, Line,
+    MemoryWorkspaces, RunWatcher, TurnEvents, Workspaces,
 };
 
 const PLAN: &str = "---
@@ -242,12 +243,26 @@ async fn run_to_end(
     lock: RunLock,
     reply: impl Fn(&RunCard) -> Reply,
 ) -> (PlanRunStatus, Vec<RunCard>, RunLock) {
+    let workspaces = Arc::new(GitWorktrees::new(Some(fixture.worktrees.clone())));
+    run_on(fixture, workspaces, request, harness, checker, lock, reply).await
+}
+
+/// [`run_to_end`], with the run's tasks working in `workspaces`.
+async fn run_on(
+    fixture: &Fixture,
+    workspaces: Arc<dyn Workspaces>,
+    request: RunRequest,
+    harness: Arc<dyn AgentHarness>,
+    checker: Arc<dyn Checker>,
+    lock: RunLock,
+    reply: impl Fn(&RunCard) -> Reply,
+) -> (PlanRunStatus, Vec<RunCard>, RunLock) {
     let (sender, mut statuses) = mpsc::unbounded_channel();
     let host = RunHost {
         harness,
         checker,
         watcher: Arc::new(Statuses(sender)),
-        workspaces: Arc::new(GitWorktrees::new(Some(fixture.worktrees.clone()))),
+        workspaces,
         trust: Some(crate::plan::PlanTrust::new(fixture.trust.clone())),
     };
     let (run, control): (PlanRun, RunControl) =
@@ -1468,4 +1483,164 @@ async fn a_scripted_run_leaves_the_same_refs_commits_and_log() {
     assert_eq!(checker.0.load(Ordering::SeqCst), 2, "fixed, then run again");
     let left = left_behind(&fixture);
     assert_eq!(left, include_str!("left_behind.txt"), "{left}");
+}
+
+/// The plan's line as the answer in memory keeps it.
+fn memory_line(fixture: &Fixture) -> Line {
+    Line {
+        workspace: fixture.repo.clone(),
+        name: "plan/three".to_owned(),
+        base: "base".to_owned(),
+        folder: fixture.worktrees.join("three"),
+    }
+}
+
+/// The person's repository holds only its own branch and checkout: the run
+/// made no branch or worktree of its own.
+fn assert_git_untouched(fixture: &Fixture) {
+    assert_eq!(
+        git(&fixture.repo, &["branch", "--format=%(refname)"]),
+        "refs/heads/main"
+    );
+    assert_eq!(
+        git(&fixture.repo, &["worktree", "list", "--porcelain"])
+            .lines()
+            .filter(|line| line.starts_with("worktree "))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_plan_runs_to_done_on_an_answer_that_keeps_its_work_in_memory() {
+    let fixture = fixture();
+    let memory = Arc::new(MemoryWorkspaces::new(fixture.worktrees.clone()));
+    let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");
+    let (status, cards, _) = run_on(
+        &fixture,
+        memory.clone(),
+        request(&fixture, ToolProfile::Auto),
+        harness(&fixture, false),
+        Arc::new(SandboxChecker),
+        lock,
+        allow_everything,
+    )
+    .await;
+    assert_eq!(status.state, RunState::Done, "{status:#?}");
+    assert!(cards.is_empty(), "{cards:#?}");
+    assert!(
+        status
+            .tasks
+            .iter()
+            .all(|task| task.state == TaskRunState::Taken),
+        "{status:#?}"
+    );
+    let calls = memory.calls();
+    assert_eq!(
+        calls.first(),
+        Some(&Call::Begin {
+            name: "plan/three".to_owned()
+        })
+    );
+    assert_eq!(calls.last(), Some(&Call::End));
+    let history = memory
+        .history(&memory_line(&fixture))
+        .await
+        .expect("the line has a history");
+    let messages: Vec<&str> = history
+        .changes
+        .lines()
+        .filter_map(|change| change.split_once(' ').map(|(_, message)| message))
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            "Group C: Write four",
+            "Group B: Write three",
+            "Group A: Write one; Write two",
+        ]
+    );
+    assert_git_untouched(&fixture);
+}
+
+#[tokio::test]
+async fn on_the_answer_in_memory_a_conflicting_task_runs_again_on_top_of_the_rest() {
+    let fixture = fixture();
+    std::fs::write(
+        fixture.repo.join(".agenkitty/plans/three.js"),
+        SCRIPT.replace("await check(\"test -f one.txt\")\n", ""),
+    )
+    .expect("the script");
+    let memory = Arc::new(MemoryWorkspaces::new(fixture.worktrees.clone()));
+    let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");
+    let (status, cards, _) = run_on(
+        &fixture,
+        memory.clone(),
+        request(&fixture, ToolProfile::Auto),
+        harness_with(&fixture, conflicting_provider()),
+        Arc::new(SandboxChecker),
+        lock,
+        allow_everything,
+    )
+    .await;
+    assert_eq!(status.state, RunState::Done, "{status:#?}");
+    assert!(cards.is_empty(), "{cards:#?}");
+    let line = memory_line(&fixture);
+    assert_eq!(
+        memory
+            .kept(&line, Some("plan/three.t2.try1"), 2, "shared.txt")
+            .as_deref(),
+        Some("one\ntwo\n"),
+        "the first try is kept under its name"
+    );
+    let calls = memory.calls();
+    let aside = calls
+        .iter()
+        .position(|call| *call == Call::SetAside(Attempt { task: 2, number: 1 }))
+        .expect("task 2 was set aside");
+    assert!(
+        calls[aside..].contains(&Call::Open(Attempt { task: 2, number: 2 })),
+        "its second try opened after: {calls:?}"
+    );
+    assert_git_untouched(&fixture);
+}
+
+#[tokio::test]
+async fn on_the_answer_in_memory_a_failed_check_is_fixed_on_the_line() {
+    let fixture = fixture();
+    let provider = conflicting_provider()
+        .on_prompt_structured(
+            "Conversation:",
+            json!({"verdict": "met", "reason": "It passes now", "next": ""}),
+        )
+        .on_prompt_tool(
+            "The check `test -f one.txt` failed",
+            "fs.write",
+            json!({"path": "one.txt", "content": "one\n"}),
+        );
+    let memory = Arc::new(MemoryWorkspaces::new(fixture.worktrees.clone()));
+    let checker = Arc::new(FlakyChecker(AtomicUsize::new(0)));
+    let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");
+    let (status, _, _) = run_on(
+        &fixture,
+        memory.clone(),
+        request(&fixture, ToolProfile::Auto),
+        harness_with(&fixture, provider),
+        checker.clone(),
+        lock,
+        allow_everything,
+    )
+    .await;
+    assert_eq!(status.state, RunState::Done, "{status:#?}");
+    assert_eq!(checker.0.load(Ordering::SeqCst), 2, "fixed, then run again");
+    assert!(memory.calls().contains(&Call::KeepFix));
+    let history = memory
+        .history(&memory_line(&fixture))
+        .await
+        .expect("the line has a history");
+    assert!(
+        history.changes.contains(" Fix the check: test -f one.txt"),
+        "{history:?}"
+    );
+    assert_git_untouched(&fixture);
 }

@@ -108,7 +108,7 @@ async fn a_slot_moves_only_the_changed_files_and_keeps_its_setup_and_build_folde
     assert_eq!(git(&slot, &["rev-parse", "HEAD"]).await?, first.commit);
     let unchanged = fs::metadata(slot.join("unchanged"))?.modified()?;
     let changed = fs::metadata(slot.join("state"))?.modified()?;
-    drop(service);
+    service.close().await;
     let service = r.open(settings)?;
     let mut second = r.job("two", &commands).await?;
     second.needs_build = true;
@@ -146,7 +146,7 @@ async fn a_restart_reuses_a_pass_only_for_the_same_tree_commands_and_settings() 
     let commands = [r#"echo run >> "$OUT/runs""#];
     let original = r.job("one", &commands).await?;
     assert_eq!(run(&service, original.clone()).await?, Outcome::Passed);
-    drop(service);
+    service.close().await;
     let path = r.folder.join("receipts.jsonl");
     fs::OpenOptions::new()
         .append(true)
@@ -170,7 +170,7 @@ async fn a_restart_reuses_a_pass_only_for_the_same_tree_commands_and_settings() 
     assert_eq!(receipts.len(), 3);
     assert_eq!(receipts[1].queue, Queue::Fast);
     assert_eq!(receipts[2].queue, Queue::Slow);
-    drop(service);
+    service.close().await;
     settings.environment.insert("WRAPPER".into(), "new".into());
     let service = r.open(settings)?;
     assert!(service.submit(same).await.is_err());
@@ -182,12 +182,35 @@ async fn a_restart_reuses_a_pass_only_for_the_same_tree_commands_and_settings() 
     let receipts = r.receipts()?;
     assert_eq!(receipts[3].queue, Queue::Slow);
     assert_ne!(receipts[0].environment, receipts[3].environment);
-    drop(service);
+    service.close().await;
     fs::OpenOptions::new()
         .append(true)
         .open(&path)?
         .write_all(b"broken\n")?;
     assert!(r.open(r.settings()).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn closing_stops_running_and_queued_jobs_before_the_folder_reopens() -> Result<()> {
+    let r = Repo::new().await?;
+    let service = r.open(r.settings())?;
+    let running = r
+        .job("one", &[r#"echo ready > "$OUT/ready"; sleep 30"#])
+        .await?;
+    let queued = r.job("two", &[r#"echo ran > "$OUT/queued""#]).await?;
+    service.submit(running).await?;
+    r.wait_for("ready").await?;
+    service.submit(queued).await?;
+    timeout(Duration::from_secs(5), service.close()).await?;
+
+    let next = r.open(r.settings())?;
+    assert!(!r.folder.join("queued").exists());
+    assert!(r.receipts()?.is_empty());
+    assert_eq!(
+        run(&next, r.job("three", &["echo free"]).await?).await?,
+        Outcome::Passed
+    );
     Ok(())
 }
 

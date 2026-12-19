@@ -63,6 +63,12 @@ paths under `slots/<digest>/`. A slot runs `git clone --shared --no-checkout`
 once. It reads objects from the original repository, including commits made
 after the clone. Its index and checkout are its own.
 
+To reopen the folder, even with different settings, the host calls
+`service.close().await`. Closing cancels queued and running jobs, waits for
+them to give up their slots and for any receipt write to finish, and discards
+uncollected answers. It releases the writer lock before returning. Dropping
+the service alone requests cancellation without waiting for the jobs.
+
 Before looking for a receipt the service checks that the commit has the tree
 the run named. On a miss a free slot checks out the commit detached. Git
 writes changed files with the current time, even on a move back to an older

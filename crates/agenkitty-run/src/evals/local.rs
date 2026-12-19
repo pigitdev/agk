@@ -100,6 +100,23 @@ impl LocalEvals {
         &self.runner.environment
     }
 
+    /// Cancel outstanding jobs and discard uncollected answers. Once this
+    /// returns the slots and receipt lock are free to open again. Dropping
+    /// the service alone requests cancellation without waiting for it.
+    pub async fn close(self) {
+        let mut jobs = self
+            .jobs
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Stop the whole queue before waiting for any one slot to empty.
+        for pending in jobs.values_mut() {
+            pending.cancel.take();
+        }
+        for mut pending in jobs.into_values() {
+            let _ = pending.answer.changed().await;
+        }
+    }
+
     fn jobs(&self) -> MutexGuard<'_, HashMap<JobId, Pending>> {
         self.jobs.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -134,7 +151,8 @@ impl Evals for LocalEvals {
             let runner = self.runner.clone();
             tokio::spawn(async move {
                 let outcome = runner.run(id, job, cancel).await;
-                // Release the folder lock before waking the last waiter.
+                // Both close and outcome rely on the job giving up its
+                // share of the slots and receipt lock before it answers.
                 drop(runner);
                 let _ = done.send(Some(outcome.map_err(|error| format!("{error:#}"))));
             });

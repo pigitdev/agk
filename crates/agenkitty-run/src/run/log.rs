@@ -140,6 +140,21 @@ pub(crate) enum RunEvent {
         card: u64,
         choice: usize,
     },
+    Absorbed {
+        steer: SteerId,
+        how: super::Absorbed,
+    },
+    TodoAdded {
+        task: TaskId,
+        todo: super::TodoId,
+        text: String,
+        from: super::TodoFrom,
+    },
+    TodoMoved {
+        task: TaskId,
+        todo: super::TodoId,
+        state: super::TodoState,
+    },
     Steered {
         steer: SteerId,
         agent: AgentId,

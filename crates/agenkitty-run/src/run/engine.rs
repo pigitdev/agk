@@ -440,6 +440,7 @@ async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
     let reply = events.run(&*harness, turn, carried).await?;
     events.started(&reply.thread);
     drop(_active);
+    events.settled().await;
     if let Some(error) = events
         .error
         .lock()

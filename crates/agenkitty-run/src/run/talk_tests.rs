@@ -273,3 +273,75 @@ async fn a_steer_beats_an_old_completion_or_eval_but_comes_too_late_for_landing(
     }
     Ok(())
 }
+
+async fn person(run: &RunHandle, turn: &mut Turn, text: &str) -> Result<SteerId> {
+    let id = run
+        .steer(
+            AgentId(1),
+            NewSteer {
+                text: text.into(),
+                by: Steerer::Person("Mia".into()),
+            },
+        )
+        .await?;
+    let (sent, words) = turn.offered.next().await.expect("steer");
+    assert_eq!(sent, id);
+    assert!(words.starts_with(text));
+    turn.events.steered(id, Ok(()));
+    Ok(id)
+}
+
+#[tokio::test]
+async fn a_persons_words_are_an_item_before_the_host_decides_what_they_mean() -> Result<()> {
+    let mut bench = Bench::new();
+    let (run, driver) = bench.begin().await?;
+    let mut first = bench.turn().await;
+    let id = person(&run, &mut first, "Add a test").await?;
+    let todos = &run.status().tasks[0].todos;
+    assert_eq!(todos[0].text, "Add a test");
+    assert_eq!(todos[0].state, TodoState::Open);
+    assert!(futures::poll!(first.events.stopping("")).is_pending());
+    run.absorb(id, Absorbed::Same).await?;
+    let id = person(&run, &mut first, "One more").await?;
+    run.absorb(id, Absorbed::Conflict).await?;
+    assert_eq!(run.status().tasks[0].todos[1].state, TodoState::Held);
+    run.absorb(
+        id,
+        Absorbed::Withdrawn {
+            why: "already done".into(),
+        },
+    )
+    .await?;
+    assert_eq!(
+        run.status().tasks[0].todos[1].state,
+        TodoState::Dropped {
+            reason: Some("already done".into())
+        }
+    );
+    let id = person(&run, &mut first, "Another task").await?;
+    assert_eq!(
+        run.absorb(id, Absorbed::NewTask(task("Another", &[])))
+            .await?,
+        Some(TaskId(2))
+    );
+    let next = &run.status().tasks[1];
+    assert_eq!(next.agent, Some(AgentId(1)));
+    assert_eq!(next.todos[0].text, "Another task");
+    let id = person(&run, &mut first, "Both").await?;
+    run.absorb(
+        id,
+        Absorbed::GoalChanged {
+            goal: "both pass".into(),
+            eval: task("Both", &["check"]).eval,
+        },
+    )
+    .await?;
+    let (sent, words) = first.offered.next().await.expect("new goal");
+    assert!(words.contains("both pass") && words.contains("check"));
+    first.events.steered(sent, Ok(()));
+    assert_eq!(run.status().tasks[0].goal, "both pass");
+    assert_eq!(run.status().tasks[0].todos[3].state, TodoState::Absorbed);
+    run.stop();
+    driver.await??;
+    Ok(())
+}

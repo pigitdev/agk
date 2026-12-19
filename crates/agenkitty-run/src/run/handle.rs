@@ -128,6 +128,10 @@ pub async fn start(
         .map_or_else(|| PathBuf::from("evals"), |folder| folder.join("evals"));
     let inner = Arc::new(Inner::new(host, line, session, log, evals, book));
     inner.tell();
+    let waiting = inner.book().waiting();
+    for read in waiting {
+        inner.host.watcher.steer_read(&read);
+    }
     let (wake, woken) = mpsc::unbounded();
     let driver = Box::pin(drive(inner.clone(), woken));
     Ok((RunHandle { inner, wake }, driver))

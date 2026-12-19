@@ -4,6 +4,7 @@
 //! complete, eval, land, close; every step is a line of the run's log, and a
 //! restart carries on from it.
 
+mod absorb;
 mod book;
 mod engine;
 #[cfg(test)]

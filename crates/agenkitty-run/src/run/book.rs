@@ -51,6 +51,8 @@ pub(crate) struct AgentBook {
 #[derive(Debug)]
 pub(crate) struct TaskBook {
     pub new: NewTask,
+    pub todos: Vec<super::Todo>,
+    pub last_todo: u32,
     pub agent: Option<AgentId>,
     /// Which try it is on, counted from 1.
     pub attempt: u32,
@@ -162,8 +164,33 @@ impl Book {
                 text,
             } => self.steered(*steer, *agent, *task, by, text),
             RunEvent::SteerRead { steer } | RunEvent::SteerCarried { steer, .. } => {
-                if let Some(entry) = self.steers.get_mut(steer) {
-                    entry.read = true;
+                self.read_steer(*steer);
+            }
+            RunEvent::Absorbed { steer, how } => self.absorbed(*steer, how),
+            RunEvent::TodoAdded {
+                task,
+                todo,
+                text,
+                from,
+            } => {
+                if let Some(task) = self.tasks.get_mut(task) {
+                    task.last_todo = task.last_todo.max(todo.0);
+                    task.todos.push(super::Todo {
+                        id: *todo,
+                        text: text.clone(),
+                        from: from.clone(),
+                        state: super::TodoState::Open,
+                    });
+                    task.todos.sort_by_key(|item| item.id);
+                }
+            }
+            RunEvent::TodoMoved { task, todo, state } => {
+                if let Some(item) = self
+                    .tasks
+                    .get_mut(task)
+                    .and_then(|t| t.todos.iter_mut().find(|item| item.id == *todo))
+                {
+                    item.state = state.clone();
                 }
             }
             RunEvent::SteerRefused { .. } | RunEvent::SteerLate { .. } => {}
@@ -236,6 +263,8 @@ impl Book {
                     TaskBook {
                         new: new.clone(),
                         agent: None,
+                        todos: Vec::new(),
+                        last_todo: 0,
                         attempt: 1,
                         phase: Phase::Queued,
                         failures: BTreeMap::new(),
@@ -692,7 +721,7 @@ impl Book {
                         Phase::Dropped => TaskState::Dropped,
                     },
                     attempt: task.attempt,
-                    todos: Vec::new(),
+                    todos: task.todos.clone(),
                 })
                 .collect(),
             agents: self

@@ -100,7 +100,7 @@ pub(crate) fn prompt(id: TaskId, task: &TaskBook) -> String {
 }
 
 /// The task as its agent first hears it.
-fn in_full(id: TaskId, task: &TaskBook) -> String {
+pub(super) fn in_full(id: TaskId, task: &TaskBook) -> String {
     let mut text = format!(
         "Task {id}: {}\n\nDone when: {}\n",
         task.new.sentence.trim(),

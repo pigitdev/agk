@@ -272,10 +272,13 @@ impl Workspaces for GitWorktrees {
                 ));
             }
             Ok(match git::take_group(&tree, &work, message).await? {
-                Taken::Committed(commit) => Landed::Taken {
-                    commit,
-                    files: Vec::new(),
-                },
+                Taken::Committed(commit) => {
+                    let files = match &commit {
+                        Some(id) => git::landed(&tree, id).await?,
+                        None => Vec::new(),
+                    };
+                    Landed::Taken { commit, files }
+                }
                 Taken::Conflict { task, files } => {
                     let attempt = attempts
                         .iter()
@@ -285,6 +288,26 @@ impl Workspaces for GitWorktrees {
                     Landed::Conflict { attempt, files }
                 }
             })
+        })
+    }
+
+    fn changed<'a>(
+        &'a self,
+        line: &'a Line,
+        attempt: Attempt,
+    ) -> BoxFuture<'a, Result<Vec<PathBuf>>> {
+        Box::pin(async move { git::changed(&Self::try_tree(line, attempt), &line.name).await })
+    }
+
+    fn show<'a>(
+        &'a self,
+        line: &'a Line,
+        commit: &'a str,
+        path: &'a Path,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let (repo, _) = git::locate(&line.workspace).await?;
+            git::show(&repo, commit, path).await
         })
     }
 

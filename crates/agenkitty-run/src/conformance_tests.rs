@@ -26,7 +26,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
 
 /// A temporary folder with a checkout in it whose one commit holds the
 /// readme, and where the answer's folders go.
-fn checkout(git_repository: bool) -> Result<(tempfile::TempDir, PathBuf, PathBuf)> {
+pub(crate) fn checkout(git_repository: bool) -> Result<(tempfile::TempDir, PathBuf, PathBuf)> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().canonicalize()?;
     let repo = root.join("repo");

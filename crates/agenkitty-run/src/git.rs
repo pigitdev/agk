@@ -21,6 +21,12 @@ const OWN: &str = ":(top,exclude).agenkitty";
 /// commit would run it outside the sandbox. Variables that would point git
 /// at another repository are removed, and git never asks for a password.
 pub async fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8_lossy(&output(dir, args).await?)
+        .trim()
+        .to_owned())
+}
+
+async fn output(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let output = command(dir, args)
         .output()
         .await
@@ -35,7 +41,7 @@ pub async fn git(dir: &Path, args: &[&str]) -> Result<String> {
         };
         bail!("git {} failed: {said}", args.join(" "));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    Ok(output.stdout)
 }
 
 /// The commit a plan of the session's work branches from (RFC-123): `HEAD`
@@ -356,4 +362,92 @@ pub(crate) async fn take_group(
         return Ok(Taken::Conflict { task: *task, files });
     }
     Ok(Taken::Committed(commit_staged(dir, message).await?))
+}
+
+/// Nul separators keep spaces and newlines in a file name.
+async fn paths(dir: &Path, args: &[&str]) -> Result<Vec<PathBuf>> {
+    let text = String::from_utf8(output(dir, args).await?).context("A changed path isn't UTF-8")?;
+    Ok(text.split_terminator('\0').map(PathBuf::from).collect())
+}
+
+pub(crate) async fn landed(dir: &Path, commit: &str) -> Result<Vec<PathBuf>> {
+    paths(
+        dir,
+        &[
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            &format!("{commit}^"),
+            commit,
+            "--",
+        ],
+    )
+    .await
+}
+
+pub(crate) async fn changed(dir: &Path, line: &str) -> Result<Vec<PathBuf>> {
+    // The last completion may already have committed part of the try.
+    let base = git(dir, &["merge-base", &format!("refs/heads/{line}"), "HEAD"]).await?;
+    let mut changed = paths(
+        dir,
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            &base,
+            "--",
+            ".",
+            OWN,
+        ],
+    )
+    .await?;
+    let status = output(
+        dir,
+        &[
+            "status",
+            "--porcelain=v1",
+            "--no-renames",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            ".",
+            OWN,
+        ],
+    )
+    .await?;
+    for file in status.split(|b| *b == 0) {
+        if let Some(name) = file.strip_prefix(b"?? ") {
+            changed.push(PathBuf::from(std::str::from_utf8(name)?));
+        }
+    }
+    changed.sort();
+    changed.dedup();
+    Ok(changed)
+}
+
+pub(crate) async fn show(dir: &Path, commit: &str, path: &Path) -> Result<String> {
+    anyhow::ensure!(
+        matches!(commit.len(), 40 | 64) && commit.bytes().all(|c| c.is_ascii_hexdigit()),
+        "Expected a commit id"
+    );
+    let path = path.to_str().context("A changed path isn't UTF-8")?;
+    let bytes = output(
+        dir,
+        &[
+            "--literal-pathspecs",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            &format!("{commit}^"),
+            commit,
+            "--",
+            path,
+        ],
+    )
+    .await?;
+    anyhow::ensure!(!bytes.is_empty(), "No change at that path");
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }

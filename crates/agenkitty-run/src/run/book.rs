@@ -23,6 +23,7 @@ pub(crate) struct Begun {
 /// A run's state.
 #[derive(Debug, Default)]
 pub(crate) struct Book {
+    pub(super) landings: Vec<super::changes::Landing>,
     pub begun: Option<Begun>,
     /// Where the line stood when adopted, and where the run's folders are.
     pub adopted: Option<(String, PathBuf)>,
@@ -42,6 +43,7 @@ pub(crate) struct Book {
 #[derive(Debug)]
 pub(crate) struct AgentBook {
     pub new: NewAgent,
+    pub through: usize,
     pub thread: Option<String>,
     /// Its tasks, in the order they were assigned.
     queue: Vec<TaskId>,
@@ -250,6 +252,7 @@ impl Book {
                     AgentBook {
                         new: new.clone(),
                         thread: None,
+                        through: 0,
                         queue: Vec::new(),
                         ended: false,
                     },
@@ -348,12 +351,14 @@ impl Book {
                 }
             }
             RunEvent::TurnStarted {
+                through,
                 task,
                 attempt,
                 agent,
                 thread,
             } => {
                 if let Some(agent) = self.agents.get_mut(agent) {
+                    agent.through = *through;
                     agent.thread = Some(thread.clone());
                 }
                 if let Some(task) = self.tasks.get_mut(task) {
@@ -436,7 +441,22 @@ impl Book {
                     });
                 }
             }
-            RunEvent::Landed { task, commit } => {
+            RunEvent::Landed {
+                task,
+                commit,
+                files,
+            } => {
+                if let Some(entry) = self.task(*task)
+                    && let Some(commit) = commit
+                {
+                    self.landings.push(super::changes::Landing {
+                        task: *task,
+                        agent: entry.agent,
+                        sentence: entry.new.sentence.clone(),
+                        commit: commit.clone(),
+                        files: files.clone(),
+                    });
+                }
                 self.close_owed(*task, true);
                 if let Some(task) = self.tasks.get_mut(task) {
                     task.phase = Phase::Landed(commit.clone());
@@ -878,6 +898,7 @@ mod tests {
 
     fn started(task: u32, attempt: u32) -> RunEvent {
         RunEvent::TurnStarted {
+            through: 0,
             task: TaskId(task),
             attempt,
             agent: AgentId(1),
@@ -911,6 +932,7 @@ mod tests {
         book.apply(&RunEvent::EvalPassed { task: TaskId(1) });
         assert_eq!(book.step(TaskId(1)), Some(Step::Land));
         book.apply(&RunEvent::Landed {
+            files: Vec::new(),
             task: TaskId(1),
             commit: Some("def".to_owned()),
         });

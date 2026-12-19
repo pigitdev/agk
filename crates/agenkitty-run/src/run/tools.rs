@@ -41,6 +41,18 @@ pub(super) fn tools() -> Vec<RunTool> {
             json!({"question":words,"choices":{"type":"array","items":words},"lean":words}),
             &["question"],
         ),
+        tool(
+            "changes_others",
+            "List files other agents changed since you last looked.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "changes_show",
+            "Read another task's change to a listed file.",
+            json!({"task":id,"path":words}),
+            &["task", "path"],
+        ),
         tool("todo_list", "Read this task's to-do list.", json!({}), &[]),
     ]
 }
@@ -69,6 +81,12 @@ impl TaskEvents {
         let task = self.task;
         match tool {
             "ask" => self.question(input).await,
+            "changes_others" => Ok(json!(self.others(false).await?)),
+            "changes_show" => {
+                let other = serde_json::from_value(input["task"].clone())?;
+                let path = std::path::Path::new(words(&input["path"])?);
+                Ok(json!(self.show(other, path).await?))
+            }
             "todo_list" => Ok(json!(self.current(&self.inner.book())?.list(task))),
             "todo_add" => {
                 let text = words(&input["text"])?.to_owned();

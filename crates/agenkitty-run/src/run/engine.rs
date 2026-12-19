@@ -428,8 +428,16 @@ async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
         offered: Mutex::default(),
         carried: Mutex::default(),
         previous: Mutex::default(),
+        through: std::sync::atomic::AtomicUsize::new(0),
+        looking: Turn::new(()),
         blocked: Mutex::new(Some(block)),
     });
+    let changes = events.others(true).await?;
+    let prompt = if changes.is_empty() {
+        prompt
+    } else {
+        format!("{changes}\n\n{prompt}")
+    };
     let prompt = events.with_list(prompt);
     let carried = events.pending();
     let prompt = super::steers::prepend(&carried, prompt);
@@ -608,8 +616,12 @@ async fn land(inner: &Inner, task: TaskId) -> Result<()> {
     let _landing = inner.landing.lock().await;
     let workspaces = &inner.host.workspaces;
     match workspaces.land(&inner.line, &[attempt], &message).await? {
-        Landed::Taken { commit, .. } => {
-            inner.record(RunEvent::Landed { task, commit })?;
+        Landed::Taken { commit, files } => {
+            inner.record(RunEvent::Landed {
+                task,
+                commit,
+                files,
+            })?;
             workspaces.close(&inner.line, attempt, Keep::Nothing).await
         }
         // Written before it is done: the next turn sets the try aside, again
@@ -632,6 +644,8 @@ pub(super) struct TaskEvents {
     pub(super) active: AtomicBool,
     pub(super) offered: Mutex<HashSet<super::SteerId>>,
     pub(super) carried: Mutex<Vec<super::SteerId>>,
+    pub(super) through: std::sync::atomic::AtomicUsize,
+    pub(super) looking: Turn<()>,
     pub(super) previous: Mutex<Option<(u64, Vec<PathBuf>)>>,
     pub(super) blocked: Mutex<Option<oneshot::Sender<()>>>,
     started: AtomicBool,
@@ -666,6 +680,7 @@ impl TurnEvents for TaskEvents {
             return;
         }
         if let Err(error) = self.inner.record(RunEvent::TurnStarted {
+            through: self.through.load(Ordering::SeqCst),
             task: self.task,
             attempt: self.attempt.number,
             agent: self.agent,

@@ -571,3 +571,82 @@ async fn a_question_waits_in_its_turn_and_a_restart_brings_the_answer_to_the_nex
     assert_eq!(replay.status("line"), run.status());
     Ok(())
 }
+
+async fn others(mut bench: Bench) -> Result<()> {
+    use serde_json::json;
+    let (run, driver) = bench.begin().await?;
+    let first = bench.turn().await;
+    let ada = run.add_agent(agent("Elle")).await?;
+    let two = run.add_task(task("Write two", &[])).await?;
+    run.assign(two, ada).await?;
+    let second = bench.turn().await;
+    std::fs::write(second.turn.root.join("shared file"), "mine\n")?;
+    std::fs::write(first.turn.root.join("shared file"), "theirs\n")?;
+    first.reply.send("Ready".into()).expect("reply");
+    bench.until(landed(1)).await;
+    let list = second
+        .events
+        .call("changes_others", &json!({}))
+        .await
+        .expect("list");
+    assert!(
+        list.as_str().is_some_and(
+            |text| text.contains("shared file") && text.contains("you changed this file too")
+        ),
+        "{list}"
+    );
+    assert_eq!(
+        second.events.call("changes_others", &json!({})).await,
+        Ok(json!(""))
+    );
+    run.steer(ada, host("keep going")).await?;
+    second.reply.send("Ready".into()).expect("reply");
+    let again = bench.turn().await;
+    assert!(
+        again.turn.prompt.contains("shared file  task 1")
+            && again
+                .turn
+                .prompt
+                .contains("landed  you changed this file too"),
+        "{}",
+        again.turn.prompt
+    );
+    let diff = again
+        .events
+        .call("changes_show", &json!({"path":"shared file","task":1}))
+        .await
+        .expect("diff");
+    assert!(
+        diff.as_str().is_some_and(|s| s.contains("+theirs")),
+        "{diff}"
+    );
+    for path in ["../shared file", "*", "not listed"] {
+        assert!(
+            again
+                .events
+                .call("changes_show", &json!({"path":path,"task":1}))
+                .await
+                .is_err()
+        );
+    }
+    run.stop();
+    driver.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_turn_sees_the_other_agents_landing_in_memory() -> Result<()> {
+    others(Bench::new()).await
+}
+
+#[tokio::test]
+async fn a_turn_sees_the_other_agents_landing_in_git() -> Result<()> {
+    let (dir, repo, folders) = crate::conformance_tests::checkout(true)?;
+    crate::git::git(&repo, &["branch", "line"]).await?;
+    others(Bench::with_spaces(
+        dir,
+        repo,
+        Arc::new(crate::GitWorktrees::new(Some(folders))),
+    ))
+    .await
+}

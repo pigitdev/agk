@@ -19,6 +19,9 @@ your own, on a branch of your own. When your turn ends, agk keeps your work, \
 runs the task's eval in your worktree, and lands the work on the run's line \
 once the eval passes. Your conversation carries on from one task to the next.
 
+- Keep your steps with todo_add, todo_start and todo_done. Read todo_list \
+and give a reason with todo_drop for work you were given. Ask the host with \
+ask. Use changes_others and changes_show to see what others have changed.
 - Do the task you are given and only that. Leave files it doesn't need alone.
 - Don't commit or change git's state: agk commits your work.
 - When you're done, reply with a short summary of what you changed.

@@ -53,6 +53,8 @@ pub enum Call {
         attempt: Attempt,
         tools: Vec<String>,
     },
+    Changed(Attempt),
+    Show(String, PathBuf),
     TurnContext(Attempt),
     /// The run started with these records of earlier starts.
     Recover(Vec<HostRecord>),
@@ -474,11 +476,77 @@ impl Workspaces for MemoryWorkspaces {
             if tree.exists() {
                 write_change(&tree, &change)?;
             }
+            let files = change.keys().map(PathBuf::from).collect();
             line.landed.push((id.clone(), message.to_owned(), change));
             Ok(Landed::Taken {
                 commit: Some(id),
-                files: Vec::new(),
+                files,
             })
+        })
+    }
+
+    fn changed<'a>(
+        &'a self,
+        line: &'a Line,
+        attempt: Attempt,
+    ) -> BoxFuture<'a, Result<Vec<PathBuf>>> {
+        Box::pin(async move {
+            self.record(Call::Changed(attempt));
+            let state = self.state();
+            let tried = state
+                .lines
+                .get(&line.name)
+                .and_then(|line| line.tries.get(&attempt.task))
+                .context("The try isn't open")?;
+            Ok(diff(&tried.start, &read(&tried.folder)?)
+                .into_keys()
+                .map(PathBuf::from)
+                .collect())
+        })
+    }
+
+    fn show<'a>(
+        &'a self,
+        line: &'a Line,
+        commit: &'a str,
+        path: &'a Path,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            use std::fmt::Write as _;
+            self.record(Call::Show(commit.to_owned(), path.to_path_buf()));
+            let state = self.state();
+            let line = state.lines.get(&line.name).context("No such line")?;
+            let path = path.to_str().context("Expected a file name")?;
+            let mut before = line.base.get(path);
+            for (id, _, change) in &line.landed {
+                if id == commit {
+                    let after = change.get(path).context("No change at that path")?.as_ref();
+                    let old =
+                        before.map_or_else(|| "/dev/null".to_owned(), |_| format!("a/{path}"));
+                    let new = after.map_or_else(|| "/dev/null".to_owned(), |_| format!("b/{path}"));
+                    let mut patch = format!("--- {old}\n+++ {new}\n");
+                    let range = |text: Option<&String>| {
+                        let n = text.map_or(0, |t| t.lines().count());
+                        format!("{},{n}", usize::from(n != 0))
+                    };
+                    let _ = writeln!(patch, "@@ -{} +{} @@", range(before), range(after));
+                    for (sign, text) in [('-', before), ('+', after)] {
+                        if let Some(text) = text {
+                            for line in text.lines() {
+                                let _ = writeln!(patch, "{sign}{line}");
+                            }
+                            if !text.is_empty() && !text.ends_with('\n') {
+                                patch.push_str("\\ No newline at end of file\n");
+                            }
+                        }
+                    }
+                    return Ok(patch);
+                }
+                if let Some(value) = change.get(path) {
+                    before = value.as_ref();
+                }
+            }
+            bail!("No such change")
         })
     }
 

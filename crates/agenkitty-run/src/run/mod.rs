@@ -6,6 +6,7 @@
 
 mod absorb;
 mod book;
+mod changes;
 mod engine;
 #[cfg(test)]
 mod git_tests;

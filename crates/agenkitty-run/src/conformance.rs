@@ -78,6 +78,9 @@ pub async fn every_check<B: Bench>(bench: &B) -> Result<()> {
     a_try_that_changed_nothing_completes_with_nothing(bench)
         .await
         .context("A try that changed nothing completes with nothing")?;
+    a_try_names_its_changes_before_and_after_they_land(bench)
+        .await
+        .context("A try names what changed and shows one diff")?;
     tries_on_different_files_land_as_one_change(bench)
         .await
         .context("Two tries on different files land as one change that holds both")?;
@@ -281,6 +284,73 @@ async fn a_try_that_changed_nothing_completes_with_nothing<B: Bench>(bench: &B) 
     ensure!(
         completed == Completed::Ready(None),
         "it completed with {completed:?}"
+    );
+    Ok(())
+}
+
+async fn a_try_names_its_changes_before_and_after_they_land<B: Bench>(bench: &B) -> Result<()> {
+    let (subject, line) = begun(bench).await?;
+    let answer = &subject.answer;
+    let (one, two) = (by(1, 1), by(2, 2));
+    let place = answer.open(&line, one).await?;
+    answer.open(&line, two).await?;
+    ensure!(
+        answer.changed(&line, one).await?.is_empty(),
+        "A fresh try has changes"
+    );
+    let path = Path::new("a file.txt");
+    std::fs::write(place.root.join(path), "one\n")?;
+    std::fs::write(place.root.join("README.md"), "new\n")?;
+    answer.tools_ended(&line, one, &[]).await?;
+    let check = |mut files: Vec<PathBuf>| -> Result<()> {
+        files.sort();
+        ensure!(
+            files == [PathBuf::from("README.md"), path.to_path_buf()],
+            "Wrong changed paths: {files:?}"
+        );
+        Ok(())
+    };
+    check(answer.changed(&line, one).await?)?;
+    ensure!(
+        answer.changed(&line, two).await?.is_empty(),
+        "Another try saw the first try's changes as its own"
+    );
+    let working = answer.working(&line, two).await?;
+    if working.is_empty() {
+        ensure!(
+            answer.show_working(&line, one, path).await.is_err(),
+            "An unlisted change could be read"
+        );
+    } else {
+        ensure!(
+            working.iter().all(|w| w.attempt == one),
+            "A working change names the wrong try"
+        );
+        check(working.into_iter().map(|w| w.path).collect())?;
+        ensure!(
+            answer.show_working(&line, one, path).await?.contains("one"),
+            "The saved change doesn't read back"
+        );
+    }
+    answer.complete(&line, one, "One").await?;
+    check(answer.changed(&line, one).await?)?;
+    let Landed::Taken {
+        commit: Some(commit),
+        files,
+    } = answer.land(&line, &[one], "One").await?
+    else {
+        anyhow::bail!("The first try didn't land")
+    };
+    check(files)?;
+    answer.close(&line, one, Keep::Nothing).await?;
+    let diff = answer.show(&line, &commit, path).await?;
+    ensure!(
+        diff.contains("+one") && !diff.contains("+new"),
+        "Expected one file's change: {diff}"
+    );
+    ensure!(
+        answer.working(&line, two).await?.is_empty(),
+        "A closed try still appears to be working"
     );
     Ok(())
 }

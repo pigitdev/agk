@@ -75,6 +75,8 @@ pub(crate) enum RunEvent {
     },
     /// An agent's turn on a task has its thread.
     TurnStarted {
+        #[serde(default)]
+        through: usize,
         task: TaskId,
         attempt: u32,
         agent: AgentId,
@@ -108,6 +110,8 @@ pub(crate) enum RunEvent {
         log: PathBuf,
     },
     Landed {
+        #[serde(default)]
+        files: Vec<PathBuf>,
         task: TaskId,
         commit: Option<String>,
     },

@@ -29,6 +29,7 @@ const FAILURES: u32 = 3;
 /// What a run's handle and its loop share.
 pub(crate) struct Inner {
     pub host: RunHost,
+    pub(super) answerer: Option<Arc<dyn super::Answerer>>,
     pub line: Line,
     pub session: Option<String>,
     pub log: RunLog,
@@ -47,7 +48,7 @@ pub(crate) struct Inner {
     /// The last status the watcher heard, so an older one never follows it.
     heard: Mutex<u64>,
     pausing: AtomicBool,
-    stopping: AtomicBool,
+    pub(super) stopping: AtomicBool,
 }
 
 /// A worker under way: the agent it works for, and how to stop it.
@@ -71,9 +72,11 @@ impl Inner {
         log: RunLog,
         evals: PathBuf,
         book: Book,
+        answerer: Option<Arc<dyn super::Answerer>>,
     ) -> Self {
         Self {
             host,
+            answerer,
             line,
             session,
             log,
@@ -151,6 +154,10 @@ impl Inner {
             let card = book.next_card();
             Ok((
                 RunEvent::Asked {
+                    question: None,
+                    lean: None,
+                    thread: None,
+                    agent: None,
                     card,
                     task,
                     kind,
@@ -366,6 +373,7 @@ struct TurnPlan {
 }
 
 async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
+    inner.ask_again(task).await?;
     let plan = {
         let book = inner.book();
         let book_task = book.task(task).context("No such task")?;
@@ -676,6 +684,10 @@ impl TurnEvents for TaskEvents {
             self.inner.asks().insert(card, reply);
             Ok((
                 RunEvent::Asked {
+                    question: None,
+                    lean: None,
+                    thread: None,
+                    agent: None,
                     card,
                     task: Some(self.task),
                     kind: CardKind::Turn,

@@ -131,6 +131,15 @@ pub(crate) enum RunEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task: Option<TaskId>,
         kind: CardKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        question: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lean: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<AgentId>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
@@ -138,7 +147,20 @@ pub(crate) enum RunEvent {
     },
     Answered {
         card: u64,
-        choice: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        choice: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<super::AnsweredBy>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        basis: Option<super::Basis>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        adds: Option<String>,
+    },
+    AnswerRefused {
+        card: u64,
+        why: String,
     },
     Absorbed {
         steer: SteerId,

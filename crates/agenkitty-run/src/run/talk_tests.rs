@@ -475,3 +475,99 @@ async fn only_a_passing_eval_closes_its_item_and_the_item_lets_the_turn_stop() -
     driver.await??;
     Ok(())
 }
+
+struct Answers(mpsc::UnboundedSender<(Asked, oneshot::Sender<Answer>)>);
+
+impl Answerer for Answers {
+    fn answer<'a>(&'a self, asked: &'a Asked) -> BoxFuture<'a, Option<Answer>> {
+        Box::pin(async move {
+            let (send, answer) = oneshot::channel();
+            self.0.unbounded_send((asked.clone(), send)).ok()?;
+            answer.await.ok()
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_question_waits_in_its_turn_and_a_restart_brings_the_answer_to_the_next_one() -> Result<()>
+{
+    use serde_json::json;
+    let mut bench = Bench::new();
+    let (send, mut questions) = mpsc::unbounded();
+    let answers = Arc::new(Answers(send));
+    let (run, driver) =
+        start_with_answerer(bench.host.clone(), bench.start.clone(), answers.clone()).await?;
+    let driver = tokio::spawn(driver);
+    let ada = run.add_agent(agent("Ada")).await?;
+    let one = run.add_task(task("One", &[])).await?;
+    run.assign(one, ada).await?;
+    let turn = bench.turn().await;
+    let input = json!({"question":"Both?","choices":["Yes","No"],"lean":"Yes, for consistency"});
+    for (by, basis) in [
+        (AnsweredBy::Rule("always".into()), None),
+        (AnsweredBy::Host, None),
+        (AnsweredBy::Person("Ada".into()), None),
+        (AnsweredBy::Host, Some(Basis::Reversible)),
+    ] {
+        let mut result = turn.events.call("ask", &input);
+        assert!(futures::poll!(&mut result).is_pending());
+        let (asked, send) = questions.next().await.expect("question");
+        assert!(!asked.turn_gone);
+        assert_eq!(asked.thread.as_deref(), Some("one"));
+        assert!(run.status().cards.is_empty());
+        let adds = basis.is_some().then(|| "Check both".to_string());
+        let answer = Answer {
+            choice: Some(0),
+            text: None,
+            by,
+            basis,
+            adds,
+        };
+        send.send(answer.clone()).expect("answer");
+        if answer.by == AnsweredBy::Host && answer.basis.is_none() {
+            assert!(result.await.is_err());
+        } else {
+            assert_eq!(result.await, Ok(json!(answer)));
+        }
+    }
+    assert_eq!(run.status().tasks[0].todos[0].text, "Check both");
+    let mut result = turn.events.call("ask", &input);
+    assert!(futures::poll!(&mut result).is_pending());
+    let (asked, _) = questions.next().await.expect("question");
+    run.stop();
+    driver.await??;
+    assert!(result.await.is_err());
+    let (run, driver) =
+        start_with_answerer(bench.host.clone(), bench.start.clone(), answers).await?;
+    let driver = tokio::spawn(driver);
+    let (again, send) = questions.next().await.expect("question again");
+    assert_eq!(
+        again,
+        Asked {
+            turn_gone: true,
+            ..asked
+        }
+    );
+    send.send(Answer {
+        choice: Some(1),
+        text: Some("Only one".into()),
+        by: AnsweredBy::Person("Ada".into()),
+        basis: None,
+        adds: None,
+    })
+    .expect("answer");
+    let next = bench.turn().await;
+    assert!(
+        next.turn
+            .prompt
+            .contains("You asked Both? The answer is No Only one"),
+        "{}",
+        next.turn.prompt
+    );
+    run.stop();
+    driver.await??;
+    let replay = super::book::Book::read(run.inner.log.read()?);
+    assert!(replay.questions.is_empty());
+    assert_eq!(replay.status("line"), run.status());
+    Ok(())
+}

@@ -32,6 +32,7 @@ pub(crate) struct Book {
     pub(super) cards: BTreeMap<u64, (Card, CardKind)>,
     /// The workspaces answer's records, in order.
     pub host: Vec<HostRecord>,
+    pub(super) questions: BTreeMap<u64, super::Asked>,
     last_card: u64,
     pub(super) steers: BTreeMap<super::SteerId, super::steers::Steer>,
     /// Lines owed by the last decision, also after a cut between lines.
@@ -228,6 +229,9 @@ impl Book {
             }
             RunEvent::Resumed => {
                 self.state = Some(RunState::Running);
+                for question in self.questions.values_mut() {
+                    question.turn_gone = true;
+                }
                 // A turn under way when the run stopped starts again, and
                 // what it asked goes with it.
                 for task in self.tasks.values_mut() {
@@ -474,6 +478,10 @@ impl Book {
                 }
             }
             RunEvent::Asked {
+                question,
+                lean,
+                thread,
+                agent,
                 card,
                 task,
                 kind,
@@ -482,6 +490,22 @@ impl Book {
                 choices,
             } => {
                 self.last_card = self.last_card.max(*card);
+                if let (Some(question), Some(agent), Some(task)) = (question, agent, task) {
+                    self.questions.insert(
+                        *card,
+                        super::Asked {
+                            card: *card,
+                            task: *task,
+                            agent: *agent,
+                            thread: thread.clone(),
+                            question: question.clone(),
+                            lean: lean.clone(),
+                            choices: choices.clone(),
+                            turn_gone: false,
+                        },
+                    );
+                    return;
+                }
                 if *kind != CardKind::Turn
                     && !matches!(
                         task.and_then(|id| self.task(id)).map(|t| &t.phase),
@@ -509,7 +533,32 @@ impl Book {
                     task.card = Some(*card);
                 }
             }
-            RunEvent::Answered { card, .. } => {
+            RunEvent::AnswerRefused { card, .. } => {
+                self.questions.remove(card);
+            }
+            RunEvent::Answered {
+                card,
+                choice,
+                text,
+                by,
+                basis,
+                adds,
+            } => {
+                if let Some(by) = by
+                    && let Some(asked) = self.questions.remove(card)
+                {
+                    self.answered(
+                        asked,
+                        &super::Answer {
+                            choice: *choice,
+                            text: text.clone(),
+                            by: by.clone(),
+                            basis: basis.clone(),
+                            adds: adds.clone(),
+                        },
+                    );
+                    return;
+                }
                 if let Some((card, _)) = self.cards.remove(card)
                     && let Some(task) = card.task.and_then(|task| self.tasks.get_mut(&task))
                     && task.card == Some(card.id)
@@ -893,6 +942,10 @@ mod tests {
             },
             started(1, 1),
             RunEvent::Asked {
+                question: None,
+                lean: None,
+                thread: None,
+                agent: None,
                 card: 1,
                 task: Some(TaskId(1)),
                 kind: CardKind::Turn,
@@ -1009,6 +1062,10 @@ mod tests {
             },
             started(1, 1),
             RunEvent::Asked {
+                question: None,
+                lean: None,
+                thread: None,
+                agent: None,
                 card: 1,
                 task: Some(TaskId(1)),
                 kind: CardKind::Turn,
@@ -1073,6 +1130,10 @@ mod tests {
             },
         });
         book.apply(&RunEvent::Asked {
+            question: None,
+            lean: None,
+            thread: None,
+            agent: None,
             card: 1,
             task: Some(TaskId(1)),
             kind: CardKind::Stuck,
@@ -1086,7 +1147,11 @@ mod tests {
         );
         book.apply(&RunEvent::Answered {
             card: 1,
-            choice: DROP_IT,
+            choice: Some(DROP_IT),
+            by: None,
+            text: None,
+            basis: None,
+            adds: None,
         });
         book.apply(&RunEvent::TaskDropped { task: TaskId(1) });
         assert_eq!(book.ready(&HashSet::new()), vec![(AgentId(1), TaskId(2))]);

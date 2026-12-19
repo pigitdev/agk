@@ -12,6 +12,7 @@ mod git_tests;
 mod handle;
 mod log;
 mod prompt;
+mod questions;
 mod records;
 mod steers;
 mod talk;
@@ -26,7 +27,7 @@ mod talk_tests;
 #[cfg(test)]
 mod tests;
 
-pub use handle::{RunHandle, RunHost, RunStart, start};
+pub use handle::{RunHandle, RunHost, RunStart, start, start_with_answerer};
 pub use records::{
     AgentChange, AgentId, AgentStatus, Card, Eval, NewAgent, NewTask, RunState, Status, TaskChange,
     TaskId, TaskState, TaskStatus,

@@ -52,6 +52,24 @@ pub async fn start(
     host: RunHost,
     start: RunStart,
 ) -> Result<(RunHandle, BoxFuture<'static, Result<()>>)> {
+    begin(host, start, None).await
+}
+
+/// Start a run with the host that answers its agents' questions.
+/// Tool approvals still go to the person's cards.
+pub async fn start_with_answerer(
+    host: RunHost,
+    start: RunStart,
+    answerer: Arc<dyn super::Answerer>,
+) -> Result<(RunHandle, BoxFuture<'static, Result<()>>)> {
+    begin(host, start, Some(answerer)).await
+}
+
+async fn begin(
+    host: RunHost,
+    start: RunStart,
+    answerer: Option<Arc<dyn super::Answerer>>,
+) -> Result<(RunHandle, BoxFuture<'static, Result<()>>)> {
     let log = RunLog::new(start.log.clone());
     let mut book = Book::read(log.read()?);
     let add = |book: &mut Book, event: RunEvent| -> Result<()> {
@@ -126,7 +144,7 @@ pub async fn start(
         .log
         .parent()
         .map_or_else(|| PathBuf::from("evals"), |folder| folder.join("evals"));
-    let inner = Arc::new(Inner::new(host, line, session, log, evals, book));
+    let inner = Arc::new(Inner::new(host, line, session, log, evals, book, answerer));
     inner.tell();
     let waiting = inner.book().waiting();
     for read in waiting {
@@ -429,7 +447,17 @@ impl RunHandle {
                 choice < open.choices.len(),
                 "Card {card} has no choice {choice}"
             );
-            Ok((RunEvent::Answered { card, choice }, (open.task, kind)))
+            Ok((
+                RunEvent::Answered {
+                    card,
+                    choice: Some(choice),
+                    by: None,
+                    text: None,
+                    basis: None,
+                    adds: None,
+                },
+                (open.task, kind),
+            ))
         })?;
         match (kind, task) {
             (CardKind::Turn, _) => {

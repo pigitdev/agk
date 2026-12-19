@@ -35,6 +35,12 @@ pub(super) fn tools() -> Vec<RunTool> {
             json!({"id":id,"reason":words}),
             &["id"],
         ),
+        tool(
+            "ask",
+            "Ask a question. Give choices if you have them and say which you favour and why.",
+            json!({"question":words,"choices":{"type":"array","items":words},"lean":words}),
+            &["question"],
+        ),
         tool("todo_list", "Read this task's to-do list.", json!({}), &[]),
     ]
 }
@@ -62,6 +68,7 @@ impl TaskEvents {
         );
         let task = self.task;
         match tool {
+            "ask" => self.question(input).await,
             "todo_list" => Ok(json!(self.current(&self.inner.book())?.list(task))),
             "todo_add" => {
                 let text = words(&input["text"])?.to_owned();

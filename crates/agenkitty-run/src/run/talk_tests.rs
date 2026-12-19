@@ -149,7 +149,13 @@ impl Bench {
     async fn begin(&self) -> Result<(RunHandle, Driver)> {
         let (run, driver) = self.resume().await?;
         let ada = run.add_agent(agent("Ada")).await?;
-        assert!(run.steer(ada, host("idle")).await.is_err());
+        assert_eq!(
+            run.steer(ada, host("idle"))
+                .await
+                .unwrap_err()
+                .downcast_ref::<SteerRefusal>(),
+            Some(&SteerRefusal::Idle)
+        );
         let one = run.add_task(task("Write one", &[])).await?;
         run.assign(one, ada).await?;
         Ok((run, driver))
@@ -181,6 +187,7 @@ async fn only_unread_steers_open_the_next_turn_in_order() -> Result<()> {
     let mut bench = Bench::new();
     let (run, driver) = bench.begin().await?;
     let mut first = bench.turn().await;
+    assert_eq!(first.events.assignment(), Some((AgentId(1), TaskId(1))));
     for text in ["read", "refuse", "unread", "too late"] {
         let id = run.steer(AgentId(1), host(text)).await?;
         assert_eq!(first.offered.next().await, Some((id, text.into())));

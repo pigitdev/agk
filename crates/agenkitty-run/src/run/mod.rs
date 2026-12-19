@@ -29,6 +29,7 @@ pub use records::{
     AgentChange, AgentId, AgentStatus, Card, Eval, NewAgent, NewTask, RunState, Status, TaskChange,
     TaskId, TaskState, TaskStatus,
 };
+pub use steers::SteerRefusal;
 pub use talk::{
     Absorbed, Answer, AnsweredBy, Answerer, Asked, Basis, NewSteer, Owed, OwnStep, RunTool,
     SteerId, SteerRead, Steerer, Stopping, Todo, TodoFrom, TodoId, TodoState,

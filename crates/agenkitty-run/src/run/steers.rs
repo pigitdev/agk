@@ -73,13 +73,32 @@ impl Book {
     }
 }
 
+/// A steer that needs a task of its own. A late steer already has
+/// a number in the log.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SteerRefusal {
+    Idle,
+    Late(SteerId),
+}
+
+impl std::fmt::Display for SteerRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Idle => f.write_str("idle"),
+            Self::Late(steer) => write!(f, "Steer {} came too late. The task is landing", steer.0),
+        }
+    }
+}
+
+impl std::error::Error for SteerRefusal {}
+
 impl RunHandle {
     /// Send words to the agent on its current task. A steer that came
     /// while the task was landing is recorded and refused.
     pub async fn steer(&self, agent: AgentId, new: NewSteer) -> Result<SteerId> {
         ensure!(!new.text.trim().is_empty(), "A steer needs words");
         let (steer, late) = self.inner.record_with(|book| {
-            let task = book.current(agent).context("idle")?;
+            let task = book.current(agent).context(SteerRefusal::Idle)?;
             let late = book.task(task).is_some_and(|t| t.phase == Phase::Landing);
             let steer = book.next_steer();
             Ok((
@@ -93,11 +112,7 @@ impl RunHandle {
                 (steer, late),
             ))
         })?;
-        ensure!(
-            !late,
-            "Steer {} came too late. The task is landing",
-            steer.0
-        );
+        ensure!(!late, SteerRefusal::Late(steer));
         self.wake();
         Ok(steer)
     }

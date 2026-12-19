@@ -86,6 +86,11 @@ pub struct Question {
 
 /// What a turn tells the plan while it runs.
 pub trait TurnEvents: Send + Sync {
+    /// The agent and task of this turn in a run. A plan has neither.
+    fn assignment(&self) -> Option<(crate::run::AgentId, crate::run::TaskId)> {
+        None
+    }
+
     /// The agent read the steer, or the harness couldn't deliver it.
     fn steered(&self, id: SteerId, read: Result<(), String>) {
         let _ = (id, read);

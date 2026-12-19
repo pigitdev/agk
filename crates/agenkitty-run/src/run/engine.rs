@@ -660,6 +660,10 @@ pub(super) struct TaskEvents {
 }
 
 impl TurnEvents for TaskEvents {
+    fn assignment(&self) -> Option<(AgentId, TaskId)> {
+        Some((self.agent, self.task))
+    }
+
     fn compacted(&self) {
         self.restore();
     }

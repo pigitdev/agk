@@ -728,3 +728,95 @@ async fn a_run_can_append_after_a_cut_character_or_a_missing_newline() -> Result
     }
     Ok(())
 }
+
+struct Notices(mpsc::UnboundedSender<SteerRead>);
+
+impl crate::RunWatcher for Notices {
+    fn steer_read(&self, read: &SteerRead) {
+        self.0.unbounded_send(read.clone()).expect("a watcher");
+    }
+}
+
+#[tokio::test]
+async fn a_restart_reminds_the_host_once_and_the_goal_check_sees_its_decision() -> Result<()> {
+    let mut bench = Bench::new();
+    let (send, mut notices) = mpsc::unbounded();
+    bench.host.watcher = Arc::new(Notices(send));
+    let (run, driver) = bench.begin().await?;
+    let mut turn = bench.turn().await;
+    let steer = person(&run, &mut turn, "Both").await?;
+    let read = notices.next().await.expect("read");
+    assert_eq!(read.steer, steer);
+    assert_eq!(read.task, TaskId(1));
+    assert_eq!(read.text, "Both");
+    turn.events.steered(steer, Ok(()));
+    run.stop();
+    driver.await??;
+
+    let (run, driver) = bench.resume().await?;
+    assert_eq!(notices.next().await, Some(read));
+    assert!(notices.try_recv().is_err());
+    let mut next = bench.turn().await;
+    assert_eq!(next.turn.prompt.matches("Both").count(), 1);
+    let mut check = next.events.stopping("Done");
+    assert!(futures::poll!(&mut check).is_pending());
+    run.absorb(
+        steer,
+        Absorbed::GoalChanged {
+            goal: "Both pass".into(),
+            eval: Eval::default(),
+        },
+    )
+    .await?;
+    let (goal, _) = next.offered.next().await.expect("goal");
+    next.events.steered(goal, Ok(()));
+    assert!(
+        matches!(check.await,Stopping::Check{goal,todos} if goal=="Both pass" && todos.contains("absorbed"))
+    );
+    run.stop();
+    driver.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_turn_offers_only_the_runs_tools_and_rejects_malformed_calls() -> Result<()> {
+    use serde_json::json;
+    let mut bench = Bench::new();
+    let (run, driver) = bench.begin().await?;
+    let turn = bench.turn().await;
+    let mut names = Vec::new();
+    for tool in &turn.turn.tools {
+        names.push(tool.name.as_str());
+        assert_eq!(tool.input_schema["type"], "object");
+        assert_eq!(tool.input_schema["additionalProperties"], false);
+        assert!(!tool.description.is_empty());
+    }
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "ask",
+            "changes_others",
+            "changes_show",
+            "todo_add",
+            "todo_done",
+            "todo_drop",
+            "todo_list",
+            "todo_start"
+        ]
+    );
+    for (tool, input) in [
+        ("other", json!({})),
+        ("todo_add", json!({"text":"  "})),
+        ("todo_start", json!({"id":-1})),
+        ("todo_list", json!({"task":2})),
+        ("changes_show", json!({"task":0})),
+        ("ask", json!(null)),
+    ] {
+        assert!(turn.events.call(tool, &input).await.is_err());
+    }
+    assert!(run.status().tasks[0].todos.is_empty());
+    run.stop();
+    driver.await??;
+    Ok(())
+}

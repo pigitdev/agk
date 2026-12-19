@@ -55,6 +55,12 @@ impl LocalSettings {
             !self.fast_limit.is_zero() && self.slow_limit >= self.fast_limit,
             "The fast limit must be positive and at most the slow limit"
         );
+        ensure!(
+            std::time::Instant::now()
+                .checked_add(self.slow_limit)
+                .is_some(),
+            "The slow limit is too long"
+        );
         for name in &self.keep {
             ensure!(
                 !matches!(name.as_str(), "" | "." | "..")

@@ -1,0 +1,418 @@
+//! The local answer on a repository whose next commit can arrive while
+//! another job holds a slot.
+
+use std::fs;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result};
+use tokio::time::{sleep, timeout};
+
+use super::*;
+use crate::git::git;
+
+struct Repo {
+    _dir: tempfile::TempDir,
+    repo: PathBuf,
+    folder: PathBuf,
+}
+
+impl Repo {
+    async fn new() -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let repo = root.join("repo");
+        fs::create_dir(&repo)?;
+        git(&repo, &["init", "-q", "-b", "main"]).await?;
+        git(&repo, &["config", "user.name", "Eval Test"]).await?;
+        git(&repo, &["config", "user.email", "eval@example.invalid"]).await?;
+        git(&repo, &["config", "commit.gpgsign", "false"]).await?;
+        fs::write(repo.join("unchanged"), "kept\n")?;
+        fs::write(repo.join("tracked"), "clean\n")?;
+        Ok(Self {
+            _dir: dir,
+            repo,
+            folder: root.join("evals"),
+        })
+    }
+
+    fn open(&self, settings: LocalSettings) -> Result<LocalEvals> {
+        LocalEvals::open(&self.repo, &self.folder, settings)
+    }
+
+    async fn job(&self, state: &str, commands: &[&str]) -> Result<EvalJob> {
+        fs::write(self.repo.join("state"), format!("{state}\n"))?;
+        git(&self.repo, &["add", "."]).await?;
+        git(&self.repo, &["commit", "-q", "--allow-empty", "-m", state]).await?;
+        Ok(EvalJob {
+            commit: git(&self.repo, &["rev-parse", "HEAD"]).await?,
+            tree: git(&self.repo, &["rev-parse", "HEAD^{tree}"]).await?,
+            commands: commands.iter().map(|c| (*c).to_owned()).collect(),
+            environment: None,
+            needs_build: false,
+        })
+    }
+
+    fn receipts(&self) -> Result<Vec<Receipt>> {
+        let text = fs::read_to_string(self.folder.join("receipts.jsonl"))?;
+        assert!(text.is_empty() || text.ends_with('\n'));
+        text.lines()
+            .map(|line| Ok(serde_json::from_str(line)?))
+            .collect()
+    }
+
+    fn settings(&self) -> LocalSettings {
+        let mut settings = LocalSettings::default();
+        settings
+            .environment
+            .insert("OUT".into(), self.folder.display().to_string());
+        settings
+    }
+
+    async fn wait_for(&self, file: &str) -> Result<()> {
+        timeout(Duration::from_secs(5), async {
+            while !self.folder.join(file).exists() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("{file} didn't appear"))
+    }
+}
+
+async fn run(service: &dyn Evals, job: EvalJob) -> Result<Outcome> {
+    service.outcome(service.submit(job).await?).await
+}
+
+#[tokio::test]
+async fn a_slot_moves_only_the_changed_files_and_keeps_its_setup_and_build_folder() -> Result<()> {
+    let r = Repo::new().await?;
+    let mut settings = r.settings();
+    settings.setup = Some(
+        r#"echo ready >> cache/setup; echo "$PWD" >> "$OUT/setups"; echo dirty > tracked"#.into(),
+    );
+    settings.keep = vec!["cache".into()];
+    let service = r.open(settings.clone())?;
+    let commands = [
+        r#"echo "$PWD"; echo error >&2; read value < state; echo "$value" >> cache/built"#,
+        r#"test ! -f scratch || exit 1; read t < tracked; test "$t" = clean || exit 2; echo junk > scratch; echo dirty > tracked"#,
+    ];
+    let mut first = r.job("one", &commands).await?;
+    first.needs_build = true;
+    assert_eq!(run(&service, first.clone()).await?, Outcome::Passed);
+    let log = &r.receipts()?[0].logs[0];
+    let output = fs::read_to_string(log)?;
+    let slot = PathBuf::from(output.lines().next().context("slot path")?);
+    assert!(output.ends_with("\nerror\n"));
+    assert_eq!(git(&slot, &["rev-parse", "HEAD"]).await?, first.commit);
+    let unchanged = fs::metadata(slot.join("unchanged"))?.modified()?;
+    let changed = fs::metadata(slot.join("state"))?.modified()?;
+    drop(service);
+    let service = r.open(settings)?;
+    let mut second = r.job("two", &commands).await?;
+    second.needs_build = true;
+    let tip = second.commit.clone();
+    assert_eq!(run(&service, second).await?, Outcome::Passed);
+    assert_eq!(git(&slot, &["rev-parse", "HEAD"]).await?, tip);
+    assert_eq!(
+        git(&slot, &["rev-parse", "--abbrev-ref", "HEAD"]).await?,
+        "HEAD"
+    );
+    assert_eq!(fs::metadata(slot.join("unchanged"))?.modified()?, unchanged);
+    let newer = fs::metadata(slot.join("state"))?.modified()?;
+    assert!(newer > changed);
+    assert_eq!(fs::read_to_string(slot.join("cache/setup"))?, "ready\n");
+    assert_eq!(fs::read_to_string(slot.join("cache/built"))?, "one\ntwo\n");
+    assert_eq!(
+        fs::read_to_string(r.folder.join("setups"))?,
+        format!("{}\n", slot.display())
+    );
+    first.commands = vec!["read value < state; test \"$value\" = one".into()];
+    assert_eq!(run(&service, first).await?, Outcome::Passed);
+    assert_eq!(fs::metadata(slot.join("unchanged"))?.modified()?, unchanged);
+    assert!(fs::metadata(slot.join("state"))?.modified()? > newer);
+    assert_eq!(git(&r.repo, &["rev-parse", "HEAD"]).await?, tip);
+    assert!(git(&r.repo, &["status", "--porcelain"]).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_restart_reuses_a_pass_only_for_the_same_tree_commands_and_settings() -> Result<()> {
+    let r = Repo::new().await?;
+    let mut settings = r.settings();
+    let service = r.open(settings.clone())?;
+    assert!(r.open(settings.clone()).is_err());
+    let commands = [r#"echo run >> "$OUT/runs""#];
+    let original = r.job("one", &commands).await?;
+    assert_eq!(run(&service, original.clone()).await?, Outcome::Passed);
+    drop(service);
+    let path = r.folder.join("receipts.jsonl");
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)?
+        .write_all(b"{\"job\":\"\xc3")?;
+    let service = r.open(settings.clone())?;
+    let mut same = r.job("one", &commands).await?;
+    assert_ne!(original.commit, same.commit);
+    same.environment = Some(service.environment().clone());
+    assert_eq!(run(&service, same.clone()).await?, Outcome::Passed);
+    assert_eq!(fs::read_to_string(r.folder.join("runs"))?, "run\n");
+    let other = r.job("two", &commands).await?;
+    let mut wrong = other.clone();
+    wrong.tree = original.tree.clone();
+    assert!(service.submit(wrong).await.is_err());
+    assert_eq!(run(&service, other).await?, Outcome::Passed);
+    let mut different = same.clone();
+    different.commands.push("echo more".into());
+    assert_eq!(run(&service, different).await?, Outcome::Passed);
+    let receipts = r.receipts()?;
+    assert_eq!(receipts.len(), 3);
+    assert_eq!(receipts[1].queue, Queue::Fast);
+    assert_eq!(receipts[2].queue, Queue::Slow);
+    drop(service);
+    settings.environment.insert("WRAPPER".into(), "new".into());
+    let service = r.open(settings)?;
+    assert!(service.submit(same).await.is_err());
+    assert_eq!(run(&service, original).await?, Outcome::Passed);
+    assert_eq!(
+        fs::read_to_string(r.folder.join("runs"))?,
+        "run\n".repeat(4)
+    );
+    let receipts = r.receipts()?;
+    assert_eq!(receipts[3].queue, Queue::Slow);
+    assert_ne!(receipts[0].environment, receipts[3].environment);
+    drop(service);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)?
+        .write_all(b"broken\n")?;
+    assert!(r.open(r.settings()).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fast_job_that_overruns_runs_again_in_the_slow_queue_once() -> Result<()> {
+    let r = Repo::new().await?;
+    let service = r.open(LocalSettings {
+        fast_limit: Duration::from_millis(150),
+        slow_limit: Duration::from_secs(2),
+        ..r.settings()
+    })?;
+    let commands = [
+        r#"echo try >> "$OUT/tries""#,
+        r#"read value < state; if test "$value" = slow; then sleep 0.35; fi"#,
+    ];
+    assert_eq!(
+        run(&service, r.job("warm", &commands).await?).await?,
+        Outcome::Passed
+    );
+    let job = r.job("slow", &commands).await?;
+    assert_eq!(run(&service, job).await?, Outcome::Passed);
+    let receipts = r.receipts()?;
+    assert_eq!(receipts.len(), 3);
+    let fast = &receipts[1];
+    assert_eq!(fast.queue, Queue::Fast);
+    assert!(
+        matches!(&fast.outcome, Outcome::TimedOut { command, after, log }
+        if command == commands[1] && *after >= Duration::from_millis(150) && log == &fast.logs[1])
+    );
+    assert_eq!(receipts[2].job, fast.job);
+    assert_eq!(receipts[2].queue, Queue::Slow);
+    assert_ne!(receipts[2].logs, fast.logs);
+    assert_eq!(
+        fs::read_to_string(r.folder.join("tries"))?,
+        "try\n".repeat(3)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fast_failure_stops_at_the_failed_command_without_a_slow_try() -> Result<()> {
+    let r = Repo::new().await?;
+    let service = r.open(r.settings())?;
+    let commands = [
+        "echo first",
+        r#"read value < state; if test "$value" = fail; then echo bad >&2; exit 7; fi"#,
+        "echo last",
+    ];
+    assert_eq!(
+        run(&service, r.job("pass", &commands).await?).await?,
+        Outcome::Passed
+    );
+    let job = r.job("fail", &commands).await?;
+    for _ in 0..2 {
+        let Outcome::Failed {
+            command,
+            ending,
+            log,
+        } = run(&service, job.clone()).await?
+        else {
+            panic!("The command should fail");
+        };
+        assert_eq!(command, commands[1]);
+        assert!(ending.contains('7'));
+        assert_eq!(fs::read_to_string(log)?, "bad\n");
+    }
+    let receipts = r.receipts()?;
+    assert_eq!(receipts.len(), 3);
+    assert_eq!(receipts[1].queue, Queue::Fast);
+    assert_eq!(receipts[1].logs.len(), 2);
+    assert_eq!(fs::read_to_string(&receipts[1].logs[0])?, "first\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_slow_timeout_is_recorded_and_doesnt_pass_the_next_job() -> Result<()> {
+    let r = Repo::new().await?;
+    let limit = Duration::from_millis(250);
+    let service = r.open(LocalSettings {
+        fast_limit: limit,
+        slow_limit: limit,
+        ..r.settings()
+    })?;
+    let commands = ["sleep 0.13", "echo waiting; sleep 0.2", "echo last"];
+    let job = r.job("one", &commands).await?;
+    for _ in 0..2 {
+        let outcome = run(&service, job.clone()).await?;
+        assert!(matches!(&outcome, Outcome::TimedOut { command, after, .. }
+            if command == commands[1] && *after >= limit));
+        assert_eq!(r.receipts()?.last().unwrap().outcome, outcome);
+    }
+    let receipts = r.receipts()?;
+    assert_eq!(receipts.len(), 2);
+    assert!(
+        receipts
+            .iter()
+            .all(|r| r.queue == Queue::Slow && r.logs.len() == 2)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_stops_the_shell_and_its_children_and_frees_the_slot() -> Result<()> {
+    let r = Repo::new().await?;
+    let service = r.open(r.settings())?;
+    let commands =
+        [r#"(echo ready > "$OUT/ready"; sleep 0.35; echo escaped > "$OUT/escaped") & wait"#];
+    let job = r.job("one", &commands).await?;
+    let id = service.submit(job.clone()).await?;
+    r.wait_for("ready").await?;
+    let queued = service.submit(job).await?;
+    service.cancel(queued);
+    assert_eq!(
+        timeout(Duration::from_secs(1), service.outcome(queued)).await??,
+        Outcome::Cancelled
+    );
+    let mut waiting = service.outcome(id);
+    assert!(futures::poll!(&mut waiting).is_pending());
+    service.cancel(id);
+    assert_eq!(waiting.await?, Outcome::Cancelled);
+    assert!(service.outcome(id).await.is_err());
+    assert_eq!(
+        run(&service, r.job("two", &["echo free"]).await?).await?,
+        Outcome::Passed
+    );
+    sleep(Duration::from_millis(400)).await;
+    assert!(!r.folder.join("escaped").exists());
+    assert_eq!(r.receipts()?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_fast_slots_can_work_while_the_build_slot_is_busy() -> Result<()> {
+    let r = Repo::new().await?;
+    let service = r.open(r.settings())?;
+    let commands = [
+        r#"read value < state; echo "$PWD" > "$OUT/$value"; if test "$value" != warm; then sleep 5; fi"#,
+    ];
+    assert_eq!(
+        run(&service, r.job("warm", &commands).await?).await?,
+        Outcome::Passed
+    );
+    let mut build = r.job("build", &commands).await?;
+    build.needs_build = true;
+    let slow = service.submit(build).await?;
+    r.wait_for("build").await?;
+    let one = service.submit(r.job("one", &commands).await?).await?;
+    let two = service.submit(r.job("two", &commands).await?).await?;
+    r.wait_for("one").await?;
+    r.wait_for("two").await?;
+    let three = service.submit(r.job("three", &commands).await?).await?;
+    assert!(!r.folder.join("three").exists());
+    service.cancel(one);
+    assert_eq!(service.outcome(one).await?, Outcome::Cancelled);
+    r.wait_for("three").await?;
+    let slot = |name| fs::read_to_string(r.folder.join(name));
+    assert_eq!(slot("build")?, slot("warm")?);
+    assert_ne!(slot("one")?, slot("two")?);
+    assert_ne!(slot("one")?, slot("build")?);
+    assert_eq!(slot("one")?, slot("three")?);
+    for id in [slow, two, three] {
+        service.cancel(id);
+        assert_eq!(service.outcome(id).await?, Outcome::Cancelled);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn setup_is_tried_again_after_a_failure_and_never_counts_as_a_test() -> Result<()> {
+    let r = Repo::new().await?;
+    let service = r.open(LocalSettings {
+        setup: Some(
+            r#"if test ! -f "$OUT/tried"; then echo first > "$OUT/tried"; exit 8; fi"#.into(),
+        ),
+        ..r.settings()
+    })?;
+    let job = r.job("one", &["echo ran"]).await?;
+    let error = run(&service, job.clone()).await.unwrap_err();
+    assert!(error.to_string().contains("setup.log"));
+    assert!(r.receipts()?.is_empty());
+    assert_eq!(run(&service, job).await?, Outcome::Passed);
+    assert_eq!(r.receipts()?[0].queue, Queue::Slow);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_slot_refuses_a_moving_name_a_bad_command_or_a_tracked_cache() -> Result<()> {
+    let r = Repo::new().await?;
+    let service = r.open(LocalSettings {
+        keep: vec!["state".into()],
+        ..r.settings()
+    })?;
+    let job = r.job("one", &["echo hello"]).await?;
+    let mut invalid = job.clone();
+    invalid.commit = "HEAD".into();
+    assert!(service.submit(invalid).await.is_err());
+    let mut invalid = job.clone();
+    invalid.commands.clear();
+    assert!(service.submit(invalid).await.is_err());
+    assert!(run(&service, job).await.is_err());
+    assert!(r.receipts()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_job_keeps_running_without_a_waiter_and_a_queued_copy_takes_its_pass() -> Result<()> {
+    let r = Repo::new().await?;
+    let service = r.open(r.settings())?;
+    let job = r
+        .job(
+            "one",
+            &[r#"echo start >> "$OUT/count"; sleep 0.1; echo end > "$OUT/end""#],
+        )
+        .await?;
+    let id = service.submit(job.clone()).await?;
+    let mut waiting = service.outcome(id);
+    assert!(futures::poll!(&mut waiting).is_pending());
+    drop(waiting);
+    r.wait_for("count").await?;
+    let copy = service.submit(job).await?;
+    r.wait_for("end").await?;
+    assert_eq!(service.outcome(copy).await?, Outcome::Passed);
+    service.cancel(id);
+    assert_eq!(service.outcome(id).await?, Outcome::Passed);
+    assert_eq!(fs::read_to_string(r.folder.join("count"))?, "start\n");
+    assert_eq!(r.receipts()?.len(), 1);
+    Ok(())
+}

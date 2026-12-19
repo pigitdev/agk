@@ -14,7 +14,7 @@ use super::{
 impl Book {
     pub(super) fn notice(&self, steer: SteerId) -> Option<SteerRead> {
         let s = self.steers.get(&steer)?;
-        let Steerer::Person(by) = &s.by else {
+        let (Steerer::Person(by) | Steerer::Direct(by)) = &s.by else {
             return None;
         };
         Some(SteerRead {
@@ -29,7 +29,7 @@ impl Book {
     pub(super) fn waiting(&self) -> Vec<SteerRead> {
         self.steers
             .iter()
-            .filter(|(_, s)| s.read && s.taken.is_none())
+            .filter(|(_, s)| s.read && s.taken.is_none() && matches!(s.by, Steerer::Person(_)))
             .filter_map(|(id, _)| self.notice(*id))
             .collect()
     }

@@ -40,7 +40,7 @@ pub(crate) struct Inner {
     /// One eval runs at a time across the run.
     evaluating: Turn<()>,
     /// One landing at a time across the run.
-    landing: Turn<()>,
+    pub(super) landing: Turn<()>,
     /// Questions turns asked, by card, waiting for the person.
     asks: Mutex<HashMap<u64, oneshot::Sender<usize>>>,
     /// The workers under way, by task, to stop them.
@@ -202,7 +202,7 @@ impl Inner {
         !self.stopping.swap(true, Ordering::SeqCst)
     }
 
-    fn holding(&self) -> bool {
+    pub(super) fn holding(&self) -> bool {
         self.pausing.load(Ordering::SeqCst) || self.stopping.load(Ordering::SeqCst)
     }
 
@@ -267,13 +267,25 @@ pub(crate) async fn drive(inner: Arc<Inner>, mut wake: mpsc::UnboundedReceiver<(
     let mut workers = FuturesUnordered::new();
     let mut handled = true;
     loop {
+        let direct = inner.book().direct.ready(&running, inner.holding());
+        for agent in direct {
+            running.insert(agent);
+            let shared = inner.clone();
+            workers.push(
+                async move { (agent, None, Ok(super::direct::work(shared, agent).await)) }.boxed(),
+            );
+        }
         if !inner.holding() {
             let ready = inner.book().ready(&running);
             for (agent, task) in ready {
                 running.insert(agent);
                 let (worker, abort) = futures::future::abortable(work(inner.clone(), agent, task));
                 inner.workers().insert(task, Worker { agent, abort });
-                workers.push(worker.map(move |result| (agent, task, result)));
+                workers.push(
+                    worker
+                        .map(move |result| (agent, Some(task), result))
+                        .boxed(),
+                );
             }
         }
         if workers.is_empty() && (inner.holding() || !handled) {
@@ -293,6 +305,12 @@ pub(crate) async fn drive(inner: Arc<Inner>, mut wake: mpsc::UnboundedReceiver<(
         match next {
             Either::Left(Some((agent, task, result))) => {
                 running.remove(&agent);
+                let Some(task) = task else {
+                    if let Ok(done) = result {
+                        done?;
+                    }
+                    continue;
+                };
                 {
                     // A task whose agent ended may have another's worker now.
                     let mut workers = inner.workers();
@@ -703,33 +721,7 @@ impl TurnEvents for TaskEvents {
     }
 
     fn ask(&self, question: Question) -> BoxFuture<'static, Option<usize>> {
-        let (reply, answer) = oneshot::channel();
-        let asked = self.inner.record_with(|book| {
-            let card = book.next_card();
-            self.inner.asks().insert(card, reply);
-            Ok((
-                RunEvent::Asked {
-                    question: None,
-                    lean: None,
-                    thread: None,
-                    agent: None,
-                    card,
-                    task: Some(self.task),
-                    kind: CardKind::Turn,
-                    title: question.title,
-                    detail: question.detail,
-                    choices: question.choices,
-                },
-                (),
-            ))
-        });
-        match asked {
-            Ok(()) => Box::pin(async move { answer.await.ok() }),
-            Err(error) => {
-                tracing::warn!(%error, "a turn's question couldn't be put to the person");
-                Box::pin(async { None })
-            }
-        }
+        self.inner.ask_person(Some(self.task), question)
     }
 
     fn before_tool<'a>(&'a self, call: &'a ToolCall) -> BoxFuture<'a, ToolDecision> {
@@ -757,5 +749,41 @@ impl TurnEvents for TaskEvents {
                 tracing::warn!(%error, "the workspaces answer couldn't take a tool batch");
             }
         })
+    }
+}
+
+impl Inner {
+    pub(super) fn ask_person(
+        &self,
+        task: Option<TaskId>,
+        question: Question,
+    ) -> BoxFuture<'static, Option<usize>> {
+        let (reply, answer) = oneshot::channel();
+        let asked = self.record_with(|book| {
+            let card = book.next_card();
+            self.asks().insert(card, reply);
+            Ok((
+                RunEvent::Asked {
+                    question: None,
+                    lean: None,
+                    thread: None,
+                    agent: None,
+                    card,
+                    task,
+                    kind: CardKind::Turn,
+                    title: question.title,
+                    detail: question.detail,
+                    choices: question.choices,
+                },
+                (),
+            ))
+        });
+        match asked {
+            Ok(()) => Box::pin(async move { answer.await.ok() }),
+            Err(error) => {
+                tracing::warn!(%error, "a turn's question couldn't be put to the person");
+                Box::pin(async { None })
+            }
+        }
     }
 }

@@ -249,6 +249,10 @@ impl RunHandle {
         }
         let (open, cards) = self.inner.record_with(|book| {
             ensure!(book.agent(agent).is_some(), "There is no agent {agent}");
+            ensure!(
+                !book.direct.work.contains_key(&agent),
+                "Land, hand over or discard this agent's direct work first."
+            );
             let held = book.held(agent);
             if let Some(landing) = held.iter().find(|task| {
                 book.task(**task)
@@ -387,6 +391,7 @@ impl RunHandle {
                 .agent(agent)
                 .with_context(|| format!("There is no agent {agent}"))?;
             ensure!(!book_agent.ended, "Agent {agent} has ended");
+            ensure!(!book.direct.held(agent), "This agent is held for a person.");
             // The worker of an agent that ended is only stopping.
             let working = worker.is_some_and(|worker| {
                 book.agent(worker)

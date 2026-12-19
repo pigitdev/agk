@@ -28,7 +28,8 @@ pub(crate) struct Book {
     /// Where the line stood when adopted, and where the run's folders are.
     pub adopted: Option<(String, PathBuf)>,
     pub state: Option<RunState>,
-    agents: BTreeMap<AgentId, AgentBook>,
+    pub(super) direct: super::direct::DirectBook,
+    pub(super) agents: BTreeMap<AgentId, AgentBook>,
     pub(super) tasks: BTreeMap<TaskId, TaskBook>,
     pub(super) cards: BTreeMap<u64, (Card, CardKind)>,
     /// The workspaces answer's records, in order.
@@ -165,6 +166,7 @@ impl Book {
             return;
         }
         match event {
+            RunEvent::Direct { agent, change } => self.apply_direct(*agent, change),
             RunEvent::Steered {
                 steer,
                 agent,
@@ -742,7 +744,14 @@ impl Book {
     }
 
     pub(crate) fn next_task(&self) -> TaskId {
-        TaskId(self.tasks.keys().next_back().map_or(0, |task| task.0) + 1)
+        TaskId(
+            self.tasks
+                .keys()
+                .next_back()
+                .map_or(0, |task| task.0)
+                .max(self.direct.reserved)
+                + 1,
+        )
     }
 
     pub(crate) fn next_agent(&self) -> AgentId {
@@ -785,6 +794,9 @@ impl Book {
 
     /// The task the agent is on: the first assigned to it that isn't over.
     pub(crate) fn current(&self, agent: AgentId) -> Option<TaskId> {
+        if self.direct.held(agent) {
+            return None;
+        }
         self.agents.get(&agent)?.queue.iter().copied().find(|task| {
             self.tasks
                 .get(task)
@@ -856,6 +868,7 @@ impl Book {
                 .agents
                 .iter()
                 .map(|(id, agent)| AgentStatus {
+                    direct: self.direct.work.get(id).cloned(),
                     id: *id,
                     name: agent.new.name.clone(),
                     harness: agent.new.harness.clone(),

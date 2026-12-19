@@ -7,6 +7,7 @@
 mod absorb;
 mod book;
 mod changes;
+mod direct;
 mod engine;
 #[cfg(test)]
 mod git_tests;
@@ -24,6 +25,7 @@ mod tests;
 mod todos;
 mod tools;
 
+pub use direct::{Delivery, DirectStatus, DirectTurn, DirectWords};
 pub use handle::{RunHandle, RunHost, RunStart, start, start_with_answerer};
 pub use records::{
     AgentChange, AgentId, AgentStatus, Card, Eval, NewAgent, NewTask, RunState, Status, TaskChange,

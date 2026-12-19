@@ -150,6 +150,9 @@ pub struct TaskStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentStatus {
     pub id: AgentId,
+    /// Work kept for a person, including while this agent takes a task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<super::DirectStatus>,
     pub name: String,
     pub harness: String,
     pub model: String,

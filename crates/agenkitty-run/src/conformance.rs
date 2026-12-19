@@ -57,6 +57,7 @@ pub trait Bench: Send + Sync {
 
 /// Run every check, each on a fresh answer, and say which failed.
 pub async fn every_check<B: Bench>(bench: &B) -> Result<()> {
+    direct_work_keeps_its_folder_and_becomes_the_first_try(bench).await?;
     a_line_that_exists_refuses_to_begin_again(bench)
         .await
         .context("A line that exists refuses to begin again")?;
@@ -589,4 +590,60 @@ fn files(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
         }
     }
     Ok(files)
+}
+
+async fn direct_work_keeps_its_folder_and_becomes_the_first_try<B: Bench>(bench: &B) -> Result<()> {
+    let (subject, line) = begun(bench).await?;
+    let ws = &subject.answer;
+    let Some(d) = ws.direct() else { return Ok(()) };
+    let work = crate::DirectAttempt {
+        agent: 7,
+        number: 1,
+    };
+    let place = d.open_direct(&line, work).await?;
+    std::fs::write(place.root.join("direct.txt"), "first")?;
+    let saved = d.save_direct(&line, work, &[]).await?;
+    ensure!(
+        saved.files == [PathBuf::from("direct.txt")],
+        "missing saved changes"
+    );
+    let task = ws.open(&line, by(7, 1)).await?;
+    ensure!(
+        task == place && !task.root.join("direct.txt").exists(),
+        "direct work leaked into a task"
+    );
+    ws.close(&line, by(7, 1), Keep::Nothing).await?;
+    ensure!(
+        d.open_direct(&line, work).await? == place
+            && read(&place.root, "direct.txt").as_deref() == Some("first"),
+        "the direct work did not return"
+    );
+    for _ in 0..2 {
+        d.hand_over(&line, work, by(7, 2)).await?;
+    }
+    let task = ws.open(&line, by(7, 2)).await?;
+    ensure!(
+        task == place && read(&task.root, "direct.txt").as_deref() == Some("first"),
+        "the first try lost the direct work"
+    );
+    ws.close(&line, by(7, 2), Keep::Nothing).await?;
+    let next = crate::DirectAttempt { number: 2, ..work };
+    d.open_direct(&line, next).await?;
+    std::fs::write(place.root.join("direct.txt"), "second")?;
+    d.save_direct(&line, next, &[]).await?;
+    let landed = d.land_direct(&line, next, "Second").await?;
+    ensure!(
+        landed.is_some() && d.land_direct(&line, next, "Second").await? == landed,
+        "a repeated landing changed the result"
+    );
+    let last = crate::DirectAttempt { number: 3, ..work };
+    d.open_direct(&line, last).await?;
+    ensure!(
+        read(&place.root, "direct.txt").as_deref() == Some("second"),
+        "direct work did not land"
+    );
+    for _ in 0..2 {
+        d.discard_direct(&line, last).await?;
+    }
+    Ok(())
 }

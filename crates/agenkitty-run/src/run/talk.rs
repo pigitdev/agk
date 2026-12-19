@@ -122,7 +122,7 @@ pub enum Basis {
     Code { path: String },
 }
 
-/// A person's words once the agent has read them, for the host to take in.
+/// A person's words once the agent has read them on its task.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SteerRead {
     pub steer: SteerId,

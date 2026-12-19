@@ -37,6 +37,10 @@ pub(crate) enum RunEvent {
     Resumed,
     Paused,
     Stopped,
+    Direct {
+        agent: AgentId,
+        change: super::direct::Change,
+    },
     AgentAdded {
         agent: AgentId,
         #[serde(flatten)]

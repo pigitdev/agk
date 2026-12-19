@@ -91,6 +91,11 @@ pub trait TurnEvents: Send + Sync {
         None
     }
 
+    /// The agent and opening words of a turn held for a person.
+    fn direct(&self) -> Option<(crate::run::AgentId, SteerId)> {
+        None
+    }
+
     /// The agent read the steer, or the harness couldn't deliver it.
     fn steered(&self, id: SteerId, read: Result<(), String>) {
         let _ = (id, read);
@@ -250,7 +255,7 @@ pub trait Checker: Send + Sync {
 /// back into its run.
 pub trait RunWatcher: Send + Sync {
     /// The agent read words addressed to it. No decision is due.
-    fn direct_read(&self, steer: SteerId) {
+    fn direct_read(&self, steer: &SteerRead) {
         let _ = steer;
     }
 

@@ -29,6 +29,40 @@ Each turn takes a list of tools with their names, descriptions and input
 schemas. A harness offers them to its agent and calls `TurnEvents::call`
 on that turn. The agent supplies no identity for itself or its task.
 
+## Words addressed to the agent
+
+A person says “Add a test for zero” to the agent itself. The agent
+needs to remember that, and the goal needn't change. `RunHandle::deliver`
+chooses where the words go in the same step that records them.
+
+On a task they are a `Direct` steer. Reading it adds an item as written.
+The watcher hears a receipt through `direct_read`. Nothing waits on a
+decision by the host. During landing the run refuses the words before
+recording them, so the person can send them again afterwards.
+
+Without a task the words open a turn of their own. Until it ends the
+agent takes no assignment. More words steer that turn, and any it
+misses open the next. A restart repeats a turn cut short with the same
+opening number and conversation. After the turn the agent can take a
+task again.
+
+An answer to `Workspaces` can offer `DirectWorkspaces`. A direct attempt
+belongs to an agent and takes the number of its first message. The run
+saves at tool boundaries and on return. The next task gets the same
+folder with its own files. The next direct turn gets the saved work
+back. The person can do three things with it.
+
+- Land it at the current tip without an eval. A conflict names the files
+  and leaves the work in the person's hands.
+- Give it to a task with a goal and eval from the host. Its first try
+  starts with that work and the same agent.
+- Discard it. The answer keeps the work for collection.
+
+An action names both the attempt and its last turn. The run records
+the request before calling the answer, which can hear it again after a
+restart. A successful handover owes the log both the task and its
+assignment even if the run stops between them.
+
 ## When a steer counts
 
 The host calls `RunHandle::steer` with the agent and the words. Each
@@ -45,7 +79,7 @@ when delivery fails.
 | While landing | Record that the steer came late and tell the host. |
 | With no task | Refuse with “idle”. |
 
-A person's words get an item number to travel with them. Once read, the
+A person's words sent for the host to consider get an item number to travel with them. Once read, the
 words go on the list as written. The watcher hears `SteerRead` with the
 task and steer. It hands that to the host to take in after the callback
 returns. The agent can work meanwhile. Its stop waits for the decision.

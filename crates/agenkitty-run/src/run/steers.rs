@@ -26,7 +26,14 @@ pub(super) struct Steer {
 
 impl Book {
     pub(super) fn next_steer(&self) -> SteerId {
-        SteerId(self.steers.keys().next_back().map_or(1, |id| id.0 + 1))
+        SteerId(
+            self.steers
+                .keys()
+                .next_back()
+                .map_or(0, |id| id.0)
+                .max(self.direct.last)
+                + 1,
+        )
     }
 
     pub(super) fn unread(&self, task: TaskId) -> impl Iterator<Item = (SteerId, &Steer)> {
@@ -131,7 +138,7 @@ impl Drop for Active<'_> {
     }
 }
 
-struct Running<'a>(Option<Box<dyn LiveTurn + 'a>>);
+pub(super) struct Running<'a>(pub(super) Option<Box<dyn LiveTurn + 'a>>);
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
@@ -263,7 +270,7 @@ impl TaskEvents {
         });
         let delivered = result.is_ok();
         match result {
-            Ok((_, true)) => self.inner.host.watcher.direct_read(id),
+            Ok((Some(read), true)) => self.inner.host.watcher.direct_read(&read),
             Ok((Some(read), _)) => self.inner.host.watcher.steer_read(&read),
             Err(error) if self.inner.book().unread(self.task).any(|(i, _)| i == id) => {
                 *self.error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);

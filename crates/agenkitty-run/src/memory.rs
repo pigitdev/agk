@@ -11,7 +11,8 @@ use anyhow::{Context as _, Result, bail};
 use futures::future::BoxFuture;
 
 use crate::workspaces::{
-    Attempt, Completed, History, HostRecord, Keep, Landed, Line, LineStart, Workspace, Workspaces,
+    Attempt, Completed, DirectAttempt, DirectSave, DirectWorkspaces, History, HostRecord, Keep,
+    Landed, Line, LineStart, Workspace, Workspaces,
 };
 
 /// Files by path, relative to a folder's root, `/` between parts.
@@ -92,6 +93,9 @@ struct LineState {
     landed: Vec<(String, String, Change)>,
     /// The try under way for each task.
     tries: HashMap<u32, Try>,
+    direct: HashMap<DirectAttempt, Try>,
+    installed: HashSet<DirectAttempt>,
+    published: HashMap<DirectAttempt, Option<String>>,
     /// Tries set aside, by their names.
     aside: HashMap<String, Change>,
     /// The kept work of tries closed with it, by task.
@@ -200,6 +204,9 @@ impl MemoryWorkspaces {
 }
 
 impl Workspaces for MemoryWorkspaces {
+    fn direct(&self) -> Option<&dyn DirectWorkspaces> {
+        Some(self)
+    }
     fn begin<'a>(&'a self, start: &'a LineStart) -> BoxFuture<'a, Result<Line>> {
         Box::pin(async move {
             self.record(Call::Begin {
@@ -221,6 +228,9 @@ impl Workspaces for MemoryWorkspaces {
                     base: read(&start.workspace)?,
                     landed: Vec::new(),
                     tries: HashMap::new(),
+                    direct: HashMap::new(),
+                    installed: HashSet::new(),
+                    published: HashMap::new(),
                     aside: HashMap::new(),
                     closed: HashMap::new(),
                 },
@@ -255,6 +265,9 @@ impl Workspaces for MemoryWorkspaces {
                         base: read(&start.workspace)?,
                         landed: Vec::new(),
                         tries: HashMap::new(),
+                        direct: HashMap::new(),
+                        installed: HashSet::new(),
+                        published: HashMap::new(),
                         aside: HashMap::new(),
                         closed: HashMap::new(),
                     },
@@ -366,6 +379,7 @@ impl Workspaces for MemoryWorkspaces {
             // An agent's folder, kept from its last try, stands on the line
             // as it is now.
             if attempt.agent.is_some() && !line.tries.contains_key(&attempt.task) {
+                line.installed.retain(|d| Some(d.agent) != attempt.agent);
                 remove(&folder)?;
             }
             let tried = line.tries.entry(attempt.task).or_insert_with(|| Try {
@@ -805,5 +819,170 @@ fn remove(path: &Path) -> Result<()> {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).with_context(|| format!("Could not remove {}", path.display())),
+    }
+}
+
+impl DirectWorkspaces for MemoryWorkspaces {
+    fn open_direct<'a>(
+        &'a self,
+        line: &'a Line,
+        work: DirectAttempt,
+    ) -> BoxFuture<'a, Result<Workspace>> {
+        Box::pin(async move {
+            let folder = line.folder.join(format!("a{}", work.agent));
+            let mut state = self.state();
+            let line = state.lines.get_mut(&line.name).context("No such line")?;
+            let start = line.files();
+            let tried = line.direct.entry(work).or_insert_with(|| Try {
+                folder: folder.clone(),
+                last: start.clone(),
+                start,
+            });
+            if !line.installed.contains(&work) || !folder.exists() {
+                remove(&folder)?;
+                write(&folder, &tried.last)?;
+                line.installed.insert(work);
+            }
+            Ok(Workspace {
+                root: folder.clone(),
+                folder,
+            })
+        })
+    }
+
+    fn save_direct<'a>(
+        &'a self,
+        line: &'a Line,
+        work: DirectAttempt,
+        _: &'a [ToolEnded],
+    ) -> BoxFuture<'a, Result<DirectSave>> {
+        Box::pin(async move {
+            let mut state = self.state();
+            let line = state.lines.get_mut(&line.name).context("No such line")?;
+            anyhow::ensure!(line.installed.contains(&work), "Direct work is put away");
+            let tried = line.direct.get_mut(&work).context("No direct work")?;
+            tried.last = read(&tried.folder)?;
+            Ok(DirectSave {
+                files: diff(&tried.start, &tried.last)
+                    .into_keys()
+                    .map(PathBuf::from)
+                    .collect(),
+                saved_at_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_millis()
+                    .try_into()?,
+            })
+        })
+    }
+
+    fn direct_changes<'a>(
+        &'a self,
+        line: &'a Line,
+        work: DirectAttempt,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let state = self.state();
+            let tried = state
+                .lines
+                .get(&line.name)
+                .and_then(|l| l.direct.get(&work))
+                .context("No direct work")?;
+            Ok(serde_json::to_string(&diff(&tried.start, &tried.last))?)
+        })
+    }
+
+    fn hand_over<'a>(
+        &'a self,
+        line: &'a Line,
+        work: DirectAttempt,
+        to: Attempt,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            anyhow::ensure!(
+                to.agent == Some(work.agent) && to.number == 1,
+                "The first try must belong to this agent"
+            );
+            let mut state = self.state();
+            let line = state.lines.get_mut(&line.name).context("No such line")?;
+            if line.tries.contains_key(&to.task) {
+                return Ok(());
+            }
+            let tried = line.direct.get(&work).context("No direct work")?;
+            remove(&tried.folder)?;
+            write(&tried.folder, &tried.last)?;
+            line.installed.remove(&work);
+            line.tries.insert(
+                to.task,
+                line.direct.remove(&work).context("No direct work")?,
+            );
+            Ok(())
+        })
+    }
+
+    fn discard_direct<'a>(
+        &'a self,
+        line: &'a Line,
+        work: DirectAttempt,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut state = self.state();
+            let line = state.lines.get_mut(&line.name).context("No such line")?;
+            line.installed.remove(&work);
+            if let Some(t) = line.direct.remove(&work) {
+                line.aside.insert(
+                    format!("direct-{}-{}", work.agent, work.number),
+                    diff(&t.start, &t.last),
+                );
+            }
+            Ok(())
+        })
+    }
+
+    fn land_direct<'a>(
+        &'a self,
+        line: &'a Line,
+        work: DirectAttempt,
+        message: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            let tree = Self::line_tree(line);
+            let mut state = self.state();
+            let id = next_id(&mut state);
+            let line = state.lines.get_mut(&line.name).context("No such line")?;
+            if let Some(commit) = line.published.get(&work) {
+                return Ok(commit.clone());
+            }
+            let t = line.direct.get(&work).context("No direct work")?;
+            let before = line.files();
+            let mut files = before.clone();
+            let change = diff(&t.start, &t.last);
+            let conflicts: Vec<_> = change
+                .iter()
+                .filter(|(p, new)| {
+                    before.get(*p) != t.start.get(*p) && before.get(*p) != new.as_ref()
+                })
+                .map(|(p, _)| p.clone())
+                .collect();
+            anyhow::ensure!(
+                conflicts.is_empty(),
+                "Conflicts in {}",
+                conflicts.join(", ")
+            );
+            apply(&mut files, &change);
+            let change = diff(&before, &files);
+            let commit = if change.is_empty() {
+                None
+            } else {
+                if tree.exists() {
+                    write_change(&tree, &change)?;
+                }
+                line.landed.push((id.clone(), message.into(), change));
+                Some(id)
+            };
+            line.installed.remove(&work);
+            line.direct.remove(&work);
+            line.published.insert(work, commit.clone());
+            Ok(commit)
+        })
     }
 }

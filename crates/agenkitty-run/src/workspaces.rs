@@ -15,6 +15,11 @@ use futures::future::BoxFuture;
 /// An answer never changes the person's own checkout: its `HEAD`, its index
 /// and its working files are the same after any call as before it.
 pub trait Workspaces: Send + Sync {
+    /// An answer that can keep work without a task in the agent's folder.
+    fn direct(&self) -> Option<&dyn DirectWorkspaces> {
+        None
+    }
+
     // The line a run lands on.
 
     /// Start a run's line from `start.base`, or from the workspace's current
@@ -349,4 +354,63 @@ pub struct History {
     pub changes: String,
     /// What they changed, file by file.
     pub changed: String,
+}
+
+/// The agent and the first message of work that belongs to no task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct DirectAttempt {
+    pub agent: u32,
+    pub number: u32,
+}
+
+/// The files that differ from the start of a direct attempt.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DirectSave {
+    pub files: Vec<PathBuf>,
+    pub saved_at_ms: u64,
+}
+
+/// Direct work shares the agent's folder with its tasks. Opening a task
+/// leaves the saved direct work intact. Opening direct work restores it.
+/// A restart may repeat any call, including one whose result was lost.
+pub trait DirectWorkspaces: Send + Sync {
+    fn open_direct<'a>(
+        &'a self,
+        line: &'a Line,
+        work: DirectAttempt,
+    ) -> BoxFuture<'a, Result<Workspace>>;
+    /// Save at a tool boundary or the end of a turn.
+    fn save_direct<'a>(
+        &'a self,
+        line: &'a Line,
+        work: DirectAttempt,
+        ended: &'a [ToolEnded],
+    ) -> BoxFuture<'a, Result<DirectSave>>;
+    /// The saved changes for the host to read when making a task.
+    fn direct_changes<'a>(
+        &'a self,
+        line: &'a Line,
+        work: DirectAttempt,
+    ) -> BoxFuture<'a, Result<String>>;
+    /// Merge the saved work at the current tip and advance it conditionally.
+    /// A refusal names any conflicting files and leaves the attempt open.
+    fn land_direct<'a>(
+        &'a self,
+        line: &'a Line,
+        work: DirectAttempt,
+        message: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>>>;
+    /// The first try of a new task takes this attempt as it stands.
+    fn hand_over<'a>(
+        &'a self,
+        line: &'a Line,
+        work: DirectAttempt,
+        to: Attempt,
+    ) -> BoxFuture<'a, Result<()>>;
+    /// Close the attempt, keeping its work for collection.
+    fn discard_direct<'a>(
+        &'a self,
+        line: &'a Line,
+        work: DirectAttempt,
+    ) -> BoxFuture<'a, Result<()>>;
 }

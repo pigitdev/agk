@@ -294,6 +294,13 @@ async fn a_steer_beats_an_old_completion_or_eval_but_comes_too_late_for_landing(
         }
         if after == 2 {
             run.inner.record(eval.clone())?;
+            let before = run.inner.log.read()?;
+            let error = run
+                .deliver(ada, "Mia".into(), "Too late".into())
+                .await
+                .expect_err("landing");
+            assert_eq!(error.to_string(), super::steers::LANDING);
+            assert_eq!(before, run.inner.log.read()?);
         }
         let steer = run.steer(ada, host("another")).await;
         if after == 2 {
@@ -942,6 +949,112 @@ async fn words_addressed_to_an_agent_add_an_item_without_waiting_for_the_host() 
         turn.events.stopping("").await,
         Stopping::CarryOn(_)
     ));
+    run.stop();
+    driver.await??;
+    Ok(())
+}
+
+fn released(status: &Status) -> bool {
+    status
+        .agents
+        .first()
+        .and_then(|a| a.direct.as_ref())
+        .is_some_and(|w| !w.held)
+}
+
+#[tokio::test]
+async fn a_direct_turn_holds_the_agent_and_the_first_try_takes_its_work() -> Result<()> {
+    let mut bench = Bench::new();
+    let (run, driver) = bench.resume().await?;
+    let ada = run.add_agent(agent("Ada")).await?;
+    let Delivery::Turn(first) = run.deliver(ada, "Mia".into(), "Write it".into()).await? else {
+        bail!("no turn")
+    };
+    let mut turn = bench.turn().await;
+    assert_eq!(turn.events.direct(), Some((ada, first)));
+    assert_eq!(turn.events.assignment(), None);
+    assert_eq!(turn.turn.prompt, "Write it");
+    assert!(turn.turn.goal.is_none());
+    assert!(run.status().tasks.is_empty());
+    let other = run.add_task(task("Other", &[])).await?;
+    assert!(run.assign(other, ada).await.is_err());
+    let Delivery::Steer(id) = run.deliver(ada, "Mia".into(), "More".into()).await? else {
+        bail!("no steer")
+    };
+    assert_eq!(turn.offered.next().await, Some((id, "More".into())));
+    turn.events.steered(id, Ok(()));
+    let path = turn.turn.root.join("file");
+    std::fs::write(&path, "one")?;
+    turn.reply.send("Ready".into()).expect("reply");
+    let status = bench.until(released).await;
+    let w = status.agents[0].direct.as_ref().expect("direct");
+    assert!(w.turns[0].steers[0].read);
+    assert!(run.direct_changes(w.attempt, first).await?.contains("file"));
+    let task = run.hand_over(w.attempt, first, task("Try it", &[])).await?;
+    let next = bench.turn().await;
+    assert_eq!(next.events.assignment(), Some((ada, task)));
+    assert_eq!(std::fs::read_to_string(next.turn.root.join("file"))?, "one");
+    assert!(run.status().agents[0].direct.is_none());
+    run.stop();
+    driver.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_restart_keeps_a_held_agent_then_its_unlanded_work_and_unread_words() -> Result<()> {
+    let mut bench = Bench::new();
+    let (run, driver) = bench.resume().await?;
+    let ada = run.add_agent(agent("Ada")).await?;
+    run.deliver(ada, "Mia".into(), "Start".into()).await?;
+    let first = bench.turn().await;
+    std::fs::write(first.turn.root.join("file"), "one")?;
+    first.events.tools_ended(&[]).await;
+    run.stop();
+    driver.await??;
+    assert!(first.aborted.load(Ordering::SeqCst));
+    let (run, driver) = bench.resume().await?;
+    let again = bench.turn().await;
+    assert_eq!(again.turn.thread.as_deref(), Some("one"));
+    assert_eq!(again.turn.prompt, "Start");
+    run.deliver(ada, "Mia".into(), "Missed".into()).await?;
+    again.reply.send("Ready".into()).expect("reply");
+    let last = bench.turn().await;
+    assert_eq!(last.turn.prompt, "Missed");
+    last.reply.send("Done".into()).expect("reply");
+    let status = bench.until(released).await;
+    let w = status.agents[0].direct.as_ref().expect("direct");
+    assert_eq!(w.turns.len(), 2);
+    run.stop();
+    driver.await??;
+    let (run, driver) = bench.resume().await?;
+    assert_eq!(run.status().agents[0].direct.as_ref(), Some(w));
+    assert!(
+        run.discard_direct(w.attempt, w.turns[0].opening.id)
+            .await
+            .is_err()
+    );
+    assert!(
+        run.land_direct(w.attempt, w.last_turn().expect("turn"), "One".into())
+            .await?
+            .is_some()
+    );
+    assert!(run.status().tasks.is_empty());
+    run.deliver(ada, "Mia".into(), "Next".into()).await?;
+    let next = bench.turn().await;
+    next.reply.send("Done".into()).expect("reply");
+    let status = bench
+        .until(|s| {
+            released(s)
+                && s.agents[0]
+                    .direct
+                    .as_ref()
+                    .is_some_and(|d| d.attempt != w.attempt)
+        })
+        .await;
+    let w = status.agents[0].direct.as_ref().expect("direct");
+    run.discard_direct(w.attempt, w.last_turn().expect("turn"))
+        .await?;
+    assert!(run.status().agents[0].direct.is_none());
     run.stop();
     driver.await??;
     Ok(())

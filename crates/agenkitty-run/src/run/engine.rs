@@ -35,6 +35,7 @@ pub(crate) struct Inner {
     /// Where the eval's output goes.
     pub evals: PathBuf,
     book: Mutex<Told>,
+    pub(super) updates: tokio::sync::watch::Sender<()>,
     /// One eval runs at a time across the run.
     evaluating: Turn<()>,
     /// One landing at a time across the run.
@@ -77,6 +78,7 @@ impl Inner {
             session,
             log,
             evals,
+            updates: tokio::sync::watch::channel(()).0,
             book: Mutex::new(Told { book, changes: 0 }),
             evaluating: Turn::new(()),
             landing: Turn::new(()),
@@ -102,10 +104,13 @@ impl Inner {
     ) -> Result<T> {
         let (value, changes, status) = {
             let mut told = self.book.lock().unwrap_or_else(PoisonError::into_inner);
+            told.book.finish_writing(&self.log)?;
             let (event, value) = make(&told.book)?;
             self.log.add(&event)?;
             told.book.apply(&event);
+            told.book.finish_writing(&self.log)?;
             told.changes += 1;
+            self.updates.send_replace(());
             (value, told.changes, told.book.status(&self.line.name))
         };
         let mut heard = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
@@ -410,27 +415,31 @@ async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
         attempt: plan.attempt,
         started: AtomicBool::new(false),
         error: Mutex::new(None),
+        active: AtomicBool::new(true),
+        offered: Mutex::default(),
+        carried: Mutex::default(),
     });
-    let reply = harness
-        .run(
-            AgentTurn {
-                tools: Vec::new(),
-                workspace: line.workspace.clone(),
-                root: place.root,
-                session: inner.session.clone(),
-                thread: plan.thread,
-                role: ROLE.to_owned(),
-                name: plan.name,
-                model: plan.model,
-                effort: plan.effort,
-                profile: plan.profile,
-                instructions: RULES.to_owned(),
-                prompt,
-                goal: Some(plan.goal),
-            },
-            events.clone(),
-        )
-        .await?;
+    let carried = events.pending();
+    let prompt = super::steers::prepend(&carried, prompt);
+    let turn = AgentTurn {
+        tools: Vec::new(),
+        workspace: line.workspace.clone(),
+        root: place.root,
+        session: inner.session.clone(),
+        thread: plan.thread,
+        role: ROLE.to_owned(),
+        name: plan.name,
+        model: plan.model,
+        effort: plan.effort,
+        profile: plan.profile,
+        instructions: RULES.to_owned(),
+        prompt,
+        goal: Some(plan.goal),
+    };
+    let _active = super::steers::Active(&events);
+    let reply = events.run(&*harness, turn, carried).await?;
+    events.started(&reply.thread);
+    drop(_active);
     if let Some(error) = events
         .error
         .lock()
@@ -438,14 +447,6 @@ async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
         .take()
     {
         return Err(error);
-    }
-    if !events.started.swap(true, Ordering::SeqCst) {
-        inner.record(RunEvent::TurnStarted {
-            task,
-            attempt: plan.attempt.number,
-            agent,
-            thread: reply.thread.clone(),
-        })?;
     }
     let goal = goal(&reply);
     inner.record(RunEvent::TurnEnded {
@@ -586,19 +587,29 @@ async fn land(inner: &Inner, task: TaskId) -> Result<()> {
 
 /// What a task's turn tells the run, and its tool calls sent to the answer
 /// whose folder it works in.
-struct TaskEvents {
-    inner: Arc<Inner>,
-    task: TaskId,
-    agent: AgentId,
-    attempt: Attempt,
+pub(super) struct TaskEvents {
+    pub(super) inner: Arc<Inner>,
+    pub(super) task: TaskId,
+    pub(super) agent: AgentId,
+    pub(super) attempt: Attempt,
+    pub(super) active: AtomicBool,
+    pub(super) offered: Mutex<HashSet<super::SteerId>>,
+    pub(super) carried: Mutex<Vec<super::SteerId>>,
     started: AtomicBool,
     /// The log couldn't be written when the turn started.
-    error: Mutex<Option<anyhow::Error>>,
+    pub(super) error: Mutex<Option<anyhow::Error>>,
 }
 
 impl TurnEvents for TaskEvents {
+    fn steered(&self, id: super::SteerId, read: Result<(), String>) {
+        self.report(id, read);
+    }
+
+    fn stopping<'a>(&'a self, _: &'a str) -> BoxFuture<'a, super::Stopping> {
+        Box::pin(async move { self.stop_check().await })
+    }
     fn started(&self, thread: &str) {
-        if self.started.swap(true, Ordering::SeqCst) {
+        if !self.active.load(Ordering::SeqCst) || self.started.swap(true, Ordering::SeqCst) {
             return;
         }
         if let Err(error) = self.inner.record(RunEvent::TurnStarted {
@@ -608,6 +619,8 @@ impl TurnEvents for TaskEvents {
             thread: thread.to_owned(),
         }) {
             *self.error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+        } else {
+            self.opened();
         }
     }
 

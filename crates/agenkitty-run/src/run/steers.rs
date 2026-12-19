@@ -1,0 +1,246 @@
+//! A steer stays in the book until its turn says it was read or a
+//! prompt opens with it. Offering it to a harness is never a receipt.
+
+use std::sync::{Arc, PoisonError, atomic::Ordering};
+
+use anyhow::{Context as _, Result, ensure};
+use futures::future::{Either, select};
+
+use super::book::{Book, Phase};
+use super::engine::TaskEvents;
+use super::log::RunEvent;
+use super::{AgentId, NewSteer, RunHandle, SteerId, Steerer, Stopping, TaskId};
+use crate::{AgentHarness, AgentReply, AgentTurn, LiveTurn};
+
+#[derive(Debug)]
+pub(super) struct Steer {
+    pub task: TaskId,
+    pub text: String,
+    pub read: bool,
+    late: bool,
+}
+
+impl Book {
+    pub(super) fn next_steer(&self) -> SteerId {
+        SteerId(self.steers.keys().next_back().map_or(1, |id| id.0 + 1))
+    }
+
+    pub(super) fn unread(&self, task: TaskId) -> impl Iterator<Item = (SteerId, &Steer)> {
+        self.steers
+            .iter()
+            .filter(move |(_, s)| s.task == task && !s.read && !s.late)
+            .map(|(id, s)| (*id, s))
+    }
+
+    pub(super) fn steered(
+        &mut self,
+        steer: SteerId,
+        _agent: AgentId,
+        task: TaskId,
+        _by: &Steerer,
+        text: &str,
+    ) {
+        let Some(entry) = self.tasks.get_mut(&task) else {
+            return;
+        };
+        let late = entry.phase == Phase::Landing;
+        self.steers.insert(
+            steer,
+            Steer {
+                task,
+                text: text.to_owned(),
+                read: false,
+                late,
+            },
+        );
+        match entry.phase {
+            Phase::Landing => self.due.push_back(RunEvent::SteerLate { steer }),
+            Phase::Waiting(_) | Phase::Failed(_) => self.due.push_back(RunEvent::Retried { task }),
+            Phase::Completing | Phase::Evaluating => entry.phase = Phase::Turn,
+            _ => {}
+        }
+    }
+}
+
+impl RunHandle {
+    /// Send words to the agent on its current task. A steer that came
+    /// while the task was landing is recorded and refused.
+    pub async fn steer(&self, agent: AgentId, new: NewSteer) -> Result<SteerId> {
+        ensure!(!new.text.trim().is_empty(), "A steer needs words");
+        let (steer, late) = self.inner.record_with(|book| {
+            let task = book.current(agent).context("idle")?;
+            let late = book.task(task).is_some_and(|t| t.phase == Phase::Landing);
+            let steer = book.next_steer();
+            Ok((
+                RunEvent::Steered {
+                    steer,
+                    agent,
+                    task,
+                    by: new.by,
+                    text: new.text,
+                },
+                (steer, late),
+            ))
+        })?;
+        ensure!(
+            !late,
+            "Steer {} came too late. The task is landing",
+            steer.0
+        );
+        self.wake();
+        Ok(steer)
+    }
+}
+
+/// Retire the turn's callbacks even when its worker is cancelled.
+pub(super) struct Active<'a>(pub &'a TaskEvents);
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.active.store(false, Ordering::SeqCst);
+    }
+}
+
+struct Running<'a>(Option<Box<dyn LiveTurn + 'a>>);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        if let Some(turn) = &self.0 {
+            turn.abort();
+        }
+    }
+}
+
+pub(super) fn prepend(carried: &[(SteerId, String)], prompt: String) -> String {
+    if carried.is_empty() {
+        return prompt;
+    }
+    format!("{}\n\n{prompt}", words(carried))
+}
+
+fn words(steers: &[(SteerId, String)]) -> String {
+    steers
+        .iter()
+        .map(|(_, text)| text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+impl TaskEvents {
+    pub(super) fn pending(&self) -> Vec<(SteerId, String)> {
+        self.inner
+            .book()
+            .unread(self.task)
+            .map(|(id, s)| (id, s.text.clone()))
+            .collect()
+    }
+
+    pub(super) async fn run(
+        self: &Arc<Self>,
+        harness: &dyn AgentHarness,
+        turn: AgentTurn,
+        carried: Vec<(SteerId, String)>,
+    ) -> Result<AgentReply> {
+        *self.carried.lock().unwrap_or_else(PoisonError::into_inner) =
+            carried.iter().map(|(id, _)| *id).collect();
+        let mut updates = self.inner.updates.subscribe();
+        let mut live = harness.start(turn, self.clone()).await?;
+        let mut reply = live.finish();
+        let mut running = Running(Some(live));
+        loop {
+            for (id, text) in self.pending() {
+                if carried.iter().any(|(sent, _)| *sent == id) {
+                    continue;
+                }
+                if self
+                    .offered
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(id)
+                    && let Some(turn) = &running.0
+                    && !turn.steer(id, &text)
+                {
+                    self.report(id, Err("The turn took no steer".into()));
+                }
+            }
+            match select(reply, Box::pin(updates.changed())).await {
+                Either::Left((result, _)) => {
+                    running.0.take();
+                    return result;
+                }
+                Either::Right((_, next)) => reply = next,
+            }
+        }
+    }
+
+    pub(super) fn opened(&self) {
+        let ids = std::mem::take(&mut *self.carried.lock().unwrap_or_else(PoisonError::into_inner));
+        for id in ids {
+            self.deliver(
+                id,
+                RunEvent::SteerCarried {
+                    steer: id,
+                    task: self.task,
+                },
+            );
+        }
+    }
+
+    pub(super) fn report(&self, steer: SteerId, read: Result<(), String>) {
+        if !self
+            .offered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&steer)
+        {
+            return;
+        }
+        let event = match read {
+            Ok(()) => RunEvent::SteerRead { steer },
+            Err(why) => RunEvent::SteerRefused { steer, why },
+        };
+        self.deliver(steer, event);
+    }
+
+    fn deliver(&self, id: SteerId, event: RunEvent) {
+        if !self.active.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Err(error) = self.inner.record_with(|book| {
+            ensure!(
+                book.holds(self.agent, self.task) && book.unread(self.task).any(|(i, _)| i == id),
+                "Steer already settled"
+            );
+            Ok((event, ()))
+        }) && self.inner.book().unread(self.task).any(|(i, _)| i == id)
+        {
+            *self.error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+        }
+    }
+
+    pub(super) async fn stop_check(&self) -> Stopping {
+        let pending = self.pending();
+        if !pending.is_empty() {
+            for (steer, _) in &pending {
+                self.deliver(
+                    *steer,
+                    RunEvent::SteerCarried {
+                        steer: *steer,
+                        task: self.task,
+                    },
+                );
+            }
+            return Stopping::CarryOn(words(&pending));
+        }
+        let goal = self
+            .inner
+            .book()
+            .task(self.task)
+            .map(|t| t.new.goal.clone())
+            .unwrap_or_default();
+        Stopping::Check {
+            goal,
+            todos: String::new(),
+        }
+    }
+}

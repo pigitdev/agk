@@ -28,11 +28,14 @@ pub(crate) struct Book {
     pub adopted: Option<(String, PathBuf)>,
     pub state: Option<RunState>,
     agents: BTreeMap<AgentId, AgentBook>,
-    tasks: BTreeMap<TaskId, TaskBook>,
-    cards: BTreeMap<u64, (Card, CardKind)>,
+    pub(super) tasks: BTreeMap<TaskId, TaskBook>,
+    pub(super) cards: BTreeMap<u64, (Card, CardKind)>,
     /// The workspaces answer's records, in order.
     pub host: Vec<HostRecord>,
     last_card: u64,
+    pub(super) steers: BTreeMap<super::SteerId, super::steers::Steer>,
+    /// Lines owed by the last decision, also after a cut between lines.
+    pub(super) due: std::collections::VecDeque<RunEvent>,
 }
 
 #[derive(Debug)]
@@ -135,11 +138,35 @@ impl Book {
         book
     }
 
+    pub(super) fn finish_writing(&mut self, log: &super::log::RunLog) -> anyhow::Result<()> {
+        while let Some(next) = self.due.front().cloned() {
+            log.add(&next)?;
+            self.apply(&next);
+        }
+        Ok(())
+    }
+
     pub(crate) fn apply(&mut self, event: &RunEvent) {
+        if self.due.front() == Some(event) {
+            self.due.pop_front();
+        }
         if self.late(event) {
             return;
         }
         match event {
+            RunEvent::Steered {
+                steer,
+                agent,
+                task,
+                by,
+                text,
+            } => self.steered(*steer, *agent, *task, by, text),
+            RunEvent::SteerRead { steer } | RunEvent::SteerCarried { steer, .. } => {
+                if let Some(entry) = self.steers.get_mut(steer) {
+                    entry.read = true;
+                }
+            }
+            RunEvent::SteerRefused { .. } | RunEvent::SteerLate { .. } => {}
             RunEvent::Started {
                 workspace,
                 line,
@@ -290,12 +317,15 @@ impl Book {
                 }
             }
             RunEvent::TurnEnded { task, goal } => {
+                let unread = self.unread(*task).next().is_some();
                 let Some(task) = self.tasks.get_mut(task) else {
                     return;
                 };
                 if std::mem::take(&mut task.changed) {
                     task.phase = Phase::Turn;
                     task.notes.push(Note::Changed);
+                } else if unread {
+                    task.phase = Phase::Turn;
                 } else if let Goal::Stuck { reason } = goal {
                     task.phase = Phase::Waiting(reason.clone());
                 } else {
@@ -309,12 +339,16 @@ impl Book {
                 }
             }
             RunEvent::Completed { task, .. } => {
-                if let Some(task) = self.tasks.get_mut(task) {
+                if let Some(task) = self.tasks.get_mut(task)
+                    && task.phase == Phase::Completing
+                {
                     task.phase = Phase::Evaluating;
                 }
             }
             RunEvent::EvalPassed { task } => {
-                if let Some(task) = self.tasks.get_mut(task) {
+                if let Some(task) = self.tasks.get_mut(task)
+                    && task.phase == Phase::Evaluating
+                {
                     task.phase = Phase::Landing;
                 }
             }
@@ -358,6 +392,7 @@ impl Book {
                 }
             }
             RunEvent::Retried { task } => {
+                self.cards.retain(|_, (c, _)| c.task != Some(*task));
                 if let Some(task) = self.tasks.get_mut(task) {
                     task.phase = Phase::Turn;
                     task.failures.clear();
@@ -374,6 +409,14 @@ impl Book {
                 choices,
             } => {
                 self.last_card = self.last_card.max(*card);
+                if *kind != CardKind::Turn
+                    && !matches!(
+                        task.and_then(|id| self.task(id)).map(|t| &t.phase),
+                        Some(Phase::Waiting(_) | Phase::Failed(_))
+                    )
+                {
+                    return;
+                }
                 self.cards.insert(
                     *card,
                     (

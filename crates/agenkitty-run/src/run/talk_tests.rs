@@ -1,0 +1,275 @@
+//! Each step waits for a message from the script, including the end of
+//! the turn. No clock decides which side of the end a steer reached.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use anyhow::{Result, bail};
+use futures::StreamExt as _;
+use futures::channel::{mpsc, oneshot};
+use futures::future::BoxFuture;
+
+use super::tests::{Checks, Heard, agent, landed, task};
+use super::*;
+use crate::{
+    AgentHarness, AgentReply, AgentTurn, LiveTurn, MemoryWorkspaces, TurnEvents, Workspaces,
+};
+
+struct Script(mpsc::UnboundedSender<Turn>);
+
+struct Turn {
+    turn: AgentTurn,
+    events: Arc<dyn TurnEvents>,
+    reply: oneshot::Sender<String>,
+    offered: mpsc::UnboundedReceiver<(SteerId, String)>,
+    aborted: Arc<AtomicBool>,
+}
+
+struct Live {
+    offered: mpsc::UnboundedSender<(SteerId, String)>,
+    reply: Option<oneshot::Receiver<String>>,
+    aborted: Arc<AtomicBool>,
+}
+
+impl LiveTurn for Live {
+    fn steer(&self, id: SteerId, text: &str) -> bool {
+        self.offered.unbounded_send((id, text.to_owned())).is_ok() && text != "refuse"
+    }
+
+    fn abort(&self) {
+        self.aborted.store(true, Ordering::SeqCst);
+    }
+
+    fn finish(&mut self) -> BoxFuture<'static, Result<AgentReply>> {
+        let reply = self.reply.take().expect("finish once");
+        Box::pin(async move {
+            Ok(AgentReply {
+                thread: "one".into(),
+                text: reply.await?,
+                goal: None,
+            })
+        })
+    }
+}
+
+impl AgentHarness for Script {
+    fn run<'a>(
+        &'a self,
+        _: AgentTurn,
+        _: Arc<dyn TurnEvents>,
+    ) -> BoxFuture<'a, Result<AgentReply>> {
+        Box::pin(async { bail!("Expected start") })
+    }
+
+    fn start<'a>(
+        &'a self,
+        turn: AgentTurn,
+        events: Arc<dyn TurnEvents>,
+    ) -> BoxFuture<'a, Result<Box<dyn LiveTurn + 'a>>> {
+        Box::pin(async move {
+            events.started("one");
+            let (send, offered) = mpsc::unbounded();
+            let (reply, wait) = oneshot::channel();
+            let aborted = Arc::new(AtomicBool::new(false));
+            self.0
+                .unbounded_send(Turn {
+                    turn,
+                    events,
+                    reply,
+                    offered,
+                    aborted: aborted.clone(),
+                })
+                .expect("script");
+            Ok(Box::new(Live {
+                offered: send,
+                reply: Some(wait),
+                aborted,
+            }) as Box<dyn LiveTurn>)
+        })
+    }
+}
+
+struct Bench {
+    _dir: tempfile::TempDir,
+    host: RunHost,
+    start: RunStart,
+    turns: mpsc::UnboundedReceiver<Turn>,
+    heard: mpsc::UnboundedReceiver<Status>,
+}
+
+type Driver = tokio::task::JoinHandle<Result<()>>;
+
+impl Bench {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("folder");
+        let workspace = dir.path().join("repo");
+        std::fs::create_dir(&workspace).expect("repo");
+        let spaces = MemoryWorkspaces::new(dir.path().join("tries")).with_existing_line("line");
+        Self::with_spaces(dir, workspace, Arc::new(spaces))
+    }
+
+    fn with_spaces(
+        dir: tempfile::TempDir,
+        workspace: std::path::PathBuf,
+        workspaces: Arc<dyn Workspaces>,
+    ) -> Self {
+        let (send, turns) = mpsc::unbounded();
+        let (watch, heard) = mpsc::unbounded();
+        let start = RunStart {
+            workspace,
+            line: "line".into(),
+            key: "test".into(),
+            session: None,
+            log: dir.path().join("run.jsonl"),
+        };
+        let host = RunHost {
+            harnesses: HashMap::from([(
+                "scripted".into(),
+                Arc::new(Script(send)) as Arc<dyn AgentHarness>,
+            )]),
+            workspaces,
+            checker: Arc::new(Checks::default()),
+            watcher: Arc::new(Heard(watch)),
+        };
+        Self {
+            _dir: dir,
+            host,
+            start,
+            turns,
+            heard,
+        }
+    }
+
+    async fn resume(&self) -> Result<(RunHandle, Driver)> {
+        let (handle, driver) = start(self.host.clone(), self.start.clone()).await?;
+        Ok((handle, tokio::spawn(driver)))
+    }
+
+    async fn begin(&self) -> Result<(RunHandle, Driver)> {
+        let (run, driver) = self.resume().await?;
+        let ada = run.add_agent(agent("Ada")).await?;
+        assert!(run.steer(ada, host("idle")).await.is_err());
+        let one = run.add_task(task("Write one", &[])).await?;
+        run.assign(one, ada).await?;
+        Ok((run, driver))
+    }
+
+    async fn turn(&mut self) -> Turn {
+        self.turns.next().await.expect("a turn")
+    }
+
+    async fn until(&mut self, wanted: impl Fn(&Status) -> bool) -> Status {
+        loop {
+            let status = self.heard.next().await.expect("a run");
+            if wanted(&status) {
+                return status;
+            }
+        }
+    }
+}
+
+fn host(text: &str) -> NewSteer {
+    NewSteer {
+        text: text.into(),
+        by: Steerer::Host { todo: None },
+    }
+}
+
+#[tokio::test]
+async fn only_unread_steers_open_the_next_turn_in_order() -> Result<()> {
+    let mut bench = Bench::new();
+    let (run, driver) = bench.begin().await?;
+    let mut first = bench.turn().await;
+    for text in ["read", "refuse", "unread", "too late"] {
+        let id = run.steer(AgentId(1), host(text)).await?;
+        assert_eq!(first.offered.next().await, Some((id, text.into())));
+        match text {
+            "read" => first.events.steered(id, Ok(())),
+            "unread" => first.events.steered(id, Err("missed".into())),
+            _ => {}
+        }
+    }
+    first.reply.send("Done".into()).expect("reply");
+    let second = bench.turn().await;
+    assert!(
+        second
+            .turn
+            .prompt
+            .starts_with("refuse\n\nunread\n\ntoo late\n")
+    );
+    second.reply.send("BLOCKED: ask".into()).expect("reply");
+    bench.until(|s| !s.cards.is_empty()).await;
+    run.steer(AgentId(1), host("carry on")).await?;
+    assert!(run.status().cards.is_empty());
+    let third = bench.turn().await;
+    assert!(third.turn.prompt.starts_with("carry on"));
+    assert!(!third.turn.prompt.contains("too late"));
+    third.reply.send("Done".into()).expect("reply");
+    bench.until(landed(1)).await;
+    run.stop();
+    driver.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_turn_takes_its_unread_words_before_it_stops_and_aborts_with_its_run() -> Result<()> {
+    let mut bench = Bench::new();
+    let (run, driver) = bench.begin().await?;
+    let first = bench.turn().await;
+    run.steer(AgentId(1), host("more")).await?;
+    assert_eq!(
+        first.events.stopping("").await,
+        Stopping::CarryOn("more".into())
+    );
+    assert!(matches!(
+        first.events.stopping("").await,
+        Stopping::Check { .. }
+    ));
+    run.stop();
+    driver.await??;
+    assert!(first.aborted.load(Ordering::SeqCst));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_steer_beats_an_old_completion_or_eval_but_comes_too_late_for_landing() -> Result<()> {
+    use super::book::Phase;
+    use super::log::{Goal, RunEvent};
+    for after in 0..3 {
+        let bench = Bench::new();
+        let (run, _driver) = start(bench.host.clone(), bench.start.clone()).await?;
+        let ada = run.add_agent(agent("Ada")).await?;
+        let task = run.add_task(task("One", &[])).await?;
+        run.assign(task, ada).await?;
+        run.inner.record(RunEvent::TurnEnded {
+            task,
+            goal: Goal::Met,
+        })?;
+        let complete = RunEvent::Completed { task, commit: None };
+        let eval = RunEvent::EvalPassed { task };
+        if after >= 1 {
+            run.inner.record(complete.clone())?;
+        }
+        if after == 2 {
+            run.inner.record(eval.clone())?;
+        }
+        let steer = run.steer(ada, host("another")).await;
+        if after == 2 {
+            assert!(steer.expect_err("late").to_string().contains("landing"));
+            assert!(matches!(
+                run.inner.log.read()?.last(),
+                Some(RunEvent::SteerLate { .. })
+            ));
+        } else {
+            steer?;
+            if after == 0 {
+                run.inner.record(complete)?;
+            } else {
+                run.inner.record(eval)?;
+            }
+            assert_eq!(run.inner.book().task(task).expect("one").phase, Phase::Turn);
+        }
+    }
+    Ok(())
+}

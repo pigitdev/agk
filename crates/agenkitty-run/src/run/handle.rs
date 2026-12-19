@@ -59,6 +59,7 @@ pub async fn start(
         book.apply(&event);
         Ok(())
     };
+    book.finish_writing(&log)?;
     let fresh = book.begun.is_none();
     match &book.begun {
         Some(begun) => ensure!(
@@ -136,7 +137,7 @@ pub async fn start(
 /// pauses or stops the run. Clones share the run.
 #[derive(Clone)]
 pub struct RunHandle {
-    inner: Arc<Inner>,
+    pub(super) inner: Arc<Inner>,
     wake: mpsc::UnboundedSender<()>,
 }
 
@@ -444,7 +445,7 @@ impl RunHandle {
         Ok(())
     }
 
-    fn wake(&self) {
+    pub(super) fn wake(&self) {
         let _ = self.wake.unbounded_send(());
     }
 }

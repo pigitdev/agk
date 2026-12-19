@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use super::records::{AgentChange, AgentId, NewAgent, NewTask, TaskChange, TaskId};
 
+use super::{SteerId, Steerer};
+
 /// One thing that happened in a run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -137,6 +139,27 @@ pub(crate) enum RunEvent {
     Answered {
         card: u64,
         choice: usize,
+    },
+    Steered {
+        steer: SteerId,
+        agent: AgentId,
+        task: TaskId,
+        by: Steerer,
+        text: String,
+    },
+    SteerRead {
+        steer: SteerId,
+    },
+    SteerRefused {
+        steer: SteerId,
+        why: String,
+    },
+    SteerCarried {
+        steer: SteerId,
+        task: TaskId,
+    },
+    SteerLate {
+        steer: SteerId,
     },
     /// A record the run's workspaces answer wrote, which it reads back when
     /// the run starts again. The run never reads its body.

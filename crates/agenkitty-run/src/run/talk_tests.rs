@@ -915,3 +915,34 @@ async fn a_turn_can_read_another_trys_saved_work_only_at_the_paths_it_lists() ->
     driver.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn words_addressed_to_an_agent_add_an_item_without_waiting_for_the_host() -> Result<()> {
+    let mut bench = Bench::new();
+    let (run, driver) = bench.begin().await?;
+    let mut turn = bench.turn().await;
+    let id = run
+        .steer(
+            AgentId(1),
+            NewSteer {
+                by: Steerer::Direct("Mia".into()),
+                text: "Also test it".into(),
+            },
+        )
+        .await?;
+    let (sent, words) = turn.offered.next().await.expect("steer");
+    assert_eq!(sent, id);
+    assert!(words.starts_with("Also test it"));
+    turn.events.steered(id, Ok(()));
+    assert!(
+        matches!(run.status().tasks[0].todos[0].from, TodoFrom::Direct { steer, .. } if steer==id)
+    );
+    assert!(run.absorb(id, Absorbed::Same).await.is_err());
+    assert!(matches!(
+        turn.events.stopping("").await,
+        Stopping::CarryOn(_)
+    ));
+    run.stop();
+    driver.await??;
+    Ok(())
+}

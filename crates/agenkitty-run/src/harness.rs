@@ -249,6 +249,11 @@ pub trait Checker: Send + Sync {
 /// does nothing unless the watcher says otherwise. A watcher never calls
 /// back into its run.
 pub trait RunWatcher: Send + Sync {
+    /// The agent read words addressed to it. No decision is due.
+    fn direct_read(&self, steer: SteerId) {
+        let _ = steer;
+    }
+
     /// Take these words in through the run's handle after returning.
     /// A restart repeats the notice for words still to take in.
     fn steer_read(&self, read: &SteerRead) {

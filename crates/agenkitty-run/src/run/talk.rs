@@ -21,6 +21,9 @@ pub enum Steerer {
     /// A person's words. Put on the task's to-do list as written when the
     /// agent reads them, and passed to the host to take in.
     Person(String),
+    /// Words addressed to the agent. Reading them adds an item without
+    /// asking the host to reconsider the goal.
+    Direct(String),
     /// The host's own steer: an answer, a changed goal, "stop and wait".
     /// With a basis, it also becomes an item of the host's.
     Host { todo: Option<Basis> },
@@ -52,6 +55,7 @@ pub struct Todo {
 pub enum TodoFrom {
     Agent,
     Person { by: String, steer: SteerId },
+    Direct { by: String, steer: SteerId },
     Host { basis: Basis },
     Engine(Owed),
 }

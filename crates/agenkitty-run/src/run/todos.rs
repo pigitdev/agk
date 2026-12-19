@@ -42,7 +42,9 @@ impl TaskBook {
                 TodoState::Dropped { .. } => "dropped",
             };
             let from = match &item.from {
-                TodoFrom::Person { by, .. } => format!("{by}, in your session"),
+                TodoFrom::Person { by, .. } | TodoFrom::Direct { by, .. } => {
+                    format!("{by}, in your session")
+                }
                 TodoFrom::Host { .. } => "the host".to_owned(),
                 TodoFrom::Engine(_) => "the engine closes this".to_owned(),
                 TodoFrom::Agent => "yours".to_owned(),

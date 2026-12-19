@@ -92,6 +92,8 @@ impl std::fmt::Display for SteerRefusal {
 
 impl std::error::Error for SteerRefusal {}
 
+pub(super) const LANDING: &str = "The task is landing. Write again once it has landed.";
+
 impl RunHandle {
     /// Send words to the agent on its current task. A steer that came
     /// while the task was landing is recorded and refused.
@@ -100,6 +102,7 @@ impl RunHandle {
         let (steer, late) = self.inner.record_with(|book| {
             let task = book.current(agent).context(SteerRefusal::Idle)?;
             let late = book.task(task).is_some_and(|t| t.phase == Phase::Landing);
+            ensure!(!late || !matches!(new.by, Steerer::Direct(_)), LANDING);
             let steer = book.next_steer();
             Ok((
                 RunEvent::Steered {
@@ -254,11 +257,14 @@ impl TaskEvents {
             } else {
                 book.notice(id)
             };
-            Ok((event, notice))
+            let direct = !matches!(event, RunEvent::SteerRefused { .. })
+                && matches!(book.steers[&id].by, Steerer::Direct(_));
+            Ok((event, (notice, direct)))
         });
         let delivered = result.is_ok();
         match result {
-            Ok(Some(read)) => self.inner.host.watcher.steer_read(&read),
+            Ok((_, true)) => self.inner.host.watcher.direct_read(id),
+            Ok((Some(read), _)) => self.inner.host.watcher.steer_read(&read),
             Err(error) if self.inner.book().unread(self.task).any(|(i, _)| i == id) => {
                 *self.error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
             }

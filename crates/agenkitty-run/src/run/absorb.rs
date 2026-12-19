@@ -47,6 +47,10 @@ impl Book {
                 by: by.clone(),
                 steer,
             },
+            Steerer::Direct(by) => TodoFrom::Direct {
+                by: by.clone(),
+                steer,
+            },
             Steerer::Host { todo: Some(basis) } => TodoFrom::Host {
                 basis: basis.clone(),
             },

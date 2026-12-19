@@ -246,7 +246,7 @@ impl TaskEvents {
         }));
     }
 
-    pub(super) async fn check_list(&self) -> Stopping {
+    pub(super) async fn check_list(&self) -> Option<Stopping> {
         let mut paths = match self
             .inner
             .host
@@ -263,16 +263,22 @@ impl TaskEvents {
         paths.sort();
         let book = self.inner.book();
         let Ok(task) = self.current(&book) else {
-            return Stopping::CarryOn("This turn is over.".into());
+            return Some(Stopping::CarryOn("This turn is over.".into()));
         };
+        // A steer may have arrived while the workspaces answer was reading files.
+        if book.unread(self.task).next().is_some()
+            || book.waiting().iter().any(|s| s.task == self.task)
+        {
+            return None;
+        }
         let todos = task.list(self.task);
         let mut previous = self.previous.lock().unwrap_or_else(PoisonError::into_inner);
         if !task.open() {
             *previous = None;
-            return Stopping::Check {
+            return Some(Stopping::Check {
                 goal: task.new.goal.clone(),
                 todos,
-            };
+            });
         }
         let now = (task.progress, paths);
         if previous.as_ref() == Some(&now)
@@ -285,8 +291,8 @@ impl TaskEvents {
             let _ = stop.send(());
         }
         *previous = Some(now);
-        Stopping::CarryOn(format!(
+        Some(Stopping::CarryOn(format!(
             "Finish or drop the open items before stopping.\n\n{todos}"
-        ))
+        )))
     }
 }

@@ -167,7 +167,7 @@ impl RunHandle {
 }
 
 impl TaskEvents {
-    pub(super) async fn settled(&self) {
+    pub(super) async fn settled(&self, live: bool) -> bool {
         let mut updates = self.inner.updates.subscribe();
         while self
             .inner
@@ -176,9 +176,12 @@ impl TaskEvents {
             .iter()
             .any(|s| s.task == self.task)
         {
-            if updates.changed().await.is_err() {
-                break;
+            if (live && !self.active.load(std::sync::atomic::Ordering::SeqCst))
+                || updates.changed().await.is_err()
+            {
+                return false;
             }
         }
+        true
     }
 }

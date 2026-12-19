@@ -209,7 +209,7 @@ async fn only_unread_steers_open_the_next_turn_in_order() -> Result<()> {
     bench.until(landed(1)).await;
     run.stop();
     driver.await??;
-    Ok(())
+    check_cuts(&bench, &run).await
 }
 
 #[tokio::test]
@@ -343,7 +343,7 @@ async fn a_persons_words_are_an_item_before_the_host_decides_what_they_mean() ->
     assert_eq!(run.status().tasks[0].todos[3].state, TodoState::Absorbed);
     run.stop();
     driver.await??;
-    Ok(())
+    check_cuts(&bench, &run).await
 }
 
 #[tokio::test]
@@ -404,7 +404,7 @@ async fn a_rewrite_replaces_only_the_harness_steps_and_shortening_restores_the_l
     assert!(events.call("todo_list", &json!({})).await.is_err());
     run.stop();
     driver.await??;
-    Ok(())
+    check_cuts(&bench, &run).await
 }
 
 #[tokio::test]
@@ -436,7 +436,7 @@ async fn two_stops_without_progress_give_the_person_a_card() -> Result<()> {
     );
     run.stop();
     driver.await??;
-    Ok(())
+    check_cuts(&bench, &run).await
 }
 
 #[tokio::test]
@@ -473,7 +473,7 @@ async fn only_a_passing_eval_closes_its_item_and_the_item_lets_the_turn_stop() -
     );
     run.stop();
     driver.await??;
-    Ok(())
+    check_cuts(&bench, &run).await
 }
 
 struct Answers(mpsc::UnboundedSender<(Asked, oneshot::Sender<Answer>)>);
@@ -566,6 +566,7 @@ async fn a_question_waits_in_its_turn_and_a_restart_brings_the_answer_to_the_nex
     );
     run.stop();
     driver.await??;
+    check_cuts(&bench, &run).await?;
     let replay = super::book::Book::read(run.inner.log.read()?);
     assert!(replay.questions.is_empty());
     assert_eq!(replay.status("line"), run.status());
@@ -631,7 +632,7 @@ async fn others(mut bench: Bench) -> Result<()> {
     }
     run.stop();
     driver.await??;
-    Ok(())
+    check_cuts(&bench, &run).await
 }
 
 #[tokio::test]
@@ -649,4 +650,81 @@ async fn a_turn_sees_the_other_agents_landing_in_git() -> Result<()> {
         Arc::new(crate::GitWorktrees::new(Some(folders))),
     ))
     .await
+}
+
+/// Restart at every line, even between a decision and the lines it
+/// entails. What the restart writes must be exactly the missing suffix,
+/// followed by Resumed. A second restart must add only Resumed.
+async fn check_cuts(bench: &Bench, run: &RunHandle) -> Result<()> {
+    use super::book::Book;
+    use super::log::{RunEvent, RunLog};
+    let events = run.inner.log.read()?;
+    let dir = tempfile::tempdir()?;
+    let mut config = bench.start.clone();
+    for (i, event) in events.iter().enumerate() {
+        if !matches!(
+            event,
+            RunEvent::Steered { .. }
+                | RunEvent::SteerRefused { .. }
+                | RunEvent::SteerLate { .. }
+                | RunEvent::SteerRead { .. }
+                | RunEvent::SteerCarried { .. }
+                | RunEvent::Absorbed { .. }
+                | RunEvent::TodoAdded { .. }
+                | RunEvent::TodoMoved { .. }
+                | RunEvent::OwnSteps { .. }
+                | RunEvent::Asked { .. }
+                | RunEvent::Answered { .. }
+                | RunEvent::AnswerRefused { .. }
+                | RunEvent::Landed { .. }
+                | RunEvent::EvalFailed { .. }
+                | RunEvent::EvalPassed { .. }
+                | RunEvent::SetAside { .. }
+        ) {
+            continue;
+        }
+        config.log = dir.path().join(format!("cut-{i}"));
+        let log = RunLog::new(config.log.clone());
+        for row in &events[..=i] {
+            log.add(row)?;
+        }
+        let (first, driver) = start(bench.host.clone(), config.clone()).await?;
+        drop(driver);
+        let rows = log.read()?;
+        let len = rows.len() - 1;
+        assert_eq!(rows[..len], events[..len], "after {event:?}");
+        assert_eq!(rows[len], RunEvent::Resumed);
+        let mut expected = Book::read(events[..len].iter().cloned());
+        assert!(expected.due.is_empty(), "incomplete after {event:?}");
+        expected.apply(&RunEvent::Resumed);
+        let (second, _) = start(bench.host.clone(), config.clone()).await?;
+        assert_eq!(log.read()?.len(), len + 2);
+        for handle in [first, second] {
+            let book = handle.inner.book();
+            assert_eq!(book.status("line"), expected.status("line"));
+            assert_eq!(book.steers, expected.steers);
+            assert_eq!(book.questions, expected.questions);
+            assert_eq!(book.landings, expected.landings);
+            assert_eq!(book.waiting(), expected.waiting());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_run_can_append_after_a_cut_character_or_a_missing_newline() -> Result<()> {
+    use super::log::{RunEvent, RunLog};
+    let dir = tempfile::tempdir()?;
+    let log = RunLog::new(dir.path().join("run"));
+    log.add(&RunEvent::Paused)?;
+    let original = std::fs::read(log.path())?;
+    for tail in [b"".as_slice(), b"\n{\"event\":\"steered\",\"text\":\"\xe2"] {
+        let mut bytes = original[..original.len() - 1].to_vec();
+        bytes.extend(tail);
+        std::fs::write(log.path(), bytes)?;
+        assert_eq!(log.read()?, [RunEvent::Paused]);
+        log.add(&RunEvent::Resumed)?;
+        assert_eq!(log.read()?, [RunEvent::Paused, RunEvent::Resumed]);
+    }
+    Ok(())
 }

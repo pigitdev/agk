@@ -265,14 +265,14 @@ struct Line {
 #[derive(Clone)]
 pub(crate) struct RunLog {
     path: PathBuf,
-    writing: Arc<Mutex<()>>,
+    writing: Arc<Mutex<bool>>,
 }
 
 impl RunLog {
     pub(crate) fn new(path: PathBuf) -> Self {
         Self {
             path,
-            writing: Arc::default(),
+            writing: Arc::new(Mutex::new(true)),
         }
     }
 
@@ -282,7 +282,8 @@ impl RunLog {
 
     /// Append `event` and sync it, so a restart reads it.
     pub(crate) fn add(&self, event: &RunEvent) -> Result<()> {
-        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut writable = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        anyhow::ensure!(*writable, "Reopen the run log after a failed write");
         let mut line = serde_json::to_string(&LineRef {
             at_ms: now_ms(),
             event,
@@ -297,38 +298,54 @@ impl RunLog {
             .append(true)
             .open(&self.path)
             .with_context(|| format!("Could not open {}", self.path.display()))?;
+        *writable = false;
         file.write_all(line.as_bytes())
             .and_then(|()| file.sync_data())
-            .with_context(|| format!("Could not write {}", self.path.display()))
+            .with_context(|| format!("Could not write {}", self.path.display()))?;
+        *writable = true;
+        Ok(())
     }
 
     /// Every event so far. A last line cut short, as a crash can leave it, is
     /// left out; a line that doesn't read anywhere else is an error.
     pub(crate) fn read(&self) -> Result<Vec<RunEvent>> {
-        let text = match std::fs::read_to_string(&self.path) {
-            Ok(text) => text,
+        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => {
                 return Err(error)
                     .with_context(|| format!("Could not read {}", self.path.display()));
             }
         };
-        let complete = text.ends_with('\n');
-        let lines: Vec<&str> = text.lines().collect();
-        let mut events = Vec::with_capacity(lines.len());
-        for (index, line) in lines.iter().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<Line>(line) {
-                Ok(line) => events.push(line.event),
-                Err(_) if index + 1 == lines.len() && !complete => {}
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!("Line {} of {} doesn't read", index + 1, self.path.display())
-                    });
+        let mut events = Vec::new();
+        let mut offset = 0;
+        for (index, line) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
+            let cut = !line.ends_with(b"\n");
+            if !line.iter().all(u8::is_ascii_whitespace) {
+                match serde_json::from_slice::<Line>(line) {
+                    Ok(line) => events.push(line.event),
+                    Err(_) if cut => {
+                        // A crash can cut a character, too. Remove just the
+                        // incomplete bytes before appending anything else.
+                        let file = std::fs::OpenOptions::new().write(true).open(&self.path)?;
+                        file.set_len(offset)?;
+                        file.sync_data()?;
+                        break;
+                    }
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("Line {} of {} doesn't read", index + 1, self.path.display())
+                        });
+                    }
                 }
             }
+            if cut {
+                let mut file = std::fs::OpenOptions::new().append(true).open(&self.path)?;
+                file.write_all(b"\n")?;
+                file.sync_data()?;
+            }
+            offset += line.len() as u64;
         }
         Ok(events)
     }

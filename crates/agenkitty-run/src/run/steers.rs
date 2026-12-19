@@ -12,7 +12,7 @@ use super::log::RunEvent;
 use super::{AgentId, NewSteer, RunHandle, SteerId, Steerer, Stopping, TaskId};
 use crate::{AgentHarness, AgentReply, AgentTurn, LiveTurn};
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct Steer {
     pub task: TaskId,
     pub agent: AgentId,
@@ -109,6 +109,7 @@ pub(super) struct Active<'a>(pub &'a TaskEvents);
 impl Drop for Active<'_> {
     fn drop(&mut self) {
         self.0.active.store(false, Ordering::SeqCst);
+        self.0.inner.updates.send_replace(());
     }
 }
 
@@ -171,11 +172,12 @@ impl TaskEvents {
                 if carried.iter().any(|(sent, _)| *sent == id) {
                     continue;
                 }
-                if self
+                let first = self
                     .offered
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .insert(id)
+                    .insert(id);
+                if first
                     && let Some(turn) = &running.0
                     && !turn.steer(id, &text)
                 {
@@ -221,13 +223,15 @@ impl TaskEvents {
         self.deliver(steer, event);
     }
 
-    fn deliver(&self, id: SteerId, event: RunEvent) {
+    fn deliver(&self, id: SteerId, event: RunEvent) -> bool {
         if !self.active.load(Ordering::SeqCst) {
-            return;
+            return false;
         }
         let result = self.inner.record_with(|book| {
             ensure!(
-                book.holds(self.agent, self.task) && book.unread(self.task).any(|(i, _)| i == id),
+                self.active.load(Ordering::SeqCst)
+                    && book.holds(self.agent, self.task)
+                    && book.unread(self.task).any(|(i, _)| i == id),
                 "Steer already settled"
             );
             let notice = if matches!(event, RunEvent::SteerRefused { .. }) {
@@ -237,6 +241,7 @@ impl TaskEvents {
             };
             Ok((event, notice))
         });
+        let delivered = result.is_ok();
         match result {
             Ok(Some(read)) => self.inner.host.watcher.steer_read(&read),
             Err(error) if self.inner.book().unread(self.task).any(|(i, _)| i == id) => {
@@ -244,23 +249,39 @@ impl TaskEvents {
             }
             _ => {}
         }
+        delivered
     }
 
     pub(super) async fn stop_check(&self) -> Stopping {
-        self.settled().await;
-        let pending = self.pending();
-        if !pending.is_empty() {
-            for (steer, _) in &pending {
+        loop {
+            if !self.active.load(Ordering::SeqCst)
+                || self
+                    .error
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_some()
+            {
+                return Stopping::CarryOn("This turn is over.".into());
+            }
+            if !self.settled(true).await {
+                return Stopping::CarryOn("This turn is over.".into());
+            }
+            let mut pending = self.pending();
+            pending.retain(|(steer, _)| {
                 self.deliver(
                     *steer,
                     RunEvent::SteerCarried {
                         steer: *steer,
                         task: self.task,
                     },
-                );
+                )
+            });
+            if !pending.is_empty() {
+                return Stopping::CarryOn(words(&pending));
             }
-            return Stopping::CarryOn(words(&pending));
+            if let Some(check) = self.check_list().await {
+                return check;
+            }
         }
-        self.check_list().await
     }
 }

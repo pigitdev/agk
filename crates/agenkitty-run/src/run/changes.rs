@@ -11,7 +11,7 @@ use super::engine::TaskEvents;
 use super::{AgentId, TaskId};
 use crate::Working;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct Landing {
     pub agent: Option<AgentId>,
     pub task: TaskId,

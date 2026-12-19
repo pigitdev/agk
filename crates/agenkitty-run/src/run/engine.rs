@@ -468,7 +468,7 @@ async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
     };
     events.started(&reply.thread);
     drop(_active);
-    events.settled().await;
+    events.settled(false).await;
     if let Some(error) = events
         .error
         .lock()
@@ -596,7 +596,11 @@ async fn eval(inner: &Inner, task: TaskId) -> Result<()> {
             ending: run.ending,
             log,
         })?;
-        if inner.book().failures(task, command) >= FAILURES {
+        let failed = {
+            let book = inner.book();
+            book.failures(task, command) >= FAILURES && book.unread(task).next().is_none()
+        };
+        if failed {
             inner.fail(task, format!("`{command}` failed {FAILURES} times"))?;
         }
         return Ok(());

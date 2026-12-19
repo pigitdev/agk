@@ -373,10 +373,17 @@ impl Book {
                 }
             }
             RunEvent::TurnEnded { task, goal } => {
-                let unread = self.unread(*task).next().is_some();
+                let mut unread = self.unread(*task).next().is_some();
+                for asked in self.questions.values_mut().filter(|q| q.task == *task) {
+                    asked.turn_gone = true;
+                    unread = true;
+                }
                 let Some(task) = self.tasks.get_mut(task) else {
                     return;
                 };
+                if matches!(task.phase, Phase::Dropped | Phase::Landed(_)) {
+                    return;
+                }
                 if std::mem::take(&mut task.changed) {
                     task.phase = Phase::Turn;
                     task.notes.push(Note::Changed);

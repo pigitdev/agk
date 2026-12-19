@@ -23,6 +23,8 @@ pub mod conformance;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod conformance_tests;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod evals;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod git;
 #[cfg(not(target_arch = "wasm32"))]
 mod git_worktrees;

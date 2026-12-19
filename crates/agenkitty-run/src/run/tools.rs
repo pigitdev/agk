@@ -7,7 +7,10 @@ use super::engine::TaskEvents;
 use super::log::RunEvent;
 use super::{RunTool, TodoFrom, TodoId, TodoState};
 
-pub(super) fn tools() -> Vec<RunTool> {
+/// The task tool schemas for a harness whose process outlives its turn.
+/// Only the events of a live task can answer a call.
+#[must_use]
+pub fn tools() -> Vec<RunTool> {
     let id = json!({"type":"integer","minimum":1});
     let words = json!({"type":"string","minLength":1});
     vec![

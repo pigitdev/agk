@@ -728,7 +728,9 @@ async fn check_cuts(bench: &Bench, run: &RunHandle) -> Result<()> {
     for (i, event) in events.iter().enumerate() {
         if !matches!(
             event,
-            RunEvent::Steered { .. }
+            RunEvent::Direct { .. }
+                | RunEvent::TaskAdded { .. }
+                | RunEvent::Steered { .. }
                 | RunEvent::SteerRefused { .. }
                 | RunEvent::SteerLate { .. }
                 | RunEvent::SteerRead { .. }
@@ -997,7 +999,7 @@ async fn a_direct_turn_holds_the_agent_and_the_first_try_takes_its_work() -> Res
     assert!(run.status().agents[0].direct.is_none());
     run.stop();
     driver.await??;
-    Ok(())
+    check_cuts(&bench, &run).await
 }
 
 #[tokio::test]

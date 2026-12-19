@@ -213,7 +213,13 @@ async fn work_landed_on_an_adopted_line_sits_on_what_was_there<B: Bench>(bench: 
     tried(&subject.answer, &adopted, first(2), &[("two.txt", "two\n")]).await?;
     let landed = subject.answer.land(&adopted, &[first(2)], "Two").await?;
     ensure!(
-        matches!(landed, Landed::Taken(Some(_))),
+        matches!(
+            landed,
+            Landed::Taken {
+                commit: Some(_),
+                ..
+            }
+        ),
         "it landed as {landed:?}"
     );
     let tip = subject.answer.checkout(&adopted).await?;
@@ -292,7 +298,13 @@ async fn tries_on_different_files_land_as_one_change<B: Bench>(bench: &B) -> Res
         .land(&line, &[first(1), first(2)], "Both")
         .await?;
     ensure!(
-        matches!(landed, Landed::Taken(Some(_))),
+        matches!(
+            landed,
+            Landed::Taken {
+                commit: Some(_),
+                ..
+            }
+        ),
         "it landed as {landed:?}"
     );
     let place = subject.answer.checkout(&line).await?;

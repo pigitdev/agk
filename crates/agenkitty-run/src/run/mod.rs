@@ -12,6 +12,11 @@ mod handle;
 mod log;
 mod prompt;
 mod records;
+mod talk;
+pub use talk::{
+    Absorbed, Answer, AnsweredBy, Answerer, Asked, Basis, NewSteer, Owed, OwnStep, RunTool,
+    SteerId, SteerRead, Steerer, Stopping, Todo, TodoFrom, TodoId, TodoState,
+};
 #[cfg(test)]
 mod tests;
 

@@ -414,6 +414,7 @@ async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
     let reply = harness
         .run(
             AgentTurn {
+                tools: Vec::new(),
                 workspace: line.workspace.clone(),
                 root: place.root,
                 session: inner.session.clone(),
@@ -569,7 +570,7 @@ async fn land(inner: &Inner, task: TaskId) -> Result<()> {
     let _landing = inner.landing.lock().await;
     let workspaces = &inner.host.workspaces;
     match workspaces.land(&inner.line, &[attempt], &message).await? {
-        Landed::Taken(commit) => {
+        Landed::Taken { commit, .. } => {
             inner.record(RunEvent::Landed { task, commit })?;
             workspaces.close(&inner.line, attempt, Keep::Nothing).await
         }

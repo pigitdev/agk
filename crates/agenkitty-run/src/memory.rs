@@ -466,13 +466,19 @@ impl Workspaces for MemoryWorkspaces {
             }
             let change = diff(&before, &files);
             if change.is_empty() {
-                return Ok(Landed::Taken(None));
+                return Ok(Landed::Taken {
+                    commit: None,
+                    files: Vec::new(),
+                });
             }
             if tree.exists() {
                 write_change(&tree, &change)?;
             }
             line.landed.push((id.clone(), message.to_owned(), change));
-            Ok(Landed::Taken(Some(id)))
+            Ok(Landed::Taken {
+                commit: Some(id),
+                files: Vec::new(),
+            })
         })
     }
 

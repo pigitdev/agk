@@ -142,6 +142,8 @@ pub struct TaskStatus {
     pub state: TaskState,
     /// Which try it is on, counted from 1.
     pub attempt: u32,
+    #[serde(default)]
+    pub todos: Vec<super::Todo>,
 }
 
 /// An agent as its run's status shows it.

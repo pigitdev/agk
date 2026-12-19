@@ -1377,7 +1377,7 @@ impl PlanRun {
                 .land(&crew.line, &attempts, &message)
                 .await?
             {
-                Landed::Taken(commit) if aside.is_empty() => {
+                Landed::Taken { commit, .. } if aside.is_empty() => {
                     self.record(RunEvent::GroupTaken {
                         group: name.to_owned(),
                         commit: commit.clone(),
@@ -1403,7 +1403,7 @@ impl PlanRun {
                     self.clear_worktrees(crew, group).await;
                     return Ok(Flow::Continue);
                 }
-                Landed::Taken(commit) => {
+                Landed::Taken { commit, .. } => {
                     self.record(RunEvent::GroupPartTaken {
                         group: name.to_owned(),
                         commit: commit.clone(),

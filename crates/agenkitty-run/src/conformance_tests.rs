@@ -199,7 +199,16 @@ async fn a_branch_made_outside_any_run_is_adopted_with_its_history() {
         .land(&line, &[attempt], "Task 1: Do the work")
         .await
         .expect("landed");
-    assert!(matches!(landed, Landed::Taken(Some(_))), "{landed:?}");
+    assert!(
+        matches!(
+            landed,
+            Landed::Taken {
+                commit: Some(_),
+                ..
+            }
+        ),
+        "{landed:?}"
+    );
     answer
         .close(&line, attempt, Keep::Nothing)
         .await

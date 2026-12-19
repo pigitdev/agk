@@ -136,6 +136,7 @@ pub(super) async fn work(crew: Arc<Crew>, job: Job) -> Result<Finished> {
         None => prompt(&crew, &job),
     };
     let turn = AgentTurn {
+        tools: Vec::new(),
         workspace: crew.workspace.clone(),
         root: place.root,
         session: Some(crew.session.clone()),
@@ -203,6 +204,7 @@ pub(super) struct Fix {
 /// agent changed nothing.
 pub(super) async fn fix(crew: Arc<Crew>, fix: Fix) -> Result<Option<String>> {
     let turn = AgentTurn {
+        tools: Vec::new(),
         workspace: crew.workspace.clone(),
         root: fix.place.root.clone(),
         session: Some(crew.session.clone()),

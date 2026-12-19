@@ -64,8 +64,10 @@ pub async fn check(
     kit: &Agenkit,
     model: &str,
     goal: &str,
+    todos: &str,
     messages: &[Message],
 ) -> AgenkitResult<GoalCheck> {
+    let _ = todos;
     let prompt = format!(
         "Goal:\n{}\n\nConversation:\n{}",
         goal.trim(),

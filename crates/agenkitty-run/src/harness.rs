@@ -10,12 +10,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::run::{OwnStep, RunTool, SteerId, SteerRead, Stopping};
 use agenkitty_core::ToolProfile;
 use agenkitty_core::plan::PlanRunStatus;
 use agk::server::{ToolCall, ToolDecision, ToolEnded};
 use agk_core::ThinkingLevel;
 use anyhow::Result;
 use futures::future::BoxFuture;
+use serde_json::Value;
 
 /// One agent turn a plan asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +47,8 @@ pub struct AgentTurn {
     /// Instructions that hold for the whole thread.
     pub instructions: String,
     pub prompt: String,
+    /// Tools the run offers for this turn.
+    pub tools: Vec<RunTool>,
     /// What the turn works toward: the turn doesn't end until it holds or
     /// can't without the person. A harness with no goal check of its own
     /// can put it in the prompt.
@@ -82,6 +86,36 @@ pub struct Question {
 
 /// What a turn tells the plan while it runs.
 pub trait TurnEvents: Send + Sync {
+    /// The agent read the steer, or the harness couldn't deliver it.
+    fn steered(&self, id: SteerId, read: Result<(), String>) {
+        let _ = (id, read);
+    }
+
+    /// The agent's conversation was shortened.
+    fn compacted(&self) {}
+
+    /// The harness replaced its list of the agent's steps.
+    fn own_steps(&self, steps: &[OwnStep]) {
+        let _ = steps;
+    }
+
+    /// Call one of the run's tools on this turn's task.
+    fn call<'a>(&'a self, tool: &'a str, input: &'a Value) -> BoxFuture<'a, Result<Value, String>> {
+        let _ = (tool, input);
+        Box::pin(async { Err("This turn has no run tools".into()) })
+    }
+
+    /// Ask before checking the goal when the agent would stop.
+    fn stopping<'a>(&'a self, last_words: &'a str) -> BoxFuture<'a, Stopping> {
+        let _ = last_words;
+        Box::pin(async {
+            Stopping::Check {
+                goal: String::new(),
+                todos: String::new(),
+            }
+        })
+    }
+
     /// The turn's thread, as soon as it has one, so a restart can carry it on.
     fn started(&self, thread: &str);
 
@@ -122,6 +156,30 @@ impl std::fmt::Display for Unstarted {
 
 impl std::error::Error for Unstarted {}
 
+/// A turn the harness can still steer or stop.
+pub trait LiveTurn: Send {
+    /// False when the steer couldn't be sent. Report delivery through
+    /// [`TurnEvents::steered`] once the agent reads it.
+    fn steer(&self, id: SteerId, text: &str) -> bool;
+    fn abort(&self);
+    /// Take the reply future once. The run keeps the turn to steer it
+    /// and to abort it while it waits.
+    fn finish(&mut self) -> BoxFuture<'static, Result<AgentReply>>;
+}
+
+struct Finished(Option<AgentReply>);
+
+impl LiveTurn for Finished {
+    fn steer(&self, _: SteerId, _: &str) -> bool {
+        false
+    }
+    fn abort(&self) {}
+    fn finish(&mut self) -> BoxFuture<'static, Result<AgentReply>> {
+        let reply = self.0.take();
+        Box::pin(async move { reply.ok_or_else(|| anyhow::anyhow!("The turn already ended")) })
+    }
+}
+
 /// Runs agent turns. A turn that fails returns an error saying why: an
 /// [`Unstarted`] one when the agent never ran.
 pub trait AgentHarness: Send + Sync {
@@ -130,6 +188,19 @@ pub trait AgentHarness: Send + Sync {
         turn: AgentTurn,
         events: Arc<dyn TurnEvents>,
     ) -> BoxFuture<'a, Result<AgentReply>>;
+
+    /// Start a turn. The default waits for the reply. Its steers open
+    /// the next prompt.
+    fn start<'a>(
+        &'a self,
+        turn: AgentTurn,
+        events: Arc<dyn TurnEvents>,
+    ) -> BoxFuture<'a, Result<Box<dyn LiveTurn + 'a>>> {
+        Box::pin(async move {
+            let reply = self.run(turn, events).await?;
+            Ok(Box::new(Finished(Some(reply))) as Box<dyn LiveTurn>)
+        })
+    }
 
     /// The models a turn for `workspace` can run on, so a plan picks only
     /// from those. Empty when the harness can't say, and then any model the
@@ -173,6 +244,17 @@ pub trait Checker: Send + Sync {
 /// does nothing unless the watcher says otherwise. A watcher never calls
 /// back into its run.
 pub trait RunWatcher: Send + Sync {
+    /// Take these words in through the run's handle after returning.
+    /// A restart repeats the notice for words still to take in.
+    fn steer_read(&self, read: &SteerRead) {
+        let _ = read;
+    }
+
+    /// The answer to this question couldn't be given to the agent.
+    fn answer_refused(&self, card: u64, why: &str) {
+        let _ = (card, why);
+    }
+
     fn status(&self, status: &PlanRunStatus) {
         let _ = status;
     }

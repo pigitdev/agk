@@ -43,13 +43,15 @@ mod workspaces;
 pub use git_worktrees::GitWorktrees;
 #[cfg(not(target_arch = "wasm32"))]
 pub use harness::{
-    AgentHarness, AgentReply, AgentTurn, CheckJob, CheckRun, Checker, GoalOutcome, Question,
-    RunWatcher, TurnEvents, Unstarted,
+    AgentHarness, AgentReply, AgentTurn, CheckJob, CheckRun, Checker, GoalOutcome, LiveTurn,
+    Question, RunWatcher, TurnEvents, Unstarted,
 };
 #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
 pub use memory::{Call, MemoryWorkspaces};
 #[cfg(not(target_arch = "wasm32"))]
+pub use run::{OwnStep, RunTool, SteerId, Stopping};
+#[cfg(not(target_arch = "wasm32"))]
 pub use workspaces::{
-    Attempt, Completed, History, HostLog, HostRecord, Keep, Landed, Line, LineStart, Workspace,
-    Workspaces,
+    Attempt, Completed, History, HostLog, HostRecord, Keep, Landed, Line, LineStart, Working,
+    Workspace, Workspaces,
 };

@@ -272,7 +272,10 @@ impl Workspaces for GitWorktrees {
                 ));
             }
             Ok(match git::take_group(&tree, &work, message).await? {
-                Taken::Committed(commit) => Landed::Taken(commit),
+                Taken::Committed(commit) => Landed::Taken {
+                    commit,
+                    files: Vec::new(),
+                },
                 Taken::Conflict { task, files } => {
                     let attempt = attempts
                         .iter()

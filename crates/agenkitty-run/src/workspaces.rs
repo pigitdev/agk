@@ -2,7 +2,7 @@
 //! of a run rather than for a mechanism. The run decides when; the answer
 //! decides how.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agk::server::{ToolCall, ToolDecision, ToolEnded};
@@ -123,6 +123,48 @@ pub trait Workspaces: Send + Sync {
     ) -> BoxFuture<'a, Result<()>> {
         let _ = (line, attempt, ended);
         Box::pin(async { Ok(()) })
+    }
+
+    /// The paths this try has changed since it opened.
+    fn changed<'a>(
+        &'a self,
+        line: &'a Line,
+        attempt: Attempt,
+    ) -> BoxFuture<'a, Result<Vec<PathBuf>>> {
+        let _ = (line, attempt);
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// One file's diff in a change that landed on the line.
+    fn show<'a>(
+        &'a self,
+        line: &'a Line,
+        commit: &'a str,
+        path: &'a Path,
+    ) -> BoxFuture<'a, Result<String>> {
+        let _ = (line, commit, path);
+        Box::pin(async { anyhow::bail!("This answer keeps no diffs") })
+    }
+
+    /// Other open tries' changes that haven't landed.
+    fn working<'a>(
+        &'a self,
+        line: &'a Line,
+        attempt: Attempt,
+    ) -> BoxFuture<'a, Result<Vec<Working>>> {
+        let _ = (line, attempt);
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// What the other try last saved at this path.
+    fn show_working<'a>(
+        &'a self,
+        line: &'a Line,
+        other: Attempt,
+        path: &'a Path,
+    ) -> BoxFuture<'a, Result<String>> {
+        let _ = (line, other, path);
+        Box::pin(async { anyhow::bail!("This answer keeps no work that has not landed") })
     }
 
     /// Text to put before this try's next prompt.
@@ -268,11 +310,23 @@ pub enum Completed {
     Back(String),
 }
 
+/// A path another open try changed, and when it last saved it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Working {
+    pub attempt: Attempt,
+    pub path: PathBuf,
+    /// Milliseconds since the Unix epoch.
+    pub saved_at_ms: u64,
+}
+
 /// What landing tries came to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Landed {
     /// The change's id, or `None` when nothing changed.
-    Taken(Option<String>),
+    Taken {
+        commit: Option<String>,
+        files: Vec<PathBuf>,
+    },
     /// This try's work doesn't apply on top of the others'. Nothing changed.
     Conflict {
         attempt: Attempt,

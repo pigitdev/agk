@@ -1008,7 +1008,7 @@ impl FrameworkRunner {
                                 follow_up: String::new(),
                             });
                         }
-                        agenkitty_run::goal::check(&kit, &model, &goal, messages).await
+                        agenkitty_run::goal::check(&kit, &model, &goal, "", messages).await
                     })
                 })
             }

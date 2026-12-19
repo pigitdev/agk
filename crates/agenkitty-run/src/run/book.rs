@@ -649,6 +649,7 @@ impl Book {
                         Phase::Dropped => TaskState::Dropped,
                     },
                     attempt: task.attempt,
+                    todos: Vec::new(),
                 })
                 .collect(),
             agents: self

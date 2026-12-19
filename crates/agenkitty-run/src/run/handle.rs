@@ -426,8 +426,19 @@ impl RunHandle {
     /// turn that was under way started again.
     pub fn stop(&self) {
         if self.inner.stop() {
-            for worker in self.inner.workers().values() {
-                worker.abort.abort();
+            // A landing owns the folder until close returns. Stopping
+            // the checkout in close can leave the index locked when the
+            // next run opens that same folder.
+            let workers = self.inner.workers().clone();
+            for (task, worker) in workers {
+                if !self
+                    .inner
+                    .book()
+                    .task(task)
+                    .is_some_and(|t| matches!(t.phase, Phase::Landing | Phase::Landed(_)))
+                {
+                    worker.abort.abort();
+                }
             }
             self.inner.asks().clear();
             if let Err(error) = self.inner.record(RunEvent::Stopped) {

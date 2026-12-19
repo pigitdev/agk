@@ -240,6 +240,40 @@ async fn a_turn_takes_its_unread_words_before_it_stops_and_aborts_with_its_run()
 }
 
 #[tokio::test]
+async fn a_stop_leaves_the_landing_to_finish_freeing_the_agents_folder() -> Result<()> {
+    use super::engine::Worker;
+    use super::log::{Goal, RunEvent};
+    let bench = Bench::new();
+    let (run, _driver) = start(bench.host.clone(), bench.start.clone()).await?;
+    let agent = run.add_agent(agent("Ada")).await?;
+    let task = run.add_task(task("One", &[])).await?;
+    run.assign(task, agent).await?;
+    run.inner.record(RunEvent::TurnEnded {
+        task,
+        goal: Goal::Met,
+    })?;
+    run.inner
+        .record(RunEvent::Completed { task, commit: None })?;
+    run.inner.record(RunEvent::EvalPassed { task })?;
+    run.inner.record(RunEvent::Landed {
+        task,
+        commit: None,
+        files: Vec::new(),
+    })?;
+    let (abort, _registration) = futures::future::AbortHandle::new_pair();
+    run.inner.workers().insert(
+        task,
+        Worker {
+            agent,
+            abort: abort.clone(),
+        },
+    );
+    run.stop();
+    assert!(!abort.is_aborted());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_steer_beats_an_old_completion_or_eval_but_comes_too_late_for_landing() -> Result<()> {
     use super::book::Phase;
     use super::log::{Goal, RunEvent};

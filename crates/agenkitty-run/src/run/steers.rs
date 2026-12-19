@@ -261,15 +261,6 @@ impl TaskEvents {
             }
             return Stopping::CarryOn(words(&pending));
         }
-        let goal = self
-            .inner
-            .book()
-            .task(self.task)
-            .map(|t| t.new.goal.clone())
-            .unwrap_or_default();
-        Stopping::Check {
-            goal,
-            todos: String::new(),
-        }
+        self.check_list().await
     }
 }

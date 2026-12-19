@@ -53,6 +53,7 @@ impl Book {
             Steerer::Host { todo: None } => return,
         };
         self.due.push_back(RunEvent::TodoAdded {
+            announce: false,
             task: s.task,
             todo,
             text: s.text.clone(),
@@ -100,6 +101,7 @@ impl Book {
                     new.origin = format!("steer {}", steer.0);
                     self.due.push_back(RunEvent::TaskAdded { task: next, new });
                     self.due.push_back(RunEvent::TodoAdded {
+                        announce: false,
                         task: next,
                         todo: TodoId(1),
                         text: item.text,

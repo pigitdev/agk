@@ -53,6 +53,9 @@ pub(crate) struct TaskBook {
     pub new: NewTask,
     pub todos: Vec<super::Todo>,
     pub last_todo: u32,
+    pub own: Vec<super::TodoId>,
+    pub progress: u64,
+    pub returned: Option<u64>,
     pub agent: Option<AgentId>,
     /// Which try it is on, counted from 1.
     pub attempt: u32,
@@ -151,6 +154,9 @@ impl Book {
     pub(crate) fn apply(&mut self, event: &RunEvent) {
         if self.due.front() == Some(event) {
             self.due.pop_front();
+        } else if !matches!(event, RunEvent::Host { .. }) {
+            // Older logs have no to-do lines after a failure or conflict.
+            self.due.clear();
         }
         if self.late(event) {
             return;
@@ -167,13 +173,19 @@ impl Book {
                 self.read_steer(*steer);
             }
             RunEvent::Absorbed { steer, how } => self.absorbed(*steer, how),
+            RunEvent::OwnSteps { task, steps } => self.rewrite(*task, steps),
             RunEvent::TodoAdded {
+                announce,
                 task,
                 todo,
                 text,
                 from,
             } => {
                 if let Some(task) = self.tasks.get_mut(task) {
+                    task.progress += 1;
+                    if matches!(task.phase, Phase::Completing | Phase::Evaluating) {
+                        task.phase = Phase::Turn;
+                    }
                     task.last_todo = task.last_todo.max(todo.0);
                     task.todos.push(super::Todo {
                         id: *todo,
@@ -183,13 +195,16 @@ impl Book {
                     });
                     task.todos.sort_by_key(|item| item.id);
                 }
+                if *announce {
+                    self.announce(*task, *todo, text);
+                }
             }
             RunEvent::TodoMoved { task, todo, state } => {
-                if let Some(item) = self
-                    .tasks
-                    .get_mut(task)
-                    .and_then(|t| t.todos.iter_mut().find(|item| item.id == *todo))
+                if let Some(t) = self.tasks.get_mut(task)
+                    && let Some(item) = t.todos.iter_mut().find(|item| item.id == *todo)
+                    && item.state != *state
                 {
+                    t.progress += 1;
                     item.state = state.clone();
                 }
             }
@@ -265,6 +280,9 @@ impl Book {
                         agent: None,
                         todos: Vec::new(),
                         last_todo: 0,
+                        own: Vec::new(),
+                        progress: 0,
+                        returned: None,
                         attempt: 1,
                         phase: Phase::Queued,
                         failures: BTreeMap::new(),
@@ -355,6 +373,9 @@ impl Book {
                     task.notes.push(Note::Changed);
                 } else if unread {
                     task.phase = Phase::Turn;
+                } else if task.open() && !matches!(goal, Goal::Stuck { .. }) {
+                    task.returned = Some(task.progress);
+                    task.phase = Phase::Turn;
                 } else if let Goal::Stuck { reason } = goal {
                     task.phase = Phase::Waiting(reason.clone());
                 } else {
@@ -375,6 +396,12 @@ impl Book {
                 }
             }
             RunEvent::EvalPassed { task } => {
+                if self
+                    .task(*task)
+                    .is_some_and(|t| t.phase == Phase::Evaluating)
+                {
+                    self.close_owed(*task, false);
+                }
                 if let Some(task) = self.tasks.get_mut(task)
                     && task.phase == Phase::Evaluating
                 {
@@ -387,6 +414,14 @@ impl Book {
                 ending,
                 log,
             } => {
+                self.owe(
+                    *task,
+                    format!("Make `{command}` pass"),
+                    super::Owed::EvalFailed {
+                        command: command.clone(),
+                        log: log.clone(),
+                    },
+                );
                 if let Some(task) = self.tasks.get_mut(task) {
                     *task.failures.entry(command.clone()).or_default() += 1;
                     task.phase = Phase::Turn;
@@ -398,12 +433,20 @@ impl Book {
                 }
             }
             RunEvent::Landed { task, commit } => {
+                self.close_owed(*task, true);
                 if let Some(task) = self.tasks.get_mut(task) {
                     task.phase = Phase::Landed(commit.clone());
                     task.card = None;
                 }
             }
             RunEvent::SetAside { task, saved, files } => {
+                self.owe(
+                    *task,
+                    format!("Resolve the conflict in {}", files.join(", ")),
+                    super::Owed::Conflict {
+                        paths: files.iter().map(PathBuf::from).collect(),
+                    },
+                );
                 if let Some(task) = self.tasks.get_mut(task) {
                     task.attempt += 1;
                     task.failures.clear();
@@ -425,6 +468,7 @@ impl Book {
                 if let Some(task) = self.tasks.get_mut(task) {
                     task.phase = Phase::Turn;
                     task.failures.clear();
+                    task.returned = None;
                     task.card = None;
                     task.notes.push(Note::Retried);
                 }

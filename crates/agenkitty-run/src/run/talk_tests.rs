@@ -345,3 +345,133 @@ async fn a_persons_words_are_an_item_before_the_host_decides_what_they_mean() ->
     driver.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn a_rewrite_replaces_only_the_harness_steps_and_shortening_restores_the_list() -> Result<()>
+{
+    use serde_json::json;
+    let mut bench = Bench::new();
+    let (run, driver) = bench.begin().await?;
+    let mut turn = bench.turn().await;
+    let events = &turn.events;
+    let given = run
+        .todo(TaskId(1), "Test the count".into(), Basis::Reversible)
+        .await?;
+    let (notice, text) = turn.offered.next().await.expect("notice");
+    assert!(text.contains("Test the count"));
+    events.steered(notice, Ok(()));
+    let step = |text: &str| OwnStep {
+        text: text.into(),
+        state: TodoState::Doing,
+    };
+    events.own_steps(&[step("Old"), step("Gone")]);
+    events.own_steps(&[step("New")]);
+    let list = &run.status().tasks[0].todos;
+    assert_eq!(list[0].id, given);
+    assert_eq!(list[1].state, TodoState::Dropped { reason: None });
+    assert_eq!(list[2].state, TodoState::Dropped { reason: None });
+    assert_eq!(list[3].id, TodoId(4));
+    events.compacted();
+    let (id, words) = turn.offered.next().await.expect("restored list");
+    assert!(words.contains("New") && words.contains("Test the count"));
+    events.steered(id, Ok(()));
+    assert!(
+        events
+            .call("todo_drop", &json!({"id":given}))
+            .await
+            .is_err()
+    );
+    assert!(
+        events
+            .call("todo_drop", &json!({"id":given,"reason":"Already tested"}))
+            .await
+            .is_ok()
+    );
+    assert!(events.call("todo_done", &json!({"id":4})).await.is_ok());
+    assert_eq!(
+        events.call("todo_add", &json!({"text":"Read"})).await,
+        Ok(json!(5))
+    );
+    assert!(matches!(events.stopping("").await,Stopping::CarryOn(s) if s.contains("Read")));
+    assert!(events.call("todo_start", &json!({"id":5})).await.is_ok());
+    assert!(matches!(events.stopping("").await, Stopping::CarryOn(_)));
+    assert!(events.call("todo_drop", &json!({"id":5})).await.is_ok());
+    assert!(
+        matches!(events.stopping("").await,Stopping::Check{todos,..} if todos.contains("Already tested"))
+    );
+    turn.reply.send("Done".into()).expect("reply");
+    bench.until(landed(1)).await;
+    assert!(events.call("todo_list", &json!({})).await.is_err());
+    run.stop();
+    driver.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_stops_without_progress_give_the_person_a_card() -> Result<()> {
+    let mut bench = Bench::new();
+    let (run, driver) = bench.begin().await?;
+    let turn = bench.turn().await;
+    turn.events.own_steps(&[OwnStep {
+        text: "Missing".into(),
+        state: TodoState::Open,
+    }]);
+    assert!(matches!(
+        turn.events.stopping("").await,
+        Stopping::CarryOn(_)
+    ));
+    std::fs::write(turn.turn.root.join("new"), "change")?;
+    assert!(matches!(
+        turn.events.stopping("").await,
+        Stopping::CarryOn(_)
+    ));
+    assert!(run.status().cards.is_empty());
+    turn.events.stopping("").await;
+    let status = bench.until(|s| !s.cards.is_empty()).await;
+    assert!(
+        status.cards[0]
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("Missing"))
+    );
+    run.stop();
+    driver.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_a_passing_eval_closes_its_item_and_the_item_lets_the_turn_stop() -> Result<()> {
+    let mut bench = Bench::new();
+    let checks = Arc::new(Checks::default());
+    checks.results("check", &[false, true]);
+    bench.host.checker = checks;
+    let (run, driver) = bench.resume().await?;
+    let ada = run.add_agent(agent("Ada")).await?;
+    let one = run.add_task(task("One", &["check"])).await?;
+    run.assign(one, ada).await?;
+    bench
+        .turn()
+        .await
+        .reply
+        .send("First".into())
+        .expect("reply");
+    let again = bench.turn().await;
+    assert!(
+        again
+            .events
+            .call("todo_done", &serde_json::json!({"id":1}))
+            .await
+            .is_err()
+    );
+    assert!(
+        matches!(again.events.stopping("").await,Stopping::Check{todos,..} if todos.contains("engine closes"))
+    );
+    again.reply.send("Fixed".into()).expect("reply");
+    assert_eq!(
+        bench.until(landed(1)).await.tasks[0].todos[0].state,
+        TodoState::Done
+    );
+    run.stop();
+    driver.await??;
+    Ok(())
+}

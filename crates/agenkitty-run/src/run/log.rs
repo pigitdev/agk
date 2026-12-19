@@ -144,7 +144,13 @@ pub(crate) enum RunEvent {
         steer: SteerId,
         how: super::Absorbed,
     },
+    OwnSteps {
+        task: TaskId,
+        steps: Vec<(String, super::TodoState)>,
+    },
     TodoAdded {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        announce: bool,
         task: TaskId,
         todo: super::TodoId,
         text: String,

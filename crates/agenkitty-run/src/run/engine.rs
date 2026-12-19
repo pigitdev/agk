@@ -408,6 +408,7 @@ async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
         .get(&plan.harness)
         .cloned()
         .with_context(|| format!("There is no harness named {}", plan.harness))?;
+    let (block, blocked) = oneshot::channel();
     let events = Arc::new(TaskEvents {
         inner: inner.clone(),
         task,
@@ -418,11 +419,14 @@ async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
         active: AtomicBool::new(true),
         offered: Mutex::default(),
         carried: Mutex::default(),
+        previous: Mutex::default(),
+        blocked: Mutex::new(Some(block)),
     });
+    let prompt = events.with_list(prompt);
     let carried = events.pending();
     let prompt = super::steers::prepend(&carried, prompt);
     let turn = AgentTurn {
-        tools: Vec::new(),
+        tools: super::tools::tools(),
         workspace: line.workspace.clone(),
         root: place.root,
         session: inner.session.clone(),
@@ -437,7 +441,15 @@ async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
         goal: Some(plan.goal),
     };
     let _active = super::steers::Active(&events);
-    let reply = events.run(&*harness, turn, carried).await?;
+    let run = Box::pin(events.run(&*harness, turn, carried));
+    let reply = match futures::future::select(blocked, run).await {
+        Either::Right((reply, _)) => reply?,
+        Either::Left((_, _)) => AgentReply {
+            thread: String::new(),
+            text: String::new(),
+            goal: None,
+        },
+    };
     events.started(&reply.thread);
     drop(_active);
     events.settled().await;
@@ -449,7 +461,23 @@ async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
     {
         return Err(error);
     }
-    let goal = goal(&reply);
+    let goal = {
+        let book = inner.book();
+        let entry = book.task(task).context("No such task")?;
+        if events
+            .blocked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none()
+            || (entry.open() && entry.returned == Some(entry.progress))
+        {
+            Goal::Stuck {
+                reason: entry.list(task),
+            }
+        } else {
+            goal(&reply)
+        }
+    };
     inner.record(RunEvent::TurnEnded {
         task,
         goal: goal.clone(),
@@ -596,12 +624,28 @@ pub(super) struct TaskEvents {
     pub(super) active: AtomicBool,
     pub(super) offered: Mutex<HashSet<super::SteerId>>,
     pub(super) carried: Mutex<Vec<super::SteerId>>,
+    pub(super) previous: Mutex<Option<(u64, Vec<PathBuf>)>>,
+    pub(super) blocked: Mutex<Option<oneshot::Sender<()>>>,
     started: AtomicBool,
     /// The log couldn't be written when the turn started.
     pub(super) error: Mutex<Option<anyhow::Error>>,
 }
 
 impl TurnEvents for TaskEvents {
+    fn compacted(&self) {
+        self.restore();
+    }
+    fn own_steps(&self, steps: &[super::OwnStep]) {
+        self.steps(steps);
+    }
+    fn call<'a>(
+        &'a self,
+        tool: &'a str,
+        input: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+        Box::pin(async move { self.call_tool(tool, input).await.map_err(|e| e.to_string()) })
+    }
+
     fn steered(&self, id: super::SteerId, read: Result<(), String>) {
         self.report(id, read);
     }
@@ -660,6 +704,12 @@ impl TurnEvents for TaskEvents {
 
     fn tools_ended<'a>(&'a self, ended: &'a [ToolEnded]) -> BoxFuture<'a, ()> {
         Box::pin(async move {
+            if ended.iter().any(|end| !end.files.is_empty()) {
+                self.previous
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+            }
             if let Err(error) = self
                 .inner
                 .host

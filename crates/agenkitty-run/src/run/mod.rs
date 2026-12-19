@@ -15,6 +15,8 @@ mod prompt;
 mod records;
 mod steers;
 mod talk;
+mod todos;
+mod tools;
 pub use talk::{
     Absorbed, Answer, AnsweredBy, Answerer, Asked, Basis, NewSteer, Owed, OwnStep, RunTool,
     SteerId, SteerRead, Steerer, Stopping, Todo, TodoFrom, TodoId, TodoState,

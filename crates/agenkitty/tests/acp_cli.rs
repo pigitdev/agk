@@ -17,17 +17,20 @@ const USAGE_NOTIFICATION: &str = "_io.github.pigitdev.agk/session/usage";
 /// and Models.dev turned off, so a run neither writes to the developer's
 /// cache or list of session stores nor reaches the network for metadata.
 fn agk() -> Command {
+    // The mock server can lend the same address to two tests that
+    // advertise different models. Keep the cache across restarts of
+    // one test only. Each test runs on its own thread.
+    thread_local! {
+        static HOME: tempfile::TempDir = tempfile::tempdir().expect("a test home");
+    }
     let mut command = Command::new(AGK);
-    command
-        .env(
-            "AGK_CACHE_DIR",
-            std::env::temp_dir().join("agk-acp-cli-model-cache"),
-        )
-        .env(
-            "AGK_CONFIG_DIR",
-            std::env::temp_dir().join("agk-acp-cli-config"),
-        )
-        .env("AGK_MODELS_DEV", "0");
+    HOME.with(|home| {
+        command
+            .env("AGK_CACHE_DIR", home.path().join("cache"))
+            .env("AGK_CONFIG_DIR", home.path().join("config"))
+            .env("AGK_DATA_DIR", home.path().join("data"))
+            .env("AGK_MODELS_DEV", "0");
+    });
     command
 }
 

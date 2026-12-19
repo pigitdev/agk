@@ -70,6 +70,8 @@ pub struct MemoryWorkspaces {
     context: Option<String>,
     /// Write an `opened` record in the run's log for each try opened.
     journal: bool,
+    #[cfg(test)]
+    pub(crate) saved: Vec<(crate::Working, String)>,
 }
 
 #[derive(Default)]
@@ -124,6 +126,8 @@ impl MemoryWorkspaces {
             blocked: HashMap::new(),
             context: None,
             journal: false,
+            #[cfg(test)]
+            saved: Vec::new(),
         }
     }
 
@@ -550,6 +554,38 @@ impl Workspaces for MemoryWorkspaces {
         })
     }
 
+    #[cfg(test)]
+    fn working<'a>(
+        &'a self,
+        _line: &'a Line,
+        attempt: Attempt,
+    ) -> BoxFuture<'a, Result<Vec<crate::Working>>> {
+        Box::pin(async move {
+            Ok(self
+                .saved
+                .iter()
+                .filter(|(w, _)| w.attempt != attempt)
+                .map(|(w, _)| w.clone())
+                .collect())
+        })
+    }
+
+    #[cfg(test)]
+    fn show_working<'a>(
+        &'a self,
+        _line: &'a Line,
+        other: Attempt,
+        path: &'a Path,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            self.saved
+                .iter()
+                .find(|(w, _)| w.attempt == other && w.path == path)
+                .map(|(_, text)| text.clone())
+                .context("No saved work")
+        })
+    }
+
     fn aside_name(&self, line: &Line, attempt: Attempt) -> String {
         format!("{}.t{}.try{}", line.name, attempt.task, attempt.number)
     }
@@ -721,6 +757,9 @@ fn read(root: &Path) -> Result<Files> {
                 .map(|part| part.as_os_str().to_string_lossy())
                 .collect::<Vec<_>>()
                 .join("/");
+            if !entry.file_type()?.is_file() {
+                bail!("Only ordinary files can be kept in memory");
+            }
             let contents = std::fs::read_to_string(&path)
                 .with_context(|| format!("Could not read {}", path.display()))?;
             files.insert(name, contents);

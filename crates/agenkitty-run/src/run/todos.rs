@@ -13,6 +13,22 @@ use super::{
     Basis, Owed, OwnStep, RunHandle, Steerer, Stopping, TaskId, TodoFrom, TodoId, TodoState,
 };
 
+/// The same path can change again between two stops. Some harnesses
+/// report the files a tool wrote. For others compare the files named
+/// by the workspace in the try's own folder.
+#[derive(PartialEq, Eq)]
+pub(super) struct Progress {
+    items: u64,
+    files: Vec<File>,
+}
+
+#[derive(PartialEq, Eq)]
+struct File {
+    path: std::path::PathBuf,
+    size: Option<u64>,
+    modified: Option<std::time::SystemTime>,
+}
+
 impl TaskBook {
     pub(super) fn list(&self, id: TaskId) -> String {
         let mut text = format!("Task {id}: {}\nTo do", self.new.sentence.trim());
@@ -98,6 +114,7 @@ impl Book {
         };
         let old = std::mem::take(&mut t.own);
         let mut last = t.last_todo;
+        let mut additions = String::new();
         for (index, (text, state)) in steps.iter().enumerate() {
             let item = old
                 .get(index)
@@ -107,6 +124,7 @@ impl Book {
                 None => {
                     last += 1;
                     let todo = TodoId(last);
+                    let _ = writeln!(additions, "  {last}  {text}");
                     self.due.push_back(RunEvent::TodoAdded {
                         task,
                         todo,
@@ -134,6 +152,17 @@ impl Book {
                     state: TodoState::Dropped { reason: None },
                 });
             }
+        }
+        if !additions.is_empty()
+            && let Some(agent) = t.agent
+        {
+            self.due.push_back(RunEvent::Steered {
+                steer: self.next_steer(),
+                task,
+                agent,
+                by: Steerer::Host { todo: None },
+                text: format!("Your new items on task {task}\n{additions}"),
+            });
         }
     }
 }
@@ -192,7 +221,7 @@ impl TaskEvents {
         let list = task.list(self.task);
         // Keep the failing command as the heading of a retry.
         if let Some((heading, rest)) = prompt.split_once("\n\n")
-            && heading.contains("failed in your worktree")
+            && matches!(task.notes.first(),Some(super::book::Note::EvalFailed{command,..}) if heading.starts_with(&format!("`{command}`")))
         {
             return format!("{heading}\n\n{list}\n\n{rest}");
         }
@@ -261,6 +290,30 @@ impl TaskEvents {
             }
         };
         paths.sort();
+        let root = self.folder.canonicalize().ok();
+        let files = paths
+            .into_iter()
+            .map(|path| {
+                let metadata = root.as_ref().and_then(|root| {
+                    if !path
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+                    {
+                        return None;
+                    }
+                    let file = root.join(&path);
+                    if !file.parent()?.canonicalize().ok()?.starts_with(root) {
+                        return None;
+                    }
+                    file.symlink_metadata().ok()
+                });
+                File {
+                    path,
+                    size: metadata.as_ref().map(|m| m.len()),
+                    modified: metadata.and_then(|m| m.modified().ok()),
+                }
+            })
+            .collect();
         let book = self.inner.book();
         let Ok(task) = self.current(&book) else {
             return Some(Stopping::CarryOn("This turn is over.".into()));
@@ -280,7 +333,10 @@ impl TaskEvents {
                 todos,
             });
         }
-        let now = (task.progress, paths);
+        let now = Progress {
+            items: task.progress,
+            files,
+        };
         if previous.as_ref() == Some(&now)
             && let Some(stop) = self
                 .blocked

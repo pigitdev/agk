@@ -17,19 +17,19 @@ mod questions;
 mod records;
 mod steers;
 mod talk;
-mod todos;
-mod tools;
-pub use talk::{
-    Absorbed, Answer, AnsweredBy, Answerer, Asked, Basis, NewSteer, Owed, OwnStep, RunTool,
-    SteerId, SteerRead, Steerer, Stopping, Todo, TodoFrom, TodoId, TodoState,
-};
 #[cfg(test)]
 mod talk_tests;
 #[cfg(test)]
 mod tests;
+mod todos;
+mod tools;
 
 pub use handle::{RunHandle, RunHost, RunStart, start, start_with_answerer};
 pub use records::{
     AgentChange, AgentId, AgentStatus, Card, Eval, NewAgent, NewTask, RunState, Status, TaskChange,
     TaskId, TaskState, TaskStatus,
+};
+pub use talk::{
+    Absorbed, Answer, AnsweredBy, Answerer, Asked, Basis, NewSteer, Owed, OwnStep, RunTool,
+    SteerId, SteerRead, Steerer, Stopping, Todo, TodoFrom, TodoId, TodoState,
 };

@@ -91,7 +91,7 @@ impl AgentHarness for Script {
 }
 
 struct Bench {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     host: RunHost,
     start: RunStart,
     turns: mpsc::UnboundedReceiver<Turn>,
@@ -133,7 +133,7 @@ impl Bench {
             watcher: Arc::new(Heard(watch)),
         };
         Self {
-            _dir: dir,
+            dir,
             host,
             start,
             turns,
@@ -366,6 +366,11 @@ async fn a_rewrite_replaces_only_the_harness_steps_and_shortening_restores_the_l
     };
     events.own_steps(&[step("Old"), step("Gone")]);
     events.own_steps(&[step("New")]);
+    for expected in ["2  Old", "4  New"] {
+        let (id, text) = turn.offered.next().await.expect("step numbers");
+        assert!(text.contains(expected), "{text}");
+        events.steered(id, Ok(()));
+    }
     let list = &run.status().tasks[0].todos;
     assert_eq!(list[0].id, given);
     assert_eq!(list[1].state, TodoState::Dropped { reason: None });
@@ -412,10 +417,10 @@ async fn two_stops_without_progress_give_the_person_a_card() -> Result<()> {
     let mut bench = Bench::new();
     let (run, driver) = bench.begin().await?;
     let turn = bench.turn().await;
-    turn.events.own_steps(&[OwnStep {
-        text: "Missing".into(),
-        state: TodoState::Open,
-    }]);
+    turn.events
+        .call("todo_add", &serde_json::json!({"text":"Missing"}))
+        .await
+        .expect("an item");
     assert!(matches!(
         turn.events.stopping("").await,
         Stopping::CarryOn(_)
@@ -426,6 +431,17 @@ async fn two_stops_without_progress_give_the_person_a_card() -> Result<()> {
         Stopping::CarryOn(_)
     ));
     assert!(run.status().cards.is_empty());
+    std::fs::write(turn.turn.root.join("new"), "another change")?;
+    assert!(matches!(
+        turn.events.stopping("").await,
+        Stopping::CarryOn(_)
+    ));
+    assert!(
+        turn.events
+            .call("todo_list", &serde_json::json!({}))
+            .await
+            .is_ok()
+    );
     turn.events.stopping("").await;
     let status = bench.until(|s| !s.cards.is_empty()).await;
     assert!(
@@ -816,6 +832,44 @@ async fn a_turn_offers_only_the_runs_tools_and_rejects_malformed_calls() -> Resu
         assert!(turn.events.call(tool, &input).await.is_err());
     }
     assert!(run.status().tasks[0].todos.is_empty());
+    run.stop();
+    driver.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_turn_can_read_another_trys_saved_work_only_at_the_paths_it_lists() -> Result<()> {
+    use serde_json::json;
+    let mut bench = Bench::new();
+    let mut spaces =
+        MemoryWorkspaces::new(bench.dir.path().join("saved")).with_existing_line("line");
+    spaces.saved.push((
+        crate::Working {
+            attempt: crate::Attempt {
+                task: 2,
+                number: 1,
+                agent: Some(2),
+            },
+            path: "notes".into(),
+            saved_at_ms: 1,
+        },
+        "Saved after the edit".into(),
+    ));
+    bench.host.workspaces = Arc::new(spaces);
+    let (run, driver) = bench.begin().await?;
+    let turn = bench.turn().await;
+    assert!(turn.turn.prompt.contains("notes  task 2") && turn.turn.prompt.contains("not landed"));
+    let saved = turn
+        .events
+        .call("changes_show", &json!({"task":2,"path":"notes"}))
+        .await;
+    assert_eq!(saved, Ok(json!("Saved after the edit")));
+    assert!(
+        turn.events
+            .call("changes_show", &json!({"task":2,"path":"other"}))
+            .await
+            .is_err()
+    );
     run.stop();
     driver.await??;
     Ok(())

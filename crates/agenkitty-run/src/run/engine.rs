@@ -428,6 +428,7 @@ async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
         offered: Mutex::default(),
         carried: Mutex::default(),
         previous: Mutex::default(),
+        folder: place.folder,
         through: std::sync::atomic::AtomicUsize::new(0),
         looking: Turn::new(()),
         blocked: Mutex::new(Some(block)),
@@ -650,7 +651,8 @@ pub(super) struct TaskEvents {
     pub(super) carried: Mutex<Vec<super::SteerId>>,
     pub(super) through: std::sync::atomic::AtomicUsize,
     pub(super) looking: Turn<()>,
-    pub(super) previous: Mutex<Option<(u64, Vec<PathBuf>)>>,
+    pub(super) previous: Mutex<Option<super::todos::Progress>>,
+    pub(super) folder: PathBuf,
     pub(super) blocked: Mutex<Option<oneshot::Sender<()>>>,
     started: AtomicBool,
     /// The log couldn't be written when the turn started.

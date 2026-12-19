@@ -432,6 +432,13 @@ pub(crate) async fn show(dir: &Path, commit: &str, path: &Path) -> Result<String
         matches!(commit.len(), 40 | 64) && commit.bytes().all(|c| c.is_ascii_hexdigit()),
         "Expected a commit id"
     );
+    anyhow::ensure!(
+        landed(dir, commit)
+            .await?
+            .iter()
+            .any(|file| file.as_os_str() == path.as_os_str()),
+        "No change at that path"
+    );
     let path = path.to_str().context("A changed path isn't UTF-8")?;
     let bytes = output(
         dir,

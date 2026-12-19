@@ -209,6 +209,11 @@ impl Book {
                 {
                     t.progress += 1;
                     item.state = state.clone();
+                    if matches!(state, super::TodoState::Open | super::TodoState::Doing)
+                        && matches!(t.phase, Phase::Completing | Phase::Evaluating)
+                    {
+                        t.phase = Phase::Turn;
+                    }
                 }
             }
             RunEvent::SteerRefused { .. } | RunEvent::SteerLate { .. } => {}
@@ -660,6 +665,9 @@ impl Book {
                 }
             }
             task.agent = None;
+            // The next agent's own list cannot withdraw this one's steps.
+            task.own.clear();
+            task.returned = None;
             task.phase = Phase::Queued;
             task.failures.clear();
             task.notes.clear();

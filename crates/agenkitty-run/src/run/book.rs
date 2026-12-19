@@ -41,6 +41,8 @@ pub(crate) struct AgentBook {
     pub thread: Option<String>,
     /// Its tasks, in the order they were assigned.
     queue: Vec<TaskId>,
+    /// It was ended, and takes no task again.
+    pub ended: bool,
 }
 
 #[derive(Debug)]
@@ -63,6 +65,12 @@ pub(crate) struct TaskBook {
     pub told: bool,
     /// The card it waits on.
     pub card: Option<u64>,
+    /// The try its agent had open when the agent ended: its work is kept
+    /// and its folder freed before the task's next turn.
+    pub released: Option<Attempt>,
+    /// The branch that keeps the work of an agent that ended on it, which
+    /// the next agent hears of with the task.
+    pub before: Option<String>,
 }
 
 /// Where a task is in its loop.
@@ -128,6 +136,9 @@ impl Book {
     }
 
     pub(crate) fn apply(&mut self, event: &RunEvent) {
+        if self.late(event) {
+            return;
+        }
         match event {
             RunEvent::Started {
                 workspace,
@@ -167,9 +178,31 @@ impl Book {
                         new: new.clone(),
                         thread: None,
                         queue: Vec::new(),
+                        ended: false,
                     },
                 );
             }
+            RunEvent::AgentChanged { agent, change } => {
+                let Some(agent) = self.agents.get_mut(agent) else {
+                    return;
+                };
+                if let Some(name) = &change.name {
+                    agent.new.name.clone_from(name);
+                }
+                if let Some(model) = &change.model {
+                    agent.new.model.clone_from(model);
+                }
+                if let Some(effort) = change.effort {
+                    agent.new.effort = effort;
+                }
+                if let Some(profile) = change.profile {
+                    agent.new.profile = profile;
+                }
+                if let Some(about) = &change.about {
+                    agent.new.about.clone_from(about);
+                }
+            }
+            RunEvent::AgentEnded { agent, saved } => self.end(*agent, saved.as_deref()),
             RunEvent::TaskAdded { task, new } => {
                 self.tasks.insert(
                     *task,
@@ -184,6 +217,8 @@ impl Book {
                         aside: false,
                         told: false,
                         card: None,
+                        released: None,
+                        before: None,
                     },
                 );
             }
@@ -250,6 +285,8 @@ impl Book {
                     task.changed = false;
                     task.aside = false;
                     task.told = true;
+                    task.released = None;
+                    task.before = None;
                 }
             }
             RunEvent::TurnEnded { task, goal } => {
@@ -371,6 +408,139 @@ impl Book {
         }
     }
 
+    /// Whether `event` comes from a turn of an agent that has since ended,
+    /// or from what followed it, which no longer counts.
+    fn late(&self, event: &RunEvent) -> bool {
+        let released = |task: &TaskId| {
+            self.tasks
+                .get(task)
+                .is_some_and(|task| task.released.is_some())
+        };
+        match event {
+            RunEvent::TurnStarted { task, agent, .. } => {
+                self.agents.get(agent).is_none_or(|agent| agent.ended)
+                    || self
+                        .tasks
+                        .get(task)
+                        .is_some_and(|task| task.agent != Some(*agent))
+            }
+            RunEvent::TurnEnded { task, .. }
+            | RunEvent::Back { task, .. }
+            | RunEvent::Completed { task, .. }
+            | RunEvent::EvalPassed { task }
+            | RunEvent::EvalFailed { task, .. }
+            | RunEvent::Landed { task, .. }
+            | RunEvent::SetAside { task, .. }
+            | RunEvent::TaskFailed { task, .. }
+            | RunEvent::Asked {
+                task: Some(task), ..
+            } => released(task),
+            _ => false,
+        }
+    }
+
+    /// End `agent`. Each task it held that isn't over goes back to the
+    /// queue with no agent, and its cards go. The one it was on leaves its
+    /// try to be put away before its next turn, on a try of its own; the
+    /// next agent hears it in full, and of `saved`, where the work is kept,
+    /// when the agent that ended had worked on it.
+    fn end(&mut self, agent: AgentId, saved: Option<&str>) {
+        let open = self.open_try(agent);
+        let Some(book) = self.agents.get_mut(&agent) else {
+            return;
+        };
+        book.ended = true;
+        let held = std::mem::take(&mut book.queue);
+        for id in held {
+            let Some(task) = self.tasks.get_mut(&id) else {
+                continue;
+            };
+            if matches!(task.phase, Phase::Landed(_) | Phase::Dropped) {
+                continue;
+            }
+            if let Some((current, attempt)) = open
+                && current == id
+            {
+                task.released = Some(attempt);
+                task.before = saved.filter(|_| task.told).map(str::to_owned);
+                if !task.aside {
+                    task.attempt += 1;
+                }
+            }
+            task.agent = None;
+            task.phase = Phase::Queued;
+            task.failures.clear();
+            task.notes.clear();
+            task.changed = false;
+            task.aside = false;
+            task.told = false;
+            task.card = None;
+            self.cards.retain(|_, (card, _)| card.task != Some(id));
+        }
+    }
+
+    /// The task `agent` is on and the try it has open there, which is the
+    /// one set aside when its next hasn't started.
+    pub(crate) fn open_try(&self, agent: AgentId) -> Option<(TaskId, Attempt)> {
+        let task = self.current(agent)?;
+        let book = self.tasks.get(&task)?;
+        let number = if book.aside {
+            book.attempt.saturating_sub(1)
+        } else {
+            book.attempt
+        };
+        Some((
+            task,
+            Attempt {
+                task: task.0,
+                number,
+                agent: Some(agent.0),
+            },
+        ))
+    }
+
+    /// Whether `agent` is there, hasn't ended, and still has `task`.
+    pub(crate) fn holds(&self, agent: AgentId, task: TaskId) -> bool {
+        self.agents.get(&agent).is_some_and(|book| !book.ended)
+            && self
+                .tasks
+                .get(&task)
+                .is_some_and(|book| book.agent == Some(agent))
+    }
+
+    /// The open cards about any of `tasks`.
+    pub(crate) fn cards_about(&self, tasks: &[TaskId]) -> Vec<u64> {
+        self.cards
+            .values()
+            .filter(|(card, _)| card.task.is_some_and(|task| tasks.contains(&task)))
+            .map(|(card, _)| card.id)
+            .collect()
+    }
+
+    /// The tasks `agent` holds that aren't over, in the order they were
+    /// assigned.
+    pub(crate) fn held(&self, agent: AgentId) -> Vec<TaskId> {
+        self.agents.get(&agent).map_or_else(Vec::new, |book| {
+            book.queue
+                .iter()
+                .copied()
+                .filter(|task| {
+                    self.tasks.get(task).is_some_and(|task| {
+                        !matches!(task.phase, Phase::Landed(_) | Phase::Dropped)
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// Whether an agent that hasn't ended, other than `except`, is named
+    /// `name`.
+    pub(crate) fn named(&self, name: &str, except: Option<AgentId>) -> bool {
+        self.agents.iter().any(|(id, agent)| {
+            Some(*id) != except && !agent.ended && agent.new.name.trim() == name.trim()
+        })
+    }
+
     pub(crate) fn next_task(&self) -> TaskId {
         TaskId(self.tasks.keys().next_back().map_or(0, |task| task.0) + 1)
     }
@@ -436,8 +606,9 @@ impl Book {
     /// The agents with work to do that no worker has yet, each with its task.
     pub(crate) fn ready(&self, running: &HashSet<AgentId>) -> Vec<(AgentId, TaskId)> {
         self.agents
-            .keys()
-            .filter(|agent| !running.contains(agent))
+            .iter()
+            .filter(|(agent, book)| !book.ended && !running.contains(agent))
+            .map(|(agent, _)| agent)
             .filter_map(|agent| {
                 let task = self.current(*agent)?;
                 self.step(task).map(|_| (*agent, task))
@@ -488,8 +659,12 @@ impl Book {
                     name: agent.new.name.clone(),
                     harness: agent.new.harness.clone(),
                     model: agent.new.model.clone(),
+                    effort: agent.new.effort,
+                    profile: agent.new.profile,
+                    about: agent.new.about.clone(),
                     task: self.current(*id),
                     thread: agent.thread.clone(),
+                    ended: agent.ended,
                 })
                 .collect(),
             cards: self.cards.values().map(|(card, _)| card.clone()).collect(),
@@ -515,6 +690,7 @@ mod tests {
                 model: "opus".to_owned(),
                 effort: ThinkingLevel::Medium,
                 profile: ToolProfile::default(),
+                about: String::new(),
             },
         }
     }
@@ -582,6 +758,82 @@ mod tests {
             }
         );
         assert_eq!(status.agents[0].thread.as_deref(), Some("thread-1"));
+    }
+
+    #[test]
+    fn an_ended_agent_leaves_its_task_queued_and_its_late_turn_counts_for_nothing() {
+        let mut book = Book::read([
+            agent(),
+            task(1),
+            task(2),
+            RunEvent::Assigned {
+                task: TaskId(1),
+                agent: AgentId(1),
+            },
+            RunEvent::Assigned {
+                task: TaskId(2),
+                agent: AgentId(1),
+            },
+            started(1, 1),
+            RunEvent::Asked {
+                card: 1,
+                task: Some(TaskId(1)),
+                kind: CardKind::Turn,
+                title: "May I?".to_owned(),
+                detail: None,
+                choices: vec!["Yes".to_owned()],
+            },
+        ]);
+        assert_eq!(
+            book.open_try(AgentId(1)),
+            Some((
+                TaskId(1),
+                Attempt {
+                    task: 1,
+                    number: 1,
+                    agent: Some(1),
+                }
+            ))
+        );
+        book.apply(&RunEvent::AgentEnded {
+            agent: AgentId(1),
+            saved: Some("line.t1.try1".to_owned()),
+        });
+        book.apply(&RunEvent::TurnEnded {
+            task: TaskId(1),
+            goal: Goal::Met,
+        });
+        book.apply(&started(1, 1));
+        let task1 = book.task(TaskId(1)).expect("task 1");
+        assert_eq!(task1.phase, Phase::Queued, "the late turn is left out");
+        assert_eq!(task1.agent, None);
+        assert_eq!(task1.attempt, 2, "the next agent has a try of its own");
+        assert_eq!(
+            task1.released,
+            Some(Attempt {
+                task: 1,
+                number: 1,
+                agent: Some(1),
+            })
+        );
+        assert_eq!(task1.before.as_deref(), Some("line.t1.try1"));
+        assert!(!task1.told);
+        let task2 = book.task(TaskId(2)).expect("task 2");
+        assert_eq!(
+            (task2.agent, task2.released.as_ref(), task2.before.as_ref()),
+            (None, None, None),
+            "a task it hadn't started goes back as it was"
+        );
+        let status = book.status("line");
+        assert!(status.cards.is_empty(), "its cards go");
+        assert!(status.agents[0].ended);
+        assert!(book.ready(&HashSet::new()).is_empty());
+        let prompt = crate::run::prompt::prompt(TaskId(1), task1);
+        assert!(prompt.starts_with("Task 1: Do thing 1"), "{prompt}");
+        assert!(
+            prompt.contains("kept on the branch line.t1.try1"),
+            "{prompt}"
+        );
     }
 
     #[test]

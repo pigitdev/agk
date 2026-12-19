@@ -265,6 +265,61 @@ async fn a_commit_made_on_the_line_meanwhile_sets_the_try_aside() {
 }
 
 #[tokio::test]
+async fn an_ended_agents_branch_is_kept_aside_and_the_next_agent_lands_the_task() {
+    let repo = Repo::new();
+    let harness = Arc::new(Scripted::default());
+    harness.script(
+        1,
+        Script {
+            hangs: true,
+            ..Script::default()
+        },
+    );
+    harness.script(1, Script::writes("count.txt", "(3)\n"));
+    let spaces = Arc::new(GitWorktrees::new(Some(repo.folders.clone())));
+    let (handle, mut driver, mut heard) = repo.start(spaces, harness.clone()).await;
+    let ada = handle.add_agent(agent("Ada")).await.expect("an agent");
+    let one = handle
+        .add_task(task("Put the count in parentheses", &[]))
+        .await
+        .expect("a task");
+    handle.assign(one, ada).await.expect("assigned");
+    until(&mut driver, &mut heard, |status| {
+        status
+            .agents
+            .first()
+            .is_some_and(|ada| ada.thread.is_some())
+    })
+    .await;
+    let ada_root = harness.turns()[0].root.clone();
+    std::fs::write(ada_root.join("half.txt"), "half\n").expect("half the work");
+    handle.end_agent(ada).await.expect("ended");
+    let bo = handle.add_agent(agent("Bo")).await.expect("another agent");
+    handle.assign(one, bo).await.expect("assigned to the next");
+    until(&mut driver, &mut heard, landed(1)).await;
+    assert_eq!(
+        repo.subjects(),
+        vec![
+            "Task 1: Put the count in parentheses",
+            "Start the thread",
+            "init"
+        ]
+    );
+    assert_eq!(
+        git(&repo.workspace, &["show", "thread/one.t1.try1:half.txt"]).expect("kept"),
+        "half",
+        "what Ada did is kept aside"
+    );
+    assert!(
+        git(&repo.workspace, &["show", "thread/one:half.txt"]).is_err(),
+        "and doesn't land"
+    );
+    let turns = harness.turns();
+    assert_ne!(turns[1].root, ada_root, "Bo works in a folder of its own");
+    finish(handle, driver).await;
+}
+
+#[tokio::test]
 async fn a_branch_the_person_has_out_stops_the_run_from_starting() {
     let repo = Repo::new();
     git(&repo.workspace, &["switch", "--quiet", "thread/one"]).expect("switched");

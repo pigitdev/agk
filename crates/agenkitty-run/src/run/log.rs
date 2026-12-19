@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
-use super::records::{AgentId, NewAgent, NewTask, TaskChange, TaskId};
+use super::records::{AgentChange, AgentId, NewAgent, NewTask, TaskChange, TaskId};
 
 /// One thing that happened in a run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +39,20 @@ pub(crate) enum RunEvent {
         agent: AgentId,
         #[serde(flatten)]
         new: NewAgent,
+    },
+    AgentChanged {
+        agent: AgentId,
+        #[serde(flatten)]
+        change: AgentChange,
+    },
+    /// The agent ended: the tasks it held that weren't over went back to
+    /// the queue without an agent.
+    AgentEnded {
+        agent: AgentId,
+        /// Where the work of the task it was on is kept, when it had worked
+        /// on it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saved: Option<String>,
     },
     TaskAdded {
         task: TaskId,

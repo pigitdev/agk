@@ -12,7 +12,7 @@ use futures::future::BoxFuture;
 use super::book::{Book, Phase};
 use super::engine::{Inner, drive};
 use super::log::{CardKind, DROP_IT, RunEvent, RunLog, TRY_AGAIN};
-use super::records::{AgentId, NewAgent, NewTask, Status, TaskChange, TaskId};
+use super::records::{AgentChange, AgentId, NewAgent, NewTask, Status, TaskChange, TaskId};
 use crate::harness::{AgentHarness, Checker, RunWatcher};
 use crate::workspaces::{HostLog, Line, LineStart, Workspaces};
 
@@ -154,7 +154,8 @@ impl RunHandle {
     }
 
     /// Add an agent, idle until a task is assigned to it. Refused without a
-    /// name, or with a harness the host doesn't have.
+    /// name or a model, with a name another agent that hasn't ended has, or
+    /// with a harness the host doesn't have.
     pub async fn add_agent(&self, agent: NewAgent) -> Result<AgentId> {
         ensure!(!agent.name.trim().is_empty(), "An agent needs a name");
         ensure!(
@@ -164,6 +165,11 @@ impl RunHandle {
         );
         ensure!(!agent.model.trim().is_empty(), "An agent needs a model");
         let id = self.inner.record_with(|book| {
+            ensure!(
+                !book.named(&agent.name, None),
+                "An agent is named {} already",
+                agent.name.trim()
+            );
             let id = book.next_agent();
             Ok((
                 RunEvent::AgentAdded {
@@ -175,6 +181,91 @@ impl RunHandle {
         })?;
         self.wake();
         Ok(id)
+    }
+
+    /// Change an agent. A turn under way keeps what it started with; the
+    /// agent's next turn takes the change. Refused for an agent that has
+    /// ended, for an empty name or model, and for a name another agent that
+    /// hasn't ended has.
+    pub async fn change_agent(&self, agent: AgentId, change: AgentChange) -> Result<()> {
+        if let Some(name) = &change.name {
+            ensure!(!name.trim().is_empty(), "An agent needs a name");
+        }
+        if let Some(model) = &change.model {
+            ensure!(!model.trim().is_empty(), "An agent needs a model");
+        }
+        self.inner.record_with(|book| {
+            let book_agent = book
+                .agent(agent)
+                .with_context(|| format!("There is no agent {agent}"))?;
+            ensure!(!book_agent.ended, "Agent {agent} has ended");
+            if let Some(name) = &change.name {
+                ensure!(
+                    !book.named(name, Some(agent)),
+                    "An agent is named {} already",
+                    name.trim()
+                );
+            }
+            Ok((RunEvent::AgentChanged { agent, change }, ()))
+        })
+    }
+
+    /// End an agent. Its turn under way stops, and its conversation stays
+    /// to be read. Each task it held that isn't over goes back to the queue
+    /// with no agent, its cards gone; the try it had open keeps its work
+    /// under the name a try set aside takes, which the task's next agent
+    /// hears of. Refused while one of its tasks is landing.
+    pub async fn end_agent(&self, agent: AgentId) -> Result<()> {
+        let ended = self
+            .inner
+            .book()
+            .agent(agent)
+            .is_some_and(|book_agent| book_agent.ended);
+        if ended {
+            return Ok(());
+        }
+        let (open, cards) = self.inner.record_with(|book| {
+            ensure!(book.agent(agent).is_some(), "There is no agent {agent}");
+            let held = book.held(agent);
+            if let Some(landing) = held.iter().find(|task| {
+                book.task(**task)
+                    .is_some_and(|book_task| book_task.phase == Phase::Landing)
+            }) {
+                bail!("Agent {agent}'s task {landing} is landing; end it once it has landed");
+            }
+            let open = book.open_try(agent);
+            let saved = open
+                .filter(|(task, _)| book.task(*task).is_some_and(|book_task| book_task.told))
+                .map(|(_, attempt)| {
+                    self.inner
+                        .host
+                        .workspaces
+                        .aside_name(&self.inner.line, attempt)
+                });
+            let cards = book.cards_about(&held);
+            Ok((
+                RunEvent::AgentEnded { agent, saved },
+                (open.map(|(task, _)| task), cards),
+            ))
+        })?;
+        {
+            let mut asks = self.inner.asks();
+            for card in cards {
+                asks.remove(&card);
+            }
+        }
+        let worker = open.and_then(|task| {
+            self.inner
+                .workers()
+                .get(&task)
+                .filter(|worker| worker.agent == agent)
+                .cloned()
+        });
+        if let Some(worker) = worker {
+            worker.abort.abort();
+        }
+        self.wake();
+        Ok(())
     }
 
     /// Add a task, queued until it is assigned. Refused with no sentence or
@@ -239,7 +330,7 @@ impl RunHandle {
             let open = match book_task.phase {
                 Phase::Landing => bail!("Task {task} is landing"),
                 Phase::Landed(_) => bail!("Task {task} has landed"),
-                Phase::Queued => false,
+                Phase::Queued => book_task.released.is_some(),
                 _ => true,
             };
             Ok((RunEvent::TaskDropped { task }, open))
@@ -247,7 +338,7 @@ impl RunHandle {
         let worker = self.inner.workers().get(&task).cloned();
         match worker {
             // The loop puts its try away once it has stopped.
-            Some(worker) => worker.abort(),
+            Some(worker) => worker.abort.abort(),
             None if open => self.inner.put_away(task).await?,
             None => {}
         }
@@ -257,7 +348,7 @@ impl RunHandle {
 
     /// Give a task to an agent. It waits behind the agent's earlier tasks,
     /// in the order they were assigned. Refused for a task under way with
-    /// another agent, or one that is over.
+    /// another agent, one that is over, and an agent that has ended.
     pub async fn assign(&self, task: TaskId, agent: AgentId) -> Result<()> {
         let already = self
             .inner
@@ -267,9 +358,17 @@ impl RunHandle {
         if already {
             return Ok(());
         }
-        let working = self.inner.workers().contains_key(&task);
+        let worker = self.inner.workers().get(&task).map(|worker| worker.agent);
         self.inner.record_with(|book| {
-            ensure!(book.agent(agent).is_some(), "There is no agent {agent}");
+            let book_agent = book
+                .agent(agent)
+                .with_context(|| format!("There is no agent {agent}"))?;
+            ensure!(!book_agent.ended, "Agent {agent} has ended");
+            // The worker of an agent that ended is only stopping.
+            let working = worker.is_some_and(|worker| {
+                book.agent(worker)
+                    .is_some_and(|worker_agent| !worker_agent.ended)
+            });
             let book_task = book
                 .task(task)
                 .with_context(|| format!("There is no task {task}"))?;
@@ -305,7 +404,7 @@ impl RunHandle {
     pub fn stop(&self) {
         if self.inner.stop() {
             for worker in self.inner.workers().values() {
-                worker.abort();
+                worker.abort.abort();
             }
             self.inner.asks().clear();
             if let Err(error) = self.inner.record(RunEvent::Stopped) {

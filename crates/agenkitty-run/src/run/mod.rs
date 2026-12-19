@@ -17,6 +17,6 @@ mod tests;
 
 pub use handle::{RunHandle, RunHost, RunStart, start};
 pub use records::{
-    AgentId, AgentStatus, Card, Eval, NewAgent, NewTask, RunState, Status, TaskChange, TaskId,
-    TaskState, TaskStatus,
+    AgentChange, AgentId, AgentStatus, Card, Eval, NewAgent, NewTask, RunState, Status, TaskChange,
+    TaskId, TaskState, TaskStatus,
 };

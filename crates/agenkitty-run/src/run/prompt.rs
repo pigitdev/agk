@@ -37,6 +37,16 @@ pub(crate) fn commit_message(id: TaskId, task: &TaskBook) -> String {
 /// The prompt of the task's next turn: the task in full when its agent
 /// hasn't heard it, else why the turn comes.
 pub(crate) fn prompt(id: TaskId, task: &TaskBook) -> String {
+    if !task.told
+        && let Some(saved) = &task.before
+    {
+        return format!(
+            "{}\nAn agent worked on task {id} before you and was ended. Its work is kept on \
+             the branch {saved}, if it helps to read it. Your worktree stands on the line as \
+             it is now: do the task there.",
+            in_full(id, task)
+        );
+    }
     if !task.told || task.notes.is_empty() {
         return in_full(id, task);
     }

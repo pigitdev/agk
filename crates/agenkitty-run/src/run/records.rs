@@ -58,12 +58,34 @@ pub struct Eval {
 /// An agent to add to a run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewAgent {
+    /// Unique among the run's agents that haven't ended.
     pub name: String,
     /// A key of the host's harnesses, which runs this agent's turns.
     pub harness: String,
     pub model: String,
     pub effort: ThinkingLevel,
     pub profile: ToolProfile,
+    /// The host's own words about the agent, such as what it is for. The
+    /// run never reads it.
+    #[serde(default)]
+    pub about: String,
+}
+
+/// A change to an agent, which its next turn takes. What is `None` stays
+/// as it was. Its harness never changes, since its thread is that
+/// harness's.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentChange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<ThinkingLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<ToolProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
 }
 
 /// A change to a task. What is `None` stays as it was.
@@ -129,10 +151,20 @@ pub struct AgentStatus {
     pub name: String,
     pub harness: String,
     pub model: String,
-    /// The task it works on, or `None` while it is idle.
+    #[serde(default)]
+    pub effort: ThinkingLevel,
+    #[serde(default)]
+    pub profile: ToolProfile,
+    #[serde(default)]
+    pub about: String,
+    /// The task it works on, or `None` while it is idle or has ended.
     pub task: Option<TaskId>,
-    /// Its conversation's thread, once it has one.
+    /// Its conversation's thread, once it has one. An agent that ended
+    /// keeps it, to be read.
     pub thread: Option<String>,
+    /// It was ended: it takes no task and starts no turn again.
+    #[serde(default)]
+    pub ended: bool,
 }
 
 /// A question for the person, open until they answer it.

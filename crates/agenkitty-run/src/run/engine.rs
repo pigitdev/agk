@@ -42,11 +42,18 @@ pub(crate) struct Inner {
     /// Questions turns asked, by card, waiting for the person.
     asks: Mutex<HashMap<u64, oneshot::Sender<usize>>>,
     /// The workers under way, by task, to stop them.
-    workers: Mutex<HashMap<TaskId, AbortHandle>>,
+    workers: Mutex<HashMap<TaskId, Worker>>,
     /// The last status the watcher heard, so an older one never follows it.
     heard: Mutex<u64>,
     pausing: AtomicBool,
     stopping: AtomicBool,
+}
+
+/// A worker under way: the agent it works for, and how to stop it.
+#[derive(Clone)]
+pub(crate) struct Worker {
+    pub agent: AgentId,
+    pub abort: AbortHandle,
 }
 
 /// The book, and how many changes it has had.
@@ -171,7 +178,7 @@ impl Inner {
         self.asks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn workers(&self) -> MutexGuard<'_, HashMap<TaskId, AbortHandle>> {
+    pub(crate) fn workers(&self) -> MutexGuard<'_, HashMap<TaskId, Worker>> {
         self.workers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -187,9 +194,10 @@ impl Inner {
         self.pausing.load(Ordering::SeqCst) || self.stopping.load(Ordering::SeqCst)
     }
 
-    /// Keep what a dropped task's try did, and free its folder.
+    /// Keep what a dropped task's try did, and free its folder; and the
+    /// same of a try an agent that ended left on it.
     pub(crate) async fn put_away(&self, task: TaskId) -> Result<()> {
-        let (attempt, message) = {
+        let (attempt, released, message) = {
             let book = self.book();
             let Some(book_task) = book.task(task) else {
                 return Ok(());
@@ -199,15 +207,34 @@ impl Inner {
             };
             (
                 attempt,
+                book_task.released,
                 format!("{} (dropped)", commit_message(task, book_task)),
             )
         };
+        if let Some(released) = released {
+            self.release(released, &message).await?;
+        }
         let workspaces = &self.host.workspaces;
         if workspaces.find(&self.line, attempt).await?.is_some() {
             workspaces.complete(&self.line, attempt, &message).await?;
             workspaces.close(&self.line, attempt, Keep::Work).await?;
         }
         Ok(())
+    }
+}
+
+impl Inner {
+    /// Keep the work of a try whose agent ended, under the name a try set
+    /// aside takes, and free its folder; when it still has its folder.
+    pub(crate) async fn release(&self, attempt: Attempt, message: &str) -> Result<()> {
+        let workspaces = &self.host.workspaces;
+        if workspaces.find(&self.line, attempt).await?.is_none() {
+            return Ok(());
+        }
+        // What the workspaces answer hands back before work is kept goes
+        // with the agent that ended.
+        workspaces.complete(&self.line, attempt, message).await?;
+        workspaces.set_aside(&self.line, attempt).await
     }
 }
 
@@ -233,7 +260,7 @@ pub(crate) async fn drive(inner: Arc<Inner>, mut wake: mpsc::UnboundedReceiver<(
             for (agent, task) in ready {
                 running.insert(agent);
                 let (worker, abort) = futures::future::abortable(work(inner.clone(), agent, task));
-                inner.workers().insert(task, abort);
+                inner.workers().insert(task, Worker { agent, abort });
                 workers.push(worker.map(move |result| (agent, task, result)));
             }
         }
@@ -254,9 +281,19 @@ pub(crate) async fn drive(inner: Arc<Inner>, mut wake: mpsc::UnboundedReceiver<(
         match next {
             Either::Left(Some((agent, task, result))) => {
                 running.remove(&agent);
-                inner.workers().remove(&task);
+                {
+                    // A task whose agent ended may have another's worker now.
+                    let mut workers = inner.workers();
+                    if workers
+                        .get(&task)
+                        .is_some_and(|worker| worker.agent == agent)
+                    {
+                        workers.remove(&task);
+                    }
+                }
                 match result {
                     Ok(Ok(())) => {}
+                    Ok(Err(_)) if !inner.book().holds(agent, task) => {}
                     Ok(Err(error)) => inner.fail(task, format!("{error:#}"))?,
                     // Stopped: a dropped task's work is kept; any other
                     // carries on when the run starts again.
@@ -278,13 +315,21 @@ pub(crate) async fn drive(inner: Arc<Inner>, mut wake: mpsc::UnboundedReceiver<(
 }
 
 /// Take `task` from where it stands until it lands, waits on the person, or
-/// the run holds.
+/// the run holds; or until its agent ends or it goes to another.
 async fn work(inner: Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
     loop {
         if inner.holding() {
             return Ok(());
         }
-        let Some(step) = inner.book().step(task) else {
+        let step = {
+            let book = inner.book();
+            if book.holds(agent, task) {
+                book.step(task)
+            } else {
+                None
+            }
+        };
+        let Some(step) = step else {
             return Ok(());
         };
         match step {
@@ -301,6 +346,10 @@ struct TurnPlan {
     attempt: Attempt,
     /// The try set aside before this one, to finish setting aside.
     aside: Option<Attempt>,
+    /// The try an agent that ended left, to put away first.
+    released: Option<Attempt>,
+    /// What the released try's work is kept as.
+    message: String,
     harness: String,
     name: String,
     model: String,
@@ -323,6 +372,8 @@ async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
                 number: attempt.number - 1,
                 ..attempt
             }),
+            released: book_task.released,
+            message: format!("{} (agent ended)", commit_message(task, book_task)),
             harness: book_agent.new.harness.clone(),
             name: book_agent.new.name.clone(),
             model: book_agent.new.model.clone(),
@@ -335,6 +386,9 @@ async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
     };
     let line = &inner.line;
     let workspaces = &inner.host.workspaces;
+    if let Some(released) = plan.released {
+        inner.release(released, &plan.message).await?;
+    }
     if let Some(aside) = plan.aside {
         workspaces.set_aside(line, aside).await?;
     }

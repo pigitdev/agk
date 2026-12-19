@@ -19,8 +19,8 @@ use futures::future::{BoxFuture, Either};
 use super::book::Book;
 use super::log::{DROP_IT, RunLog, TRY_AGAIN};
 use super::{
-    AgentId, Eval, NewAgent, NewTask, RunHandle, RunHost, RunStart, Status, TaskChange, TaskId,
-    TaskState, start,
+    AgentChange, AgentId, Eval, NewAgent, NewTask, RunHandle, RunHost, RunStart, Status,
+    TaskChange, TaskId, TaskState, start,
 };
 use crate::harness::{
     AgentHarness, AgentReply, AgentTurn, CheckJob, CheckRun, Checker, GoalOutcome, RunWatcher,
@@ -263,6 +263,7 @@ pub(super) fn agent(name: &str) -> NewAgent {
         model: "model".to_owned(),
         effort: ThinkingLevel::Medium,
         profile: ToolProfile::default(),
+        about: String::new(),
     }
 }
 
@@ -647,12 +648,20 @@ async fn what_the_run_refuses() {
         handle.add_agent(stranger).await.is_err(),
         "an unknown harness"
     );
+    assert!(
+        handle.end_agent(AgentId(9)).await.is_err(),
+        "ending an unknown agent"
+    );
     let one = handle.add_task(task("Write x", &[])).await.expect("a task");
     assert!(
         handle.assign(one, AgentId(9)).await.is_err(),
         "an unknown agent"
     );
     let ada = handle.add_agent(agent("Ada")).await.expect("an agent");
+    assert!(
+        handle.add_agent(agent("Ada")).await.is_err(),
+        "a name another agent has"
+    );
     handle.assign(one, ada).await.expect("assigned");
     until(&mut driver, &mut heard, landed(1)).await;
     assert!(
@@ -820,6 +829,169 @@ async fn a_dropped_task_under_way_stops_and_keeps_its_work() {
         calls.contains(&Call::Close(by(1, 1, 1), Keep::Work)),
         "{calls:?}"
     );
+    finish(handle, driver).await;
+}
+
+#[tokio::test]
+async fn an_ended_agents_task_goes_to_the_next_with_its_work_kept_aside() {
+    let bench = Bench::new();
+    bench.harness.script(
+        1,
+        Script {
+            hangs: true,
+            ..Script::default()
+        },
+    );
+    bench
+        .harness
+        .script(1, Script::writes("count.txt", "(3)\n"));
+    let (handle, mut driver, mut heard) = bench.start().await;
+    let ada = handle.add_agent(agent("Ada")).await.expect("an agent");
+    let one = handle.add_task(task("Write x", &[])).await.expect("a task");
+    handle.assign(one, ada).await.expect("assigned");
+    until(&mut driver, &mut heard, |status| {
+        status
+            .agents
+            .first()
+            .is_some_and(|ada| ada.thread.is_some())
+    })
+    .await;
+    let root = bench.harness.turns()[0].root.clone();
+    std::fs::write(root.join("half.txt"), "half\n").expect("half the work");
+    handle.end_agent(ada).await.expect("ended");
+    handle
+        .end_agent(ada)
+        .await
+        .expect("ending again changes nothing");
+    let status = until(&mut driver, &mut heard, |status| {
+        status.agents[0].ended
+            && status.tasks[0].agent.is_none()
+            && status.tasks[0].state == TaskState::Queued
+    })
+    .await;
+    assert_eq!(status.agents[0].task, None);
+    assert_eq!(
+        status.agents[0].thread.as_deref(),
+        Some("thread-1"),
+        "its conversation stays to be read"
+    );
+    assert!(
+        handle.assign(one, ada).await.is_err(),
+        "an agent that ended takes no task"
+    );
+    let bo = handle.add_agent(agent("Bo")).await.expect("another agent");
+    handle.assign(one, bo).await.expect("assigned to the next");
+    let status = until(&mut driver, &mut heard, landed(1)).await;
+    let calls = bench.spaces.calls();
+    let ada_try = by(1, 1, 1);
+    let bo_try = by(2, 1, 2);
+    let kept = calls
+        .iter()
+        .position(|call| *call == Call::SetAside(ada_try))
+        .expect("the try Ada left is set aside");
+    let opened = calls
+        .iter()
+        .position(|call| *call == Call::Open(bo_try))
+        .expect("Bo works on a try of its own");
+    assert!(kept < opened, "{calls:?}");
+    assert_eq!(
+        bench
+            .spaces
+            .kept(handle.line(), Some("thread/one.t1.try1"), 1, "half.txt"),
+        Some("half\n".to_owned()),
+        "what Ada did is kept"
+    );
+    let turns = bench.harness.turns();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[1].name, "Bo");
+    assert_eq!(turns[1].thread, None, "Bo starts a conversation of its own");
+    assert!(
+        turns[1].prompt.starts_with("Task 1: Write x"),
+        "{}",
+        turns[1].prompt
+    );
+    assert!(
+        turns[1]
+            .prompt
+            .contains("kept on the branch thread/one.t1.try1"),
+        "{}",
+        turns[1].prompt
+    );
+    assert_eq!(status.tasks[0].agent, Some(bo));
+    finish(handle, driver).await;
+    let mut replayed = bench.replayed();
+    replayed.state = status.state;
+    assert_eq!(replayed, status, "the log reads back to the same state");
+}
+
+#[tokio::test]
+async fn a_changed_agent_takes_its_change_at_its_next_turn() {
+    let bench = Bench::new();
+    let (handle, mut driver, mut heard) = bench.start().await;
+    let ada = handle.add_agent(agent("Ada")).await.expect("an agent");
+    let bo = handle.add_agent(agent("Bo")).await.expect("an agent");
+    handle
+        .change_agent(
+            ada,
+            AgentChange {
+                name: Some("Shots".to_owned()),
+                model: Some("other".to_owned()),
+                effort: Some(ThinkingLevel::High),
+                about: Some("Takes the photographs".to_owned()),
+                ..AgentChange::default()
+            },
+        )
+        .await
+        .expect("changed");
+    let one = handle.add_task(task("Write x", &[])).await.expect("a task");
+    handle.assign(one, ada).await.expect("assigned");
+    let status = until(&mut driver, &mut heard, landed(1)).await;
+    let turns = bench.harness.turns();
+    assert_eq!(
+        (
+            turns[0].name.as_str(),
+            turns[0].model.as_str(),
+            turns[0].effort
+        ),
+        ("Shots", "other", ThinkingLevel::High)
+    );
+    let shots = &status.agents[0];
+    assert_eq!(
+        (
+            shots.name.as_str(),
+            shots.model.as_str(),
+            shots.about.as_str()
+        ),
+        ("Shots", "other", "Takes the photographs")
+    );
+    let renamed = |name: &str| AgentChange {
+        name: Some(name.to_owned()),
+        ..AgentChange::default()
+    };
+    assert!(
+        handle.change_agent(bo, renamed(" Shots ")).await.is_err(),
+        "a name another agent has"
+    );
+    assert!(
+        handle.change_agent(bo, renamed("  ")).await.is_err(),
+        "an empty name"
+    );
+    assert!(
+        handle
+            .change_agent(AgentId(9), renamed("Cy"))
+            .await
+            .is_err(),
+        "an unknown agent"
+    );
+    handle.end_agent(bo).await.expect("ended");
+    assert!(
+        handle.change_agent(bo, renamed("Cy")).await.is_err(),
+        "an agent that ended"
+    );
+    handle
+        .add_agent(agent("Bo"))
+        .await
+        .expect("the name of an agent that ended is free");
     finish(handle, driver).await;
 }
 

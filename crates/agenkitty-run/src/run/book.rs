@@ -711,12 +711,19 @@ impl Book {
                         && let Some(id) = card.task
                     {
                         if *choice == Some(0) {
-                            task.phase = Phase::Evaluating;
+                            if let Some(p) = self.batches.proposals.get_mut(&id)
+                                && p.card == card.id
+                            {
+                                p.accepted = true;
+                                task.phase = Phase::Evaluating;
+                            }
                         } else {
                             self.batches.proposals.remove(&id);
                             task.phase = Phase::Turn;
-                            task.notes
-                                .push(Note::Back("The person declined this commit.".into()));
+                            task.notes.push(Note::Back(
+                                text.clone()
+                                    .unwrap_or_else(|| "The person declined this commit.".into()),
+                            ));
                         }
                     }
                 }
@@ -1290,6 +1297,7 @@ mod tests {
                     task: id,
                     batch: 1,
                     card: 9,
+                    accepted: false,
                     parent: "parent".into(),
                     files: vec!["file".into()],
                     receipt: Receipt {
@@ -1312,6 +1320,8 @@ mod tests {
         let book = Book::read(events.clone());
         assert_eq!(book.window(), [TaskId(2)]);
         assert!(book.card(9).is_some());
+        assert!(book.landing(id));
+        assert!(!book.batches.proposals[&id].accepted);
         for choice in [0, 1] {
             let mut book = Book::read(events.clone());
             book.apply(&RunEvent::Answered {
@@ -1326,6 +1336,7 @@ mod tests {
             if choice == 0 {
                 assert_eq!(book.window(), [id]);
                 assert_eq!(book.batches.proposals[&id].receipt.commit, "fix");
+                assert!(book.batches.proposals[&id].accepted);
             } else {
                 assert_eq!(book.step(id), Some(Step::Turn));
                 assert!(book.batches.proposals.is_empty());

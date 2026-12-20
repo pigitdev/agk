@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result, ensure};
 use futures::future::{BoxFuture, Either, select};
 use serde::{Deserialize, Serialize};
 
-use super::book::{Book, Phase};
+use super::book::Book;
 use super::engine::Inner;
 use super::log::RunEvent;
 use super::steers::{LANDING, Running};
@@ -241,10 +241,7 @@ impl RunHandle {
             );
             let id = book.next_steer();
             if let Some(task) = book.current(agent) {
-                ensure!(
-                    !book.task(task).is_some_and(|t| t.phase == Phase::Landing),
-                    LANDING
-                );
+                ensure!(!book.landing(task), LANDING);
                 return Ok((
                     RunEvent::Steered {
                         agent,

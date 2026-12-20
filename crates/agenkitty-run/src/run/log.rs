@@ -290,8 +290,9 @@ pub(crate) enum Goal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CardKind {
-    /// A task that can't go on without the person: try again, or drop it.
+    /// An exact candidate the person may land or return.
     Approval,
+    /// A task that can't go on without the person: try again, or drop it.
     Stuck,
     /// A task that failed: try again, or drop it.
     Failed,

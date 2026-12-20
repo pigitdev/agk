@@ -477,10 +477,33 @@ impl RunHandle {
 
     /// Answer a card with the index of one of its choices.
     pub async fn answer(&self, card: u64, choice: usize) -> Result<()> {
+        self.answer_card(card, choice, None).await
+    }
+
+    /// Return the proposed change with the person's instruction for
+    /// the next try. The instruction and the refusal are one record.
+    pub async fn return_proposal(&self, card: u64, instruction: String) -> Result<()> {
+        ensure!(
+            !instruction.trim().is_empty(),
+            "Tell the agent what to do next"
+        );
+        self.answer_card(card, 1, Some(instruction)).await
+    }
+
+    async fn answer_card(
+        &self,
+        card: u64,
+        choice: usize,
+        instruction: Option<String>,
+    ) -> Result<()> {
         let (task, kind) = self.inner.record_with(|book| {
             let (open, kind) = book
                 .card(card)
                 .with_context(|| format!("There is no open card {card}"))?;
+            ensure!(
+                instruction.is_none() || kind == CardKind::Approval,
+                "That question is not a proposal"
+            );
             ensure!(
                 choice < open.choices.len(),
                 "Card {card} has no choice {choice}"
@@ -490,7 +513,7 @@ impl RunHandle {
                     card,
                     choice: Some(choice),
                     by: None,
-                    text: None,
+                    text: instruction,
                     basis: None,
                     adds: None,
                 },

@@ -16,6 +16,8 @@ use anyhow::{Context as _, Result, ensure};
 pub struct Proposal {
     pub task: TaskId,
     pub card: u64,
+    #[serde(default)]
+    pub accepted: bool,
     pub batch: u64,
     pub parent: String,
     pub files: Vec<std::path::PathBuf>,
@@ -389,14 +391,16 @@ impl Inner {
             if host.revision(&self.line, None).await?.commit != parent {
                 return self.finish_batch(window, Vec::new());
             }
-            if !approved.is_some_and(|p| p.receipt == *check && p.parent == parent && p.batch == id)
-            {
+            if !approved.is_some_and(|p| {
+                p.accepted && p.receipt == *check && p.parent == parent && p.batch == id
+            }) {
                 return self.record_with(|book| {
                     Ok((
                         RunEvent::BatchProposed {
                             proposal: Box::new(Proposal {
                                 task: first,
                                 card: book.next_card(),
+                                accepted: false,
                                 batch: id,
                                 parent,
                                 files: revision.files,

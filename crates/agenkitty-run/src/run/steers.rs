@@ -43,6 +43,13 @@ impl Book {
             .map(|(id, s)| (*id, s))
     }
 
+    /// A proposed commit stays frozen while the person decides and
+    /// until the conditional move takes it or sends it back.
+    pub(super) fn landing(&self, task: TaskId) -> bool {
+        self.batches.proposals.contains_key(&task)
+            || self.task(task).is_some_and(|t| t.phase == Phase::Landing)
+    }
+
     pub(super) fn steered(
         &mut self,
         steer: SteerId,
@@ -51,10 +58,11 @@ impl Book {
         by: &Steerer,
         text: &str,
     ) {
+        let late = self.landing(task);
         let Some(entry) = self.tasks.get_mut(&task) else {
             return;
         };
-        let late = entry.phase == Phase::Landing;
+
         self.steers.insert(
             steer,
             Steer {
@@ -72,7 +80,7 @@ impl Book {
             },
         );
         match entry.phase {
-            Phase::Landing => self.due.push_back(RunEvent::SteerLate { steer }),
+            _ if late => self.due.push_back(RunEvent::SteerLate { steer }),
             Phase::Waiting(_) | Phase::Failed(_) => self.due.push_back(RunEvent::Retried { task }),
             Phase::Completing | Phase::Evaluating => entry.phase = Phase::Turn,
             _ => {}
@@ -108,7 +116,7 @@ impl RunHandle {
         ensure!(!new.text.trim().is_empty(), "A steer needs words");
         let (steer, late) = self.inner.record_with(|book| {
             let task = book.current(agent).context(SteerRefusal::Idle)?;
-            let late = book.task(task).is_some_and(|t| t.phase == Phase::Landing);
+            let late = book.landing(task);
             ensure!(!late || !matches!(new.by, Steerer::Direct(_)), LANDING);
             let steer = book.next_steer();
             Ok((

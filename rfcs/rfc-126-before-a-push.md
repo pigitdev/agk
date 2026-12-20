@@ -38,8 +38,9 @@ the same key follows the same path using the answers already on file.
 The host can give a new agent the failing command as a task and call
 `require_approval` before assigning it. A `batch_proposed` keeps the
 question, the candidate, its parent, the files and the receipt.
-The task waits while other tasks may land. A refusal returns the work
-to the agent. A yes resumes that batch. A different parent or receipt
+The task waits while other tasks may land. The proposed change stays
+frozen for steers. A refusal returns the work to the agent. A host can
+use `return_proposal` to send an instruction with that refusal. A yes resumes that batch. A different parent or receipt
 needs another question. The final move is still conditional.
 
 ## What leaves

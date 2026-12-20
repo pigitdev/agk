@@ -1019,3 +1019,21 @@ async fn a_log_of_another_line_is_refused() {
     .await;
     assert!(refused.is_err());
 }
+
+#[tokio::test]
+async fn an_approval_that_falls_due_after_stop_cannot_hold_the_run_open() {
+    let bench = Bench::new();
+    let (handle, driver, _heard) = bench.start().await;
+    handle.stop();
+    let answer = handle.inner.ask_person(
+        None,
+        crate::Question {
+            title: "Land this change?".into(),
+            detail: None,
+            choices: vec!["Land".into(), "Return".into()],
+        },
+    );
+    assert!(handle.status().cards.is_empty());
+    assert_eq!(answer.await, None);
+    driver.await.expect("stopped");
+}

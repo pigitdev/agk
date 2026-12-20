@@ -784,7 +784,13 @@ impl Inner {
         let (reply, answer) = oneshot::channel();
         let asked = self.record_with(|book| {
             let card = book.next_card();
-            self.asks().insert(card, reply);
+            {
+                // A check may finish after stop has drained the questions.
+                // Do not leave its worker waiting for an answer that cannot come.
+                let mut asks = self.asks();
+                anyhow::ensure!(!self.stopping.load(Ordering::SeqCst), "The run has stopped");
+                asks.insert(card, reply);
+            }
             Ok((
                 RunEvent::Asked {
                     question: None,

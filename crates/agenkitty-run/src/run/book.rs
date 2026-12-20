@@ -1021,6 +1021,68 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_finishes_each_result_of_a_split_batch_once() -> anyhow::Result<()> {
+        use crate::run::log::RunLog;
+        let mut lines = vec![agent()];
+        for id in 1..=3 {
+            lines.extend([
+                task(id),
+                RunEvent::Assigned {
+                    task: TaskId(id),
+                    agent: AgentId(1),
+                },
+                started(id, 1),
+                RunEvent::TurnEnded {
+                    task: TaskId(id),
+                    goal: Goal::Met,
+                },
+                RunEvent::Completed {
+                    task: TaskId(id),
+                    commit: None,
+                },
+            ]);
+        }
+        lines.push(RunEvent::BatchStarted {
+            tasks: vec![TaskId(1), TaskId(2), TaskId(3)],
+            number: 1,
+        });
+        let results = vec![
+            RunEvent::EvalPassed { task: TaskId(1) },
+            RunEvent::Landed {
+                task: TaskId(1),
+                commit: Some("first".into()),
+                files: vec!["rows".into()],
+            },
+            RunEvent::EvalFailed {
+                task: TaskId(2),
+                command: "test".into(),
+                ending: "wrong count".into(),
+                log: "out".into(),
+            },
+        ];
+        lines.push(RunEvent::BatchFinished {
+            window: 2,
+            results: results.clone(),
+        });
+        for n in 0..=results.len() {
+            let temp = tempfile::tempdir()?;
+            let log = RunLog::new(temp.path().join("run.jsonl"));
+            for event in lines.iter().chain(results.iter().take(n)) {
+                log.add(event)?;
+            }
+            Book::read(log.read()?).finish_writing(&log)?;
+            let book = Book::read(log.read()?);
+            assert!(book.due.is_empty());
+            assert_eq!(book.landings.len(), 1);
+            assert_eq!(book.failures(TaskId(2), "test"), 1);
+            assert_eq!(book.step(TaskId(2)), Some(Step::Turn));
+            assert_eq!(book.window(), [TaskId(3)]);
+            assert_eq!(book.batches.window, 2);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn the_window_keeps_completion_order_and_only_one_commit_goes_to_the_person() {
         let mut book = Book::read([agent()]);
         for id in [3, 1, 2, 4, 5] {

@@ -24,7 +24,7 @@ use crate::harness::{AgentReply, AgentTurn, CheckJob, GoalOutcome, Question, Tur
 use crate::workspaces::{Attempt, Completed, Keep, Landed, Line};
 
 /// How often one eval command may fail in a try before the task fails.
-const FAILURES: u32 = 3;
+pub(super) const FAILURES: u32 = 3;
 
 /// What a run's handle and its loop share.
 pub(crate) struct Inner {
@@ -324,6 +324,9 @@ pub(crate) async fn drive(inner: Arc<Inner>, mut wake: mpsc::UnboundedReceiver<(
                 match result {
                     Ok(Ok(())) => {}
                     Ok(Err(_)) if !inner.book().holds(agent, task) => {}
+                    Ok(Err(error)) if inner.book().batches.active.contains(&task) => {
+                        return Err(error);
+                    }
                     Ok(Err(error)) => inner.fail(task, format!("{error:#}"))?,
                     // Stopped: a dropped task's work is kept; any other
                     // carries on when the run starts again.
@@ -365,6 +368,8 @@ async fn work(inner: Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
         match step {
             Step::Turn => turn(&inner, agent, task).await?,
             Step::Complete => complete(&inner, task).await?,
+            Step::Eval if inner.host.workspaces.batches().is_some() => inner.batch(task).await?,
+            Step::Land if !inner.book().batches.active.is_empty() => inner.batch(task).await?,
             Step::Eval => eval(&inner, task).await?,
             Step::Land => land(&inner, task).await?,
         }
@@ -424,6 +429,7 @@ async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
         workspaces.set_aside(line, aside).await?;
     }
     let place = workspaces.open(line, plan.attempt).await?;
+    inner.sync_conflict(plan.attempt).await?;
     let prompt = match workspaces.turn_context(line, plan.attempt).await? {
         Some(context) => format!("{}\n\n{}", context.trim_end(), plan.prompt),
         None => plan.prompt,
@@ -496,6 +502,8 @@ async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
     {
         return Err(error);
     }
+    workspaces.turn_ended(line, plan.attempt).await?;
+    inner.sync_conflict(plan.attempt).await?;
     let goal = {
         let book = inner.book();
         let entry = book.task(task).context("No such task")?;
@@ -562,12 +570,13 @@ async fn complete(inner: &Inner, task: TaskId) -> Result<()> {
             commit_message(task, book_task),
         )
     };
-    match inner
+    let result = inner
         .host
         .workspaces
         .complete(&inner.line, attempt, &message)
-        .await?
-    {
+        .await?;
+    inner.sync_conflict(attempt).await?;
+    match result {
         Completed::Ready(commit) => inner.record(RunEvent::Completed { task, commit }),
         Completed::Back(message) => inner.record(RunEvent::Back { task, message }),
     }
@@ -725,10 +734,22 @@ impl TurnEvents for TaskEvents {
     }
 
     fn before_tool<'a>(&'a self, call: &'a ToolCall) -> BoxFuture<'a, ToolDecision> {
-        self.inner
-            .host
-            .workspaces
-            .before_tool(&self.inner.line, self.attempt, call)
+        Box::pin(async move {
+            let answer = self
+                .inner
+                .host
+                .workspaces
+                .before_tool(&self.inner.line, self.attempt, call)
+                .await;
+            if matches!(answer, ToolDecision::Block { .. })
+                && let Err(error) = self.inner.sync_conflict(self.attempt).await
+            {
+                return ToolDecision::Block {
+                    reason: error.to_string(),
+                };
+            }
+            answer
+        })
     }
 
     fn tools_ended<'a>(&'a self, ended: &'a [ToolEnded]) -> BoxFuture<'a, ()> {
@@ -747,6 +768,8 @@ impl TurnEvents for TaskEvents {
                 .await
             {
                 tracing::warn!(%error, "the workspaces answer couldn't take a tool batch");
+            } else if let Err(error) = self.inner.sync_conflict(self.attempt).await {
+                *self.error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
             }
         })
     }

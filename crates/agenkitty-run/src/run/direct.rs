@@ -580,6 +580,19 @@ impl TurnEvents for Events {
     fn ask(&self, question: Question) -> BoxFuture<'static, Option<usize>> {
         self.inner.ask_person(None, question)
     }
+    fn before_tool<'a>(
+        &'a self,
+        call: &'a agk::server::ToolCall,
+    ) -> BoxFuture<'a, agk::server::ToolDecision> {
+        match self.inner.host.workspaces.direct() {
+            Some(host) => host.before_direct_tool(&self.inner.line, self.attempt, call),
+            None => Box::pin(async {
+                agk::server::ToolDecision::Block {
+                    reason: "Direct work is unavailable".to_owned(),
+                }
+            }),
+        }
+    }
     fn tools_ended<'a>(&'a self, ended: &'a [ToolEnded]) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             if let Err(error) = self.save(ended).await {

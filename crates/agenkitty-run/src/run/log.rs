@@ -102,6 +102,24 @@ pub(crate) enum RunEvent {
         task: TaskId,
         commit: Option<String>,
     },
+    WorkspaceConflict {
+        task: TaskId,
+        paths: Vec<PathBuf>,
+    },
+    ApprovalRequired {
+        task: TaskId,
+    },
+    BatchStarted {
+        tasks: Vec<TaskId>,
+        number: u64,
+    },
+    BatchApproved {
+        commit: String,
+    },
+    BatchFinished {
+        window: usize,
+        results: Vec<RunEvent>,
+    },
     EvalPassed {
         task: TaskId,
     },

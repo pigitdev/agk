@@ -23,6 +23,7 @@ pub(crate) struct Begun {
 /// A run's state.
 #[derive(Debug, Default)]
 pub(crate) struct Book {
+    pub(super) batches: super::batches::Queue,
     pub(super) landings: Vec<super::changes::Landing>,
     pub begun: Option<Begun>,
     /// Where the line stood when adopted, and where the run's folders are.
@@ -166,6 +167,46 @@ impl Book {
             return;
         }
         match event {
+            RunEvent::WorkspaceConflict { task, paths } => {
+                self.close_owed(*task, true);
+                if !paths.is_empty() {
+                    let files = paths
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.owe(
+                        *task,
+                        format!("Resolve the conflict in {files}"),
+                        super::Owed::Conflict {
+                            paths: paths.clone(),
+                        },
+                    );
+                }
+            }
+            RunEvent::ApprovalRequired { task } => {
+                self.batches.approval.insert(*task);
+            }
+            RunEvent::BatchStarted { tasks, number } => {
+                self.batches.active.clone_from(tasks);
+                self.batches.number = *number;
+                for id in tasks {
+                    if let Some(t) = self.tasks.get_mut(id) {
+                        t.phase = Phase::Landing;
+                    }
+                }
+            }
+            RunEvent::BatchApproved { commit } => self.batches.approved = Some(commit.clone()),
+            RunEvent::BatchFinished { window, results } => {
+                self.batches.window = *window;
+                self.batches.approved = None;
+                for id in self.batches.active.drain(..) {
+                    if let Some(t) = self.tasks.get_mut(&id) {
+                        t.phase = Phase::Evaluating;
+                    }
+                }
+                self.due.extend(results.iter().cloned());
+            }
             RunEvent::Direct { agent, change } => self.apply_direct(*agent, change),
             RunEvent::Steered {
                 steer,
@@ -412,10 +453,12 @@ impl Book {
                 }
             }
             RunEvent::Completed { task, .. } => {
-                if let Some(task) = self.tasks.get_mut(task)
-                    && task.phase == Phase::Completing
+                if let Some(entry) = self.tasks.get_mut(task)
+                    && entry.phase == Phase::Completing
                 {
-                    task.phase = Phase::Evaluating;
+                    self.batches.waiting.retain(|t| t != task);
+                    self.batches.waiting.push(*task);
+                    entry.phase = Phase::Evaluating;
                 }
             }
             RunEvent::EvalPassed { task } => {
@@ -460,6 +503,7 @@ impl Book {
                 commit,
                 files,
             } => {
+                self.batches.waiting.retain(|t| t != task);
                 if let Some(entry) = self.task(*task)
                     && let Some(commit) = commit
                 {
@@ -974,6 +1018,45 @@ mod tests {
             }
         );
         assert_eq!(status.agents[0].thread.as_deref(), Some("thread-1"));
+    }
+
+    #[test]
+    fn the_window_keeps_completion_order_and_only_one_commit_goes_to_the_person() {
+        let mut book = Book::read([agent()]);
+        for id in [3, 1, 2, 4, 5] {
+            book.apply(&task(id));
+            book.apply(&RunEvent::Assigned {
+                task: TaskId(id),
+                agent: AgentId(1),
+            });
+            book.apply(&started(id, 1));
+            book.apply(&RunEvent::TurnEnded {
+                task: TaskId(id),
+                goal: Goal::Met,
+            });
+            book.apply(&RunEvent::Completed {
+                task: TaskId(id),
+                commit: None,
+            });
+        }
+        assert_eq!(book.window(), [3, 1, 2, 4].map(TaskId));
+        book.apply(&RunEvent::ApprovalRequired { task: TaskId(1) });
+        assert_eq!(book.window(), [TaskId(3)]);
+        book.apply(&RunEvent::Landed {
+            task: TaskId(3),
+            commit: None,
+            files: Vec::new(),
+        });
+        assert_eq!(book.window(), [TaskId(1)]);
+        book.apply(&RunEvent::BatchStarted {
+            tasks: book.window(),
+            number: 1,
+        });
+        book.apply(&RunEvent::BatchFinished {
+            window: 2,
+            results: Vec::new(),
+        });
+        assert_eq!(book.window(), [TaskId(1)]);
     }
 
     #[test]

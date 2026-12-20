@@ -15,6 +15,25 @@ use futures::future::BoxFuture;
 /// An answer never changes the person's own checkout: its `HEAD`, its index
 /// and its working files are the same after any call as before it.
 pub trait Workspaces: Send + Sync {
+    /// Some hosts can check a chain and publish its passing prefix in one move.
+    fn batches(&self) -> Option<&dyn Batches> {
+        None
+    }
+
+    /// A turn stopped writing, including one that pauses for help.
+    fn turn_ended<'a>(&'a self, _line: &'a Line, _attempt: Attempt) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// The paths still awaiting a verified resolution, when the host keeps conflicts.
+    fn conflicts<'a>(
+        &'a self,
+        _line: &'a Line,
+        _attempt: Attempt,
+    ) -> BoxFuture<'a, Result<Option<Vec<PathBuf>>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// An answer that can keep work without a task in the agent's folder.
     fn direct(&self) -> Option<&dyn DirectWorkspaces> {
         None
@@ -274,7 +293,7 @@ impl std::fmt::Debug for HostLog {
 
 /// One try at a task: its number in the run, and which try it is, counted
 /// from 1. A new try starts when the last one's work is set aside.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Attempt {
     pub task: u32,
     pub number: u32,
@@ -374,6 +393,16 @@ pub struct DirectSave {
 /// leaves the saved direct work intact. Opening direct work restores it.
 /// A restart may repeat any call, including one whose result was lost.
 pub trait DirectWorkspaces: Send + Sync {
+    /// The same admission boundary as a task has, for work without a task.
+    fn before_direct_tool<'a>(
+        &'a self,
+        _line: &'a Line,
+        _work: DirectAttempt,
+        _call: &'a ToolCall,
+    ) -> BoxFuture<'a, ToolDecision> {
+        Box::pin(async { ToolDecision::Proceed })
+    }
+
     fn open_direct<'a>(
         &'a self,
         line: &'a Line,
@@ -413,4 +442,73 @@ pub trait DirectWorkspaces: Send + Sync {
         line: &'a Line,
         work: DirectAttempt,
     ) -> BoxFuture<'a, Result<()>>;
+}
+
+/// A frozen source in completion order.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Frozen {
+    pub attempt: Attempt,
+    pub message: String,
+    pub eval: crate::run::Eval,
+}
+
+/// The first command that failed, including the output the agent will read.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FailedCheck {
+    pub command: String,
+    pub ending: String,
+    pub log: PathBuf,
+}
+
+/// One check of an exact revision and spec. A missing failure means it passed.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Receipt {
+    pub commit: String,
+    pub eval: crate::run::Eval,
+    pub failure: Option<FailedCheck>,
+}
+
+/// A candidate has either a private checkout or a durable receipt from an earlier check.
+pub enum Candidate {
+    Check { commit: String, place: Workspace },
+    Checked(Receipt),
+}
+
+/// A conflict at the head goes back to its agent. A later conflict
+/// shortens the chain so the preceding work can land first.
+pub enum Staged {
+    Ready(Vec<Candidate>),
+    Back(String),
+}
+
+/// One member of a published prefix, relative to its own parent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Published {
+    pub commit: String,
+    pub files: Vec<PathBuf>,
+}
+
+/// An id names one ordered group for the lifetime of the line. Repeating
+/// stage after a restart must give the same commits and any saved receipts.
+/// Only publish may advance the line. A lost comparison returns None.
+/// Repeating a successful publication returns its original members.
+pub trait Batches: Send + Sync {
+    fn stage<'a>(
+        &'a self,
+        line: &'a Line,
+        id: u64,
+        sources: &'a [Frozen],
+    ) -> BoxFuture<'a, Result<Staged>>;
+    fn checked<'a>(
+        &'a self,
+        line: &'a Line,
+        id: u64,
+        receipt: &'a Receipt,
+    ) -> BoxFuture<'a, Result<()>>;
+    fn publish<'a>(
+        &'a self,
+        line: &'a Line,
+        id: u64,
+        passed: &'a [Receipt],
+    ) -> BoxFuture<'a, Result<Option<Vec<Published>>>>;
 }

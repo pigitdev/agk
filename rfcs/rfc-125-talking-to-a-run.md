@@ -165,3 +165,40 @@ late. The watcher hears again of any person's words still to take in.
 The answerer gets unanswered questions again with the same card number
 and `turn_gone`. The answer then opens the next prompt as a host steer.
 An approval card for a tool in a lost turn goes away with that turn.
+
+## When files move under an agent
+
+A host can bring an attempt up to date before a write and block that call
+with a reason to read the file again. A direct turn has the same boundary
+through `before_direct_tool`. A read needs no refresh. The host can also
+save and refresh at `turn_ended`, including when a turn waits for help.
+
+`Workspaces::conflicts` reports the paths still needing a resolution. An
+answer of None leaves the existing set-aside rule in charge. An answer
+of Some gives the host the check. After a refusal, save or completion the
+run puts those paths on the task's list. Only verification by the host
+can clear that item. A restart reads it again before the next turn.
+
+## Landing together
+
+An answer to `Workspaces` can offer `Batches`. Without it the run checks
+one try and asks to land it as before. With it the run queues frozen
+attempts in completion order. The first window takes up to four. A clean
+window grows by one. A failed eval halves it, down to one.
+
+The log names each group before `stage` builds a chain. A candidate
+names a commit and a private folder, or the receipt already kept for
+that commit and eval. The run checks different candidates concurrently
+and records each result through `checked`. Commands of one eval run in
+order. A later conflict can shorten the chain. At the head it goes back
+to the agent.
+
+`publish` takes only the passing prefix. A moved parent means build again.
+The failed command goes to its agent and the remaining work keeps its
+place. A task marked by `require_approval` takes a window of one. The
+person approves the checked commit, and a new commit needs a new answer.
+
+A repeated group number must recover the same chain and receipts, even
+after publication. The host settles its one conditional move from the
+line before answering again. The run records the outcome and the next
+window together and finishes writing each member's result on replay.

@@ -57,6 +57,7 @@ pub trait Bench: Send + Sync {
 
 /// Run every check, each on a fresh answer, and say which failed.
 pub async fn every_check<B: Bench>(bench: &B) -> Result<()> {
+    a_read_leaves_an_open_try_alone(bench).await?;
     direct_work_keeps_its_folder_and_becomes_the_first_try(bench).await?;
     a_line_that_exists_refuses_to_begin_again(bench)
         .await
@@ -645,5 +646,32 @@ async fn direct_work_keeps_its_folder_and_becomes_the_first_try<B: Bench>(bench:
     for _ in 0..2 {
         d.discard_direct(&line, last).await?;
     }
+    Ok(())
+}
+
+async fn a_read_leaves_an_open_try_alone<B: Bench>(bench: &B) -> Result<()> {
+    use agk::server::{ToolCall, ToolDecision};
+    let (subject, line) = begun(bench).await?;
+    let ws = &subject.answer;
+    let one = first(1);
+    let place = ws.open(&line, one).await?;
+    let call = ToolCall::new("read", "Read", serde_json::json!({"file_path":"notes"}));
+    ensure!(
+        matches!(
+            ws.before_tool(&line, one, &call).await,
+            ToolDecision::Proceed
+        ),
+        "A read was blocked"
+    );
+    ensure!(
+        ws.conflicts(&line, one)
+            .await?
+            .is_none_or(|paths| paths.is_empty()),
+        "A new attempt has conflicts"
+    );
+    ensure!(
+        ws.find(&line, one).await?.as_ref() == Some(&place),
+        "The read moved the folder"
+    );
     Ok(())
 }

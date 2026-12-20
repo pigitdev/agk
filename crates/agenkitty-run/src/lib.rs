@@ -52,6 +52,7 @@ pub use memory::{Call, MemoryWorkspaces};
 pub use run::{OwnStep, RunTool, SteerId, Stopping};
 #[cfg(not(target_arch = "wasm32"))]
 pub use workspaces::{
-    Attempt, Completed, DirectAttempt, DirectSave, DirectWorkspaces, History, HostLog, HostRecord,
-    Keep, Landed, Line, LineStart, Working, Workspace, Workspaces,
+    Attempt, Batches, Candidate, Completed, DirectAttempt, DirectSave, DirectWorkspaces,
+    FailedCheck, Frozen, History, HostLog, HostRecord, Keep, Landed, Line, LineStart, Published,
+    Receipt, Staged, Working, Workspace, Workspaces,
 };

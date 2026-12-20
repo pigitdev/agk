@@ -397,7 +397,7 @@ async fn an_empty_run_takes_an_agent_and_a_task_and_lands_it() {
         turns[0].prompt
     );
     assert!(
-        turns[0].prompt.contains("`check` runs in your worktree"),
+        turns[0].prompt.contains("`check` must pass"),
         "{}",
         turns[0].prompt
     );
@@ -476,7 +476,7 @@ async fn a_failed_eval_command_is_the_agents_next_message() {
     assert!(
         turns[1]
             .prompt
-            .starts_with("`check` failed in your worktree: it ended with exit 1"),
+            .starts_with("`check` failed on your work: it ended with exit 1"),
         "{}",
         turns[1].prompt
     );

@@ -1,27 +1,26 @@
 # RFC-124: evals on the commit a task would land as
 
-**Status:** The service and its local answer are built. The run still uses `Checker`.
+**Status:** Built for runs that land batches.
 **Crate:** `agenkitty-run` (`src/evals/`)
 **Relates to:** RFC-122 (a plan's checks), RFC-123 (a task's goal)
 
 ## Summary
 
 An agent finishes a task. The run has the commit it would land and wants to
-know whether the task's commands pass on that commit. It can give the agent
-its next task while it waits. The agent may have run the same commands during
+know whether the task's commands pass on that commit. The run keeps checks apart from the working folders. The agent may have run the same commands during
 its turn. Those checks were for the agent.
 
-`Evals` is what the run will ask. A host with no other answer can open
+`Evals` is what the run asks. A host with no other answer can open
 `LocalEvals` on this computer. Where the jobs wait and how they run belong to
 the service. What to do with the answer belongs to the run.
 
-## What the run will do
+## What the run does
 
 1. Make the candidate on the line the task would land on. Keep the commit
    available to the runner. Give `submit` an `EvalJob` with the full Git ids of
    the commit and tree, the commands in order and whether they need a build
    folder. A host can require a digest or accept the runner's own.
-2. Keep the `JobId` with the task and let the agent carry on. Call `outcome`
+2. Keep the `JobId` while the batch waits. Call `receipt`
    once to collect the answer. Dropping a wait leaves the job running.
 3. If the task no longer needs the answer, call `cancel`. Collect the answer
    even then. The job may already have finished.
@@ -41,7 +40,8 @@ take the longest.
 
 | When a job comes in | Where it goes |
 | --- | --- |
-| It needs a build folder, or has no measurements | Slow |
+| It needs a build folder | Slow |
+| It has no measurements | Fast |
 | Otherwise, its 95th percentile is under the fast limit | Fast |
 | All other jobs | Slow |
 
@@ -99,19 +99,47 @@ syncs the line before returning the answer or retrying. A restart reads
 the receipts back, leaving out a cut last line and reporting damage to an
 earlier line. A cancelled try supplies neither a receipt nor a measurement.
 
-Only a pass can stand in for a new eval. It needs the **same tree, same
-commands in order and same environment digest**. Two commits with the same
-tree can share a pass. The list of files a compiler saw plays no part.
-Taking a pass runs no commands and adds no measurement.
+An answer belongs to the **exact commit, eval and runner settings**. The
+eval includes the reading and commands in order. A new commit with the
+same tree needs its own check. Even a failure or final timeout can be
+collected again without running a command. Two concurrent submissions of
+the same job share one answer. After a fast timeout a restart owes only
+the slow try.
 
-The local digest is the Git blob id of the settings encoded as JSON with
-environment names in order. Setup, environment values, kept folders, slot
-counts and time limits all count. The host should put the toolchain version
-in those settings if it can change independently of the source.
+The local digest covers setup, the toolchain, the ordered environment,
+kept folders, slots and limits. The receipt gives the platform, toolchain
+and limits as values. Shell variables and setup commands stay out of it.
+A host supplies only public names for settings that go into a receipt.
+
+## The run
+
+A host with its own service uses `start_with_evals`. A job identifies
+objects without prescribing a checkout. A service publishes its settings
+digest through `environment` and gives the run its receipt, with log
+locations the host can read. A cancellation has no receipt. A host can
+use `conformance::same_eval` to check concurrent submissions.
+
+With no service, the run gives the local queue the host's
+`Checker::settings`. It leases a slot first. Only then does it call
+`Batches::evaluator` to install the pinned commit there. The checker gets
+the remaining time in `within` and stops its command on expiry.
+
+Once the host has staged the candidates, `batch_checking` lets each agent
+take its next task. One turn owns the agent at a time. A failure goes
+back to that agent after any turn already under way. A host keeps the
+frozen source even while its folder serves the next task. The log tells
+a restart which task has the agent.
+
+The run records `eval_recorded` and gives the receipt to `Batches::checked`
+before asking to publish. A published candidate keeps the answer used
+for that move even across a change of runner. A failure breaks the prefix
+and gives the same agent the output on its next turn. A final timeout
+can land. It writes `eval_timed_out` in place of `eval_passed`, leaves
+`TaskStatus::unchecked` set and earns no increase in the window.
+A later round owes the task its own eval.
 
 ## What is left
 
-- Have the run make the candidate, submit the eval and act on its answer.
 - A client for a team's queue, supplied outside AGK.
 - Known failures per runner.
 - A policy for who may write to a shared cache.

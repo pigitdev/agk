@@ -29,10 +29,19 @@ pub struct LocalEvals {
 
 struct Pending {
     cancel: Option<oneshot::Sender<()>>,
-    answer: watch::Receiver<Option<Result<Outcome, String>>>,
+    answer: watch::Receiver<Option<Result<Option<Receipt>, String>>>,
+}
+
+pub(crate) struct Slots {
+    pub line: crate::Line,
+    pub workspaces: Arc<dyn crate::Workspaces>,
+    pub checker: Arc<dyn crate::Checker>,
 }
 
 struct Runner {
+    slots: Option<Slots>,
+    // Only equal jobs wait for each other. The next waiter sees the durable answer.
+    running: Mutex<HashMap<String, std::sync::Weak<AsyncMutex<()>>>>,
     repo: PathBuf,
     logs: PathBuf,
     settings: LocalSettings,
@@ -82,6 +91,8 @@ impl LocalEvals {
         );
         Ok(Self {
             runner: Arc::new(Runner {
+                slots: None,
+                running: Mutex::default(),
                 repo,
                 logs,
                 environment,
@@ -93,6 +104,14 @@ impl LocalEvals {
             last: AtomicU64::new(last),
             jobs: Mutex::default(),
         })
+    }
+
+    pub(crate) fn for_run(slots: Slots, folder: &Path) -> Result<Self> {
+        let mut service = Self::open(&slots.line.workspace, folder, slots.checker.settings())?;
+        Arc::get_mut(&mut service.runner)
+            .context("Runner already shared")?
+            .slots = Some(slots);
+        Ok(service)
     }
 
     /// The digest this service requires when a job specifies one.
@@ -123,6 +142,10 @@ impl LocalEvals {
 }
 
 impl Evals for LocalEvals {
+    fn environment(&self) -> &EnvironmentDigest {
+        self.environment()
+    }
+
     fn submit(&self, job: EvalJob) -> BoxFuture<'_, Result<JobId>> {
         Box::pin(async move {
             ensure!(
@@ -132,11 +155,9 @@ impl Evals for LocalEvals {
                 "This slot has different settings from the ones requested"
             );
             ensure!(
-                !job.commands.is_empty()
-                    && job
-                        .commands
-                        .iter()
-                        .all(|c| !c.trim().is_empty() && !c.contains('\0')),
+                job.commands
+                    .iter()
+                    .all(|c| !c.trim().is_empty() && !c.contains('\0')),
                 "An eval needs nonempty shell commands"
             );
             verify(&self.runner.repo, &job).await?;
@@ -167,7 +188,7 @@ impl Evals for LocalEvals {
         })
     }
 
-    fn outcome(&self, job: JobId) -> BoxFuture<'_, Result<Outcome>> {
+    fn receipt(&self, job: JobId) -> BoxFuture<'_, Result<Option<Receipt>>> {
         Box::pin(async move {
             // Leave the job cancellable even while its caller is waiting.
             let mut answer = self
@@ -202,15 +223,32 @@ impl Runner {
         id: JobId,
         job: EvalJob,
         mut cancel: oneshot::Receiver<()>,
-    ) -> Result<Outcome> {
+    ) -> Result<Option<Receipt>> {
+        let key = serde_json::to_string(&(&job.commit, &job.commands, &job.reading))?;
+        let lock = {
+            let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+            running.retain(|_, weak| weak.strong_count() > 0);
+            let lock = running
+                .get(&key)
+                .and_then(std::sync::Weak::upgrade)
+                .unwrap_or_default();
+            running.insert(key, Arc::downgrade(&lock));
+            lock
+        };
+        let _owner = tokio::select! {
+            biased;
+            _=&mut cancel=>return Ok(None),
+            owner=lock.lock()=>owner,
+        };
         let mut queue = {
             let receipts = self.receipts.lock().await;
-            if receipts.passed(&job) {
-                return Ok(Outcome::Passed);
+            match receipts.find(&job, &self.environment) {
+                Some(r) if r.final_answer() => return Ok(Some(r.clone())),
+                Some(_) => Queue::Slow,
+                None => receipts
+                    .times
+                    .queue(&job, &self.environment, self.fast.limit),
             }
-            receipts
-                .times
-                .queue(&job, &self.environment, self.fast.limit)
         };
         loop {
             let (pool, name) = match queue {
@@ -218,28 +256,40 @@ impl Runner {
                 Queue::Slow => (&self.slow, "slow"),
             };
             let slots = pool.slots.iter().map(|slot| Box::pin(slot.lock()));
-            let (slot, _, _) = tokio::select! {
+            #[cfg(test)]
+            super::tests::cut("queued");
+            let (slot, index, _) = tokio::select! {
                 biased;
-                _ = &mut cancel => return Ok(Outcome::Cancelled),
+                _ = &mut cancel => return Ok(None),
                 free = select_all(slots) => free,
             };
-            // Another job may have supplied the pass while we waited.
-            if self.receipts.lock().await.passed(&job) {
-                return Ok(Outcome::Passed);
-            }
             let logs = self.logs.join(id.0.to_string()).join(name);
             fs::create_dir_all(&logs)?;
-            if !self.prepare(&slot, &job, &logs, &mut cancel).await? {
-                return Ok(Outcome::Cancelled);
-            }
-            let (outcome, elapsed, output) = self
-                .commands(&slot, &logs, &job.commands, pool.limit, &mut cancel)
-                .await?;
+            let (outcome, elapsed, output) = if job.commands.is_empty() {
+                (Outcome::Passed, Duration::ZERO, Vec::new())
+            } else if let Some(host) = &self.slots {
+                let index = match queue {
+                    Queue::Fast => index,
+                    Queue::Slow => index + self.fast.slots.len(),
+                };
+                host.commands(index, &job, &logs, pool.limit, &mut cancel)
+                    .await?
+            } else {
+                if !self.prepare(&slot, &job, &logs, &mut cancel).await? {
+                    return Ok(None);
+                }
+                #[cfg(test)]
+                super::tests::cut("prepared");
+                self.commands(&slot, &logs, &job.commands, pool.limit, &mut cancel)
+                    .await?
+            };
             if outcome == Outcome::Cancelled {
-                return Ok(outcome);
+                return Ok(None);
             }
             let receipt = Receipt {
                 job: id,
+                reading: job.reading.clone(),
+                settings: Some(self.settings.public()),
                 commit: job.commit.clone(),
                 tree: job.tree.clone(),
                 commands: job.commands.clone(),
@@ -249,9 +299,13 @@ impl Runner {
                 logs: output,
                 outcome,
             };
+            #[cfg(test)]
+            super::tests::cut("ran");
             self.receipts.lock().await.add(&receipt).await?;
+            #[cfg(test)]
+            super::tests::cut("recorded");
             if queue != Queue::Fast || !matches!(receipt.outcome, Outcome::TimedOut { .. }) {
-                return Ok(receipt.outcome);
+                return Ok(Some(receipt));
             }
             queue = Queue::Slow;
         }
@@ -316,6 +370,58 @@ impl Runner {
                 },
                 End::Exit(_) if elapsed < limit => continue,
                 End::TimedOut | End::Exit(_) => Outcome::TimedOut {
+                    command: command.clone(),
+                    after: elapsed,
+                    log,
+                },
+            };
+            return Ok((outcome, elapsed, output));
+        }
+        Ok((Outcome::Passed, start.elapsed(), output))
+    }
+}
+
+impl Slots {
+    async fn commands(
+        &self,
+        index: usize,
+        job: &EvalJob,
+        logs: &Path,
+        limit: Duration,
+        cancel: &mut oneshot::Receiver<()>,
+    ) -> Result<(Outcome, Duration, Vec<PathBuf>)> {
+        let place = self
+            .workspaces
+            .batches()
+            .context("No evaluator slots")?
+            .evaluator(&self.line, index, &job.commit)
+            .await?;
+        let mut output = Vec::new();
+        let start = Instant::now();
+        for (i, command) in job.commands.iter().enumerate() {
+            let log = logs.join(format!("{}.log", i + 1));
+            let check = crate::CheckJob {
+                command,
+                workspace: &self.line.workspace,
+                worktree: &place.folder,
+                cwd: &place.root,
+                log: &log,
+            };
+            let answer = tokio::select! {
+                biased;
+                _= &mut *cancel =>return Ok((Outcome::Cancelled,start.elapsed(),output)),
+                result=self.checker.within(check,limit.saturating_sub(start.elapsed()))=>result?,
+            };
+            output.push(log.clone());
+            let elapsed = start.elapsed();
+            let outcome = match answer {
+                Some(r) if !r.passed => Outcome::Failed {
+                    command: command.clone(),
+                    ending: r.ending,
+                    log,
+                },
+                Some(_) if elapsed < limit => continue,
+                _ => Outcome::TimedOut {
                     command: command.clone(),
                     after: elapsed,
                     log,

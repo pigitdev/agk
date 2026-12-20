@@ -452,27 +452,16 @@ pub struct Frozen {
     pub eval: crate::run::Eval,
 }
 
-/// The first command that failed, including the output the agent will read.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct FailedCheck {
-    pub command: String,
-    pub ending: String,
-    pub log: PathBuf,
-}
-
-/// One check of an exact revision and spec. A missing failure means it passed.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Receipt {
+/// A revision pinned for checking. A published batch must use its original
+/// receipts even if the host changed its runners before restarting.
+pub struct Candidate {
     pub commit: String,
-    pub eval: crate::run::Eval,
-    pub failure: Option<FailedCheck>,
+    pub tree: String,
+    pub checked: Option<Receipt>,
+    pub published: bool,
 }
 
-/// A candidate has either a private checkout or a durable receipt from an earlier check.
-pub enum Candidate {
-    Check { commit: String, place: Workspace },
-    Checked(Receipt),
-}
+use crate::evals::Receipt;
 
 /// A conflict at the head goes back to its agent. A later conflict
 /// shortens the chain so the preceding work can land first.
@@ -490,6 +479,8 @@ pub struct Published {
 
 /// An id names one ordered group for the lifetime of the line. Repeating
 /// stage after a restart must give the same commits and any saved receipts.
+/// After staging, opening the agent's next task may displace a frozen
+/// source. Keep its snapshot for publication or for a return to its agent.
 /// Only publish may advance the line. A lost comparison returns None.
 /// Repeating a successful publication returns its original members.
 pub trait Batches: Send + Sync {
@@ -499,6 +490,13 @@ pub trait Batches: Send + Sync {
         id: u64,
         sources: &'a [Frozen],
     ) -> BoxFuture<'a, Result<Staged>>;
+    /// Prepare one leased slot on the exact candidate. Only local runners ask.
+    fn evaluator<'a>(
+        &'a self,
+        line: &'a Line,
+        slot: usize,
+        commit: &'a str,
+    ) -> BoxFuture<'a, Result<Workspace>>;
     fn checked<'a>(
         &'a self,
         line: &'a Line,

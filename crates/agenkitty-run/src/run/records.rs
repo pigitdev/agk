@@ -133,6 +133,9 @@ impl TaskState {
 /// A task as its run's status shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskStatus {
+    /// Its eval timed out and a later check is still due.
+    #[serde(default)]
+    pub unchecked: bool,
     pub id: TaskId,
     pub sentence: String,
     pub goal: String,

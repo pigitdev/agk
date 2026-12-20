@@ -16,8 +16,8 @@ const TAIL: usize = 200;
 pub(crate) const RULES: &str = "\
 You are an agent on a run. You do one task at a time, in a git worktree of \
 your own, on a branch of your own. When your turn ends, agk keeps your work, \
-runs the task's eval in your worktree, and lands the work on the run's line \
-once the eval passes. Your conversation carries on from one task to the next.
+runs the task's eval on the candidate and returns any failure to you. \
+Work that times out can land unchecked. Your conversation carries on from one task to the next.
 
 - Keep your steps with todo_add, todo_start and todo_done. Read todo_list \
 and give a reason with todo_drop for work you were given. Ask the host with \
@@ -113,7 +113,7 @@ pub(super) fn in_full(id: TaskId, task: &TaskBook) -> String {
     if !eval.commands.is_empty() || !eval.reading.is_empty() {
         text.push_str("\nHow it is judged:\n");
         for command in &eval.commands {
-            let _ = writeln!(text, "- `{command}` runs in your worktree and must pass.");
+            let _ = writeln!(text, "- `{command}` must pass.");
         }
         for statement in &eval.reading {
             let _ = writeln!(text, "- A reader checks that {}", statement.trim());
@@ -129,7 +129,7 @@ fn eval_failed(command: &str, ending: &str, log: &Path) -> String {
     let lines: Vec<&str> = output.lines().collect();
     let tail = lines[lines.len().saturating_sub(TAIL)..].join("\n");
     format!(
-        "`{command}` failed in your worktree: it ended with {ending}. The last lines of its \
+        "`{command}` failed on your work: it ended with {ending}. The last lines of its \
          output:\n\n{tail}\n\nAll of it is in {}. Fix what it shows; the eval runs again when \
          your turn ends.",
         log.display()

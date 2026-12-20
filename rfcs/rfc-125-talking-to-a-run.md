@@ -187,13 +187,16 @@ attempts in completion order. The first window takes up to four. A clean
 window grows by one. A failed eval halves it, down to one.
 
 The log names each group before `stage` builds a chain. A candidate
-names a commit and a private folder, or the receipt already kept for
-that commit and eval. The run checks different candidates concurrently
-and records each result through `checked`. Commands of one eval run in
+names a commit, its tree and any saved receipt. A local slot asks
+`evaluator` for the folder only when it has the job. With the candidates
+pinned, the agent can take its next task. The run checks candidates
+through `Evals` (RFC-124) and records each result through `checked`. Commands of one eval run in
 order. A later conflict can shorten the chain. At the head it goes back
 to the agent.
 
-`publish` takes only the passing prefix. A moved parent means build again.
+`publish` takes the prefix before the first failure. A final timeout
+lands unchecked and leaves the window the same size in a batch with
+no failures. A moved parent means build again.
 The failed command goes to its agent and the remaining work keeps its
 place. A task marked by `require_approval` takes a window of one. The
 person approves the checked commit, and a new commit needs a new answer.

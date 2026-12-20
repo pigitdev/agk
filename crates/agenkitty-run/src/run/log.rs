@@ -113,12 +113,25 @@ pub(crate) enum RunEvent {
         tasks: Vec<TaskId>,
         number: u64,
     },
+    /// These candidates can be checked without holding their agents' folders.
+    BatchChecking {
+        tasks: Vec<TaskId>,
+    },
     BatchApproved {
         commit: String,
     },
     BatchFinished {
         window: usize,
         results: Vec<RunEvent>,
+    },
+    EvalRecorded {
+        task: TaskId,
+        receipt: Box<crate::Receipt>,
+    },
+    EvalTimedOut {
+        task: TaskId,
+        command: String,
+        log: PathBuf,
     },
     EvalPassed {
         task: TaskId,

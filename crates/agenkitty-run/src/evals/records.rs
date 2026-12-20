@@ -8,12 +8,25 @@ use serde::{Deserialize, Serialize};
 /// The run hands off a finished task's eval, then asks how it went.
 /// A job belongs to the answer that took it.
 pub trait Evals: Send + Sync {
+    /// The identity required on receipts from this service.
+    fn environment(&self) -> &EnvironmentDigest;
+
     /// Return once the job is accepted. The caller needn't wait for a slot.
     fn submit(&self, job: EvalJob) -> BoxFuture<'_, Result<JobId>>;
 
     /// Collect the answer once. A missing job or trouble running the eval
     /// is an error, distinct from a command that ran and failed.
-    fn outcome(&self, job: JobId) -> BoxFuture<'_, Result<Outcome>>;
+    fn receipt(&self, job: JobId) -> BoxFuture<'_, Result<Option<Receipt>>>;
+
+    /// A cancelled job has no receipt.
+    fn outcome(&self, job: JobId) -> BoxFuture<'_, Result<Outcome>> {
+        Box::pin(async move {
+            Ok(self
+                .receipt(job)
+                .await?
+                .map_or(Outcome::Cancelled, |r| r.outcome))
+        })
+    }
 
     /// Stop a queued or running job. A job already over keeps its answer.
     fn cancel(&self, job: JobId);
@@ -39,6 +52,9 @@ pub struct EvalJob {
     pub tree: String,
     /// Shell commands in order. The first to fail ends the eval.
     pub commands: Vec<String>,
+    /// Reading belongs to the eval's identity, even when only its commands run here.
+    #[serde(default)]
+    pub reading: Vec<String>,
     /// Require these settings, or take the runner's when left out.
     pub environment: Option<EnvironmentDigest>,
     /// A job that needs a build folder must wait for a build slot even
@@ -75,12 +91,15 @@ pub enum Outcome {
     Cancelled,
 }
 
-/// One try, including a fast try that ran out of time. The commit tells
-/// what ran. Only the tree, commands in order and environment name what
-/// can take credit for a pass.
+/// One try on this exact commit. A fast overrun leaves the slow try due.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     pub job: JobId,
+    #[serde(default)]
+    pub reading: Vec<String>,
+    /// Older receipts carried only the digest.
+    #[serde(default)]
+    pub settings: Option<RunnerSettings>,
     pub commit: String,
     pub tree: String,
     pub commands: Vec<String>,
@@ -91,4 +110,35 @@ pub struct Receipt {
     /// One file per command that ran, in order.
     pub logs: Vec<PathBuf>,
     pub outcome: Outcome,
+}
+
+/// The public settings of a runner. The digest also covers private setup
+/// and variables, which must never be copied into a run record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerSettings {
+    pub environment: std::collections::BTreeMap<String, String>,
+    pub toolchain: String,
+    pub fast_slots: usize,
+    pub slow_slots: usize,
+    pub fast_limit: Duration,
+    pub slow_limit: Duration,
+}
+
+impl Receipt {
+    #[must_use]
+    pub fn matches(&self, job: &EvalJob, environment: &EnvironmentDigest) -> bool {
+        self.commit == job.commit
+            && self.tree == job.tree
+            && self.commands == job.commands
+            && self.reading == job.reading
+            && &self.environment == environment
+    }
+
+    #[must_use]
+    pub fn final_answer(&self) -> bool {
+        !matches!(
+            (&self.outcome, self.queue),
+            (Outcome::TimedOut { .. }, Queue::Fast) | (Outcome::Cancelled, _)
+        )
+    }
 }

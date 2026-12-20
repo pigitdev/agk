@@ -27,7 +27,7 @@ mod todos;
 mod tools;
 
 pub use direct::{Delivery, DirectStatus, DirectTurn, DirectWords};
-pub use handle::{RunHandle, RunHost, RunStart, start, start_with_answerer};
+pub use handle::{RunHandle, RunHost, RunStart, start, start_with_answerer, start_with_evals};
 pub use records::{
     AgentChange, AgentId, AgentStatus, Card, Eval, NewAgent, NewTask, RunState, Status, TaskChange,
     TaskId, TaskState, TaskStatus,

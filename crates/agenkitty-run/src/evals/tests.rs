@@ -49,6 +49,7 @@ impl Repo {
             commit: git(&self.repo, &["rev-parse", "HEAD"]).await?,
             tree: git(&self.repo, &["rev-parse", "HEAD^{tree}"]).await?,
             commands: commands.iter().map(|c| (*c).to_owned()).collect(),
+            reading: vec![],
             environment: None,
             needs_build: false,
         })
@@ -138,7 +139,7 @@ async fn a_slot_moves_only_the_changed_files_and_keeps_its_setup_and_build_folde
 }
 
 #[tokio::test]
-async fn a_restart_reuses_a_pass_only_for_the_same_tree_commands_and_settings() -> Result<()> {
+async fn a_restart_reuses_a_pass_only_for_the_same_commit_commands_and_settings() -> Result<()> {
     let r = Repo::new().await?;
     let mut settings = r.settings();
     let service = r.open(settings.clone())?;
@@ -153,11 +154,13 @@ async fn a_restart_reuses_a_pass_only_for_the_same_tree_commands_and_settings() 
         .open(&path)?
         .write_all(b"{\"job\":\"\xc3")?;
     let service = r.open(settings.clone())?;
+    assert_eq!(run(&service, original.clone()).await?, Outcome::Passed);
+    assert_eq!(fs::read_to_string(r.folder.join("runs"))?, "run\n");
     let mut same = r.job("one", &commands).await?;
     assert_ne!(original.commit, same.commit);
     same.environment = Some(service.environment().clone());
     assert_eq!(run(&service, same.clone()).await?, Outcome::Passed);
-    assert_eq!(fs::read_to_string(r.folder.join("runs"))?, "run\n");
+    assert_eq!(fs::read_to_string(r.folder.join("runs"))?, "run\nrun\n");
     let other = r.job("two", &commands).await?;
     let mut wrong = other.clone();
     wrong.tree = original.tree.clone();
@@ -167,9 +170,9 @@ async fn a_restart_reuses_a_pass_only_for_the_same_tree_commands_and_settings() 
     different.commands.push("echo more".into());
     assert_eq!(run(&service, different).await?, Outcome::Passed);
     let receipts = r.receipts()?;
-    assert_eq!(receipts.len(), 3);
+    assert_eq!(receipts.len(), 4);
     assert_eq!(receipts[1].queue, Queue::Fast);
-    assert_eq!(receipts[2].queue, Queue::Slow);
+    assert_eq!(receipts[3].queue, Queue::Fast);
     service.close().await;
     settings.environment.insert("WRAPPER".into(), "new".into());
     let service = r.open(settings)?;
@@ -177,11 +180,11 @@ async fn a_restart_reuses_a_pass_only_for_the_same_tree_commands_and_settings() 
     assert_eq!(run(&service, original).await?, Outcome::Passed);
     assert_eq!(
         fs::read_to_string(r.folder.join("runs"))?,
-        "run\n".repeat(4)
+        "run\n".repeat(5)
     );
     let receipts = r.receipts()?;
-    assert_eq!(receipts[3].queue, Queue::Slow);
-    assert_ne!(receipts[0].environment, receipts[3].environment);
+    assert_eq!(receipts[4].queue, Queue::Fast);
+    assert_ne!(receipts[0].environment, receipts[4].environment);
     service.close().await;
     fs::OpenOptions::new()
         .append(true)
@@ -195,10 +198,12 @@ async fn a_restart_reuses_a_pass_only_for_the_same_tree_commands_and_settings() 
 async fn closing_stops_running_and_queued_jobs_before_the_folder_reopens() -> Result<()> {
     let r = Repo::new().await?;
     let service = r.open(r.settings())?;
-    let running = r
+    let mut running = r
         .job("one", &[r#"echo ready > "$OUT/ready"; sleep 30"#])
         .await?;
-    let queued = r.job("two", &[r#"echo ran > "$OUT/queued""#]).await?;
+    let mut queued = r.job("two", &[r#"echo ran > "$OUT/queued""#]).await?;
+    running.needs_build = true;
+    queued.needs_build = true;
     service.submit(running).await?;
     r.wait_for("ready").await?;
     service.submit(queued).await?;
@@ -278,7 +283,7 @@ async fn a_fast_failure_stops_at_the_failed_command_without_a_slow_try() -> Resu
         assert_eq!(fs::read_to_string(log)?, "bad\n");
     }
     let receipts = r.receipts()?;
-    assert_eq!(receipts.len(), 3);
+    assert_eq!(receipts.len(), 2);
     assert_eq!(receipts[1].queue, Queue::Fast);
     assert_eq!(receipts[1].logs.len(), 2);
     assert_eq!(fs::read_to_string(&receipts[1].logs[0])?, "first\n");
@@ -295,7 +300,8 @@ async fn a_slow_timeout_is_recorded_and_doesnt_pass_the_next_job() -> Result<()>
         ..r.settings()
     })?;
     let commands = ["sleep 0.13", "echo waiting; sleep 0.2", "echo last"];
-    let job = r.job("one", &commands).await?;
+    let mut job = r.job("one", &commands).await?;
+    job.needs_build = true;
     for _ in 0..2 {
         let outcome = run(&service, job.clone()).await?;
         assert!(matches!(&outcome, Outcome::TimedOut { command, after, .. }
@@ -303,7 +309,7 @@ async fn a_slow_timeout_is_recorded_and_doesnt_pass_the_next_job() -> Result<()>
         assert_eq!(r.receipts()?.last().unwrap().outcome, outcome);
     }
     let receipts = r.receipts()?;
-    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts.len(), 1);
     assert!(
         receipts
             .iter()
@@ -367,7 +373,7 @@ async fn two_fast_slots_can_work_while_the_build_slot_is_busy() -> Result<()> {
     assert_eq!(service.outcome(one).await?, Outcome::Cancelled);
     r.wait_for("three").await?;
     let slot = |name| fs::read_to_string(r.folder.join(name));
-    assert_eq!(slot("build")?, slot("warm")?);
+    assert_ne!(slot("build")?, slot("warm")?);
     assert_ne!(slot("one")?, slot("two")?);
     assert_ne!(slot("one")?, slot("build")?);
     assert_eq!(slot("one")?, slot("three")?);
@@ -392,7 +398,7 @@ async fn setup_is_tried_again_after_a_failure_and_never_counts_as_a_test() -> Re
     assert!(error.to_string().contains("setup.log"));
     assert!(r.receipts()?.is_empty());
     assert_eq!(run(&service, job).await?, Outcome::Passed);
-    assert_eq!(r.receipts()?[0].queue, Queue::Slow);
+    assert_eq!(r.receipts()?[0].queue, Queue::Fast);
     Ok(())
 }
 
@@ -408,7 +414,7 @@ async fn the_slot_refuses_a_moving_name_a_bad_command_or_a_tracked_cache() -> Re
     invalid.commit = "HEAD".into();
     assert!(service.submit(invalid).await.is_err());
     let mut invalid = job.clone();
-    invalid.commands.clear();
+    invalid.commands.push(String::new());
     assert!(service.submit(invalid).await.is_err());
     assert!(run(&service, job).await.is_err());
     assert!(r.receipts()?.is_empty());
@@ -437,5 +443,85 @@ async fn a_job_keeps_running_without_a_waiter_and_a_queued_copy_takes_its_pass()
     assert_eq!(service.outcome(id).await?, Outcome::Passed);
     assert_eq!(fs::read_to_string(r.folder.join("count"))?, "start\n");
     assert_eq!(r.receipts()?.len(), 1);
+    Ok(())
+}
+
+pub(super) fn cut(step: &str) {
+    if std::env::var("AGK_EVAL_CUT").as_deref() == Ok(step) {
+        let file = PathBuf::from(std::env::var_os("AGK_EVAL_TEST").unwrap()).join("ready");
+        fs::write(file, step).unwrap();
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_eval_process_stops_at_the_requested_step() -> Result<()> {
+    let Some(root) = std::env::var_os("AGK_EVAL_TEST") else {
+        return Ok(());
+    };
+    let root = PathBuf::from(root);
+    let job = serde_json::from_slice(&fs::read(root.join("job"))?)?;
+    let service = LocalEvals::open(
+        &root.join("repo"),
+        &root.join("evals"),
+        LocalSettings::default(),
+    )?;
+    run(&service, job).await?;
+    anyhow::bail!("The requested cut was never reached")
+}
+
+#[tokio::test]
+async fn killing_an_eval_repeats_only_work_without_a_receipt() -> Result<()> {
+    for step in ["queued", "prepared", "ran", "recorded"] {
+        let r = Repo::new().await?;
+        let root = r._dir.path();
+        let job = r.job("one", &["echo mismatch; exit 7"]).await?;
+        fs::write(root.join("job"), serde_json::to_vec(&job)?)?;
+        let mut child = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "evals::tests::the_eval_process_stops_at_the_requested_step",
+            ])
+            .env("AGK_EVAL_TEST", root)
+            .env("AGK_EVAL_CUT", step)
+            .stdout(std::process::Stdio::null())
+            .spawn()?;
+        let start = std::time::Instant::now();
+        while !root.join("ready").exists() {
+            if let Some(end) = child.try_wait()? {
+                anyhow::bail!("Stopped before {step} ({end})")
+            }
+            if start.elapsed() > Duration::from_secs(60) {
+                child.kill()?;
+                child.wait()?;
+                anyhow::bail!("Missing {step}")
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        child.kill()?;
+        assert!(!child.wait()?.success());
+        let before = r.receipts()?;
+        assert_eq!(before.len(), usize::from(step == "recorded"));
+        let service = r.open(LocalSettings::default())?;
+        let answer = service.receipt(service.submit(job).await?).await?.unwrap();
+        assert!(matches!(answer.outcome, Outcome::Failed { .. }));
+        assert_eq!(fs::read_to_string(&answer.logs[0])?, "mismatch\n");
+        assert_eq!(r.receipts()?, std::slice::from_ref(&answer));
+        if !before.is_empty() {
+            assert_eq!(before, [answer]);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_copies_of_the_same_eval_share_even_a_failure() -> Result<()> {
+    let repo = Repo::new().await?;
+    let service = repo.open(repo.settings())?;
+    let job = repo.job("one", &["echo counted; exit 1"]).await?;
+    crate::conformance::same_eval(&service, job).await?;
+    assert_eq!(repo.receipts()?.len(), 1);
     Ok(())
 }

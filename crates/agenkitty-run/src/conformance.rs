@@ -58,6 +58,7 @@ pub trait Bench: Send + Sync {
 /// Run every check, each on a fresh answer, and say which failed.
 pub async fn every_check<B: Bench>(bench: &B) -> Result<()> {
     a_read_leaves_an_open_try_alone(bench).await?;
+    a_checked_candidate_keeps_its_receipt(bench).await?;
     direct_work_keeps_its_folder_and_becomes_the_first_try(bench).await?;
     a_line_that_exists_refuses_to_begin_again(bench)
         .await
@@ -672,6 +673,80 @@ async fn a_read_leaves_an_open_try_alone<B: Bench>(bench: &B) -> Result<()> {
     ensure!(
         ws.find(&line, one).await?.as_ref() == Some(&place),
         "The read moved the folder"
+    );
+    Ok(())
+}
+
+async fn a_checked_candidate_keeps_its_receipt<B: Bench>(bench: &B) -> Result<()> {
+    use crate::{Frozen, Staged, evals::*};
+    let (subject, line) = begun(bench).await?;
+    let Some(host) = subject.answer.batches() else {
+        return Ok(());
+    };
+    let attempt = by(1, 1);
+    tried(&subject.answer, &line, attempt, &[("test", "mine")]).await?;
+    let work = [Frozen {
+        attempt,
+        message: "Keep test".into(),
+        eval: crate::run::Eval::default(),
+    }];
+    let Staged::Ready(mut fresh) = host.stage(&line, 1, &work).await? else {
+        anyhow::bail!("Candidate refused")
+    };
+    let first = fresh.pop().context("Missing candidate")?;
+    ensure!(
+        first.checked.is_none() && !first.published,
+        "Already checked"
+    );
+    let slot = host.evaluator(&line, 0, &first.commit).await?;
+    ensure!(
+        read(&slot.root, "test").as_deref() == Some("mine"),
+        "Wrong candidate"
+    );
+    let mut receipt = Receipt {
+        job: JobId(1),
+        commit: first.commit,
+        tree: first.tree,
+        commands: vec![],
+        reading: vec![],
+        environment: EnvironmentDigest("script".into()),
+        settings: Some(LocalSettings::default().public()),
+        queue: Queue::Fast,
+        elapsed: std::time::Duration::ZERO,
+        logs: vec![],
+        outcome: Outcome::Passed,
+    };
+    receipt.commands.push("another".into());
+    ensure!(
+        host.checked(&line, 1, &receipt).await.is_err(),
+        "Accepted a different eval"
+    );
+    receipt.commands.clear();
+    host.checked(&line, 1, &receipt).await?;
+    let Staged::Ready(recovered) = host.stage(&line, 1, &work).await? else {
+        anyhow::bail!("Lost checked candidate")
+    };
+    ensure!(
+        recovered.first().and_then(|c| c.checked.as_ref()) == Some(&receipt),
+        "Lost receipt"
+    );
+    Ok(())
+}
+
+/// Submit two copies before collecting either. A service must give both
+/// the same durable receipt, with the runner settings it advertised.
+pub async fn same_eval(service: &dyn crate::Evals, job: crate::evals::EvalJob) -> Result<()> {
+    let one = service.submit(job.clone()).await?;
+    let two = service.submit(job.clone()).await?;
+    let r = service.receipt(one).await?.context("Cancelled eval")?;
+    ensure!(
+        r.final_answer() && r.matches(&job, service.environment()) && r.settings.is_some(),
+        "Wrong receipt"
+    );
+    ensure!(service.receipt(two).await? == Some(r), "An eval ran twice");
+    ensure!(
+        service.receipt(one).await.is_err(),
+        "A job was collected twice"
     );
     Ok(())
 }

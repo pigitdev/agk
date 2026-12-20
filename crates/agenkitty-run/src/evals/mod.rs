@@ -16,8 +16,12 @@ mod settings;
 
 #[cfg(unix)]
 pub use local::LocalEvals;
+#[cfg(unix)]
+pub(crate) use local::Slots;
 pub use measurements::Measurements;
-pub use records::{EnvironmentDigest, EvalJob, Evals, JobId, Outcome, Queue, Receipt};
+pub use records::{
+    EnvironmentDigest, EvalJob, Evals, JobId, Outcome, Queue, Receipt, RunnerSettings,
+};
 pub use settings::LocalSettings;
 
 #[cfg(all(test, unix))]

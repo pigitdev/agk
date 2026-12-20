@@ -7,15 +7,15 @@ use super::book::{Book, Phase};
 use super::engine::{FAILURES, Inner};
 use super::log::RunEvent;
 use super::{Owed, RunHandle, TaskId, TodoFrom, TodoState};
-use crate::{
-    Attempt, Batches, Candidate, CheckJob, FailedCheck, Frozen, Keep, Question, Receipt, Staged,
-};
+use crate::evals::{EvalJob, Evals, Outcome};
+use crate::{Attempt, Batches, Candidate, Frozen, Keep, Question, Receipt, Staged};
 use anyhow::{Context as _, Result, ensure};
 
 #[derive(Debug)]
 pub(super) struct Queue {
     pub waiting: Vec<TaskId>,
     pub active: Vec<TaskId>,
+    pub checking: Vec<TaskId>,
     pub number: u64,
     pub window: usize,
     pub approval: BTreeSet<TaskId>,
@@ -27,6 +27,7 @@ impl Default for Queue {
         Self {
             waiting: Vec::new(),
             active: Vec::new(),
+            checking: Vec::new(),
             number: 0,
             window: 4,
             approval: BTreeSet::new(),
@@ -58,6 +59,16 @@ impl Book {
         let mut group = Vec::new();
         for id in &self.batches.waiting {
             if !self.task(*id).is_some_and(|t| t.phase == Phase::Evaluating) {
+                continue;
+            }
+            // A previous check can have returned while the agent was on
+            // another task. Its folder must be free before staging again.
+            if self
+                .task(*id)
+                .and_then(|t| t.agent)
+                .and_then(|a| self.current(a))
+                != Some(*id)
+            {
                 continue;
             }
             if self.batches.approval.contains(id) {
@@ -116,51 +127,70 @@ impl Inner {
         Ok(())
     }
 
+    fn service(&self) -> Result<std::sync::Arc<dyn Evals>> {
+        if let Some(service) = &self.service {
+            return Ok(service.clone());
+        }
+        #[cfg(unix)]
+        {
+            let slots = crate::evals::Slots {
+                line: self.line.clone(),
+                checker: self.host.checker.clone(),
+                workspaces: self.host.workspaces.clone(),
+            };
+            Ok(std::sync::Arc::new(crate::evals::LocalEvals::for_run(
+                slots,
+                &self.evals,
+            )?))
+        }
+        #[cfg(not(unix))]
+        anyhow::bail!("The host must supply an eval service")
+    }
+
     async fn check_one(
         &self,
+        service: &dyn Evals,
         host: &dyn Batches,
         id: u64,
         work: &Frozen,
         candidate: Candidate,
     ) -> Result<Receipt> {
-        let (commit, place) = match candidate {
-            Candidate::Checked(receipt) => {
-                ensure!(
-                    receipt.eval == work.eval,
-                    "The saved check belongs to a different eval"
-                );
-                return Ok(receipt);
-            }
-            Candidate::Check { commit, place } => (commit, place),
+        let task = TaskId(work.attempt.task);
+        let job = EvalJob {
+            commit: candidate.commit,
+            tree: candidate.tree,
+            commands: work.eval.commands.clone(),
+            reading: work.eval.reading.clone(),
+            environment: Some(service.environment().clone()),
+            needs_build: false,
         };
-        let mut receipt = Receipt {
-            commit,
-            eval: work.eval.clone(),
-            failure: None,
+        let logged = self.book().receipts.get(&job.commit).cloned();
+        let previous = candidate.checked.or_else(|| logged.clone());
+        let receipt = if candidate.published {
+            previous.context("Published batch missing a receipt")?
+        } else if let Some(saved) = previous.filter(|r| r.matches(&job, service.environment())) {
+            saved
+        } else {
+            let pending = service.submit(job.clone()).await?;
+            let receipt = service
+                .receipt(pending)
+                .await?
+                .context("The eval was cancelled")?;
+            ensure!(
+                receipt.matches(&job, service.environment()) && receipt.settings.is_some(),
+                "The runner answered a different eval"
+            );
+            receipt
         };
-        for (n, command) in work.eval.commands.iter().enumerate() {
-            let log = self
-                .evals
-                .join(format!("batch-{id}-{}-{n}.log", work.attempt.task));
-            let check = self
-                .host
-                .checker
-                .check(CheckJob {
-                    command,
-                    workspace: &self.line.workspace,
-                    worktree: &place.folder,
-                    cwd: &place.root,
-                    log: &log,
-                })
-                .await?;
-            if !check.passed {
-                receipt.failure = Some(FailedCheck {
-                    command: command.clone(),
-                    ending: check.ending,
-                    log,
-                });
-                break;
-            }
+        ensure!(
+            receipt.final_answer() && receipt.matches(&job, &receipt.environment),
+            "Invalid candidate receipt"
+        );
+        if logged.as_ref() != Some(&receipt) {
+            self.record(RunEvent::EvalRecorded {
+                task,
+                receipt: Box::new(receipt.clone()),
+            })?;
         }
         host.checked(&self.line, id, &receipt).await?;
         Ok(receipt)
@@ -243,16 +273,27 @@ impl Inner {
             !candidates.is_empty() && candidates.len() <= sources.len(),
             "Invalid candidate count"
         );
-        std::fs::create_dir_all(&self.evals)?;
+        let checking = sources
+            .iter()
+            .take(candidates.len())
+            .map(|s| TaskId(s.attempt.task))
+            .collect::<Vec<_>>();
+        if self.book().batches.checking != checking {
+            self.record(RunEvent::BatchChecking { tasks: checking })?;
+        }
+        let service = self.service()?;
         let checks = futures::future::join_all(
             sources
                 .iter()
                 .zip(candidates)
-                .map(|(source, c)| self.check_one(host, id, source, c)),
+                .map(|(source, c)| self.check_one(service.as_ref(), host, id, source, c)),
         )
         .await;
         let receipts = checks.into_iter().collect::<Result<Vec<_>>>()?;
-        let n = receipts.iter().take_while(|r| r.failure.is_none()).count();
+        let n = receipts
+            .iter()
+            .take_while(|r| !matches!(r.outcome, Outcome::Failed { .. }))
+            .count();
         let (passed, tail) = receipts.split_at(n);
         if approval
             && let Some(check) = passed.first()
@@ -296,7 +337,14 @@ impl Inner {
                     "The published commit differs from its receipt"
                 );
                 let task = TaskId(source.attempt.task);
-                results.push(RunEvent::EvalPassed { task });
+                results.push(match &receipt.outcome {
+                    Outcome::TimedOut { command, log, .. } => RunEvent::EvalTimedOut {
+                        task,
+                        command: command.clone(),
+                        log: log.clone(),
+                    },
+                    _ => RunEvent::EvalPassed { task },
+                });
                 results.push(RunEvent::Landed {
                     task,
                     commit: Some(member.commit),
@@ -304,33 +352,37 @@ impl Inner {
                 });
             }
         }
-        let failure = tail
-            .first()
-            .and_then(|r| r.failure.as_ref())
-            .zip(sources.get(n));
-        if let Some((failed, source)) = failure {
+        let failure = if let Some((
+            Outcome::Failed {
+                command,
+                ending,
+                log,
+            },
+            source,
+        )) = tail.first().map(|r| &r.outcome).zip(sources.get(n))
+        {
             results.push(RunEvent::EvalFailed {
                 task: TaskId(source.attempt.task),
-                command: failed.command.clone(),
-                ending: failed.ending.clone(),
-                log: failed.log.clone(),
+                command: command.clone(),
+                ending: ending.clone(),
+                log: log.clone(),
             });
-        }
+            Some((command, source))
+        } else {
+            None
+        };
         let next = if failure.is_some() {
             (window / 2).max(1)
-        } else if n == sources.len() {
+        } else if n == sources.len() && passed.iter().all(|r| r.outcome == Outcome::Passed) {
             window.saturating_add(1)
         } else {
             window
         };
         self.finish_batch(next, results)?;
-        if let Some((failed, source)) = failure {
+        if let Some((command, source)) = failure {
             let task = TaskId(source.attempt.task);
-            if self.book().failures(task, &failed.command) >= FAILURES {
-                self.fail(
-                    task,
-                    format!("`{}` failed {FAILURES} times", failed.command),
-                )?;
+            if self.book().failures(task, command) >= FAILURES {
+                self.fail(task, format!("`{command}` failed {FAILURES} times"))?;
             }
         }
         for source in sources.iter().take(n) {

@@ -28,7 +28,7 @@ impl Measurements {
         Some(*times.select_nth_unstable(rank - 1).1)
     }
 
-    /// Only measured evals strictly under the fast limit can go fast.
+    /// New evals and those strictly under the fast limit can go fast.
     /// The runner supplies its actual digest even if the job left it open.
     pub fn queue(
         &self,
@@ -39,7 +39,7 @@ impl Measurements {
         if !job.needs_build
             && self
                 .p95(&job.commands, environment)
-                .is_some_and(|time| time < fast_limit)
+                .is_none_or(|time| time < fast_limit)
         {
             Queue::Fast
         } else {
@@ -53,18 +53,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_measured_eval_under_the_limit_without_a_build_folder_goes_fast() {
+    fn an_eval_starts_fast_and_moves_with_its_measured_time() {
         let mut job = EvalJob {
             commit: "one".into(),
             tree: "first".into(),
             commands: vec!["echo one".into(), "echo two".into()],
+            reading: vec![],
             environment: None,
             needs_build: false,
         };
         let env = EnvironmentDigest("one".into());
         let limit = Duration::from_secs(10);
         let mut times = Measurements::default();
-        assert_eq!(times.queue(&job, &env, limit), Queue::Slow);
+        assert_eq!(times.queue(&job, &env, limit), Queue::Fast);
         times.record(&job.commands, &env, limit);
         for _ in 0..18 {
             times.record(&job.commands, &env, Duration::from_secs(1));
@@ -82,6 +83,6 @@ mod tests {
         assert_eq!(times.queue(&job, &env, limit), Queue::Slow);
         job.needs_build = false;
         job.commands.reverse();
-        assert_eq!(times.queue(&job, &env, limit), Queue::Slow);
+        assert_eq!(times.queue(&job, &env, limit), Queue::Fast);
     }
 }

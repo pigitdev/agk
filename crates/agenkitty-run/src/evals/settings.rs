@@ -12,6 +12,9 @@ use super::EnvironmentDigest;
 /// commands only. A command can write anything it sees to its log.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalSettings {
+    /// The public toolchain name and version.
+    #[serde(default)]
+    pub toolchain: String,
     /// Run this shell command once in each slot before its first eval.
     pub setup: Option<String>,
     /// The environment supplied to the shells, including setup. Set PATH
@@ -31,6 +34,7 @@ pub struct LocalSettings {
 impl Default for LocalSettings {
     fn default() -> Self {
         Self {
+            toolchain: "sh".into(),
             setup: None,
             environment: BTreeMap::new(),
             keep: Vec::new(),
@@ -43,6 +47,22 @@ impl Default for LocalSettings {
 }
 
 impl LocalSettings {
+    /// Only public platform facts enter the log. No shell values or setup text.
+    #[must_use]
+    pub fn public(&self) -> super::RunnerSettings {
+        super::RunnerSettings {
+            environment: BTreeMap::from([
+                ("os".into(), std::env::consts::OS.into()),
+                ("arch".into(), std::env::consts::ARCH.into()),
+            ]),
+            toolchain: self.toolchain.clone(),
+            fast_slots: self.fast_slots,
+            slow_slots: self.slow_slots,
+            fast_limit: self.fast_limit,
+            slow_limit: self.slow_limit,
+        }
+    }
+
     /// Hash the settings as one Git blob without writing it. Use a sorted
     /// environment and run outside the caller's repository so its object
     /// format and the order in which values were set don't change the key.
@@ -83,7 +103,7 @@ impl LocalSettings {
                 "Invalid setup command"
             );
         }
-        let bytes = serde_json::to_vec(self)?;
+        let bytes = serde_json::to_vec(&(self, self.public()))?;
         let mut child = Command::new("git")
             .args(["hash-object", "--stdin"])
             .current_dir("/")

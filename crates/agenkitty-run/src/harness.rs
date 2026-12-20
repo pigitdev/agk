@@ -245,6 +245,25 @@ pub struct CheckRun {
 
 /// Runs checks, for as long as each takes.
 pub trait Checker: Send + Sync {
+    /// The settings of the local slots this checker uses.
+    fn settings(&self) -> crate::evals::LocalSettings {
+        crate::evals::LocalSettings::default()
+    }
+
+    /// Stop the whole command at the deadline. None means time ran out.
+    fn within<'a>(
+        &'a self,
+        job: CheckJob<'a>,
+        remaining: std::time::Duration,
+    ) -> BoxFuture<'a, Result<Option<CheckRun>>> {
+        Box::pin(async move {
+            tokio::time::timeout(remaining, self.check(job))
+                .await
+                .ok()
+                .transpose()
+        })
+    }
+
     fn check<'a>(&'a self, job: CheckJob<'a>) -> BoxFuture<'a, Result<CheckRun>>;
 }
 

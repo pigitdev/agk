@@ -23,6 +23,9 @@ pub(crate) struct Begun {
 /// A run's state.
 #[derive(Debug, Default)]
 pub(crate) struct Book {
+    /// The task an agent began while its preceding task was under check.
+    ahead: BTreeMap<AgentId, TaskId>,
+    pub(super) receipts: BTreeMap<String, crate::Receipt>,
     pub(super) batches: super::batches::Queue,
     pub(super) landings: Vec<super::changes::Landing>,
     pub begun: Option<Begun>,
@@ -55,6 +58,7 @@ pub(crate) struct AgentBook {
 
 #[derive(Debug)]
 pub(crate) struct TaskBook {
+    unchecked: bool,
     pub new: NewTask,
     pub todos: Vec<super::Todo>,
     pub last_todo: u32,
@@ -196,10 +200,19 @@ impl Book {
                     }
                 }
             }
+            RunEvent::BatchChecking { tasks } => {
+                self.batches.checking.clone_from(tasks);
+                for task in tasks {
+                    if let Some(agent) = self.task(*task).and_then(|t| t.agent) {
+                        self.advance(agent);
+                    }
+                }
+            }
             RunEvent::BatchApproved { commit } => self.batches.approved = Some(commit.clone()),
             RunEvent::BatchFinished { window, results } => {
                 self.batches.window = *window;
                 self.batches.approved = None;
+                self.batches.checking.clear();
                 for id in self.batches.active.drain(..) {
                     if let Some(t) = self.tasks.get_mut(&id) {
                         t.phase = Phase::Evaluating;
@@ -331,6 +344,7 @@ impl Book {
                 self.tasks.insert(
                     *task,
                     TaskBook {
+                        unchecked: false,
                         new: new.clone(),
                         agent: None,
                         todos: Vec::new(),
@@ -377,6 +391,7 @@ impl Book {
                 }
             }
             RunEvent::TaskDropped { task } => {
+                self.ahead.retain(|_, t| t != task);
                 if let Some(book) = self.tasks.get_mut(task) {
                     book.phase = Phase::Dropped;
                     book.card = None;
@@ -397,6 +412,7 @@ impl Book {
                 {
                     agent.queue.push(*task);
                 }
+                self.advance(*agent);
             }
             RunEvent::TurnStarted {
                 through,
@@ -453,6 +469,7 @@ impl Book {
                 }
             }
             RunEvent::Completed { task, .. } => {
+                self.ahead.retain(|_, t| t != task);
                 if let Some(entry) = self.tasks.get_mut(task)
                     && entry.phase == Phase::Completing
                 {
@@ -461,7 +478,11 @@ impl Book {
                     entry.phase = Phase::Evaluating;
                 }
             }
-            RunEvent::EvalPassed { task } => {
+            RunEvent::EvalRecorded { receipt, .. } => {
+                self.receipts
+                    .insert(receipt.commit.clone(), *receipt.clone());
+            }
+            RunEvent::EvalPassed { task } | RunEvent::EvalTimedOut { task, .. } => {
                 if self
                     .task(*task)
                     .is_some_and(|t| t.phase == Phase::Evaluating)
@@ -471,6 +492,7 @@ impl Book {
                 if let Some(task) = self.tasks.get_mut(task)
                     && task.phase == Phase::Evaluating
                 {
+                    task.unchecked = matches!(event, RunEvent::EvalTimedOut { .. });
                     task.phase = Phase::Landing;
                 }
             }
@@ -670,6 +692,7 @@ impl Book {
             RunEvent::TurnEnded { task, .. }
             | RunEvent::Back { task, .. }
             | RunEvent::Completed { task, .. }
+            | RunEvent::EvalTimedOut { task, .. }
             | RunEvent::EvalPassed { task }
             | RunEvent::EvalFailed { task, .. }
             | RunEvent::Landed { task, .. }
@@ -689,6 +712,7 @@ impl Book {
     /// when the agent that ended had worked on it.
     fn end(&mut self, agent: AgentId, saved: Option<&str>) {
         let open = self.open_try(agent);
+        self.ahead.remove(&agent);
         let Some(book) = self.agents.get_mut(&agent) else {
             return;
         };
@@ -836,10 +860,28 @@ impl Book {
         })
     }
 
-    /// The task the agent is on: the first assigned to it that isn't over.
+    // One working folder, one turn. A frozen predecessor may need another
+    // turn but it never displaces a successor while that successor writes.
+    fn advance(&mut self, agent: AgentId) {
+        let mut held = self.held(agent).into_iter();
+        if let Some(front) = held.next()
+            && self.batches.checking.contains(&front)
+            && let Some(next) = held.next()
+            && self.task(next).is_some_and(|t| t.phase == Phase::Queued)
+        {
+            self.ahead.insert(agent, next);
+        }
+    }
+
+    /// The task whose turn owns the agent, or the oldest task it still holds.
     pub(crate) fn current(&self, agent: AgentId) -> Option<TaskId> {
         if self.direct.held(agent) {
             return None;
+        }
+        if let Some(next) = self.ahead.get(&agent)
+            && self.holds(agent, *next)
+        {
+            return Some(*next);
         }
         self.agents.get(&agent)?.queue.iter().copied().find(|task| {
             self.tasks
@@ -880,6 +922,7 @@ impl Book {
                 .tasks
                 .iter()
                 .map(|(id, task)| TaskStatus {
+                    unchecked: task.unchecked,
                     id: *id,
                     sentence: task.new.sentence.clone(),
                     goal: task.new.goal.clone(),
@@ -1021,27 +1064,97 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_keeps_the_agents_new_turn_ahead_of_a_failed_check() {
+        let agent_id = AgentId(1);
+        let first = TaskId(1);
+        let next = TaskId(2);
+        let mut book = Book::read([
+            agent(),
+            task(1),
+            task(2),
+            RunEvent::Assigned {
+                task: first,
+                agent: agent_id,
+            },
+            started(1, 1),
+            RunEvent::TurnEnded {
+                task: first,
+                goal: Goal::Met,
+            },
+            RunEvent::Completed {
+                task: first,
+                commit: Some("one".into()),
+            },
+            RunEvent::BatchStarted {
+                tasks: vec![first],
+                number: 1,
+            },
+            RunEvent::BatchChecking { tasks: vec![first] },
+            RunEvent::Assigned {
+                task: next,
+                agent: agent_id,
+            },
+            started(2, 1),
+            RunEvent::BatchFinished {
+                window: 2,
+                results: vec![],
+            },
+            RunEvent::EvalFailed {
+                task: first,
+                command: "check".into(),
+                ending: "exit 1".into(),
+                log: "out".into(),
+            },
+            RunEvent::Resumed,
+        ]);
+        assert_eq!(book.current(agent_id), Some(next));
+        assert_eq!(book.step(next), Some(Step::Turn));
+        book.apply(&started(2, 1));
+        book.apply(&RunEvent::TurnEnded {
+            task: next,
+            goal: Goal::Met,
+        });
+        book.apply(&RunEvent::Completed {
+            task: next,
+            commit: Some("two".into()),
+        });
+        assert_eq!(book.current(agent_id), Some(first));
+        assert_eq!(book.step(first), Some(Step::Turn));
+        assert!(book.window().is_empty());
+    }
+
+    // Each candidate in a window has a different agent's folder.
+    fn frozen(id: u32) -> [RunEvent; 6] {
+        let RunEvent::AgentAdded { mut new, .. } = agent() else {
+            unreachable!()
+        };
+        new.name = format!("Agent {id}");
+        let agent = AgentId(id);
+        let added = task(id);
+        let task = TaskId(id);
+        [
+            RunEvent::AgentAdded { agent, new },
+            added,
+            RunEvent::Assigned { task, agent },
+            RunEvent::TurnStarted {
+                through: 0,
+                task,
+                attempt: 1,
+                agent,
+                thread: format!("task-{id}"),
+            },
+            RunEvent::TurnEnded {
+                task,
+                goal: Goal::Met,
+            },
+            RunEvent::Completed { task, commit: None },
+        ]
+    }
+
+    #[test]
     fn a_restart_finishes_each_result_of_a_split_batch_once() -> anyhow::Result<()> {
         use crate::run::log::RunLog;
-        let mut lines = vec![agent()];
-        for id in 1..=3 {
-            lines.extend([
-                task(id),
-                RunEvent::Assigned {
-                    task: TaskId(id),
-                    agent: AgentId(1),
-                },
-                started(id, 1),
-                RunEvent::TurnEnded {
-                    task: TaskId(id),
-                    goal: Goal::Met,
-                },
-                RunEvent::Completed {
-                    task: TaskId(id),
-                    commit: None,
-                },
-            ]);
-        }
+        let mut lines = (1..=3).flat_map(frozen).collect::<Vec<_>>();
         lines.push(RunEvent::BatchStarted {
             tasks: vec![TaskId(1), TaskId(2), TaskId(3)],
             number: 1,
@@ -1084,23 +1197,7 @@ mod tests {
 
     #[test]
     fn the_window_keeps_completion_order_and_only_one_commit_goes_to_the_person() {
-        let mut book = Book::read([agent()]);
-        for id in [3, 1, 2, 4, 5] {
-            book.apply(&task(id));
-            book.apply(&RunEvent::Assigned {
-                task: TaskId(id),
-                agent: AgentId(1),
-            });
-            book.apply(&started(id, 1));
-            book.apply(&RunEvent::TurnEnded {
-                task: TaskId(id),
-                goal: Goal::Met,
-            });
-            book.apply(&RunEvent::Completed {
-                task: TaskId(id),
-                commit: None,
-            });
-        }
+        let mut book = Book::read([3, 1, 2, 4, 5].into_iter().flat_map(frozen));
         assert_eq!(book.window(), [3, 1, 2, 4].map(TaskId));
         book.apply(&RunEvent::ApprovalRequired { task: TaskId(1) });
         assert_eq!(book.window(), [TaskId(3)]);

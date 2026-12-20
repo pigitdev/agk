@@ -40,6 +40,8 @@ pub mod run;
 mod workspaces;
 
 #[cfg(not(target_arch = "wasm32"))]
+pub use evals::{Evals, Receipt};
+#[cfg(not(target_arch = "wasm32"))]
 pub use git_worktrees::GitWorktrees;
 #[cfg(not(target_arch = "wasm32"))]
 pub use harness::{
@@ -52,7 +54,7 @@ pub use memory::{Call, MemoryWorkspaces};
 pub use run::{OwnStep, RunTool, SteerId, Stopping};
 #[cfg(not(target_arch = "wasm32"))]
 pub use workspaces::{
-    Attempt, Batches, Candidate, Completed, DirectAttempt, DirectSave, DirectWorkspaces,
-    FailedCheck, Frozen, History, HostLog, HostRecord, Keep, Landed, Line, LineStart, Published,
-    Receipt, Staged, Working, Workspace, Workspaces,
+    Attempt, Batches, Candidate, Completed, DirectAttempt, DirectSave, DirectWorkspaces, Frozen,
+    History, HostLog, HostRecord, Keep, Landed, Line, LineStart, Published, Staged, Working,
+    Workspace, Workspaces,
 };

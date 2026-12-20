@@ -1,7 +1,7 @@
 //! One writer per folder. A restart learns the times as it reads the
 //! receipts, so neither the queue nor a pass depends on a second file.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;
@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, ensure};
 
-use super::{EnvironmentDigest, EvalJob, Measurements, Outcome, Receipt};
+use super::{EnvironmentDigest, EvalJob, Measurements, Receipt};
 
 struct Writer(File);
 
@@ -24,7 +24,7 @@ impl Drop for Writer {
 pub(super) struct Receipts {
     writer: Arc<Writer>,
     writable: bool,
-    passes: HashMap<String, HashSet<Vec<String>>>,
+    answers: HashMap<String, Vec<Receipt>>,
     pub times: Measurements,
 }
 
@@ -43,7 +43,7 @@ impl Receipts {
         let mut receipts = Self {
             writer: writer.clone(),
             writable: true,
-            passes: HashMap::new(),
+            answers: HashMap::new(),
             times: Measurements::default(),
         };
         let mut offset = 0;
@@ -83,18 +83,18 @@ impl Receipts {
     fn remember(&mut self, receipt: &Receipt) {
         self.times
             .record(&receipt.commands, &receipt.environment, receipt.elapsed);
-        if receipt.outcome == Outcome::Passed {
-            self.passes
-                .entry(receipt.tree.clone())
-                .or_default()
-                .insert(receipt.commands.clone());
-        }
+        self.answers
+            .entry(receipt.commit.clone())
+            .or_default()
+            .push(receipt.clone());
     }
 
-    pub fn passed(&self, job: &EvalJob) -> bool {
-        self.passes
-            .get(&job.tree)
-            .is_some_and(|commands| commands.contains(&job.commands))
+    pub fn find(&self, job: &EvalJob, environment: &EnvironmentDigest) -> Option<&Receipt> {
+        self.answers
+            .get(&job.commit)?
+            .iter()
+            .rev()
+            .find(|r| r.matches(job, environment))
     }
 
     pub async fn add(&mut self, receipt: &Receipt) -> Result<()> {

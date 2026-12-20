@@ -52,7 +52,7 @@ pub async fn start(
     host: RunHost,
     start: RunStart,
 ) -> Result<(RunHandle, BoxFuture<'static, Result<()>>)> {
-    begin(host, start, None).await
+    begin(host, start, None, None).await
 }
 
 /// Start a run with the host that answers its agents' questions.
@@ -62,13 +62,29 @@ pub async fn start_with_answerer(
     start: RunStart,
     answerer: Arc<dyn super::Answerer>,
 ) -> Result<(RunHandle, BoxFuture<'static, Result<()>>)> {
-    begin(host, start, Some(answerer)).await
+    begin(host, start, Some(answerer), None).await
+}
+
+/// Start a run with an eval service chosen by its host. Without one, a
+/// batch uses local slots and the host's checker.
+pub async fn start_with_evals(
+    host: RunHost,
+    start: RunStart,
+    answerer: Option<Arc<dyn super::Answerer>>,
+    evals: Arc<dyn crate::Evals>,
+) -> Result<(RunHandle, BoxFuture<'static, Result<()>>)> {
+    ensure!(
+        host.workspaces.batches().is_some(),
+        "An eval service needs pinned candidates"
+    );
+    begin(host, start, answerer, Some(evals)).await
 }
 
 async fn begin(
     host: RunHost,
     start: RunStart,
     answerer: Option<Arc<dyn super::Answerer>>,
+    service: Option<Arc<dyn crate::Evals>>,
 ) -> Result<(RunHandle, BoxFuture<'static, Result<()>>)> {
     let log = RunLog::new(start.log.clone());
     let mut book = Book::read(log.read()?);
@@ -144,7 +160,9 @@ async fn begin(
         .log
         .parent()
         .map_or_else(|| PathBuf::from("evals"), |folder| folder.join("evals"));
-    let inner = Arc::new(Inner::new(host, line, session, log, evals, book, answerer));
+    let mut inner = Inner::new(host, line, session, log, evals, book, answerer);
+    inner.service = service;
+    let inner = Arc::new(inner);
     inner.tell();
     let waiting = inner.book().waiting();
     for read in waiting {

@@ -35,6 +35,7 @@ pub(crate) struct Inner {
     pub log: RunLog,
     /// Where the eval's output goes.
     pub evals: PathBuf,
+    pub(super) service: Option<Arc<dyn crate::Evals>>,
     book: Mutex<Told>,
     pub(super) updates: tokio::sync::watch::Sender<()>,
     /// One eval runs at a time across the run.
@@ -81,6 +82,7 @@ impl Inner {
             session,
             log,
             evals,
+            service: None,
             updates: tokio::sync::watch::channel(()).0,
             book: Mutex::new(Told { book, changes: 0 }),
             evaluating: Turn::new(()),
@@ -266,24 +268,53 @@ pub(crate) async fn drive(inner: Arc<Inner>, mut wake: mpsc::UnboundedReceiver<(
     let mut running: HashSet<AgentId> = HashSet::new();
     let mut workers = FuturesUnordered::new();
     let mut handled = true;
+    let batches = inner.host.workspaces.batches().is_some();
+    let mut landing = false;
+    let mut changed = inner.updates.subscribe();
     loop {
         let direct = inner.book().direct.ready(&running, inner.holding());
         for agent in direct {
             running.insert(agent);
             let shared = inner.clone();
             workers.push(
-                async move { (agent, None, Ok(super::direct::work(shared, agent).await)) }.boxed(),
+                async move {
+                    (
+                        Some(agent),
+                        None,
+                        Ok(super::direct::work(shared, agent).await),
+                    )
+                }
+                .boxed(),
             );
         }
         if !inner.holding() {
+            if batches && !landing {
+                let first = {
+                    let book = inner.book();
+                    book.batches
+                        .active
+                        .first()
+                        .copied()
+                        .or_else(|| book.window().first().copied())
+                };
+                if let Some(task) = first {
+                    let run = inner.clone();
+                    landing = true;
+                    workers
+                        .push(async move { (None, Some(task), Ok(run.batch(task).await)) }.boxed());
+                }
+            }
             let ready = inner.book().ready(&running);
             for (agent, task) in ready {
+                if batches && matches!(inner.book().step(task), Some(Step::Eval | Step::Land)) {
+                    continue;
+                }
                 running.insert(agent);
                 let (worker, abort) = futures::future::abortable(work(inner.clone(), agent, task));
                 inner.workers().insert(task, Worker { agent, abort });
                 workers.push(
                     worker
-                        .map(move |result| (agent, Some(task), result))
+                        .map(move |result| (Some(agent), Some(task), result))
                         .boxed(),
                 );
             }
@@ -292,18 +323,20 @@ pub(crate) async fn drive(inner: Arc<Inner>, mut wake: mpsc::UnboundedReceiver<(
             inner.asks().clear();
             return Ok(());
         }
-        let next = if workers.is_empty() {
-            Either::Right(wake.next().await)
-        } else if !handled {
-            Either::Left(workers.next().await)
-        } else {
-            match futures::future::select(workers.next(), wake.next()).await {
-                Either::Left((done, _)) => Either::Left(done),
-                Either::Right((woke, _)) => Either::Right(woke),
-            }
+        let next = tokio::select! {
+            done=workers.next(),if !workers.is_empty()=>Either::Left(done),
+            woke=wake.next(),if handled=>Either::Right(woke),
+            // Staging releases an agent before the receipt arrives.
+            _=changed.changed(),if landing=>continue,
         };
         match next {
-            Either::Left(Some((agent, task, result))) => {
+            Either::Left(Some((None, _, result))) => {
+                landing = false;
+                if let Ok(done) = result {
+                    done?;
+                }
+            }
+            Either::Left(Some((Some(agent), task, result))) => {
                 running.remove(&agent);
                 let Some(task) = task else {
                     if let Ok(done) = result {
@@ -368,8 +401,7 @@ async fn work(inner: Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
         match step {
             Step::Turn => turn(&inner, agent, task).await?,
             Step::Complete => complete(&inner, task).await?,
-            Step::Eval if inner.host.workspaces.batches().is_some() => inner.batch(task).await?,
-            Step::Land if !inner.book().batches.active.is_empty() => inner.batch(task).await?,
+            Step::Eval | Step::Land if inner.host.workspaces.batches().is_some() => return Ok(()),
             Step::Eval => eval(&inner, task).await?,
             Step::Land => land(&inner, task).await?,
         }
@@ -607,14 +639,24 @@ async fn eval(inner: &Inner, task: TaskId) -> Result<()> {
         let run = inner
             .host
             .checker
-            .check(CheckJob {
-                command,
-                workspace: &inner.line.workspace,
-                worktree: &place.folder,
-                cwd: &place.root,
-                log: &log,
-            })
+            .within(
+                CheckJob {
+                    command,
+                    workspace: &inner.line.workspace,
+                    worktree: &place.folder,
+                    cwd: &place.root,
+                    log: &log,
+                },
+                inner.host.checker.settings().slow_limit,
+            )
             .await?;
+        let Some(run) = run else {
+            return inner.record(RunEvent::EvalTimedOut {
+                task,
+                command: command.clone(),
+                log,
+            });
+        };
         if run.passed {
             continue;
         }

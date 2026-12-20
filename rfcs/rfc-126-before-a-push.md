@@ -21,14 +21,18 @@ The host may hear that request twice. A timeout leaves a debt.
 
 ## Finding the break
 
-Start with the last passing round, or the original base. Check that
-commit with the eval that failed. Try unchecked tasks first, then
+For the suite, start with the last passing round or the original base.
+For an owed eval, start with the commit of the task that owes it. The
+task may have added the test itself. If the eval fails there, name that
+task. If it passes, search only the tasks that landed after it.
+
+From a passing start, try unchecked tasks first, then
 divide the remaining interval in two. `Batches::revision` names a
 commit, its tree, first parent and changed paths. Its evaluator can
 install those commits as well as frozen candidates.
 
 The search assumes one change from passing to failing in the interval.
-It names a task only if the same command fails there and the parent
+For a later break it names a task only if the same command fails there and the parent
 passes. A timeout, another failure or a failing base can leave the
 cause unknown. `round_finished` keeps the result. A restart asking for
 the same key follows the same path using the answers already on file.

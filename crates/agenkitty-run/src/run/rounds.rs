@@ -201,14 +201,20 @@ impl RunHandle {
                     }
                 }
                 Outcome::Failed { command, log, .. } => {
-                    failure.get_or_insert((eval, command, log));
+                    failure.get_or_insert((member, eval, command, log));
                 }
                 Outcome::TimedOut { command, .. } => timeout = Some(command),
                 Outcome::Cancelled => anyhow::bail!("Round cancelled"),
             }
         }
-        let result = if let Some((eval, command, log)) = failure {
-            let task = self.bisect(&round, service, eval, &command).await?;
+        let result = if let Some((owner, eval, command, log)) = failure {
+            let task = round
+                .bisect(owner, &command, async |id: &str| {
+                    let rev = self.revision(Some(id)).await?;
+                    let outcome = self.probe(&round, service, &rev, eval).await?;
+                    Ok((outcome, rev.parent))
+                })
+                .await?;
             RoundResult::Failed { task, command, log }
         } else if let Some(command) = timeout {
             RoundResult::TimedOut { command }
@@ -278,54 +284,6 @@ impl RunHandle {
         Ok(outcome)
     }
 
-    async fn bisect(
-        &self,
-        round: &Round,
-        service: &dyn Evals,
-        eval: &Eval,
-        command: &str,
-    ) -> Result<Option<TaskId>> {
-        let history = round
-            .members
-            .get(round.covered..)
-            .context("Missing round history")?;
-        if history.is_empty() {
-            return Ok(None);
-        }
-        let base = self.revision(Some(&round.base)).await?;
-        if self.probe(round, service, &base, eval).await? != Outcome::Passed {
-            return Ok(None);
-        }
-        let (mut lo, mut hi) = (0, history.len());
-        let mut suspects = history
-            .iter()
-            .enumerate()
-            .filter_map(|(i, m)| m.owed.is_some().then_some(i));
-        while lo < hi {
-            let mid = suspects
-                .find(|&i| i >= lo && i < hi)
-                .unwrap_or(lo + (hi - lo) / 2);
-            let rev = self.revision(Some(&history[mid].commit)).await?;
-            match self.probe(round, service, &rev, eval).await? {
-                Outcome::Passed => lo = mid + 1,
-                Outcome::Failed { command: c, .. } if c == command => hi = mid,
-                _ => return Ok(None),
-            }
-        }
-        let Some(member) = history.get(lo) else {
-            return Ok(None);
-        };
-        let bad = self.revision(Some(&member.commit)).await?;
-        let Some(parent) = bad.parent else {
-            return Ok(None);
-        };
-        let before = self.revision(Some(&parent)).await?;
-        Ok(
-            (self.probe(round, service, &before, eval).await? == Outcome::Passed)
-                .then_some(member.task),
-        )
-    }
-
     /// Hold the line through the handoff and check the tip once more.
     pub async fn push(&self, key: &str, host: &dyn Push) -> Result<()> {
         let _landing = self.inner.landing.lock().await;
@@ -347,5 +305,145 @@ impl RunHandle {
             "The tip or runner changed after the round"
         );
         host.publish(self.line(), &r).await
+    }
+}
+
+impl Round {
+    async fn bisect(
+        &self,
+        owner: Option<&Member>,
+        command: &str,
+        mut probe: impl AsyncFnMut(&str) -> Result<(Outcome, Option<String>)>,
+    ) -> Result<Option<TaskId>> {
+        // A task can add the very test it owes. Earlier revisions say
+        // nothing about whether that test ever passed.
+        let history = if let Some(member) = owner {
+            match probe(&member.commit).await?.0 {
+                Outcome::Failed { .. } => return Ok(Some(member.task)),
+                Outcome::Passed => (),
+                _ => return Ok(None),
+            }
+            let index = self
+                .members
+                .iter()
+                .position(|m| m.task == member.task)
+                .context("Missing owner of an owed eval")?;
+            &self.members[index + 1..]
+        } else {
+            let history = self
+                .members
+                .get(self.covered..)
+                .context("Missing round history")?;
+            if history.is_empty() || probe(&self.base).await?.0 != Outcome::Passed {
+                return Ok(None);
+            }
+            history
+        };
+        let (mut lo, mut hi) = (0, history.len());
+        let mut suspects = history
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| m.owed.is_some().then_some(i));
+        let mut bad = None;
+        while lo < hi {
+            let mid = suspects
+                .find(|&i| i >= lo && i < hi)
+                .unwrap_or(lo + (hi - lo) / 2);
+            let member = &history[mid];
+            let (outcome, parent) = probe(&member.commit).await?;
+            match outcome {
+                Outcome::Passed => lo = mid + 1,
+                Outcome::Failed { command: c, .. } if c == command => {
+                    hi = mid;
+                    bad = parent.map(|p| (member.task, p));
+                }
+                _ => return Ok(None),
+            }
+        }
+        let Some((task, parent)) = bad else {
+            return Ok(None);
+        };
+        Ok((probe(&parent).await?.0 == Outcome::Passed).then_some(task))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round() -> Round {
+        let suite = Eval {
+            commands: vec!["suite".into()],
+            reading: vec![],
+        };
+        Round {
+            key: "first".into(),
+            commit: "4".into(),
+            base: "0".into(),
+            suite,
+            environment: EnvironmentDigest("runner".into()),
+            covered: 0,
+            members: (1..=4)
+                .map(|id| Member {
+                    task: TaskId(id),
+                    commit: id.to_string(),
+                    title: format!("Task {id}"),
+                    owed: (id == 2).then(|| Eval {
+                        commands: vec!["test".into()],
+                        reading: vec![],
+                    }),
+                })
+                .collect(),
+            receipts: vec![],
+            result: None,
+        }
+    }
+
+    async fn search(owner: bool, fails_at: u32) -> Result<(Option<TaskId>, Vec<u32>)> {
+        let round = round();
+        let mut probes = Vec::new();
+        let task = round
+            .bisect(
+                owner.then_some(&round.members[1]),
+                "test",
+                async |id: &str| {
+                    let n = id.parse::<u32>()?;
+                    probes.push(n);
+                    let outcome = if n >= fails_at || (owner && n < 2) {
+                        Outcome::Failed {
+                            command: "test".into(),
+                            ending: "exit 1".into(),
+                            log: "out".into(),
+                        }
+                    } else {
+                        Outcome::Passed
+                    };
+                    Ok((outcome, n.checked_sub(1).map(|i| i.to_string())))
+                },
+            )
+            .await?;
+        Ok((task, probes))
+    }
+
+    #[tokio::test]
+    async fn an_owed_eval_that_never_passed_names_the_task_that_added_it() -> Result<()> {
+        assert_eq!(search(true, 2).await?, (Some(TaskId(2)), vec![2]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_owed_eval_that_passed_on_its_task_finds_the_later_break() -> Result<()> {
+        assert_eq!(search(true, 3).await?, (Some(TaskId(3)), vec![2, 4, 3, 2]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_suite_still_starts_at_the_last_good_commit_and_checks_the_parent() -> Result<()> {
+        assert_eq!(
+            search(false, 3).await?,
+            (Some(TaskId(3)), vec![0, 2, 4, 3, 2])
+        );
+        assert_eq!(search(false, 0).await?, (None, vec![0]));
+        Ok(())
     }
 }

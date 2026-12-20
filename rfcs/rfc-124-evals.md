@@ -133,7 +133,10 @@ a restart which task has the agent.
 The run records `eval_recorded` and gives the receipt to `Batches::checked`
 before asking to publish. A published candidate keeps the answer used
 for that move even across a change of runner. A failure breaks the prefix
-and gives the same agent the output on its next turn. A final timeout
+and gives the same agent the output on its next turn. The run cancels
+checks further along the chain and collects their answers before letting
+another batch use the slots. A cancelled successor has no receipt. The
+run builds it again on the tip that actually landed. A final timeout
 can land. It writes `eval_timed_out` in place of `eval_passed`, leaves
 `TaskStatus::unchecked` set and earns no increase in the window.
 A later round owes the task its own eval.

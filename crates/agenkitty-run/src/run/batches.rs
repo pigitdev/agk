@@ -101,6 +101,49 @@ impl Book {
     }
 }
 
+/// A failure at one position invalidates only the candidates after it.
+/// A later failure can arrive first, so the boundary only moves back.
+struct Position<'a> {
+    index: usize,
+    end: &'a tokio::sync::watch::Sender<usize>,
+}
+
+impl Position<'_> {
+    fn failed(&self) {
+        self.end.send_if_modified(|end| {
+            if self.index + 1 < *end {
+                *end = self.index + 1;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    async fn check(&self, service: &dyn Evals, job: &EvalJob) -> Result<Option<Receipt>> {
+        let mut end = self.end.subscribe();
+        if self.index >= *end.borrow() {
+            return Ok(None);
+        }
+        let pending = service.submit(job.clone()).await?;
+        let mut answer = service.receipt(pending);
+        let receipt = tokio::select! {
+            result = &mut answer => result?,
+            _ = async { let _ = end.wait_for(|n| self.index >= *n).await; } => {
+                service.cancel(pending);
+                answer.await?
+            }
+        };
+        if let Some(r) = &receipt {
+            ensure!(
+                r.matches(job, service.environment()) && r.settings.is_some(),
+                "The runner answered a different eval"
+            );
+        }
+        Ok(receipt)
+    }
+}
+
 impl Inner {
     pub(super) async fn sync_conflict(&self, attempt: Attempt) -> Result<()> {
         let Some(paths) = self.host.workspaces.conflicts(&self.line, attempt).await? else {
@@ -154,7 +197,8 @@ impl Inner {
         id: u64,
         work: &Frozen,
         candidate: Candidate,
-    ) -> Result<Receipt> {
+        position: Position<'_>,
+    ) -> Result<Option<Receipt>> {
         let task = TaskId(work.attempt.task);
         let job = EvalJob {
             commit: candidate.commit,
@@ -167,20 +211,16 @@ impl Inner {
         let logged = self.book().receipts.get(&job.commit).cloned();
         let previous = candidate.checked.or_else(|| logged.clone());
         let receipt = if candidate.published {
-            previous.context("Published batch missing a receipt")?
+            // A cancelled successor has no receipt. The prefix below
+            // must still account for every member up to the failure.
+            previous
         } else if let Some(saved) = previous.filter(|r| r.matches(&job, service.environment())) {
-            saved
+            Some(saved)
         } else {
-            let pending = service.submit(job.clone()).await?;
-            let receipt = service
-                .receipt(pending)
-                .await?
-                .context("The eval was cancelled")?;
-            ensure!(
-                receipt.matches(&job, service.environment()) && receipt.settings.is_some(),
-                "The runner answered a different eval"
-            );
-            receipt
+            position.check(service, &job).await?
+        };
+        let Some(receipt) = receipt else {
+            return Ok(None);
         };
         ensure!(
             receipt.final_answer() && receipt.matches(&job, &receipt.environment),
@@ -193,7 +233,10 @@ impl Inner {
             })?;
         }
         host.checked(&self.line, id, &receipt).await?;
-        Ok(receipt)
+        if matches!(receipt.outcome, Outcome::Failed { .. }) {
+            position.failed();
+        }
+        Ok(Some(receipt))
     }
 
     fn finish_batch(&self, window: usize, results: Vec<RunEvent>) -> Result<()> {
@@ -282,14 +325,30 @@ impl Inner {
             self.record(RunEvent::BatchChecking { tasks: checking })?;
         }
         let service = self.service()?;
-        let checks = futures::future::join_all(
-            sources
-                .iter()
-                .zip(candidates)
-                .map(|(source, c)| self.check_one(service.as_ref(), host, id, source, c)),
-        )
+        let (end, _) = tokio::sync::watch::channel(candidates.len());
+        let checks = futures::future::join_all(sources.iter().zip(candidates).enumerate().map(
+            |(index, (source, c))| {
+                self.check_one(
+                    service.as_ref(),
+                    host,
+                    id,
+                    source,
+                    c,
+                    Position { index, end: &end },
+                )
+            },
+        ))
         .await;
-        let receipts = checks.into_iter().collect::<Result<Vec<_>>>()?;
+        let mut receipts = Vec::new();
+        let mut failed = false;
+        for result in checks {
+            let checked = result?;
+            if !failed {
+                let receipt = checked.context("Missing a receipt before the end of the batch")?;
+                failed = matches!(receipt.outcome, Outcome::Failed { .. });
+                receipts.push(receipt);
+            }
+        }
         let n = receipts
             .iter()
             .take_while(|r| !matches!(r.outcome, Outcome::Failed { .. }))
@@ -391,6 +450,99 @@ impl Inner {
                 .close(&self.line, source.attempt, Keep::Nothing)
                 .await?;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evals::{EnvironmentDigest, JobId, LocalSettings, Queue};
+    use futures::future::BoxFuture;
+    use std::sync::Mutex;
+    use tokio::sync::Notify;
+
+    struct Script {
+        answer: Receipt,
+        pending: Mutex<Vec<bool>>,
+        cancelled: Notify,
+    }
+
+    impl Evals for Script {
+        fn environment(&self) -> &EnvironmentDigest {
+            &self.answer.environment
+        }
+
+        fn submit(&self, job: EvalJob) -> BoxFuture<'_, Result<JobId>> {
+            Box::pin(async move {
+                assert!(self.answer.matches(&job, self.environment()));
+                let mut pending = self.pending.lock().unwrap();
+                pending.push(true);
+                Ok(JobId(pending.len() as u64))
+            })
+        }
+
+        fn receipt(&self, job: JobId) -> BoxFuture<'_, Result<Option<Receipt>>> {
+            Box::pin(async move {
+                if job == JobId(3) {
+                    self.cancelled.notified().await;
+                }
+                let mut pending = self.pending.lock().unwrap();
+                let index = usize::try_from(job.0)? - 1;
+                ensure!(std::mem::take(&mut pending[index]), "Already collected");
+                Ok((job != JobId(3)).then(|| self.answer.clone()))
+            })
+        }
+
+        fn cancel(&self, job: JobId) {
+            assert_eq!(job, JobId(3));
+            self.cancelled.notify_one();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_broken_parent_cancels_and_collects_its_successor_and_leaves_earlier_checks_alone()
+    -> Result<()> {
+        let service = Script {
+            answer: Receipt {
+                commit: "one".into(),
+                tree: "tree".into(),
+                commands: vec!["count".into()],
+                reading: vec![],
+                environment: EnvironmentDigest("script".into()),
+                job: JobId(1),
+                queue: Queue::Fast,
+                settings: Some(LocalSettings::default().public()),
+                elapsed: Duration::ZERO,
+                logs: vec![],
+                outcome: Outcome::Passed,
+            },
+            pending: Mutex::default(),
+            cancelled: Notify::new(),
+        };
+        let job = EvalJob {
+            commit: service.answer.commit.clone(),
+            tree: service.answer.tree.clone(),
+            commands: service.answer.commands.clone(),
+            reading: vec![],
+            environment: Some(service.environment().clone()),
+            needs_build: false,
+        };
+        crate::conformance::same_eval(&service, job.clone()).await?;
+        let (end, _) = tokio::sync::watch::channel(4);
+        let member = |index| Position { index, end: &end };
+        let third = member(2);
+        let mut check = Box::pin(third.check(&service, &job));
+        assert!(futures::poll!(&mut check).is_pending());
+        member(1).failed();
+        member(2).failed();
+        assert!(check.await?.is_none());
+        assert!(member(3).check(&service, &job).await?.is_none());
+        assert_eq!(
+            member(0).check(&service, &job).await?,
+            Some(service.answer.clone())
+        );
+        assert_eq!(*service.pending.lock().unwrap(), [false; 4]);
         Ok(())
     }
 }

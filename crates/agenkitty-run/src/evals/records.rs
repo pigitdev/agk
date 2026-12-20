@@ -8,6 +8,11 @@ use serde::{Deserialize, Serialize};
 /// The run hands off a finished task's eval, then asks how it went.
 /// A job belongs to the answer that took it.
 pub trait Evals: Send + Sync {
+    /// An optional longer budget with its own settings digest for a full round.
+    fn round_runner(&self) -> Option<std::sync::Arc<dyn Evals>> {
+        None
+    }
+
     /// The identity required on receipts from this service.
     fn environment(&self) -> &EnvironmentDigest;
 

@@ -477,6 +477,15 @@ pub struct Published {
     pub files: Vec<PathBuf>,
 }
 
+/// The exact revision on which a check runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Revision {
+    pub commit: String,
+    pub tree: String,
+    pub parent: Option<String>,
+    pub files: Vec<PathBuf>,
+}
+
 /// An id names one ordered group for the lifetime of the line. Repeating
 /// stage after a restart must give the same commits and any saved receipts.
 /// After staging, opening the agent's next task may displace a frozen
@@ -484,6 +493,14 @@ pub struct Published {
 /// Only publish may advance the line. A lost comparison returns None.
 /// Repeating a successful publication returns its original members.
 pub trait Batches: Send + Sync {
+    /// Read the current tip or a pinned revision, including its first parent.
+    fn revision<'a>(
+        &'a self,
+        line: &'a Line,
+        commit: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Revision>>;
+    /// Remove the unchecked mark from this landed revision. Repeatable.
+    fn checked_landing<'a>(&'a self, line: &'a Line, commit: &'a str) -> BoxFuture<'a, Result<()>>;
     fn stage<'a>(
         &'a self,
         line: &'a Line,

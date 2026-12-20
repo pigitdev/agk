@@ -117,6 +117,24 @@ pub(crate) enum RunEvent {
     BatchChecking {
         tasks: Vec<TaskId>,
     },
+    BatchProposed {
+        proposal: Box<super::Proposal>,
+    },
+    RoundStarted {
+        round: Box<super::Round>,
+    },
+    RoundChecked {
+        key: String,
+        receipt: Box<crate::Receipt>,
+    },
+    RoundSettled {
+        key: String,
+        task: TaskId,
+    },
+    RoundFinished {
+        key: String,
+        result: super::RoundResult,
+    },
     BatchApproved {
         commit: String,
     },
@@ -273,6 +291,7 @@ pub(crate) enum Goal {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CardKind {
     /// A task that can't go on without the person: try again, or drop it.
+    Approval,
     Stuck,
     /// A task that failed: try again, or drop it.
     Failed,

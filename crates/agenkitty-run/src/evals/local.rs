@@ -106,8 +106,17 @@ impl LocalEvals {
         })
     }
 
-    pub(crate) fn for_run(slots: Slots, folder: &Path) -> Result<Self> {
-        let mut service = Self::open(&slots.line.workspace, folder, slots.checker.settings())?;
+    pub(crate) fn for_run(slots: Slots, folder: &Path, round: bool) -> Result<Self> {
+        let mut settings = slots.checker.settings();
+        if round {
+            // The slow round must be able to retry the exact commit that
+            // exhausted a task's budget. This is a different runner limit.
+            settings.slow_limit = settings
+                .slow_limit
+                .saturating_mul(2)
+                .max(Duration::from_secs(1800));
+        }
+        let mut service = Self::open(&slots.line.workspace, folder, settings)?;
         Arc::get_mut(&mut service.runner)
             .context("Runner already shared")?
             .slots = Some(slots);

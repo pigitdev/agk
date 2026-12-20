@@ -25,6 +25,7 @@ pub(crate) struct Begun {
 pub(crate) struct Book {
     /// The task an agent began while its preceding task was under check.
     ahead: BTreeMap<AgentId, TaskId>,
+    pub(super) rounds: Vec<super::Round>,
     pub(super) receipts: BTreeMap<String, crate::Receipt>,
     pub(super) batches: super::batches::Queue,
     pub(super) landings: Vec<super::changes::Landing>,
@@ -58,7 +59,7 @@ pub(crate) struct AgentBook {
 
 #[derive(Debug)]
 pub(crate) struct TaskBook {
-    unchecked: bool,
+    pub(super) unchecked: bool,
     pub new: NewTask,
     pub todos: Vec<super::Todo>,
     pub last_todo: u32,
@@ -193,7 +194,8 @@ impl Book {
             }
             RunEvent::BatchStarted { tasks, number } => {
                 self.batches.active.clone_from(tasks);
-                self.batches.number = *number;
+                self.batches.active_number = *number;
+                self.batches.number = self.batches.number.max(*number);
                 for id in tasks {
                     if let Some(t) = self.tasks.get_mut(id) {
                         t.phase = Phase::Landing;
@@ -208,12 +210,52 @@ impl Book {
                     }
                 }
             }
-            RunEvent::BatchApproved { commit } => self.batches.approved = Some(commit.clone()),
+            RunEvent::RoundStarted { round } => self.rounds.push(*round.clone()),
+            RunEvent::RoundChecked { key, receipt } => {
+                if let Some(r) = self.rounds.last_mut().filter(|r| &r.key == key) {
+                    r.receipts.push(*receipt.clone());
+                }
+            }
+            RunEvent::RoundFinished { key, result } => {
+                if let Some(r) = self.rounds.last_mut().filter(|r| &r.key == key) {
+                    r.result = Some(result.clone());
+                }
+            }
+            RunEvent::RoundSettled { task, .. } => {
+                if let Some(t) = self.tasks.get_mut(task) {
+                    t.unchecked = false;
+                }
+            }
+            RunEvent::BatchProposed { proposal: p } => {
+                self.last_card = self.last_card.max(p.card);
+                self.batches.active.clear();
+                self.batches.checking.clear();
+                self.batches.proposals.insert(p.task, *p.clone());
+                if let Some(t) = self.tasks.get_mut(&p.task) {
+                    t.phase = Phase::Waiting("Waiting for landing approval".into());
+                    t.card = Some(p.card);
+                }
+                self.cards.insert(
+                    p.card,
+                    (
+                        Card {
+                            id: p.card,
+                            task: Some(p.task),
+                            title: format!("Land task {}?", p.task),
+                            detail: Some(format!("Commit {}", p.receipt.commit)),
+                            choices: vec!["Land".into(), "Return to the agent".into()],
+                        },
+                        CardKind::Approval,
+                    ),
+                );
+            }
+            RunEvent::BatchApproved { .. } => {}
             RunEvent::BatchFinished { window, results } => {
                 self.batches.window = *window;
-                self.batches.approved = None;
+
                 self.batches.checking.clear();
                 for id in self.batches.active.drain(..) {
+                    self.batches.proposals.remove(&id);
                     if let Some(t) = self.tasks.get_mut(&id) {
                         t.phase = Phase::Evaluating;
                     }
@@ -391,6 +433,7 @@ impl Book {
                 }
             }
             RunEvent::TaskDropped { task } => {
+                self.batches.proposals.remove(task);
                 self.ahead.retain(|_, t| t != task);
                 if let Some(book) = self.tasks.get_mut(task) {
                     book.phase = Phase::Dropped;
@@ -659,11 +702,23 @@ impl Book {
                     );
                     return;
                 }
-                if let Some((card, _)) = self.cards.remove(card)
+                if let Some((card, kind)) = self.cards.remove(card)
                     && let Some(task) = card.task.and_then(|task| self.tasks.get_mut(&task))
                     && task.card == Some(card.id)
                 {
                     task.card = None;
+                    if kind == CardKind::Approval
+                        && let Some(id) = card.task
+                    {
+                        if *choice == Some(0) {
+                            task.phase = Phase::Evaluating;
+                        } else {
+                            self.batches.proposals.remove(&id);
+                            task.phase = Phase::Turn;
+                            task.notes
+                                .push(Note::Back("The person declined this commit.".into()));
+                        }
+                    }
                 }
             }
             RunEvent::Host { kind, body } => self.host.push(HostRecord {
@@ -719,6 +774,7 @@ impl Book {
         book.ended = true;
         let held = std::mem::take(&mut book.queue);
         for id in held {
+            self.batches.proposals.remove(&id);
             let Some(task) = self.tasks.get_mut(&id) else {
                 continue;
             };
@@ -1216,6 +1272,65 @@ mod tests {
             results: Vec::new(),
         });
         assert_eq!(book.window(), [TaskId(1)]);
+    }
+
+    #[test]
+    fn a_proposal_survives_a_restart_and_leaves_the_line_free_until_the_person_answers() {
+        use crate::evals::*;
+        let mut events = (1..=2).flat_map(frozen).collect::<Vec<_>>();
+        let id = TaskId(1);
+        events.extend([
+            RunEvent::ApprovalRequired { task: id },
+            RunEvent::BatchStarted {
+                number: 1,
+                tasks: vec![id],
+            },
+            RunEvent::BatchProposed {
+                proposal: Box::new(crate::run::Proposal {
+                    task: id,
+                    batch: 1,
+                    card: 9,
+                    parent: "parent".into(),
+                    files: vec!["file".into()],
+                    receipt: Receipt {
+                        job: JobId(3),
+                        reading: vec![],
+                        commands: vec!["true".into()],
+                        environment: EnvironmentDigest("here".into()),
+                        settings: Some(LocalSettings::default().public()),
+                        tree: "tree".into(),
+                        commit: "fix".into(),
+                        logs: vec![],
+                        elapsed: std::time::Duration::ZERO,
+                        queue: Queue::Fast,
+                        outcome: Outcome::Passed,
+                    },
+                }),
+            },
+            RunEvent::Resumed,
+        ]);
+        let book = Book::read(events.clone());
+        assert_eq!(book.window(), [TaskId(2)]);
+        assert!(book.card(9).is_some());
+        for choice in [0, 1] {
+            let mut book = Book::read(events.clone());
+            book.apply(&RunEvent::Answered {
+                card: 9,
+                choice: Some(choice),
+                text: None,
+                by: None,
+                basis: None,
+                adds: None,
+            });
+            assert!(book.card(9).is_none());
+            if choice == 0 {
+                assert_eq!(book.window(), [id]);
+                assert_eq!(book.batches.proposals[&id].receipt.commit, "fix");
+            } else {
+                assert_eq!(book.step(id), Some(Step::Turn));
+                assert!(book.batches.proposals.is_empty());
+            }
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! A frozen task waits in completion order. One worker takes the front
 //! window for everyone. The log keeps its membership through a restart.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use super::book::{Book, Phase};
@@ -8,18 +8,30 @@ use super::engine::{FAILURES, Inner};
 use super::log::RunEvent;
 use super::{Owed, RunHandle, TaskId, TodoFrom, TodoState};
 use crate::evals::{EvalJob, Evals, Outcome};
-use crate::{Attempt, Batches, Candidate, Frozen, Keep, Question, Receipt, Staged};
+use crate::{Attempt, Batches, Candidate, Frozen, Keep, Receipt, Staged};
 use anyhow::{Context as _, Result, ensure};
+
+/// A person's decision is good only for this candidate and this check.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Proposal {
+    pub task: TaskId,
+    pub card: u64,
+    pub batch: u64,
+    pub parent: String,
+    pub files: Vec<std::path::PathBuf>,
+    pub receipt: Receipt,
+}
 
 #[derive(Debug)]
 pub(super) struct Queue {
     pub waiting: Vec<TaskId>,
     pub active: Vec<TaskId>,
     pub checking: Vec<TaskId>,
+    pub proposals: BTreeMap<TaskId, Proposal>,
+    pub active_number: u64,
     pub number: u64,
     pub window: usize,
     pub approval: BTreeSet<TaskId>,
-    pub approved: Option<String>,
 }
 
 impl Default for Queue {
@@ -28,15 +40,20 @@ impl Default for Queue {
             waiting: Vec::new(),
             active: Vec::new(),
             checking: Vec::new(),
+            proposals: BTreeMap::new(),
+            active_number: 0,
             number: 0,
             window: 4,
             approval: BTreeSet::new(),
-            approved: None,
         }
     }
 }
 
 impl RunHandle {
+    pub fn proposal(&self, task: TaskId) -> Option<Proposal> {
+        self.inner.book().batches.proposals.get(&task).cloned()
+    }
+
     /// Ask the person about the exact commit before this task may land.
     pub fn require_approval(&self, task: TaskId) -> Result<()> {
         ensure!(
@@ -170,8 +187,11 @@ impl Inner {
         Ok(())
     }
 
-    fn service(&self) -> Result<std::sync::Arc<dyn Evals>> {
+    pub(super) fn service(&self, round: bool) -> Result<std::sync::Arc<dyn Evals>> {
         if let Some(service) = &self.service {
+            if round && let Some(runner) = service.round_runner() {
+                return Ok(runner);
+            }
             return Ok(service.clone());
         }
         #[cfg(unix)]
@@ -184,6 +204,7 @@ impl Inner {
             Ok(std::sync::Arc::new(crate::evals::LocalEvals::for_run(
                 slots,
                 &self.evals,
+                round,
             )?))
         }
         #[cfg(not(unix))]
@@ -271,7 +292,11 @@ impl Inner {
                 Ok((
                     RunEvent::BatchStarted {
                         tasks,
-                        number: book.batches.number + 1,
+                        number: book
+                            .batches
+                            .proposals
+                            .get(&task)
+                            .map_or(book.batches.number + 1, |p| p.batch),
                     },
                     (),
                 ))
@@ -289,11 +314,11 @@ impl Inner {
                 return Ok(());
             }
             (
-                q.number,
+                q.active_number,
                 q.window,
                 first,
                 q.approval.contains(&first),
-                q.approved.clone(),
+                q.proposals.get(&first).cloned(),
                 book.sources()?,
             )
         };
@@ -316,6 +341,7 @@ impl Inner {
             !candidates.is_empty() && candidates.len() <= sources.len(),
             "Invalid candidate count"
         );
+        let published = candidates[0].published;
         let checking = sources
             .iter()
             .take(candidates.len())
@@ -324,7 +350,7 @@ impl Inner {
         if self.book().batches.checking != checking {
             self.record(RunEvent::BatchChecking { tasks: checking })?;
         }
-        let service = self.service()?;
+        let service = self.service(false)?;
         let (end, _) = tokio::sync::watch::channel(candidates.len());
         let checks = futures::future::join_all(sources.iter().zip(candidates).enumerate().map(
             |(index, (source, c))| {
@@ -356,29 +382,30 @@ impl Inner {
         let (passed, tail) = receipts.split_at(n);
         if approval
             && let Some(check) = passed.first()
-            && approved.as_ref() != Some(&check.commit)
+            && !published
         {
-            let answer = self
-                .ask_person(
-                    Some(first),
-                    Question {
-                        title: format!("Land task {first}?"),
-                        detail: Some(format!("Commit {}", check.commit)),
-                        choices: vec!["Land".into(), "Return to the agent".into()],
-                    },
-                )
-                .await;
-            if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
-                return Ok(());
+            let revision = host.revision(&self.line, Some(&check.commit)).await?;
+            let parent = revision.parent.context("No candidate parent")?;
+            if host.revision(&self.line, None).await?.commit != parent {
+                return self.finish_batch(window, Vec::new());
             }
-            if answer != Some(0) {
-                return self.finish_batch(
-                    window,
-                    vec![RunEvent::Back {
-                        task: first,
-                        message: "The person declined this commit.".into(),
-                    }],
-                );
+            if !approved.is_some_and(|p| p.receipt == *check && p.parent == parent && p.batch == id)
+            {
+                return self.record_with(|book| {
+                    Ok((
+                        RunEvent::BatchProposed {
+                            proposal: Box::new(Proposal {
+                                task: first,
+                                card: book.next_card(),
+                                batch: id,
+                                parent,
+                                files: revision.files,
+                                receipt: check.clone(),
+                            }),
+                        },
+                        (),
+                    ))
+                });
             }
             self.record(RunEvent::BatchApproved {
                 commit: check.commit.clone(),

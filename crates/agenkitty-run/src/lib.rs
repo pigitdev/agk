@@ -8,6 +8,8 @@
 //!
 //! [`run`] is a run that starts empty and takes tasks one at a time, each
 //! with a goal and an eval, done by agents that outlive their tasks.
+//! A host that lands batches can use [`run::RunHandle::check_round`] to
+//! check the whole line before handing that revision to [`run::Push`].
 //!
 //! [`goal::check`] says whether a turn's goal holds, for a host whose agent
 //! runs outside agk as for agk's own loop.
@@ -55,6 +57,6 @@ pub use run::{OwnStep, RunTool, SteerId, Stopping};
 #[cfg(not(target_arch = "wasm32"))]
 pub use workspaces::{
     Attempt, Batches, Candidate, Completed, DirectAttempt, DirectSave, DirectWorkspaces, Frozen,
-    History, HostLog, HostRecord, Keep, Landed, Line, LineStart, Published, Staged, Working,
-    Workspace, Workspaces,
+    History, HostLog, HostRecord, Keep, Landed, Line, LineStart, Published, Revision, Staged,
+    Working, Workspace, Workspaces,
 };

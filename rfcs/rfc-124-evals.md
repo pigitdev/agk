@@ -141,6 +141,15 @@ can land. It writes `eval_timed_out` in place of `eval_passed`, leaves
 `TaskStatus::unchecked` set and earns no increase in the window.
 A later round owes the task its own eval.
 
+## Before publication
+
+RFC-126 adds a whole-line round. `Evals::round_runner` can supply the
+service for these checks. Otherwise the run uses the same service.
+The local answer doubles the slow limit, allowing at least thirty
+minutes. That gives a timed-out job another budget even if its commit
+is still the tip. Repeating the round with the same settings reuses
+the receipt, including a timeout.
+
 ## What is left
 
 - A client for a team's queue, supplied outside AGK.

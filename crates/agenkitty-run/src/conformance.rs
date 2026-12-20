@@ -698,6 +698,20 @@ async fn a_checked_candidate_keeps_its_receipt<B: Bench>(bench: &B) -> Result<()
         first.checked.is_none() && !first.published,
         "Already checked"
     );
+    let base = host.revision(&line, None).await?;
+    let candidate = host.revision(&line, Some(&first.commit)).await?;
+    ensure!(
+        base.commit == line.base
+            && candidate.parent.as_ref() == Some(&base.commit)
+            && candidate.tree == first.tree
+            && candidate.files == [std::path::PathBuf::from("test")],
+        "The revision changed"
+    );
+    let previous = host.evaluator(&line, 0, &base.commit).await?;
+    ensure!(
+        read(&previous.root, "test").as_deref() != Some("mine"),
+        "A round checked a different tree"
+    );
     let slot = host.evaluator(&line, 0, &first.commit).await?;
     ensure!(
         read(&slot.root, "test").as_deref() == Some("mine"),

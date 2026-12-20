@@ -17,6 +17,7 @@ mod log;
 mod prompt;
 mod questions;
 mod records;
+mod rounds;
 mod steers;
 mod talk;
 #[cfg(test)]
@@ -26,12 +27,14 @@ mod tests;
 mod todos;
 mod tools;
 
+pub use batches::Proposal;
 pub use direct::{Delivery, DirectStatus, DirectTurn, DirectWords};
 pub use handle::{RunHandle, RunHost, RunStart, start, start_with_answerer, start_with_evals};
 pub use records::{
     AgentChange, AgentId, AgentStatus, Card, Eval, NewAgent, NewTask, RunState, Status, TaskChange,
     TaskId, TaskState, TaskStatus,
 };
+pub use rounds::{Member, Push, Round, RoundResult};
 pub use steers::SteerRefusal;
 pub use talk::{
     Absorbed, Answer, AnsweredBy, Answerer, Asked, Basis, NewSteer, Owed, OwnStep, RunTool,

@@ -346,6 +346,10 @@ impl RunHandle {
             let book_task = book
                 .task(task)
                 .with_context(|| format!("There is no task {task}"))?;
+            ensure!(
+                !book.batches.proposals.contains_key(&task),
+                "This task awaits a landing decision"
+            );
             match book_task.phase {
                 Phase::Landing => bail!("Task {task} is landing"),
                 Phase::Landed(_) => bail!("Task {task} has landed"),
@@ -494,6 +498,7 @@ impl RunHandle {
             ))
         })?;
         match (kind, task) {
+            (CardKind::Approval, _) => {}
             (CardKind::Turn, _) => {
                 if let Some(reply) = self.inner.asks().remove(&card) {
                     let _ = reply.send(choice);

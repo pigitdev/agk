@@ -165,6 +165,17 @@ async fn a_thread_branch_gains_one_commit_on_top_of_its_history() {
     harness.script(2, Script::writes("count.txt", "(4)\n"));
     let spaces = Arc::new(GitWorktrees::new(Some(repo.folders.clone())));
     let (handle, mut driver, mut heard) = repo.start(spaces, harness.clone()).await;
+    assert!(
+        handle
+            .check_round(
+                "one",
+                &handle.line().base,
+                task("Check it", &["check"]).eval
+            )
+            .await
+            .is_err(),
+        "The checkout is not an exact evaluator"
+    );
     let ada = handle.add_agent(agent("Ada")).await.expect("an agent");
     let one = handle
         .add_task(task("Put the count in parentheses", &["test -f count.txt"]))

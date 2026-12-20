@@ -14,27 +14,11 @@ use tokio::sync::{mpsc, oneshot};
 use super::engine::Control;
 use agenkitty_run::{
     AgentHarness, AgentTurn, Attempt, Completed, GoalOutcome, Line, Question, TurnEvents,
-    Workspace, Workspaces,
+    Workspaces,
 };
 
 /// What worker threads are saved as.
 pub const WORKER: &str = "plan-worker";
-
-/// What the threads of agents that fix a failed check are saved as.
-pub const FIXER: &str = "plan-fixer";
-
-const FIXER_RULES: &str = "\
-You fix a plan's check that failed after the plan's workers finished a group \
-of tasks. You work in the plan's own git worktree, on its branch, and agk \
-commits your work when you finish.
-
-- Fix what the check's output shows, and only that. Don't change the check \
-itself, and don't weaken or skip a test to make it pass.
-- Don't commit or change git's state.
-- When you're done, reply with a short summary of what you changed.
-- If something outside the code stops you, such as a tool that doesn't \
-work or access you don't have, reply with a first line that starts with \
-\"BLOCKED:\" and says what.";
 
 const RULES: &str = "\
 You are a worker on a plan. You work in a git worktree of your own. Other \
@@ -151,12 +135,11 @@ pub(super) async fn work(crew: Arc<Crew>, job: Job) -> Result<Finished> {
         goal: job.goal.clone(),
     };
     let events = Arc::new(TaskEvents {
-        task: Some(job.number),
-        step: None,
+        task: job.number,
         control: crew.control.clone(),
         workspaces: crew.workspaces.clone(),
         line: crew.line.clone(),
-        attempt: Some(job.attempt),
+        attempt: job.attempt,
     });
     let reply = crew.harness.run(turn, events).await?;
     reply_outcome(&reply)?;
@@ -183,61 +166,6 @@ pub(super) async fn work(crew: Arc<Crew>, job: Job) -> Result<Finished> {
         commit,
         report: reply.text.trim().to_owned(),
     })
-}
-
-/// A failed check, for an agent to fix.
-pub(super) struct Fix {
-    pub step: usize,
-    pub command: String,
-    /// How it ended, such as "exit 101".
-    pub ending: String,
-    /// All of its output.
-    pub output: String,
-    /// The plan's own folder, on its line.
-    pub place: Workspace,
-    pub model: String,
-    pub effort: PlanEffort,
-}
-
-/// Have an agent fix what a failed check shows, in the plan's folder, and
-/// keep the fix on the plan's line. Returns the change, or `None` when the
-/// agent changed nothing.
-pub(super) async fn fix(crew: Arc<Crew>, fix: Fix) -> Result<Option<String>> {
-    let turn = AgentTurn {
-        tools: Vec::new(),
-        workspace: crew.workspace.clone(),
-        root: fix.place.root.clone(),
-        session: Some(crew.session.clone()),
-        thread: None,
-        role: FIXER.to_owned(),
-        name: String::new(),
-        model: fix.model.clone(),
-        effort: thinking(fix.effort),
-        profile: crew.profile,
-        instructions: FIXER_RULES.to_owned(),
-        prompt: format!(
-            "Plan: {}\n\nThe check `{}` failed: it ended with {}. All of its output:\n\n{}\n\n\
-             Fix what it shows, then run the check again to see it pass.",
-            crew.plan_title,
-            fix.command,
-            fix.ending,
-            fix.output.trim_end()
-        ),
-        goal: Some(format!("`{}` passes", fix.command)),
-    };
-    let events = Arc::new(TaskEvents {
-        task: None,
-        step: Some(fix.step),
-        control: crew.control.clone(),
-        workspaces: crew.workspaces.clone(),
-        line: crew.line.clone(),
-        attempt: None,
-    });
-    let reply = crew.harness.run(turn, events).await?;
-    reply_outcome(&reply)?;
-    crew.workspaces
-        .keep_fix(&crew.line, &format!("Fix the check: {}", fix.command))
-        .await
 }
 
 /// What an agent's reply says about how its turn went: an error when it
@@ -340,29 +268,22 @@ pub(super) fn thinking(effort: PlanEffort) -> ThinkingLevel {
     }
 }
 
-/// Sends what a task's turn, or a check fixer's, says to the run, which
-/// turns questions into cards, and a task's tool calls to the answer whose
-/// folder it works in.
+/// Sends a worker's questions and tool calls to the run.
 struct TaskEvents {
-    task: Option<u32>,
-    /// The check step a fixer works for.
-    step: Option<usize>,
+    task: u32,
     control: mpsc::UnboundedSender<Control>,
     workspaces: Arc<dyn Workspaces>,
     line: Line,
-    /// The try a task's turn is, which the hooks name. A fixer works in the
-    /// line's own folder, which has no hooks.
-    attempt: Option<Attempt>,
+    attempt: Attempt,
 }
 
 impl TurnEvents for TaskEvents {
     fn started(&self, thread: &str) {
         let thread = thread.to_owned();
-        let _ = match (self.task, self.step) {
-            (Some(task), _) => self.control.send(Control::Started { task, thread }),
-            (None, Some(step)) => self.control.send(Control::FixStarted { step, thread }),
-            (None, None) => Ok(()),
-        };
+        let _ = self.control.send(Control::Started {
+            task: self.task,
+            thread,
+        });
     }
 
     fn ask(&self, question: Question) -> BoxFuture<'static, Option<usize>> {
@@ -370,7 +291,7 @@ impl TurnEvents for TaskEvents {
         let sent = self
             .control
             .send(Control::Ask {
-                task: self.task,
+                task: Some(self.task),
                 question,
                 reply,
             })
@@ -384,20 +305,14 @@ impl TurnEvents for TaskEvents {
     }
 
     fn before_tool<'a>(&'a self, call: &'a ToolCall) -> BoxFuture<'a, ToolDecision> {
-        match self.attempt {
-            Some(attempt) => self.workspaces.before_tool(&self.line, attempt, call),
-            None => Box::pin(async { ToolDecision::Proceed }),
-        }
+        self.workspaces.before_tool(&self.line, self.attempt, call)
     }
 
     fn tools_ended<'a>(&'a self, ended: &'a [ToolEnded]) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            let Some(attempt) = self.attempt else {
-                return;
-            };
             if let Err(error) = self
                 .workspaces
-                .tools_ended(&self.line, attempt, ended)
+                .tools_ended(&self.line, self.attempt, ended)
                 .await
             {
                 tracing::warn!(%error, "the workspaces answer couldn't take a tool batch");

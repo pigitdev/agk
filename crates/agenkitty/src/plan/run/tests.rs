@@ -638,28 +638,9 @@ async fn a_task_works_toward_its_brief_and_a_retry_thinks_harder() {
 }
 
 #[tokio::test]
-async fn a_failed_check_goes_to_an_agent_to_fix_before_the_person() {
+async fn a_plan_check_with_no_owning_task_goes_to_the_person() {
     let fixture = fixture();
-    // The goal checker reads the fixer's work and finds the check passes.
-    let provider = MockProvider::new("local")
-        .on_prompt_text(GOAL_CHECK, GOAL_MET)
-        .on_prompt_structured(
-            "Conversation:",
-            json!({"verdict": "met", "reason": "It passes now", "next": ""}),
-        )
-        .default_text("Done.");
-    let mut provider = provider;
-    for (number, name) in [(1, "one"), (2, "two"), (3, "three"), (4, "four")] {
-        provider = provider.on_prompt_tool(
-            format!("Your task, {number}:"),
-            "fs.write",
-            json!({"path": format!("{name}.txt"), "content": format!("{name}\n")}),
-        );
-    }
-    let harness = Arc::new(AgkHarness::new(Arc::new(MockRunners {
-        provider,
-        sessions: fixture.repo.join(".agenkitty/sessions"),
-    })));
+    let harness = harness(&fixture, false);
     let checker = Arc::new(FlakyChecker(AtomicUsize::new(0)));
     let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");
     let (status, cards, _) = run_to_end(
@@ -668,38 +649,25 @@ async fn a_failed_check_goes_to_an_agent_to_fix_before_the_person() {
         harness,
         checker.clone(),
         lock,
-        allow_everything,
+        retry_check,
     )
     .await;
     assert_eq!(status.state, RunState::Done, "{status:#?}");
     assert!(
-        !cards.iter().any(|card| card.title.starts_with("The check")),
+        cards.iter().any(|card| card.title.starts_with("The check")),
         "{cards:#?}"
     );
-    assert_eq!(checker.0.load(Ordering::SeqCst), 2, "fixed, then run again");
+    assert_eq!(checker.0.load(Ordering::SeqCst), 2, "retried by the person");
     let fixed = RunLog::new(fixture.repo.join(".agenkitty/plans/three.log.jsonl"))
         .read()
         .expect("the log reads")
         .into_iter()
         .any(|(_, event)| matches!(event, RunEvent::CheckFixed { step: 1, .. }));
-    assert!(fixed, "the fix is in the log");
-    let fixer = status.steps.iter().find_map(|step| match step {
-        agenkitty_core::plan::RunStep::Check { fixer, .. } => fixer.clone(),
-        agenkitty_core::plan::RunStep::Group { .. } => None,
-    });
-    assert!(
-        fixer.is_some(),
-        "the fixer's thread is kept for its transcript"
-    );
-    let text = plan_text(&fixture);
-    assert!(
-        text.contains("Failed: the check `test -f one.txt`\n  An agent works on a fix."),
-        "{text}"
-    );
-    assert!(
-        text.contains("Taken: a fix for the check `test -f one.txt` — no changes"),
-        "{text}"
-    );
+    assert!(!fixed);
+    assert!(status.steps.iter().all(|step| !matches!(
+        step,
+        agenkitty_core::plan::RunStep::Check { fixer: Some(_), .. }
+    )));
 }
 
 #[tokio::test]
@@ -1445,7 +1413,7 @@ fn left_behind(fixture: &Fixture) -> String {
 }
 
 /// One run with a group whose second task conflicts with its first, a check
-/// that fails until an agent fixes it, and two groups after: what it leaves
+/// that passes on retry, and two groups after: what it leaves
 /// in Git and in its log stays the same while the run's Git moves behind
 /// its seams.
 #[tokio::test]
@@ -1457,16 +1425,7 @@ async fn a_scripted_run_leaves_the_same_refs_commits_and_log() {
         PLAN.replace("at_once: 2", "at_once: 1"),
     )
     .expect("the plan");
-    let provider = conflicting_provider()
-        .on_prompt_structured(
-            "Conversation:",
-            json!({"verdict": "met", "reason": "It passes now", "next": ""}),
-        )
-        .on_prompt_tool(
-            "The check `test -f one.txt` failed",
-            "fs.write",
-            json!({"path": "one.txt", "content": "one\n"}),
-        );
+    let provider = conflicting_provider();
     let checker = Arc::new(FlakyChecker(AtomicUsize::new(0)));
     let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");
     let (status, cards, _) = run_to_end(
@@ -1475,12 +1434,15 @@ async fn a_scripted_run_leaves_the_same_refs_commits_and_log() {
         harness_with(&fixture, provider),
         checker.clone(),
         lock,
-        allow_everything,
+        retry_check,
     )
     .await;
     assert_eq!(status.state, RunState::Done, "{status:#?}");
-    assert!(cards.is_empty(), "{cards:#?}");
-    assert_eq!(checker.0.load(Ordering::SeqCst), 2, "fixed, then run again");
+    assert!(
+        cards.iter().any(|c| c.title.starts_with("The check")),
+        "{cards:#?}"
+    );
+    assert_eq!(checker.0.load(Ordering::SeqCst), 2, "retried by the person");
     let left = left_behind(&fixture);
     assert_eq!(left, include_str!("left_behind.txt"), "{left}");
 }
@@ -1607,18 +1569,9 @@ async fn on_the_answer_in_memory_a_conflicting_task_runs_again_on_top_of_the_res
 }
 
 #[tokio::test]
-async fn on_the_answer_in_memory_a_failed_check_is_fixed_on_the_line() {
+async fn a_failed_check_never_writes_on_the_line_in_memory() {
     let fixture = fixture();
-    let provider = conflicting_provider()
-        .on_prompt_structured(
-            "Conversation:",
-            json!({"verdict": "met", "reason": "It passes now", "next": ""}),
-        )
-        .on_prompt_tool(
-            "The check `test -f one.txt` failed",
-            "fs.write",
-            json!({"path": "one.txt", "content": "one\n"}),
-        );
+    let provider = conflicting_provider();
     let memory = Arc::new(MemoryWorkspaces::new(fixture.worktrees.clone()));
     let checker = Arc::new(FlakyChecker(AtomicUsize::new(0)));
     let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");
@@ -1629,20 +1582,12 @@ async fn on_the_answer_in_memory_a_failed_check_is_fixed_on_the_line() {
         harness_with(&fixture, provider),
         checker.clone(),
         lock,
-        allow_everything,
+        retry_check,
     )
     .await;
     assert_eq!(status.state, RunState::Done, "{status:#?}");
-    assert_eq!(checker.0.load(Ordering::SeqCst), 2, "fixed, then run again");
-    assert!(memory.calls().contains(&Call::KeepFix));
-    let history = memory
-        .history(&memory_line(&fixture))
-        .await
-        .expect("the line has a history");
-    assert!(
-        history.changes.contains(" Fix the check: test -f one.txt"),
-        "{history:?}"
-    );
+    assert_eq!(checker.0.load(Ordering::SeqCst), 2, "retried by the person");
+    assert!(!memory.calls().contains(&Call::KeepFix));
     assert_git_untouched(&fixture);
 }
 
@@ -2014,4 +1959,12 @@ async fn a_log_from_before_host_records_carries_on_to_the_end() {
         host_records(&fixture).is_empty(),
         "Git's answer keeps no records"
     );
+}
+
+fn retry_check(card: &RunCard) -> Reply {
+    if card.title.starts_with("The check") {
+        Reply::Choose(0)
+    } else {
+        allow_everything(card)
+    }
 }

@@ -401,9 +401,9 @@ Each answer becomes a line under Decisions.
   to read the new plan. A changed task that is blocked, or a failure that
   comes back the same way after a new plan, asks the user. The card for a
   failed task offers run it again, replan, drop it, or stop the plan.
-- **Failed checks:** a failed check goes to an agent on the coordinator's model
-  and effort, with all of the check's output. Its fix is committed on the plan's
-  branch and the check runs again. A second failure, or no fix, asks the user.
+- **Failed checks:** a plan-wide check asks the person to retry, skip or stop.
+  It starts no worker on the plan branch. A failed task eval goes back to the
+  worker that did the task (RFC-124).
 - **The end:** when the last group is taken the plan is done. agk pushes nothing.
 
 ## Machines

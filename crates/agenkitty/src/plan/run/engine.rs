@@ -56,11 +56,6 @@ pub(super) enum Control {
         task: u32,
         thread: String,
     },
-    /// The thread of the agent fixing a check, once it has one.
-    FixStarted {
-        step: usize,
-        thread: String,
-    },
 }
 
 /// The plan to run, and who it runs for.
@@ -189,7 +184,7 @@ type Recovering = FuturesUnordered<BoxFuture<'static, (u32, Result<Recovery>)>>;
 
 /// What answering a card does.
 enum CardAction {
-    /// A worker, or a check's fixer, waits for the answer.
+    /// A worker waits for the answer.
     Approval {
         task: Option<u32>,
         reply: oneshot::Sender<usize>,
@@ -477,8 +472,7 @@ impl PlanRun {
                     }
                 }
                 Step::Check { command } if !self.progress.check_done(index, command) => {
-                    self.run_check(&crew, &plan, index, command, &setup, &plan_tree)
-                        .await?
+                    self.run_check(index, command, &setup, &plan_tree).await?
                 }
                 _ => Flow::Continue,
             };
@@ -1535,8 +1529,6 @@ impl PlanRun {
 
     async fn run_check(
         &mut self,
-        crew: &Arc<Crew>,
-        plan: &Plan,
         index: usize,
         command: &str,
         setup: &Setup,
@@ -1545,9 +1537,8 @@ impl PlanRun {
         let workspace = self.request.workspace.clone();
         let log = setup.worktrees.join(format!("check-{}.log", index + 1));
         let checker = self.host.checker.clone();
-        // A failed check goes to an agent to fix once, then runs again;
-        // after that, the person decides.
-        let mut fixed = false;
+        // A plan-wide check has no owning task. Only the person can
+        // decide what to do with a failure here.
         loop {
             self.set_check(index, CheckRunState::Running, Some(&log));
             self.publish();
@@ -1589,25 +1580,6 @@ impl PlanRun {
                 command: command.to_owned(),
                 log: log.clone(),
             })?;
-            if !fixed {
-                fixed = true;
-                let job = task::Fix {
-                    step: index,
-                    command: command.to_owned(),
-                    ending: ending.clone(),
-                    output: std::fs::read(&log)
-                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                        .unwrap_or_default(),
-                    place: plan_tree.clone(),
-                    model: plan.front_matter.coordinator.model.clone(),
-                    effort: plan.front_matter.coordinator.effort,
-                };
-                match self.fix_check(crew, job, &log).await? {
-                    Some(Flow::Continue) => continue,
-                    Some(flow) => return Ok(flow),
-                    None => {}
-                }
-            }
             self.set_check(index, CheckRunState::Failed, Some(&log));
             // The Run view shows the end of the log, as much as fits.
             let detail = format!(
@@ -1637,75 +1609,6 @@ impl PlanRun {
                     return Ok(Flow::Continue);
                 }
                 Some(_) => return Ok(Flow::Stopped),
-            }
-        }
-    }
-
-    /// Have an agent fix what the failed check at `index` shows. `Some`
-    /// with the flow to follow when the fix ran or the run must stop, such
-    /// as `Continue` to run the check again; `None` when the fix couldn't
-    /// be made, so the person decides.
-    async fn fix_check(
-        &mut self,
-        crew: &Arc<Crew>,
-        job: task::Fix,
-        log: &Path,
-    ) -> Result<Option<Flow>> {
-        let (index, command) = (job.step, job.command.clone());
-        self.set_check(index, CheckRunState::Fixing, Some(log));
-        self.note_with(
-            ProgressKind::Failed,
-            &format!("the check `{command}`"),
-            None,
-            Some("An agent works on a fix."),
-        );
-        self.publish();
-        let fix = task::fix(crew.clone(), job);
-        tokio::pin!(fix);
-        let outcome = loop {
-            tokio::select! {
-                outcome = &mut fix => break outcome,
-                Some(control) = self.control.recv() => {
-                    self.handle(control, &mut VecDeque::new())?;
-                    if self.stopping {
-                        return Ok(Some(Flow::Stopped));
-                    }
-                }
-            }
-        };
-        if self.stopping {
-            return Ok(Some(Flow::Stopped));
-        }
-        match outcome {
-            Ok(commit) => {
-                let thread = match self.status.steps.get(index) {
-                    Some(RunStep::Check { fixer, .. }) => fixer.clone(),
-                    _ => None,
-                };
-                self.record(RunEvent::CheckFixed {
-                    step: index,
-                    command: command.clone(),
-                    commit: commit.clone(),
-                    thread,
-                })?;
-                let fixed = commit.as_deref().map_or_else(
-                    || "no changes".to_owned(),
-                    |commit| short(commit).to_owned(),
-                );
-                self.note(&format!(
-                    "Taken: a fix for the check `{command}`{NOTE_META}{fixed}"
-                ));
-                Ok(Some(Flow::Continue))
-            }
-            Err(error) => {
-                let message = redact_text(&format!("{error:#}"));
-                self.note_with(
-                    ProgressKind::Failed,
-                    &format!("no fix for the check `{command}`"),
-                    None,
-                    Some(&message),
-                );
-                Ok(None)
             }
         }
     }
@@ -1761,11 +1664,6 @@ impl PlanRun {
                 self.add_card(task, question, CardAction::Approval { task, reply })?;
                 if let Some(task) = task {
                     self.set_task(task, |run| run.state = TaskRunState::NeedsYou);
-                }
-            }
-            Control::FixStarted { step, thread } => {
-                if let Some(RunStep::Check { fixer, .. }) = self.status.steps.get_mut(step) {
-                    *fixer = Some(thread);
                 }
             }
             Control::Answer {

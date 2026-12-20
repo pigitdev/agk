@@ -1,9 +1,8 @@
 refs/heads/main
   847bc7c2201fa2b479e746064c96abad42a22f98 init
 refs/heads/plan/three
-  cccfadd0fe53dfc54858f50162d8dc0f9be805d1 Group C: Write four
-  89e56d76567f45f74ff9ee91cdb175d1f4514558 Group B: Write three
-  d10ff0008dc971056671f65e9367473218a85a67 Fix the check: test -f one.txt
+  f0f383f1d504ebc3e2bbf6f4f90306daaeff60c0 Group C: Write four
+  51d16ee0ffe0995614424b7e21706e3733656096 Group B: Write three
   57137ce3fab99251c2f2c1921df94956b8c60365 Group A: Write two
   0f91e21d98ae4b32ffd1cb412755d4459246ec2b Group A: Write one
   847bc7c2201fa2b479e746064c96abad42a22f98 init
@@ -22,7 +21,8 @@ The log:
 {"commit":"<commit>","event":"task_finished","report":"Done.","task":2}
 {"commit":"<commit>","event":"group_taken","group":"A","tasks":[2]}
 {"command":"test -f one.txt","event":"check_failed","log":"<root>/data/worktrees/repo-<key>/three/check-2.log","step":1}
-{"command":"test -f one.txt","commit":"<commit>","event":"check_fixed","step":1,"thread":"<thread>"}
+{"card":1,"event":"asked","title":"The check \"test -f one.txt\" failed"}
+{"card":1,"choice":"Run it again","event":"answered"}
 {"command":"test -f one.txt","event":"check_passed","step":1}
 {"event":"task_started","task":3,"thread":"<thread>"}
 {"commit":"<commit>","event":"task_finished","report":"Done.","task":3}

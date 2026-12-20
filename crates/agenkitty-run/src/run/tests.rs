@@ -639,15 +639,18 @@ async fn a_task_changed_mid_turn_hears_of_it_when_the_turn_ends() {
 async fn what_the_run_refuses() {
     let bench = Bench::new();
     let (handle, mut driver, mut heard) = bench.start().await;
-    assert!(
-        handle
+    let checking = handle.clone();
+    let round = tokio::spawn(async move {
+        checking
             .check_round(
                 "one",
-                &handle.line().base,
-                task("Check it", &["check"]).eval
+                &checking.line().base,
+                task("Check it", &["check"]).eval,
             )
             .await
-            .is_err(),
+    });
+    assert!(
+        round.await.expect("the round returns").is_err(),
         "An answer without exact revisions cannot vouch for a push"
     );
     let mut empty = task("Write x", &[]);

@@ -21,7 +21,8 @@ pub struct Member {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum RoundResult {
     Passed,
-    /// No task is blamed without a failing revision and a passing parent.
+    /// An owed eval may already fail on its own task. Otherwise a
+    /// failure must have a passing parent to identify a task.
     Failed {
         task: Option<TaskId>,
         command: String,
@@ -208,10 +209,11 @@ impl RunHandle {
             }
         }
         let result = if let Some((owner, eval, command, log)) = failure {
-            let task = round
-                .bisect(owner, &command, async |id: &str| {
-                    let rev = self.revision(Some(id)).await?;
-                    let outcome = self.probe(&round, service, &rev, eval).await?;
+            let history = &round;
+            let task = history
+                .bisect(owner, &command, |id| async move {
+                    let rev = self.revision(Some(&id)).await?;
+                    let outcome = self.probe(history, service, &rev, eval).await?;
                     Ok((outcome, rev.parent))
                 })
                 .await?;
@@ -309,16 +311,19 @@ impl RunHandle {
 }
 
 impl Round {
-    async fn bisect(
+    async fn bisect<F>(
         &self,
         owner: Option<&Member>,
         command: &str,
-        mut probe: impl AsyncFnMut(&str) -> Result<(Outcome, Option<String>)>,
-    ) -> Result<Option<TaskId>> {
+        mut probe: impl FnMut(String) -> F,
+    ) -> Result<Option<TaskId>>
+    where
+        F: Future<Output = Result<(Outcome, Option<String>)>> + Send,
+    {
         // A task can add the very test it owes. Earlier revisions say
         // nothing about whether that test ever passed.
         let history = if let Some(member) = owner {
-            match probe(&member.commit).await?.0 {
+            match probe(member.commit.clone()).await?.0 {
                 Outcome::Failed { .. } => return Ok(Some(member.task)),
                 Outcome::Passed => (),
                 _ => return Ok(None),
@@ -334,7 +339,7 @@ impl Round {
                 .members
                 .get(self.covered..)
                 .context("Missing round history")?;
-            if history.is_empty() || probe(&self.base).await?.0 != Outcome::Passed {
+            if history.is_empty() || probe(self.base.clone()).await?.0 != Outcome::Passed {
                 return Ok(None);
             }
             history
@@ -350,7 +355,7 @@ impl Round {
                 .find(|&i| i >= lo && i < hi)
                 .unwrap_or(lo + (hi - lo) / 2);
             let member = &history[mid];
-            let (outcome, parent) = probe(&member.commit).await?;
+            let (outcome, parent) = probe(member.commit.clone()).await?;
             match outcome {
                 Outcome::Passed => lo = mid + 1,
                 Outcome::Failed { command: c, .. } if c == command => {
@@ -363,7 +368,7 @@ impl Round {
         let Some((task, parent)) = bad else {
             return Ok(None);
         };
-        Ok((probe(&parent).await?.0 == Outcome::Passed).then_some(task))
+        Ok((probe(parent).await?.0 == Outcome::Passed).then_some(task))
     }
 }
 
@@ -403,24 +408,20 @@ mod tests {
         let round = round();
         let mut probes = Vec::new();
         let task = round
-            .bisect(
-                owner.then_some(&round.members[1]),
-                "test",
-                async |id: &str| {
-                    let n = id.parse::<u32>()?;
-                    probes.push(n);
-                    let outcome = if n >= fails_at || (owner && n < 2) {
-                        Outcome::Failed {
-                            command: "test".into(),
-                            ending: "exit 1".into(),
-                            log: "out".into(),
-                        }
-                    } else {
-                        Outcome::Passed
-                    };
-                    Ok((outcome, n.checked_sub(1).map(|i| i.to_string())))
-                },
-            )
+            .bisect(owner.then_some(&round.members[1]), "test", |id| {
+                let n = id.parse::<u32>().expect("numbered test revision");
+                probes.push(n);
+                let outcome = if n >= fails_at || (owner && n < 2) {
+                    Outcome::Failed {
+                        command: "test".into(),
+                        ending: "exit 1".into(),
+                        log: "out".into(),
+                    }
+                } else {
+                    Outcome::Passed
+                };
+                std::future::ready(Ok((outcome, n.checked_sub(1).map(|i| i.to_string()))))
+            })
             .await?;
         Ok((task, probes))
     }

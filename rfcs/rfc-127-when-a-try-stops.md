@@ -84,9 +84,9 @@ unchecked as today.
 The run keeps base jobs out of a candidate's way itself, so no service
 needs an idle queue. A base command runs in an evaluator slot of its
 own, the one after the service's slots, so it never shares a folder
-with a candidate. It runs only while no batch or round is under way and
-nothing is landing. When one starts, the command gives way and runs
-again from the start once the run is idle. Each has the checker's slow
+with a candidate. It runs only while no batch or round is under way.
+When one starts, the command gives way and runs again from the start
+once the run is idle. Each has the checker's slow
 limit. A host's own service, a team's, checks no base yet: it has no way
 to keep base jobs out of a candidate's way.
 

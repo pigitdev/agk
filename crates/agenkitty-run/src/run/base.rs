@@ -142,13 +142,12 @@ async fn command_on(
     }
 }
 
-/// No batch or round is under way, and nothing is landing.
+/// No batch or round is under way. Each starts and ends with a change to
+/// the book, which wakes a base job waiting for this. The landing lock
+/// would not do: a batch still holds it after its last change.
 fn idle(inner: &Inner) -> bool {
-    let quiet = {
-        let book = inner.book();
-        book.batches.active.is_empty() && book.rounds.last().is_none_or(|r| r.result.is_some())
-    };
-    quiet && inner.landing.try_lock().is_some()
+    let book = inner.book();
+    book.batches.active.is_empty() && book.rounds.last().is_none_or(|r| r.result.is_some())
 }
 
 async fn run_command(

@@ -11,9 +11,23 @@ pub const EVAL_WAIT: Duration = Duration::from_secs(45 * 60);
 /// job go, so a service that has stopped answering cannot hold a task.
 pub(crate) const CANCEL_WAIT: Duration = Duration::from_secs(60);
 
-/// What a run allows each task, read each time the run starts.
+/// What a run allows each task, read each time the run starts. Each holds
+/// for one try: a conflict that sets a try aside starts the next with its
+/// own counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
+    /// How often one failure, by its mark, may be seen in a try before the
+    /// try stops. `0` never stops for a repeat.
+    pub repeats: u32,
+    /// How many evals may fail in a try before it stops. `0` never stops
+    /// for the total.
+    pub failed_evals: u32,
+    /// How long a try's turns may take in all; waiting for an eval does
+    /// not count. `None` never stops for time.
+    pub try_time: Option<Duration>,
+    /// How often a stopped try starts its agent afresh before the person
+    /// is asked.
+    pub fresh_starts: u32,
     /// The longest a task waits for its eval's answer, counted from the
     /// moment the job is submitted. Past it the job is cancelled and the
     /// work lands unchecked, owing its eval to the next round. A round's
@@ -25,6 +39,10 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            repeats: 3,
+            failed_evals: 6,
+            try_time: Some(Duration::from_secs(2 * 60 * 60)),
+            fresh_starts: 1,
             eval_wait: Some(EVAL_WAIT),
         }
     }
@@ -77,6 +95,7 @@ mod tests {
     fn a_wait_under_the_slow_limit_is_refused() {
         let limits = Limits {
             eval_wait: Some(Duration::from_secs(10 * 60)),
+            ..Limits::default()
         };
         let error = limits
             .check(Duration::from_secs(30 * 60))
@@ -91,10 +110,12 @@ mod tests {
     fn a_wait_whose_double_misses_the_round_limit_is_refused() {
         let limits = Limits {
             eval_wait: Some(Duration::from_secs(12 * 60)),
+            ..Limits::default()
         };
         assert!(limits.check(Duration::from_secs(10 * 60)).is_err());
         let limits = Limits {
             eval_wait: Some(Duration::from_secs(16 * 60)),
+            ..Limits::default()
         };
         assert!(limits.check(Duration::from_secs(10 * 60)).is_ok());
     }
@@ -103,7 +124,14 @@ mod tests {
     fn the_default_wait_outlasts_the_default_slow_limit_and_no_wait_needs_none() {
         let slow = crate::evals::LocalSettings::default().slow_limit;
         assert!(Limits::default().check(slow).is_ok());
-        assert!(Limits { eval_wait: None }.check(slow).is_ok());
+        assert!(
+            Limits {
+                eval_wait: None,
+                ..Limits::default()
+            }
+            .check(slow)
+            .is_ok()
+        );
         assert_eq!(
             Limits::default().round_wait(),
             Some(Duration::from_secs(90 * 60))

@@ -71,8 +71,8 @@ pub(crate) struct TaskBook {
     /// Which try it is on, counted from 1.
     pub attempt: u32,
     pub phase: Phase,
-    /// How often each eval command failed in this try.
-    failures: BTreeMap<String, u32>,
+    /// What its try has come to so far, for the stops.
+    pub(super) tried: super::stops::Tried,
     /// What its agent hears at its next turn, besides the task.
     pub notes: Vec<Note>,
     /// It changed during the turn under way, which hears of it next.
@@ -134,6 +134,12 @@ pub(crate) enum Note {
     Changed,
     /// The person asked for another go.
     Retried,
+    /// The try stopped for this reason and starts afresh, in a new
+    /// conversation, with what it came to.
+    Restarted {
+        why: super::stops::Stop,
+        tried: Vec<String>,
+    },
 }
 
 /// What a task's worker does next.
@@ -397,7 +403,7 @@ impl Book {
                         returned: None,
                         attempt: 1,
                         phase: Phase::Queued,
-                        failures: BTreeMap::new(),
+                        tried: super::stops::Tried::default(),
                         notes: Vec::new(),
                         changed: false,
                         aside: false,
@@ -480,7 +486,11 @@ impl Book {
                     task.before = None;
                 }
             }
-            RunEvent::TurnEnded { task, goal } => {
+            RunEvent::TurnEnded {
+                task,
+                goal,
+                spent_ms,
+            } => {
                 let mut unread = self.unread(*task).next().is_some();
                 for asked in self.questions.values_mut().filter(|q| q.task == *task) {
                     asked.turn_gone = true;
@@ -491,6 +501,10 @@ impl Book {
                 };
                 if matches!(task.phase, Phase::Dropped | Phase::Landed(_)) {
                     return;
+                }
+                task.tried.spent_ms = task.tried.spent_ms.saturating_add(*spent_ms);
+                if let Goal::Unchecked { reason } = goal {
+                    task.tried.reason = Some(reason.clone());
                 }
                 if std::mem::take(&mut task.changed) {
                     task.phase = Phase::Turn;
@@ -522,9 +536,16 @@ impl Book {
                     entry.phase = Phase::Evaluating;
                 }
             }
-            RunEvent::EvalRecorded { receipt, .. } => {
+            RunEvent::EvalRecorded { task, receipt } => {
                 self.receipts
                     .insert(receipt.commit.clone(), *receipt.clone());
+                if matches!(receipt.outcome, crate::evals::Outcome::Failed { .. })
+                    && let Some(task) = self.tasks.get_mut(task)
+                {
+                    task.tried
+                        .failed_trees
+                        .insert(receipt.tree.clone(), *receipt.clone());
+                }
             }
             RunEvent::EvalPassed { task }
             | RunEvent::EvalTimedOut { task, .. }
@@ -551,6 +572,7 @@ impl Book {
                 command,
                 ending,
                 log,
+                mark,
             } => {
                 self.owe(
                     *task,
@@ -561,7 +583,14 @@ impl Book {
                     },
                 );
                 if let Some(task) = self.tasks.get_mut(task) {
-                    *task.failures.entry(command.clone()).or_default() += 1;
+                    task.tried.failed_evals += 1;
+                    if let Some(mark) = mark {
+                        task.tried
+                            .sightings
+                            .entry(mark.clone())
+                            .or_insert_with(|| (command.clone(), 0))
+                            .1 += 1;
+                    }
                     task.phase = Phase::Turn;
                     task.notes.push(Note::EvalFailed {
                         command: command.clone(),
@@ -603,7 +632,7 @@ impl Book {
                 );
                 if let Some(task) = self.tasks.get_mut(task) {
                     task.attempt += 1;
-                    task.failures.clear();
+                    task.tried = super::stops::Tried::default();
                     task.phase = Phase::Turn;
                     task.aside = true;
                     task.notes.push(Note::SetAside {
@@ -617,11 +646,13 @@ impl Book {
                     task.phase = Phase::Failed(reason.clone());
                 }
             }
+            RunEvent::TryStopped { .. } => {}
+            RunEvent::Restarted { task, why } => self.restart(*task, why),
             RunEvent::Retried { task } => {
                 self.cards.retain(|_, (c, _)| c.task != Some(*task));
                 if let Some(task) = self.tasks.get_mut(task) {
                     task.phase = Phase::Turn;
-                    task.failures.clear();
+                    task.tried = super::stops::Tried::default();
                     task.returned = None;
                     task.card = None;
                     task.notes.push(Note::Retried);
@@ -765,6 +796,8 @@ impl Book {
             | RunEvent::EvalUnchecked { task, .. }
             | RunEvent::EvalPassed { task }
             | RunEvent::EvalFailed { task, .. }
+            | RunEvent::TryStopped { task, .. }
+            | RunEvent::Restarted { task, .. }
             | RunEvent::Landed { task, .. }
             | RunEvent::SetAside { task, .. }
             | RunEvent::TaskFailed { task, .. }
@@ -810,13 +843,39 @@ impl Book {
             task.own.clear();
             task.returned = None;
             task.phase = Phase::Queued;
-            task.failures.clear();
+            task.tried = super::stops::Tried::default();
             task.notes.clear();
             task.changed = false;
             task.aside = false;
             task.told = false;
             task.card = None;
             self.cards.retain(|_, (card, _)| card.task != Some(id));
+        }
+    }
+
+    /// Start `task`'s try afresh after it stopped for `why`: its agent's
+    /// next turn opens a new conversation in the same folder, hears every
+    /// task it holds in full, and hears what this try came to. The counts
+    /// and the clock start again; the fresh start is counted.
+    fn restart(&mut self, task: TaskId, why: &super::stops::Stop) {
+        let Some(entry) = self.tasks.get_mut(&task) else {
+            return;
+        };
+        let tried = std::mem::take(&mut entry.tried);
+        entry.tried.restarts = tried.restarts + 1;
+        entry.phase = Phase::Turn;
+        entry.notes.push(Note::Restarted {
+            why: why.clone(),
+            tried: tried.summary(),
+        });
+        let Some(agent) = entry.agent else {
+            return;
+        };
+        if let Some(book) = self.agents.get_mut(&agent) {
+            book.thread = None;
+        }
+        for held in self.tasks.values_mut().filter(|t| t.agent == Some(agent)) {
+            held.told = false;
         }
     }
 
@@ -913,12 +972,9 @@ impl Book {
         self.cards.get(&card).map(|(card, kind)| (card, *kind))
     }
 
-    /// How often `command` failed in the task's try.
-    pub(crate) fn failures(&self, task: TaskId, command: &str) -> u32 {
-        self.tasks
-            .get(&task)
-            .and_then(|task| task.failures.get(command).copied())
-            .unwrap_or(0)
+    /// What the task's try has come to so far.
+    pub(crate) fn tried(&self, task: TaskId) -> Option<&super::stops::Tried> {
+        self.tasks.get(&task).map(|task| &task.tried)
     }
 
     /// The try the task is on.
@@ -1094,6 +1150,98 @@ mod tests {
     }
 
     #[test]
+    fn a_log_from_before_the_marks_replays_with_its_counts() {
+        let old: RunEvent = serde_json::from_str(
+            r#"{"event":"eval_failed","task":1,"command":"true","ending":"exit 1","log":"e.log"}"#,
+        )
+        .expect("an old line reads");
+        let ended: RunEvent =
+            serde_json::from_str(r#"{"event":"turn_ended","task":1,"goal":{"outcome":"met"}}"#)
+                .expect("an old line reads");
+        let mut events = vec![
+            agent(),
+            task(1),
+            RunEvent::Assigned {
+                task: TaskId(1),
+                agent: AgentId(1),
+            },
+        ];
+        for _ in 0..2 {
+            events.extend([
+                started(1, 1),
+                ended.clone(),
+                RunEvent::Completed {
+                    task: TaskId(1),
+                    commit: Some("abc".to_owned()),
+                },
+                old.clone(),
+            ]);
+        }
+        let book = Book::read(events);
+        let tried = book.tried(TaskId(1)).expect("the task");
+        assert_eq!(tried.failed_evals, 2);
+        assert!(tried.sightings.is_empty(), "an old failure has no mark");
+        assert_eq!(tried.spent_ms, 0);
+        assert_eq!(tried.due(&super::super::Limits::default()), None);
+    }
+
+    #[test]
+    fn a_failed_receipts_tree_is_kept_for_its_try_only() {
+        use crate::evals::{EnvironmentDigest, JobId, LocalSettings, Outcome, Queue, Receipt};
+        let failed = Receipt {
+            job: JobId(3),
+            reading: vec![],
+            commands: vec!["true".into()],
+            environment: EnvironmentDigest("here".into()),
+            settings: Some(LocalSettings::default().public()),
+            tree: "tree".into(),
+            commit: "one".into(),
+            logs: vec![],
+            elapsed: std::time::Duration::ZERO,
+            queue: Queue::Fast,
+            outcome: Outcome::Failed {
+                command: "true".into(),
+                ending: "exit 1".into(),
+                log: "e.log".into(),
+            },
+        };
+        let mut book = Book::read([
+            agent(),
+            task(1),
+            RunEvent::Assigned {
+                task: TaskId(1),
+                agent: AgentId(1),
+            },
+            RunEvent::EvalRecorded {
+                task: TaskId(1),
+                receipt: Box::new(failed.clone()),
+            },
+            RunEvent::EvalRecorded {
+                task: TaskId(1),
+                receipt: Box::new(Receipt {
+                    tree: "other".into(),
+                    commit: "two".into(),
+                    outcome: Outcome::Passed,
+                    ..failed.clone()
+                }),
+            },
+        ]);
+        let trees = &book.tried(TaskId(1)).expect("the task").failed_trees;
+        assert_eq!(trees.keys().collect::<Vec<_>>(), ["tree"]);
+        book.apply(&RunEvent::SetAside {
+            task: TaskId(1),
+            saved: "kept".into(),
+            files: vec![],
+        });
+        assert!(
+            book.tried(TaskId(1))
+                .expect("the task")
+                .failed_trees
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn an_eval_let_go_after_its_wait_lands_the_task_unchecked_with_its_reason() {
         let mut book = Book::read([
             agent(),
@@ -1107,6 +1255,7 @@ mod tests {
         book.apply(&RunEvent::TurnEnded {
             task: TaskId(1),
             goal: Goal::Met,
+            spent_ms: 0,
         });
         book.apply(&RunEvent::Completed {
             task: TaskId(1),
@@ -1150,6 +1299,7 @@ mod tests {
         book.apply(&RunEvent::TurnEnded {
             task: TaskId(1),
             goal: Goal::Met,
+            spent_ms: 0,
         });
         assert_eq!(book.step(TaskId(1)), Some(Step::Complete));
         book.apply(&RunEvent::Completed {
@@ -1193,6 +1343,7 @@ mod tests {
             RunEvent::TurnEnded {
                 task: first,
                 goal: Goal::Met,
+                spent_ms: 0,
             },
             RunEvent::Completed {
                 task: first,
@@ -1217,6 +1368,7 @@ mod tests {
                 command: "check".into(),
                 ending: "exit 1".into(),
                 log: "out".into(),
+                mark: None,
             },
             RunEvent::Resumed,
         ]);
@@ -1226,6 +1378,7 @@ mod tests {
         book.apply(&RunEvent::TurnEnded {
             task: next,
             goal: Goal::Met,
+            spent_ms: 0,
         });
         book.apply(&RunEvent::Completed {
             task: next,
@@ -1259,6 +1412,7 @@ mod tests {
             RunEvent::TurnEnded {
                 task,
                 goal: Goal::Met,
+                spent_ms: 0,
             },
             RunEvent::Completed { task, commit: None },
         ]
@@ -1284,6 +1438,7 @@ mod tests {
                 command: "test".into(),
                 ending: "wrong count".into(),
                 log: "out".into(),
+                mark: None,
             },
         ];
         lines.push(RunEvent::BatchFinished {
@@ -1300,7 +1455,7 @@ mod tests {
             let book = Book::read(log.read()?);
             assert!(book.due.is_empty());
             assert_eq!(book.landings.len(), 1);
-            assert_eq!(book.failures(TaskId(2), "test"), 1);
+            assert_eq!(book.tried(TaskId(2)).map(|t| t.failed_evals), Some(1));
             assert_eq!(book.step(TaskId(2)), Some(Step::Turn));
             assert_eq!(book.window(), [TaskId(3)]);
             assert_eq!(book.batches.window, 2);
@@ -1440,6 +1595,7 @@ mod tests {
         book.apply(&RunEvent::TurnEnded {
             task: TaskId(1),
             goal: Goal::Met,
+            spent_ms: 0,
         });
         book.apply(&started(1, 1));
         let task1 = book.task(TaskId(1)).expect("task 1");
@@ -1494,6 +1650,7 @@ mod tests {
             RunEvent::TurnEnded {
                 task: TaskId(1),
                 goal: Goal::Met,
+                spent_ms: 0,
             },
         ]);
         let task1 = book.task(TaskId(1)).expect("task 1");
@@ -1504,6 +1661,7 @@ mod tests {
         book.apply(&RunEvent::TurnEnded {
             task: TaskId(1),
             goal: Goal::Met,
+            spent_ms: 0,
         });
         book.apply(&RunEvent::Completed {
             task: TaskId(1),
@@ -1514,9 +1672,10 @@ mod tests {
             command: "true".to_owned(),
             ending: "exit 1".to_owned(),
             log: PathBuf::from("eval.log"),
+            mark: None,
         });
         assert_eq!(book.step(TaskId(1)), Some(Step::Turn));
-        assert_eq!(book.failures(TaskId(1), "true"), 1);
+        assert_eq!(book.tried(TaskId(1)).map(|t| t.failed_evals), Some(1));
     }
 
     #[test]
@@ -1569,6 +1728,7 @@ mod tests {
             RunEvent::TurnEnded {
                 task: TaskId(1),
                 goal: Goal::Met,
+                spent_ms: 0,
             },
             RunEvent::Completed {
                 task: TaskId(1),
@@ -1596,6 +1756,7 @@ mod tests {
             goal: Goal::Stuck {
                 reason: "No access".to_owned(),
             },
+            spent_ms: 0,
         });
         book.apply(&RunEvent::Asked {
             question: None,

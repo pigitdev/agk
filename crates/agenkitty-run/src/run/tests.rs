@@ -1,7 +1,7 @@
 //! A run driven by a scripted harness and checker, on workspaces in memory
 //! and on Git. No agent runs.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -172,9 +172,17 @@ pub(super) struct Checks {
     fails: Mutex<HashMap<String, VecDeque<bool>>>,
     runs: Mutex<Vec<(String, PathBuf)>>,
     takes: Mutex<HashMap<String, std::time::Duration>>,
+    /// Commands whose output differs on every run.
+    varies: Mutex<HashSet<String>>,
 }
 
 impl Checks {
+    /// Each run of `command` writes something new, so no two of its
+    /// failures look the same.
+    pub(super) fn varies(&self, command: &str) {
+        lock(&self.varies).insert(command.to_owned());
+    }
+
     /// Each run of `command` takes this long.
     pub(super) fn takes(&self, command: &str, span: std::time::Duration) {
         lock(&self.takes).insert(command.to_owned(), span);
@@ -201,12 +209,19 @@ impl Checker for Checks {
                 .get_mut(job.command)
                 .and_then(VecDeque::pop_front)
                 .unwrap_or(true);
+            let run = lock(&self.runs).len();
+            let varies = lock(&self.varies).contains(job.command);
             std::fs::write(
                 job.log,
                 format!(
-                    "running {}\nit {}\n",
+                    "running {}\nit {}{}\n",
                     job.command,
-                    if passed { "passed" } else { "failed" }
+                    if passed { "passed" } else { "failed" },
+                    if varies {
+                        format!(" on line {run}")
+                    } else {
+                        String::new()
+                    }
                 ),
             )?;
             lock(&self.runs).push((job.command.to_owned(), job.cwd.to_path_buf()));
@@ -392,6 +407,7 @@ async fn a_run_whose_eval_wait_is_under_the_slow_limit_does_not_start() {
             log: bench.log.clone(),
             limits: Limits {
                 eval_wait: Some(std::time::Duration::from_secs(5 * 60)),
+                ..Limits::default()
             },
         },
     )
@@ -418,6 +434,7 @@ async fn an_eval_whose_commands_outlast_its_wait_lands_the_task_unchecked() {
     let (handle, mut driver, mut heard) = bench
         .start_with(Limits {
             eval_wait: Some(minutes(31)),
+            ..Limits::default()
         })
         .await;
     let ada = handle.add_agent(agent("Ada")).await.expect("an agent");
@@ -577,9 +594,46 @@ async fn a_failed_eval_command_is_the_agents_next_message() {
 }
 
 #[tokio::test]
-async fn three_failures_of_one_command_fail_the_task_on_a_card() {
+async fn a_failure_seen_three_times_starts_the_agent_fresh_once() {
     let bench = Bench::new();
     bench.checks.results("check", &[false, false, false]);
+    let (handle, mut driver, mut heard) = bench.start().await;
+    let ada = handle.add_agent(agent("Ada")).await.expect("an agent");
+    let one = handle
+        .add_task(task("Fix it", &["check"]))
+        .await
+        .expect("a task");
+    handle.assign(one, ada).await.expect("assigned");
+    let status = until(&mut driver, &mut heard, landed(1)).await;
+    assert!(status.cards.is_empty(), "a fresh start asks nobody");
+    let turns = bench.harness.turns();
+    assert_eq!(turns.len(), 4);
+    assert_eq!(turns[2].thread.as_deref(), Some("thread-1"));
+    assert_eq!(turns[3].thread, None, "a new conversation");
+    let prompt = &turns[3].prompt;
+    assert!(prompt.starts_with("Task 1: Fix it"), "{prompt}");
+    assert!(
+        prompt.contains(
+            "An earlier conversation on task 1 stopped: `check` failed the same way 3 times."
+        ),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("What was tried:\n- `check` failed with exit 1, 3 times"),
+        "{prompt}"
+    );
+    assert_eq!(
+        status.agents[0].thread.as_deref(),
+        Some("thread-2"),
+        "the agent carries on in its new conversation"
+    );
+    finish(handle, driver).await;
+}
+
+#[tokio::test]
+async fn a_second_stop_in_a_try_puts_the_task_on_a_failed_card() {
+    let bench = Bench::new();
+    bench.checks.results("check", &[false; 6]);
     let (handle, mut driver, mut heard) = bench.start().await;
     let ada = handle.add_agent(agent("Ada")).await.expect("an agent");
     let one = handle
@@ -591,11 +645,11 @@ async fn three_failures_of_one_command_fail_the_task_on_a_card() {
     assert_eq!(
         state(&status, 1),
         Some(&TaskState::Failed {
-            reason: "`check` failed 3 times".to_owned()
+            reason: "`check` failed the same way 3 times".to_owned()
         })
     );
     assert_eq!(status.cards[0].title, "Task 1 failed");
-    assert_eq!(bench.harness.turns().len(), 3);
+    assert_eq!(bench.harness.turns().len(), 6);
     handle
         .answer(status.cards[0].id, DROP_IT)
         .await
@@ -611,6 +665,171 @@ async fn three_failures_of_one_command_fail_the_task_on_a_card() {
             .calls()
             .contains(&Call::Close(by(1, 1, 1), Keep::Work))
     );
+    finish(handle, driver).await;
+}
+
+#[tokio::test]
+async fn failures_that_alternate_between_two_commands_stop_at_the_total() {
+    let bench = Bench::new();
+    bench.checks.varies("first");
+    bench.checks.varies("second");
+    bench
+        .checks
+        .results("first", &[false, true, false, true, false, true]);
+    bench.checks.results("second", &[false, false, false]);
+    let (handle, mut driver, mut heard) = bench
+        .start_with(Limits {
+            fresh_starts: 0,
+            ..Limits::default()
+        })
+        .await;
+    let ada = handle.add_agent(agent("Ada")).await.expect("an agent");
+    let one = handle
+        .add_task(task("Fix both", &["first", "second"]))
+        .await
+        .expect("a task");
+    handle.assign(one, ada).await.expect("assigned");
+    let status = until(&mut driver, &mut heard, |status| !status.cards.is_empty()).await;
+    assert_eq!(
+        state(&status, 1),
+        Some(&TaskState::Failed {
+            reason: "6 evals failed in this try".to_owned()
+        })
+    );
+    assert_eq!(bench.harness.turns().len(), 6);
+    finish(handle, driver).await;
+}
+
+#[tokio::test]
+async fn a_failure_that_changes_each_time_carries_on_until_the_total() {
+    let bench = Bench::new();
+    bench.checks.varies("check");
+    bench.checks.results("check", &[false; 5]);
+    let (handle, mut driver, mut heard) = bench
+        .start_with(Limits {
+            fresh_starts: 0,
+            ..Limits::default()
+        })
+        .await;
+    let ada = handle.add_agent(agent("Ada")).await.expect("an agent");
+    let one = handle
+        .add_task(task("Fix it", &["check"]))
+        .await
+        .expect("a task");
+    handle.assign(one, ada).await.expect("assigned");
+    let status = until(&mut driver, &mut heard, landed(1)).await;
+    assert!(
+        status.cards.is_empty(),
+        "five changing failures stop nothing"
+    );
+    assert_eq!(bench.harness.turns().len(), 6);
+    finish(handle, driver).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_turn_past_the_try_time_stops_with_its_work_kept() {
+    let bench = Bench::new();
+    bench.harness.script(
+        1,
+        Script {
+            hangs: true,
+            ..Script::default()
+        },
+    );
+    let (handle, mut driver, mut heard) = bench
+        .start_with(Limits {
+            try_time: Some(std::time::Duration::from_secs(60 * 60)),
+            fresh_starts: 0,
+            ..Limits::default()
+        })
+        .await;
+    let ada = handle.add_agent(agent("Ada")).await.expect("an agent");
+    let one = handle
+        .add_task(task("Fix it", &["check"]))
+        .await
+        .expect("a task");
+    let started = tokio::time::Instant::now();
+    handle.assign(one, ada).await.expect("assigned");
+    let status = until(&mut driver, &mut heard, |status| !status.cards.is_empty()).await;
+    assert_eq!(
+        state(&status, 1),
+        Some(&TaskState::Failed {
+            reason: "Worked 1 h without its eval passing".to_owned()
+        })
+    );
+    assert_eq!(started.elapsed(), std::time::Duration::from_secs(60 * 60));
+    assert!(
+        bench.checks.runs().is_empty(),
+        "no eval ran on the cut turn"
+    );
+    handle
+        .answer(status.cards[0].id, DROP_IT)
+        .await
+        .expect("answered");
+    until(&mut driver, &mut heard, |status| {
+        state(status, 1) == Some(&TaskState::Dropped)
+    })
+    .await;
+    assert!(
+        bench
+            .spaces
+            .calls()
+            .contains(&Call::Close(by(1, 1, 1), Keep::Work)),
+        "the cut turn's work is kept"
+    );
+    finish(handle, driver).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_for_an_eval_slot_does_not_count_toward_the_try_time() {
+    let bench = Bench::new();
+    bench
+        .checks
+        .takes("check", std::time::Duration::from_secs(25 * 60));
+    bench.checks.varies("check");
+    bench.checks.results("check", &[false, false]);
+    let (handle, mut driver, mut heard) = bench
+        .start_with(Limits {
+            try_time: Some(std::time::Duration::from_secs(60 * 60)),
+            fresh_starts: 0,
+            ..Limits::default()
+        })
+        .await;
+    let ada = handle.add_agent(agent("Ada")).await.expect("an agent");
+    let one = handle
+        .add_task(task("Fix it", &["check"]))
+        .await
+        .expect("a task");
+    let started = tokio::time::Instant::now();
+    handle.assign(one, ada).await.expect("assigned");
+    let status = until(&mut driver, &mut heard, landed(1)).await;
+    assert!(status.cards.is_empty());
+    assert!(started.elapsed() >= std::time::Duration::from_secs(75 * 60));
+    finish(handle, driver).await;
+}
+
+#[tokio::test]
+async fn try_again_resets_the_counts_the_clock_and_the_fresh_start() {
+    let bench = Bench::new();
+    bench.checks.results("check", &[false; 9]);
+    let (handle, mut driver, mut heard) = bench.start().await;
+    let ada = handle.add_agent(agent("Ada")).await.expect("an agent");
+    let one = handle
+        .add_task(task("Fix it", &["check"]))
+        .await
+        .expect("a task");
+    handle.assign(one, ada).await.expect("assigned");
+    let status = until(&mut driver, &mut heard, |status| !status.cards.is_empty()).await;
+    assert_eq!(bench.harness.turns().len(), 6);
+    handle
+        .answer(status.cards[0].id, TRY_AGAIN)
+        .await
+        .expect("answered");
+    let status = until(&mut driver, &mut heard, landed(1)).await;
+    assert!(status.cards.is_empty(), "the try's fresh start came back");
+    let turns = bench.harness.turns();
+    assert_eq!(turns.len(), 10);
+    assert_eq!(turns[9].thread, None);
     finish(handle, driver).await;
 }
 

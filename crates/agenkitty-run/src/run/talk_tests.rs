@@ -252,6 +252,7 @@ async fn a_stop_leaves_the_landing_to_finish_freeing_the_agents_folder() -> Resu
     run.inner.record(RunEvent::TurnEnded {
         task,
         goal: Goal::Met,
+        spent_ms: 0,
     })?;
     run.inner
         .record(RunEvent::Completed { task, commit: None })?;
@@ -287,6 +288,7 @@ async fn a_steer_beats_an_old_completion_or_eval_but_comes_too_late_for_landing(
         run.inner.record(RunEvent::TurnEnded {
             task,
             goal: Goal::Met,
+            spent_ms: 0,
         })?;
         let complete = RunEvent::Completed { task, commit: None };
         let eval = RunEvent::EvalPassed { task };

@@ -20,6 +20,7 @@ mod questions;
 mod records;
 mod rounds;
 mod steers;
+mod stops;
 mod talk;
 #[cfg(test)]
 mod talk_tests;

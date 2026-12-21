@@ -127,11 +127,14 @@ not push, as for a timed-out round. Landing resumes.
 
 `eval_failed` gains a mark: the failing command's place in the list, how
 it ended, and a digest of the last 200 lines of its log. The digest is
-taken with the try's folder and durations removed. A duration is a
-number followed directly by `ns`, `µs`, `ms`, `s`, `m` or `h`. Noise
-that survives makes two equal failures look different, so a try stops
-later than it should, never sooner. Older events have no mark and count
-only toward the total.
+taken with the try's folder, the run's folders and durations removed,
+and an absolute path reduced to its last part, since an eval slot's
+folder differs from one run to the next. A duration is a number followed
+directly by `ns`, `µs`, `ms`, `s`, `m`, `min` or `h`. The digest is
+64-bit FNV-1a, which reads the same in every build. Noise that survives
+makes two equal failures look different, so a try stops later than it
+should, never sooner. Older events have no mark and count only toward
+the total.
 
 ### Three stops
 
@@ -143,14 +146,17 @@ only toward the total.
 
 A candidate whose tree an earlier failed candidate of the try already had
 is that failure again. It is not run; it counts as one more sighting of
-the earlier mark.
+the earlier mark. Only a host with batches names trees, so only there.
 
-The time counts turns only, from each `turn_started` to its `turn_ended`,
-read from the log's `at_ms`. Waiting for an eval slot does not count. The
-run keeps one deadline, for the working task nearest to its limit. When
-it passes during a turn, the run stops the turn as `drop_task` does,
-keeps the work and records the stop. The goal check's own continuations
-have no count in the run, and this time bounds them.
+The time counts turns only: `turn_ended` gains `spent_ms`, the turn's
+own time. Waiting for an eval slot does not count. Each turn may take
+what is left of the try's time. When that passes during a turn, the run
+stops the turn as `drop_task` does, keeps the work in the folder and
+records the stop; a turn due when no time is left stops without
+starting. A turn that ends on its own past the limit goes on to its
+eval, which may still pass. The goal check's own continuations have no
+count in the run, and this time bounds them. Words the agent has not
+read yet come before a stop.
 
 Each stop records `try_stopped { task, why }`. `FAILURES` goes away: a
 command that fails the same way three times stops on Repeat, and one
@@ -161,9 +167,10 @@ that fails differently each time stops on Total.
 The first stop in a try starts the agent again instead of asking.
 `restarted { task, why }` sets the agent's thread aside, so its next
 turn opens a new conversation in the same folder with the work kept.
-That turn's prompt gains a note listing what was tried: each mark's
-command, how it ended, how often, and the goal check's last reason when
-there was one. The counts and the clock start again. A second stop in
+That turn hears the task in full, as does every other task the agent
+holds, since the new conversation has heard none of them. Its prompt
+gains a note listing what was tried: each mark's command, how it ended,
+how often, and the goal check's last reason when there was one. The counts and the clock start again. A second stop in
 the same try puts the task on a "Task N failed" card with its reason, as
 today. The person's Try again (`retried`) resets the counts, the clock
 and the fresh start.
@@ -197,6 +204,7 @@ new try with its own counts, as `failures` does today.
 
 - `base_checked { task, attempt, results }`, one result per command.
 - `eval_failed` gains `mark` (`serde(default)`).
+- `turn_ended` gains `spent_ms` (`serde(default)`).
 - `eval_unchecked { task, why }`, with `no_commands` or
   `wait { after_ms }`. A receipt the run writes for itself, with the
   outcome `unanswered { after }`, stands for the answer that did not

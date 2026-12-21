@@ -50,6 +50,14 @@ pub(crate) fn prompt(id: TaskId, task: &TaskBook) -> String {
             in_full(id, task)
         );
     }
+    if let Some(Note::Restarted { why, tried }) = task
+        .notes
+        .iter()
+        .rev()
+        .find(|note| matches!(note, Note::Restarted { .. }))
+    {
+        return format!("{}\n{}", in_full(id, task), restarted(id, why, tried));
+    }
     if !task.told || task.notes.is_empty() {
         return in_full(id, task);
     }
@@ -94,12 +102,29 @@ pub(crate) fn prompt(id: TaskId, task: &TaskBook) -> String {
                 parts.push(format!("The person asked you to try task {id} again."));
                 restate = true;
             }
+            Note::Restarted { why, tried } => parts.push(restarted(id, why, tried)),
         }
     }
     if restate {
         parts.push(format!("As it stands now:\n\n{}", in_full(id, task)));
     }
     parts.join("\n\n")
+}
+
+/// What a fresh start's first turn hears of the try before it.
+fn restarted(id: TaskId, why: &super::stops::Stop, tried: &[String]) -> String {
+    let mut text = format!(
+        "An earlier conversation on task {id} stopped: {}. Its changes are still in your \
+         worktree. Read the code again rather than follow that path, and find another way.",
+        why.sentence()
+    );
+    if !tried.is_empty() {
+        text.push_str("\n\nWhat was tried:\n");
+        for line in tried {
+            let _ = writeln!(text, "- {line}");
+        }
+    }
+    text
 }
 
 /// The task as its agent first hears it.

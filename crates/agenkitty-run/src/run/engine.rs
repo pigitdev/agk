@@ -20,11 +20,9 @@ use super::handle::RunHost;
 use super::log::{CardKind, Goal, RunEvent, RunLog, task_choices};
 use super::prompt::{ROLE, RULES, commit_message, prompt};
 use super::records::{AgentId, TaskId};
+use super::stops::{Mark, Stop};
 use crate::harness::{AgentReply, AgentTurn, CheckJob, GoalOutcome, Question, TurnEvents};
 use crate::workspaces::{Attempt, Completed, Keep, Landed, Line};
-
-/// How often one eval command may fail in a try before the task fails.
-pub(super) const FAILURES: u32 = 3;
 
 /// What a run's handle and its loop share.
 pub(crate) struct Inner {
@@ -189,6 +187,48 @@ impl Inner {
             task_choices(),
         )?;
         Ok(())
+    }
+
+    /// Stop `task`'s try for `why`. The first stops of a try start its
+    /// agent afresh, as many as the limits allow; the next puts it on a card.
+    pub(crate) fn stop_try(&self, task: TaskId, why: Stop) -> Result<()> {
+        self.record(RunEvent::TryStopped {
+            task,
+            why: why.clone(),
+        })?;
+        let restarts = self.book().tried(task).map_or(0, |tried| tried.restarts);
+        if restarts < self.limits.fresh_starts {
+            self.record(RunEvent::Restarted { task, why })
+        } else {
+            self.fail(task, why.sentence())
+        }
+    }
+
+    /// After a failed eval, stop the try when one of its stops is due.
+    /// Words the agent hasn't read yet come first.
+    pub(crate) fn stop_if_due(&self, task: TaskId) -> Result<()> {
+        let due = {
+            let book = self.book();
+            if book.unread(task).next().is_some() {
+                None
+            } else {
+                book.tried(task).and_then(|tried| tried.due(&self.limits))
+            }
+        };
+        match due {
+            Some(why) => self.stop_try(task, why),
+            None => Ok(()),
+        }
+    }
+
+    /// The folders whose paths differ from one run to the next, which a
+    /// failure's mark leaves out.
+    pub(crate) fn run_folders(&self) -> [&std::path::Path; 3] {
+        [
+            self.line.folder.as_path(),
+            self.line.workspace.as_path(),
+            self.evals.as_path(),
+        ]
     }
 
     pub(crate) fn asks(&self) -> MutexGuard<'_, HashMap<u64, oneshot::Sender<usize>>> {
@@ -432,6 +472,17 @@ struct TurnPlan {
 
 async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
     inner.ask_again(task).await?;
+    let (left, out_of_time) = {
+        let book = inner.book();
+        let tried = book.tried(task).context("No such task")?;
+        (
+            tried.time_left(&inner.limits),
+            tried.out_of_time(&inner.limits),
+        )
+    };
+    if let Some(why) = out_of_time {
+        return inner.stop_try(task, why);
+    }
     let plan = {
         let book = inner.book();
         let book_task = book.task(task).context("No such task")?;
@@ -517,15 +568,24 @@ async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
         goal: Some(plan.goal),
     };
     let _active = super::steers::Active(&events);
+    let began = tokio::time::Instant::now();
     let run = Box::pin(events.run(&*harness, turn, carried));
-    let reply = match futures::future::select(blocked, run).await {
+    // A turn past the try's time stops as a dropped task's does, and its
+    // work stays in the folder.
+    let cut = futures::future::select(blocked, Box::pin(super::batches::expire(left)));
+    let mut timed_out = false;
+    let reply = match futures::future::select(cut, run).await {
         Either::Right((reply, _)) => reply?,
-        Either::Left((_, _)) => AgentReply {
-            thread: String::new(),
-            text: String::new(),
-            goal: None,
-        },
+        Either::Left((ended, _)) => {
+            timed_out = matches!(ended, Either::Right(_));
+            AgentReply {
+                thread: String::new(),
+                text: String::new(),
+                goal: None,
+            }
+        }
     };
+    let spent_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
     events.started(&reply.thread);
     drop(_active);
     events.settled(false).await;
@@ -542,7 +602,9 @@ async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
     let goal = {
         let book = inner.book();
         let entry = book.task(task).context("No such task")?;
-        if events
+        if timed_out {
+            Goal::None
+        } else if events
             .blocked
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -559,7 +621,17 @@ async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
     inner.record(RunEvent::TurnEnded {
         task,
         goal: goal.clone(),
+        spent_ms,
     })?;
+    if timed_out {
+        let why = inner
+            .book()
+            .tried(task)
+            .and_then(|tried| tried.out_of_time(&inner.limits));
+        if let Some(why) = why {
+            return inner.stop_try(task, why);
+        }
+    }
     let waiting = matches!(
         inner.book().task(task).map(|task| &task.phase),
         Some(Phase::Waiting(_))
@@ -690,20 +762,27 @@ async fn eval(inner: &Inner, task: TaskId) -> Result<()> {
         if run.passed {
             continue;
         }
+        let [line_folder, workspace, evals] = inner.run_folders();
+        let mark = Mark::new(
+            index,
+            &run.ending,
+            &log,
+            &[
+                place.folder.as_path(),
+                place.root.as_path(),
+                line_folder,
+                workspace,
+                evals,
+            ],
+        );
         inner.record(RunEvent::EvalFailed {
             task,
             command: command.clone(),
             ending: run.ending,
             log,
+            mark: Some(mark),
         })?;
-        let failed = {
-            let book = inner.book();
-            book.failures(task, command) >= FAILURES && book.unread(task).next().is_none()
-        };
-        if failed {
-            inner.fail(task, format!("`{command}` failed {FAILURES} times"))?;
-        }
-        return Ok(());
+        return inner.stop_if_due(task);
     }
     inner.record(RunEvent::EvalPassed { task })
 }

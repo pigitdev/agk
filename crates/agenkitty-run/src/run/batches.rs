@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use super::book::{Book, Phase};
-use super::engine::{FAILURES, Inner};
+use super::engine::Inner;
 use super::limits::CANCEL_WAIT;
 use super::log::RunEvent;
 use super::{Owed, RunHandle, TaskId, TodoFrom, TodoState};
@@ -289,6 +289,9 @@ impl Inner {
             previous
         } else if let Some(saved) = previous.filter(|r| r.matches(&job, service.environment())) {
             Some(saved)
+        } else if let Some(earlier) = self.failed_tree(task, &job, service.environment()) {
+            // The same tree failed earlier in this try: the same failure again.
+            Some(earlier)
         } else {
             position.check(service, &job, self.limits.eval_wait).await?
         };
@@ -310,6 +313,25 @@ impl Inner {
             position.failed();
         }
         Ok(Some(receipt))
+    }
+
+    /// The failed receipt of an earlier candidate of `task`'s try with the
+    /// tree, eval and runner of `job`, addressed to `job`'s commit.
+    fn failed_tree(
+        &self,
+        task: TaskId,
+        job: &EvalJob,
+        environment: &crate::evals::EnvironmentDigest,
+    ) -> Option<Receipt> {
+        let book = self.book();
+        let earlier = book.tried(task)?.failed_trees.get(&job.tree)?;
+        (earlier.commands == job.commands
+            && earlier.reading == job.reading
+            && &earlier.environment == environment)
+            .then(|| Receipt {
+                commit: job.commit.clone(),
+                ..earlier.clone()
+            })
     }
 
     fn finish_batch(&self, window: usize, results: Vec<RunEvent>) -> Result<()> {
@@ -507,11 +529,23 @@ impl Inner {
             source,
         )) = tail.first().map(|r| &r.outcome).zip(sources.get(n))
         {
+            let index = source
+                .eval
+                .commands
+                .iter()
+                .position(|c| c == command)
+                .unwrap_or_default();
             results.push(RunEvent::EvalFailed {
                 task: TaskId(source.attempt.task),
                 command: command.clone(),
                 ending: ending.clone(),
                 log: log.clone(),
+                mark: Some(super::stops::Mark::new(
+                    index,
+                    ending,
+                    log,
+                    &self.run_folders(),
+                )),
             });
             Some((command, source))
         } else {
@@ -530,11 +564,8 @@ impl Inner {
             window
         };
         self.finish_batch(next, results)?;
-        if let Some((command, source)) = failure {
-            let task = TaskId(source.attempt.task);
-            if self.book().failures(task, command) >= FAILURES {
-                self.fail(task, format!("`{command}` failed {FAILURES} times"))?;
-            }
+        if let Some((_, source)) = failure {
+            self.stop_if_due(TaskId(source.attempt.task))?;
         }
         for source in sources.iter().take(n) {
             self.host

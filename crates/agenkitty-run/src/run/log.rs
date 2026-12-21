@@ -90,6 +90,9 @@ pub(crate) enum RunEvent {
         task: TaskId,
         /// How its goal stood.
         goal: Goal,
+        /// How long the turn took. Older logs have none.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        spent_ms: u64,
     },
     /// The workspaces answer handed the agent something to do before its
     /// work is kept.
@@ -167,6 +170,21 @@ pub(crate) enum RunEvent {
         ending: String,
         /// All of its output.
         log: PathBuf,
+        /// What tells this failure from another. Older logs have none, and
+        /// their failures count only toward the try's total.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mark: Option<super::stops::Mark>,
+    },
+    /// The task's try stopped for this reason.
+    TryStopped {
+        task: TaskId,
+        why: super::stops::Stop,
+    },
+    /// The stopped try starts its agent afresh: a new conversation in the
+    /// same folder, with the work kept and what was tried.
+    Restarted {
+        task: TaskId,
+        why: super::stops::Stop,
     },
     Landed {
         #[serde(default)]
@@ -417,6 +435,10 @@ struct LineRef<'a> {
     at_ms: u64,
     #[serde(flatten)]
     event: &'a RunEvent,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 fn now_ms() -> u64 {

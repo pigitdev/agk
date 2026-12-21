@@ -201,14 +201,16 @@ written by the run from its log, with no model call.
 `eval_wait` must be longer than the eval's own time limit, or every slow
 eval would land unchecked. The default is the local slow limit (30 min)
 plus 15 minutes for the queue. A run refuses to start with an
-`eval_wait` at or under its checker's `slow_limit`, or one whose double
-is at or under a round's slow limit.
+`eval_wait` at or under its slow limit, or one whose double is at or
+under a round's slow limit. The slow limit is the eval service's when it
+names one (`Evals::slow_limit`, a team's runner), else the checker's.
 
 The host chooses the limits; AGK hard-codes only their defaults. PiGit
 reads `eval_wait` from Settings › Agents, "Wait for an eval", in minutes
 from 20 to 240, in the settings of the thread's project when its run
 starts. Its checker's slow limit is ten minutes, so a round's slow limit
-is thirty and the wait must be over fifteen.
+is thirty and the wait must be over fifteen. A team's runner names its
+own, and a thread whose wait does not outlast it does not start.
 
 The limits hold for each try. A conflict that sets a try aside starts a
 new try with its own counts, as `failures` does today.

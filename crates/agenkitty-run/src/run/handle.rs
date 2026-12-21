@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use futures::channel::mpsc;
@@ -82,13 +83,21 @@ pub async fn start_with_evals(
     begin(host, start, answerer, Some(evals)).await
 }
 
+/// The slow limit a run's wait for an eval must outlast: its eval
+/// service's when the service says, else the host checker's.
+pub(super) fn slow_limit(host: &RunHost, service: Option<&dyn crate::Evals>) -> Duration {
+    service
+        .and_then(crate::Evals::slow_limit)
+        .unwrap_or_else(|| host.checker.settings().slow_limit)
+}
+
 async fn begin(
     host: RunHost,
     start: RunStart,
     answerer: Option<Arc<dyn super::Answerer>>,
     service: Option<Arc<dyn crate::Evals>>,
 ) -> Result<(RunHandle, BoxFuture<'static, Result<()>>)> {
-    start.limits.check(host.checker.settings().slow_limit)?;
+    start.limits.check(slow_limit(&host, service.as_deref()))?;
     let log = RunLog::new(start.log.clone());
     let mut book = Book::read(log.read()?);
     let add = |book: &mut Book, event: RunEvent| -> Result<()> {

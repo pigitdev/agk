@@ -16,6 +16,12 @@ pub trait Evals: Send + Sync {
     /// The identity required on receipts from this service.
     fn environment(&self) -> &EnvironmentDigest;
 
+    /// The longest this service lets a slow job run, when it says. A run's
+    /// wait for an eval must outlast it, as it must the checker's.
+    fn slow_limit(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Return once the job is accepted. The caller needn't wait for a slot.
     fn submit(&self, job: EvalJob) -> BoxFuture<'_, Result<JobId>>;
 

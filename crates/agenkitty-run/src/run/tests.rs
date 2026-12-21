@@ -435,6 +435,57 @@ async fn a_run_whose_eval_wait_is_under_the_slow_limit_does_not_start() {
     assert!(!bench.log.exists(), "a refused run writes no log");
 }
 
+/// A service that only says how long it lets a slow job run.
+struct Says(Option<std::time::Duration>, crate::evals::EnvironmentDigest);
+
+impl crate::Evals for Says {
+    fn environment(&self) -> &crate::evals::EnvironmentDigest {
+        &self.1
+    }
+
+    fn slow_limit(&self) -> Option<std::time::Duration> {
+        self.0
+    }
+
+    fn submit(&self, _: crate::evals::EvalJob) -> BoxFuture<'_, Result<crate::evals::JobId>> {
+        Box::pin(async { anyhow::bail!("Says runs nothing") })
+    }
+
+    fn receipt(&self, _: crate::evals::JobId) -> BoxFuture<'_, Result<Option<crate::Receipt>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn cancel(&self, _: crate::evals::JobId) {}
+}
+
+#[test]
+fn a_service_that_names_its_slow_limit_bounds_the_wait_instead_of_the_checker() {
+    let bench = Bench::new();
+    let host = RunHost {
+        harnesses: HashMap::new(),
+        workspaces: bench.spaces.clone(),
+        checker: bench.checks.clone(),
+        watcher: Arc::new(Heard(mpsc::unbounded().0)),
+    };
+    let minutes = |n: u64| std::time::Duration::from_secs(n * 60);
+    let digest = || crate::evals::EnvironmentDigest("says".into());
+    let checker = bench.checks.settings().slow_limit;
+    assert_eq!(super::handle::slow_limit(&host, None), checker);
+    assert_eq!(
+        super::handle::slow_limit(&host, Some(&Says(None, digest()))),
+        checker
+    );
+    let team = Says(Some(minutes(60)), digest());
+    assert_eq!(super::handle::slow_limit(&host, Some(&team)), minutes(60));
+    let error = Limits::default()
+        .check(super::handle::slow_limit(&host, Some(&team)))
+        .expect_err("a team that lets a slow eval run an hour outlasts the default wait");
+    assert_eq!(
+        error.to_string(),
+        "The wait for an eval (45 min) must be longer than the slow limit (60 min)"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_eval_whose_commands_outlast_its_wait_lands_the_task_unchecked() {
     let bench = Bench::new();

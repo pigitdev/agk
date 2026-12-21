@@ -94,6 +94,12 @@ pub enum Outcome {
         log: PathBuf,
     },
     Cancelled,
+    /// No answer came within the run's wait, so the run let the job go.
+    /// The run writes this itself; a runner never answers it.
+    Unanswered {
+        /// How long the run waited from the moment it submitted the job.
+        after: Duration,
+    },
 }
 
 /// One try on this exact commit. A fast overrun leaves the slow try due.
@@ -145,5 +151,30 @@ impl Receipt {
             (&self.outcome, self.queue),
             (Outcome::TimedOut { .. }, Queue::Fast) | (Outcome::Cancelled, _)
         )
+    }
+
+    /// The run's own record that `job` had no answer within its wait.
+    /// As far as the run knows nothing ran, so it has no settings, logs or
+    /// time of its own.
+    #[must_use]
+    pub fn unanswered(
+        job: &EvalJob,
+        id: JobId,
+        environment: &EnvironmentDigest,
+        after: Duration,
+    ) -> Self {
+        Self {
+            job: id,
+            reading: job.reading.clone(),
+            settings: None,
+            commit: job.commit.clone(),
+            tree: job.tree.clone(),
+            commands: job.commands.clone(),
+            environment: environment.clone(),
+            queue: Queue::Slow,
+            elapsed: Duration::ZERO,
+            logs: Vec::new(),
+            outcome: Outcome::Unanswered { after },
+        }
     }
 }

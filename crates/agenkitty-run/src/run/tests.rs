@@ -19,7 +19,7 @@ use futures::future::{BoxFuture, Either};
 use super::book::Book;
 use super::log::{DROP_IT, RunLog, TRY_AGAIN};
 use super::{
-    AgentChange, AgentId, Eval, NewAgent, NewTask, RunHandle, RunHost, RunStart, Status,
+    AgentChange, AgentId, Eval, Limits, NewAgent, NewTask, RunHandle, RunHost, RunStart, Status,
     TaskChange, TaskId, TaskState, start,
 };
 use crate::harness::{
@@ -171,9 +171,15 @@ impl Future for YieldNow {
 pub(super) struct Checks {
     fails: Mutex<HashMap<String, VecDeque<bool>>>,
     runs: Mutex<Vec<(String, PathBuf)>>,
+    takes: Mutex<HashMap<String, std::time::Duration>>,
 }
 
 impl Checks {
+    /// Each run of `command` takes this long.
+    pub(super) fn takes(&self, command: &str, span: std::time::Duration) {
+        lock(&self.takes).insert(command.to_owned(), span);
+    }
+
     /// `command`'s next runs pass or fail in this order, then pass.
     pub(super) fn results(&self, command: &str, passes: &[bool]) {
         lock(&self.fails).insert(command.to_owned(), passes.iter().copied().collect());
@@ -187,6 +193,10 @@ impl Checks {
 impl Checker for Checks {
     fn check<'a>(&'a self, job: CheckJob<'a>) -> BoxFuture<'a, Result<CheckRun>> {
         Box::pin(async move {
+            let span = lock(&self.takes).get(job.command).copied();
+            if let Some(span) = span {
+                tokio::time::sleep(span).await;
+            }
             let passed = lock(&self.fails)
                 .get_mut(job.command)
                 .and_then(VecDeque::pop_front)
@@ -309,6 +319,13 @@ impl Bench {
     }
 
     async fn start(&self) -> (RunHandle, Driver, mpsc::UnboundedReceiver<Status>) {
+        self.start_with(Limits::default()).await
+    }
+
+    async fn start_with(
+        &self,
+        limits: Limits,
+    ) -> (RunHandle, Driver, mpsc::UnboundedReceiver<Status>) {
         let (watch, heard) = mpsc::unbounded();
         let (handle, driver) = start(
             RunHost {
@@ -326,6 +343,7 @@ impl Bench {
                 key: "one".to_owned(),
                 session: None,
                 log: self.log.clone(),
+                limits,
             },
         )
         .await
@@ -350,6 +368,79 @@ fn by(agent: u32, task: u32, number: u32) -> Attempt {
         agent: Some(agent),
         ..Attempt::new(task, number)
     }
+}
+
+#[tokio::test]
+async fn a_run_whose_eval_wait_is_under_the_slow_limit_does_not_start() {
+    let bench = Bench::new();
+    let (watch, _heard) = mpsc::unbounded();
+    let refused = start(
+        RunHost {
+            harnesses: HashMap::from([(
+                "scripted".to_owned(),
+                bench.harness.clone() as Arc<dyn AgentHarness>,
+            )]),
+            workspaces: bench.spaces.clone(),
+            checker: bench.checks.clone(),
+            watcher: Arc::new(Heard(watch)),
+        },
+        RunStart {
+            workspace: bench.workspace.clone(),
+            line: "thread/one".to_owned(),
+            key: "one".to_owned(),
+            session: None,
+            log: bench.log.clone(),
+            limits: Limits {
+                eval_wait: Some(std::time::Duration::from_secs(5 * 60)),
+            },
+        },
+    )
+    .await;
+    let Err(error) = refused else {
+        panic!("a wait under the slow limit lands every slow eval unchecked");
+    };
+    assert_eq!(
+        error.to_string(),
+        "The wait for an eval (5 min) must be longer than the slow limit (30 min)"
+    );
+    assert!(!bench.log.exists(), "a refused run writes no log");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_eval_whose_commands_outlast_its_wait_lands_the_task_unchecked() {
+    let bench = Bench::new();
+    let minutes = |n: u64| std::time::Duration::from_secs(n * 60);
+    bench.checks.takes("first", minutes(20));
+    bench.checks.takes("second", minutes(20));
+    bench
+        .harness
+        .script(1, Script::writes("count.txt", "(3)\n"));
+    let (handle, mut driver, mut heard) = bench
+        .start_with(Limits {
+            eval_wait: Some(minutes(31)),
+        })
+        .await;
+    let ada = handle.add_agent(agent("Ada")).await.expect("an agent");
+    let one = handle
+        .add_task(task("Put the count in parentheses", &["first", "second"]))
+        .await
+        .expect("a task");
+    let started = tokio::time::Instant::now();
+    handle.assign(one, ada).await.expect("assigned");
+    let status = until(&mut driver, &mut heard, landed(1)).await;
+    let landed = &status.tasks[0];
+    assert!(
+        landed.unchecked,
+        "the second command was cut off at the wait"
+    );
+    assert_eq!(
+        landed.unchecked_why,
+        Some(super::Unchecked::Wait {
+            after_ms: 31 * 60 * 1000
+        })
+    );
+    assert!(started.elapsed() < minutes(32), "{:?}", started.elapsed());
+    finish(handle, driver).await;
 }
 
 #[tokio::test]
@@ -1028,6 +1119,7 @@ async fn a_log_of_another_line_is_refused() {
             key: "two".to_owned(),
             session: None,
             log: bench.log.clone(),
+            limits: Limits::default(),
         },
     )
     .await;

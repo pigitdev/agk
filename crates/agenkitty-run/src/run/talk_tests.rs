@@ -122,6 +122,7 @@ impl Bench {
             key: "test".into(),
             session: None,
             log: dir.path().join("run.jsonl"),
+            limits: Limits::default(),
         };
         let host = RunHost {
             harnesses: HashMap::from([(

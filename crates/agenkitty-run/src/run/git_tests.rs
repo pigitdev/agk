@@ -13,7 +13,7 @@ use futures::channel::{mpsc, oneshot};
 use futures::future::{BoxFuture, Either};
 
 use super::tests::{Checks, Driver, Heard, Script, Scripted, agent, landed, lock, task, until};
-use super::{RunHandle, RunHost, RunStart, Status, start};
+use super::{Limits, RunHandle, RunHost, RunStart, Status, start};
 use crate::GitWorktrees;
 use crate::harness::AgentHarness;
 use crate::workspaces::{
@@ -123,6 +123,7 @@ impl Repo {
                 key: "one".to_owned(),
                 session: Some("session".to_owned()),
                 log: self.log.clone(),
+                limits: Limits::default(),
             },
         )
         .await
@@ -348,6 +349,7 @@ async fn a_branch_the_person_has_out_stops_the_run_from_starting() {
             key: "one".to_owned(),
             session: None,
             log: repo.log.clone(),
+            limits: Limits::default(),
         },
     )
     .await;

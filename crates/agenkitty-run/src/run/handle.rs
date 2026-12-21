@@ -43,6 +43,8 @@ pub struct RunStart {
     pub session: Option<String>,
     /// The run's log. The eval's output goes in a folder `evals` beside it.
     pub log: PathBuf,
+    /// What the run allows each task before it moves on.
+    pub limits: super::Limits,
 }
 
 /// Start a run, or carry on the one its log holds. Returns its handle and
@@ -86,6 +88,7 @@ async fn begin(
     answerer: Option<Arc<dyn super::Answerer>>,
     service: Option<Arc<dyn crate::Evals>>,
 ) -> Result<(RunHandle, BoxFuture<'static, Result<()>>)> {
+    start.limits.check(host.checker.settings().slow_limit)?;
     let log = RunLog::new(start.log.clone());
     let mut book = Book::read(log.read()?);
     let add = |book: &mut Book, event: RunEvent| -> Result<()> {
@@ -162,6 +165,7 @@ async fn begin(
         .map_or_else(|| PathBuf::from("evals"), |folder| folder.join("evals"));
     let mut inner = Inner::new(host, line, session, log, evals, book, answerer);
     inner.service = service;
+    inner.limits = start.limits;
     let inner = Arc::new(inner);
     inner.tell();
     let waiting = inner.book().waiting();

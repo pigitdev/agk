@@ -109,10 +109,17 @@ holds a task longer than `eval_wait`. Nothing waits for a base job: a
 landing whose base answer has not come is checked as if the base had not
 run.
 
-A round's probe waits at most `eval_wait` as well. Past it, the round
-finishes as timed out on that command with the reason "its eval did not
-start in time". The host reports it and does not push, as for any
-timed-out round. Landing resumes.
+A host without batches runs one eval at a time. There the wait covers
+the task's turn for the eval and its commands, each of which still has
+no more than the slow limit; a command cut off by the wait leaves the
+task unchecked for the wait, not timed out.
+
+A round's probe waits at most twice `eval_wait`, as a round's runner
+allows twice the slow limit. Past it, the run cancels the probe as for a
+candidate, records the run's own unanswered receipt for the round, so a
+restart takes the same path, and the round finishes unanswered
+(`RoundResult::Unanswered { after_ms }`). The host reports it and does
+not push, as for a timed-out round. Landing resumes.
 
 ## When a try stops
 
@@ -180,7 +187,8 @@ written by the run from its log, with no model call.
 `eval_wait` must be longer than the eval's own time limit, or every slow
 eval would land unchecked. The default is the local slow limit (30 min)
 plus 15 minutes for the queue. A run refuses to start with an
-`eval_wait` at or under its checker's `slow_limit`.
+`eval_wait` at or under its checker's `slow_limit`, or one whose double
+is at or under a round's slow limit.
 
 The limits hold for each try. A conflict that sets a try aside starts a
 new try with its own counts, as `failures` does today.
@@ -190,7 +198,10 @@ new try with its own counts, as `failures` does today.
 - `base_checked { task, attempt, results }`, one result per command.
 - `eval_failed` gains `mark` (`serde(default)`).
 - `eval_unchecked { task, why }`, with `no_commands` or
-  `wait { after_ms }`.
+  `wait { after_ms }`. A receipt the run writes for itself, with the
+  outcome `unanswered { after }`, stands for the answer that did not
+  come, so a batch can publish the landing and a round can replay it.
+  `TaskStatus` gains `unchecked_why`, so a host picks its words.
 - `eval_passed` gains `guarded` (`serde(default)`).
 - `try_stopped { task, why }` with `repeat { command, ending, times }`,
   `total { count }` or `time { spent_ms }`.
@@ -255,7 +266,8 @@ These belong to each host. PiGit's bot is the first.
 - `the_tasks_behind_a_batch_past_its_wait_go_on`
 - `a_service_that_never_answers_the_cancel_holds_the_task_one_minute`
 - `a_slow_retry_counts_in_the_same_wait`
-- `a_round_probe_past_its_wait_finishes_the_round_as_timed_out`
+- `a_round_probe_past_its_wait_finishes_the_round_unanswered`
+- `an_eval_whose_commands_outlast_its_wait_lands_the_task_unchecked`
 - `a_run_with_an_eval_wait_under_the_slow_limit_does_not_start`
 - `a_landing_does_not_wait_for_its_base_answer`
 - `a_log_from_before_the_marks_replays_with_its_counts`

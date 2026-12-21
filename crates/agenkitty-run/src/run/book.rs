@@ -59,7 +59,8 @@ pub(crate) struct AgentBook {
 
 #[derive(Debug)]
 pub(crate) struct TaskBook {
-    pub(super) unchecked: bool,
+    /// Why it landed without its eval passing, until a round settles it.
+    pub(super) unchecked: Option<super::Unchecked>,
     pub new: NewTask,
     pub todos: Vec<super::Todo>,
     pub last_todo: u32,
@@ -223,7 +224,7 @@ impl Book {
             }
             RunEvent::RoundSettled { task, .. } => {
                 if let Some(t) = self.tasks.get_mut(task) {
-                    t.unchecked = false;
+                    t.unchecked = None;
                 }
             }
             RunEvent::BatchProposed { proposal: p } => {
@@ -386,7 +387,7 @@ impl Book {
                 self.tasks.insert(
                     *task,
                     TaskBook {
-                        unchecked: false,
+                        unchecked: None,
                         new: new.clone(),
                         agent: None,
                         todos: Vec::new(),
@@ -525,7 +526,9 @@ impl Book {
                 self.receipts
                     .insert(receipt.commit.clone(), *receipt.clone());
             }
-            RunEvent::EvalPassed { task } | RunEvent::EvalTimedOut { task, .. } => {
+            RunEvent::EvalPassed { task }
+            | RunEvent::EvalTimedOut { task, .. }
+            | RunEvent::EvalUnchecked { task, .. } => {
                 if self
                     .task(*task)
                     .is_some_and(|t| t.phase == Phase::Evaluating)
@@ -535,7 +538,11 @@ impl Book {
                 if let Some(task) = self.tasks.get_mut(task)
                     && task.phase == Phase::Evaluating
                 {
-                    task.unchecked = matches!(event, RunEvent::EvalTimedOut { .. });
+                    task.unchecked = match event {
+                        RunEvent::EvalTimedOut { .. } => Some(super::Unchecked::TimedOut),
+                        RunEvent::EvalUnchecked { why, .. } => Some(why.clone()),
+                        _ => None,
+                    };
                     task.phase = Phase::Landing;
                 }
             }
@@ -755,6 +762,7 @@ impl Book {
             | RunEvent::Back { task, .. }
             | RunEvent::Completed { task, .. }
             | RunEvent::EvalTimedOut { task, .. }
+            | RunEvent::EvalUnchecked { task, .. }
             | RunEvent::EvalPassed { task }
             | RunEvent::EvalFailed { task, .. }
             | RunEvent::Landed { task, .. }
@@ -985,7 +993,8 @@ impl Book {
                 .tasks
                 .iter()
                 .map(|(id, task)| TaskStatus {
-                    unchecked: task.unchecked,
+                    unchecked: task.unchecked.is_some(),
+                    unchecked_why: task.unchecked.clone(),
                     id: *id,
                     sentence: task.new.sentence.clone(),
                     goal: task.new.goal.clone(),
@@ -1082,6 +1091,47 @@ mod tests {
             agent: AgentId(1),
             thread: "thread-1".to_owned(),
         }
+    }
+
+    #[test]
+    fn an_eval_let_go_after_its_wait_lands_the_task_unchecked_with_its_reason() {
+        let mut book = Book::read([
+            agent(),
+            task(1),
+            RunEvent::Assigned {
+                task: TaskId(1),
+                agent: AgentId(1),
+            },
+        ]);
+        book.apply(&started(1, 1));
+        book.apply(&RunEvent::TurnEnded {
+            task: TaskId(1),
+            goal: Goal::Met,
+        });
+        book.apply(&RunEvent::Completed {
+            task: TaskId(1),
+            commit: Some("abc".to_owned()),
+        });
+        let why = super::super::Unchecked::Wait {
+            after_ms: 45 * 60 * 1000,
+        };
+        book.apply(&RunEvent::EvalUnchecked {
+            task: TaskId(1),
+            why: why.clone(),
+        });
+        assert_eq!(book.step(TaskId(1)), Some(Step::Land));
+        let status = book.status("thread/one");
+        assert!(status.tasks[0].unchecked);
+        assert_eq!(status.tasks[0].unchecked_why, Some(why));
+        let line = serde_json::to_string(&RunEvent::EvalUnchecked {
+            task: TaskId(1),
+            why: super::super::Unchecked::Wait { after_ms: 60_000 },
+        })
+        .expect("the event writes");
+        assert_eq!(
+            line,
+            r#"{"event":"eval_unchecked","task":1,"why":{"reason":"wait","after_ms":60000}}"#
+        );
     }
 
     #[test]

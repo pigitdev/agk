@@ -46,6 +46,15 @@ impl Default for LocalSettings {
     }
 }
 
+/// The slow limit of a round's local runner. The slow round must be able to
+/// retry the exact commit that exhausted a task's budget.
+#[must_use]
+pub fn round_limit(slow_limit: Duration) -> Duration {
+    slow_limit
+        .saturating_mul(2)
+        .max(Duration::from_secs(30 * 60))
+}
+
 impl LocalSettings {
     /// Only public platform facts enter the log. No shell values or setup text.
     #[must_use]

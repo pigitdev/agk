@@ -1,5 +1,6 @@
 //! One round checks a single tip. Recorded probes let a restart follow
 //! the same search without asking for an answer twice.
+use super::limits::CANCEL_WAIT;
 use super::{Eval, RunHandle, TaskId, log::RunEvent};
 use crate::{
     Evals, HostRecord, Line, Receipt, Revision,
@@ -30,6 +31,10 @@ pub enum RoundResult {
     },
     TimedOut {
         command: String,
+    },
+    /// A check had no answer within the run's wait for a round.
+    Unanswered {
+        after_ms: u64,
     },
 }
 
@@ -153,7 +158,7 @@ impl RunHandle {
                         commit: l.commit.clone(),
                         owed: book
                             .task(l.task)
-                            .filter(|t| t.unchecked)
+                            .filter(|t| t.unchecked.is_some())
                             .map(|t| t.new.eval.clone()),
                     })
                     .collect();
@@ -182,11 +187,16 @@ impl RunHandle {
         );
         let mut failure = None;
         let mut timeout = None;
+        let mut unanswered = None;
         for (member, eval) in checks {
             match self.probe(&round, service, &tip, eval).await? {
                 Outcome::Passed => {
                     if let Some(m) = member
-                        && self.inner.book().task(m.task).is_some_and(|t| t.unchecked)
+                        && self
+                            .inner
+                            .book()
+                            .task(m.task)
+                            .is_some_and(|t| t.unchecked.is_some())
                     {
                         self.inner
                             .host
@@ -205,6 +215,7 @@ impl RunHandle {
                     failure.get_or_insert((member, eval, command, log));
                 }
                 Outcome::TimedOut { command, .. } => timeout = Some(command),
+                Outcome::Unanswered { after } => unanswered = Some(after),
                 Outcome::Cancelled => anyhow::bail!("Round cancelled"),
             }
         }
@@ -220,6 +231,10 @@ impl RunHandle {
             RoundResult::Failed { task, command, log }
         } else if let Some(command) = timeout {
             RoundResult::TimedOut { command }
+        } else if let Some(after) = unanswered {
+            RoundResult::Unanswered {
+                after_ms: u64::try_from(after.as_millis()).unwrap_or(u64::MAX),
+            }
         } else {
             RoundResult::Passed
         };
@@ -264,13 +279,34 @@ impl RunHandle {
         ensure!(!self.inner.holding(), "The round stopped");
         let id = service.submit(job.clone()).await?;
         let mut answer = service.receipt(id);
+        let wait = self.inner.limits.round_wait();
+        let mut expired = std::pin::pin!(super::batches::expire(wait));
         let r = loop {
             tokio::select! {
                 receipt=&mut answer=>break receipt?.context("The check was cancelled")?,
                 _=changed.changed()=>if self.inner.holding(){
                     service.cancel(id);
-                    answer.await?;
+                    let _ = tokio::time::timeout(CANCEL_WAIT, &mut answer).await;
                     anyhow::bail!("The round stopped")
+                },
+                () = &mut expired => {
+                    break match super::batches::let_go(service, id, &mut answer).await {
+                        Some(r) => r,
+                        None => {
+                            // A restart follows the same path without waiting again.
+                            let r = Receipt::unanswered(
+                                &job,
+                                id,
+                                &round.environment,
+                                wait.unwrap_or_default(),
+                            );
+                            self.inner.record(RunEvent::RoundChecked {
+                                key: round.key.clone(),
+                                receipt: Box::new(r.clone()),
+                            })?;
+                            return Ok(r.outcome);
+                        }
+                    };
                 }
             }
         };

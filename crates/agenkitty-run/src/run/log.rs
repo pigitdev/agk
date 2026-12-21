@@ -151,6 +151,12 @@ pub(crate) enum RunEvent {
         command: String,
         log: PathBuf,
     },
+    /// The task lands without its eval passing, for this reason, and owes
+    /// its eval to the next round.
+    EvalUnchecked {
+        task: TaskId,
+        why: super::Unchecked,
+    },
     EvalPassed {
         task: TaskId,
     },

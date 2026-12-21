@@ -36,6 +36,8 @@ pub(crate) struct Inner {
     /// Where the eval's output goes.
     pub evals: PathBuf,
     pub(super) service: Option<Arc<dyn crate::Evals>>,
+    /// What the run allows each task before it moves on.
+    pub(super) limits: super::Limits,
     book: Mutex<Told>,
     pub(super) updates: tokio::sync::watch::Sender<()>,
     /// One eval runs at a time across the run.
@@ -83,6 +85,7 @@ impl Inner {
             log,
             evals,
             service: None,
+            limits: super::Limits::default(),
             updates: tokio::sync::watch::channel(()).0,
             book: Mutex::new(Told { book, changes: 0 }),
             evaluating: Turn::new(()),
@@ -623,7 +626,28 @@ async fn eval(inner: &Inner, task: TaskId) -> Result<()> {
             book_task.new.eval.commands.clone(),
         )
     };
-    let _evaluating = inner.evaluating.lock().await;
+    // Without batches one eval runs at a time. The wait covers the task's
+    // turn for the lock and its commands, each of which has no more than
+    // the slow limit.
+    let wait = inner.limits.eval_wait;
+    let waited = || {
+        inner.record(RunEvent::EvalUnchecked {
+            task,
+            why: super::Unchecked::Wait {
+                after_ms: wait.map_or(u64::MAX, |wait| {
+                    u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)
+                }),
+            },
+        })
+    };
+    let since = tokio::time::Instant::now();
+    let _evaluating = match wait {
+        Some(wait) => match tokio::time::timeout(wait, inner.evaluating.lock()).await {
+            Ok(evaluating) => evaluating,
+            Err(_) => return waited(),
+        },
+        None => inner.evaluating.lock().await,
+    };
     let place = inner.host.workspaces.open(&inner.line, attempt).await?;
     std::fs::create_dir_all(&inner.evals)
         .with_context(|| format!("Could not create {}", inner.evals.display()))?;
@@ -636,6 +660,9 @@ async fn eval(inner: &Inner, task: TaskId) -> Result<()> {
             attempt.number,
             index + 1
         ));
+        let slow = inner.host.checker.settings().slow_limit;
+        let left = wait.map(|wait| wait.saturating_sub(since.elapsed()));
+        let limit = left.map_or(slow, |left| left.min(slow));
         let run = inner
             .host
             .checker
@@ -647,10 +674,13 @@ async fn eval(inner: &Inner, task: TaskId) -> Result<()> {
                     cwd: &place.root,
                     log: &log,
                 },
-                inner.host.checker.settings().slow_limit,
+                limit,
             )
             .await?;
         let Some(run) = run else {
+            if limit < slow {
+                return waited();
+            }
             return inner.record(RunEvent::EvalTimedOut {
                 task,
                 command: command.clone(),

@@ -130,12 +130,28 @@ impl TaskState {
     }
 }
 
+/// Why a task landed without its eval passing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum Unchecked {
+    /// Its eval's final try ran out of time.
+    TimedOut,
+    /// Its eval's answer didn't come within the run's wait.
+    Wait {
+        /// How long the run waited.
+        after_ms: u64,
+    },
+}
+
 /// A task as its run's status shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskStatus {
-    /// Its eval timed out and a later check is still due.
+    /// It landed without its eval passing, and a later check is still due.
     #[serde(default)]
     pub unchecked: bool,
+    /// Why it is unchecked, when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unchecked_why: Option<Unchecked>,
     pub id: TaskId,
     pub sentence: String,
     pub goal: String,

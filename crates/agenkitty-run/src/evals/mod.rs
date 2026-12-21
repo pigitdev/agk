@@ -22,7 +22,7 @@ pub use measurements::Measurements;
 pub use records::{
     EnvironmentDigest, EvalJob, Evals, JobId, Outcome, Queue, Receipt, RunnerSettings,
 };
-pub use settings::LocalSettings;
+pub use settings::{LocalSettings, round_limit};
 
 #[cfg(all(test, unix))]
 mod tests;

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use super::book::{Book, Phase};
 use super::engine::{FAILURES, Inner};
+use super::limits::CANCEL_WAIT;
 use super::log::RunEvent;
 use super::{Owed, RunHandle, TaskId, TodoFrom, TodoState};
 use crate::evals::{EvalJob, Evals, Outcome};
@@ -120,6 +121,31 @@ impl Book {
     }
 }
 
+/// Cancel job `id` and give its answer a minute. Only a final answer that
+/// came in the meantime counts; anything else, an error included, leaves
+/// the job unanswered.
+pub(super) async fn let_go(
+    service: &dyn Evals,
+    id: crate::evals::JobId,
+    answer: &mut futures::future::BoxFuture<'_, Result<Option<Receipt>>>,
+) -> Option<Receipt> {
+    service.cancel(id);
+    tokio::time::timeout(CANCEL_WAIT, answer)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .filter(Receipt::final_answer)
+}
+
+/// Done once `wait` has passed, or never without one.
+pub(super) async fn expire(wait: Option<Duration>) {
+    match wait {
+        Some(wait) => tokio::time::sleep(wait).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// A failure at one position invalidates only the candidates after it.
 /// A later failure can arrive first, so the boundary only moves back.
 struct Position<'a> {
@@ -139,18 +165,34 @@ impl Position<'_> {
         });
     }
 
-    async fn check(&self, service: &dyn Evals, job: &EvalJob) -> Result<Option<Receipt>> {
+    /// Check `job` unless an earlier member failed. With a `wait`, an
+    /// answer that hasn't come by then is let go, and the run keeps its
+    /// own record that none came.
+    async fn check(
+        &self,
+        service: &dyn Evals,
+        job: &EvalJob,
+        wait: Option<Duration>,
+    ) -> Result<Option<Receipt>> {
         let mut end = self.end.subscribe();
         if self.index >= *end.borrow() {
             return Ok(None);
         }
         let pending = service.submit(job.clone()).await?;
         let mut answer = service.receipt(pending);
+        let mut waited = None;
         let receipt = tokio::select! {
             result = &mut answer => result?,
             _ = async { let _ = end.wait_for(|n| self.index >= *n).await; } => {
                 service.cancel(pending);
-                answer.await?
+                // A service that stopped answering cannot hold the batch.
+                tokio::time::timeout(CANCEL_WAIT, &mut answer)
+                    .await
+                    .unwrap_or(Ok(None))?
+            }
+            () = expire(wait) => {
+                waited = wait;
+                let_go(service, pending, &mut answer).await
             }
         };
         if let Some(r) = &receipt {
@@ -159,7 +201,15 @@ impl Position<'_> {
                 "The runner answered a different eval"
             );
         }
-        Ok(receipt)
+        Ok(match (receipt, waited) {
+            (None, Some(after)) => Some(Receipt::unanswered(
+                job,
+                pending,
+                service.environment(),
+                after,
+            )),
+            (receipt, _) => receipt,
+        })
     }
 }
 
@@ -240,7 +290,7 @@ impl Inner {
         } else if let Some(saved) = previous.filter(|r| r.matches(&job, service.environment())) {
             Some(saved)
         } else {
-            position.check(service, &job).await?
+            position.check(service, &job, self.limits.eval_wait).await?
         };
         let Some(receipt) = receipt else {
             return Ok(None);
@@ -433,6 +483,12 @@ impl Inner {
                         command: command.clone(),
                         log: log.clone(),
                     },
+                    Outcome::Unanswered { after } => RunEvent::EvalUnchecked {
+                        task,
+                        why: super::Unchecked::Wait {
+                            after_ms: u64::try_from(after.as_millis()).unwrap_or(u64::MAX),
+                        },
+                    },
                     _ => RunEvent::EvalPassed { task },
                 });
                 results.push(RunEvent::Landed {
@@ -461,7 +517,12 @@ impl Inner {
         } else {
             None
         };
-        let next = if failure.is_some() {
+        // A service too slow to answer in time takes fewer at once, as
+        // after a failure.
+        let unanswered = passed
+            .iter()
+            .any(|r| matches!(r.outcome, Outcome::Unanswered { .. }));
+        let next = if failure.is_some() || unanswered {
             (window / 2).max(1)
         } else if n == sources.len() && passed.iter().all(|r| r.outcome == Outcome::Passed) {
             window.saturating_add(1)
@@ -563,17 +624,176 @@ mod tests {
         let (end, _) = tokio::sync::watch::channel(4);
         let member = |index| Position { index, end: &end };
         let third = member(2);
-        let mut check = Box::pin(third.check(&service, &job));
+        let mut check = Box::pin(third.check(&service, &job, None));
         assert!(futures::poll!(&mut check).is_pending());
         member(1).failed();
         member(2).failed();
         assert!(check.await?.is_none());
-        assert!(member(3).check(&service, &job).await?.is_none());
+        assert!(member(3).check(&service, &job, None).await?.is_none());
         assert_eq!(
-            member(0).check(&service, &job).await?,
+            member(0).check(&service, &job, None).await?,
             Some(service.answer.clone())
         );
         assert_eq!(*service.pending.lock().unwrap(), [false; 4]);
+        Ok(())
+    }
+
+    /// A runner that never answers, and answers a cancel only with
+    /// `on_cancel`.
+    struct Silent {
+        environment: EnvironmentDigest,
+        on_cancel: Option<Receipt>,
+        cancelled: Notify,
+    }
+
+    impl Evals for Silent {
+        fn environment(&self) -> &EnvironmentDigest {
+            &self.environment
+        }
+
+        fn submit(&self, _: EvalJob) -> BoxFuture<'_, Result<JobId>> {
+            Box::pin(async { Ok(JobId(7)) })
+        }
+
+        fn receipt(&self, _: JobId) -> BoxFuture<'_, Result<Option<Receipt>>> {
+            Box::pin(async move {
+                self.cancelled.notified().await;
+                match &self.on_cancel {
+                    Some(answer) => Ok(Some(answer.clone())),
+                    None => std::future::pending().await,
+                }
+            })
+        }
+
+        fn cancel(&self, _: JobId) {
+            self.cancelled.notify_one();
+        }
+    }
+
+    fn silent_job() -> EvalJob {
+        EvalJob {
+            commit: "one".into(),
+            tree: "tree".into(),
+            commands: vec!["count".into()],
+            reading: vec![],
+            environment: Some(EnvironmentDigest("silent".into())),
+            needs_build: false,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_check_past_its_wait_is_let_go_and_recorded_as_unanswered() -> Result<()> {
+        let service = Silent {
+            environment: EnvironmentDigest("silent".into()),
+            on_cancel: None,
+            cancelled: Notify::new(),
+        };
+        let job = silent_job();
+        let (end, _) = tokio::sync::watch::channel(1);
+        let started = tokio::time::Instant::now();
+        let wait = Duration::from_secs(45 * 60);
+        let receipt = Position {
+            index: 0,
+            end: &end,
+        }
+        .check(&service, &job, Some(wait))
+        .await?
+        .context("an unanswered check has the run's own receipt")?;
+        assert_eq!(receipt.outcome, Outcome::Unanswered { after: wait });
+        assert!(receipt.final_answer() && receipt.matches(&job, &service.environment));
+        assert_eq!(receipt.job, JobId(7));
+        // The service answered neither the job nor its cancel.
+        assert_eq!(started.elapsed(), wait + CANCEL_WAIT);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_final_answer_to_the_cancel_of_a_waited_check_is_kept() -> Result<()> {
+        let answer = Receipt {
+            commit: "one".into(),
+            tree: "tree".into(),
+            commands: vec!["count".into()],
+            reading: vec![],
+            environment: EnvironmentDigest("silent".into()),
+            job: JobId(7),
+            queue: Queue::Slow,
+            settings: Some(LocalSettings::default().public()),
+            elapsed: Duration::from_secs(60),
+            logs: vec![],
+            outcome: Outcome::Passed,
+        };
+        let service = Silent {
+            environment: EnvironmentDigest("silent".into()),
+            on_cancel: Some(answer.clone()),
+            cancelled: Notify::new(),
+        };
+        let (end, _) = tokio::sync::watch::channel(1);
+        let checked = Position {
+            index: 0,
+            end: &end,
+        }
+        .check(&service, &silent_job(), Some(Duration::from_secs(60)))
+        .await?;
+        assert_eq!(checked, Some(answer));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_answer_to_a_waited_check_still_counts_as_unanswered() -> Result<()> {
+        let cancelled = Receipt {
+            commit: "one".into(),
+            tree: "tree".into(),
+            commands: vec!["count".into()],
+            reading: vec![],
+            environment: EnvironmentDigest("silent".into()),
+            job: JobId(7),
+            queue: Queue::Slow,
+            settings: Some(LocalSettings::default().public()),
+            elapsed: Duration::ZERO,
+            logs: vec![],
+            outcome: Outcome::Cancelled,
+        };
+        let service = Silent {
+            environment: EnvironmentDigest("silent".into()),
+            on_cancel: Some(cancelled),
+            cancelled: Notify::new(),
+        };
+        let (end, _) = tokio::sync::watch::channel(1);
+        let wait = Duration::from_secs(60);
+        let checked = Position {
+            index: 0,
+            end: &end,
+        }
+        .check(&service, &silent_job(), Some(wait))
+        .await?
+        .context("a receipt")?;
+        assert_eq!(checked.outcome, Outcome::Unanswered { after: wait });
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_successor_whose_cancel_goes_unanswered_is_let_go_after_a_minute() -> Result<()> {
+        let service = Silent {
+            environment: EnvironmentDigest("silent".into()),
+            on_cancel: None,
+            cancelled: Notify::new(),
+        };
+        let (end, _) = tokio::sync::watch::channel(2);
+        let started = tokio::time::Instant::now();
+        let successor = Position {
+            index: 1,
+            end: &end,
+        };
+        let job = silent_job();
+        let mut check = Box::pin(successor.check(&service, &job, None));
+        assert!(futures::poll!(&mut check).is_pending());
+        Position {
+            index: 0,
+            end: &end,
+        }
+        .failed();
+        assert!(check.await?.is_none());
+        assert_eq!(started.elapsed(), CANCEL_WAIT);
         Ok(())
     }
 }

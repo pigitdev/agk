@@ -74,17 +74,24 @@ the policy changed in between, still fails as it does today.
 
 ### The base
 
-`Workspace` gains `base`, the commit the try's folder started from, and
-`Batches::revision` names its tree. When a try opens, the run submits one
-job for each command on that commit. Each command needs its own job
-because the first failure ends a job. A host without batches runs no
-base jobs, and its landings are checked or unchecked as today. These jobs set `EvalJob::idle`, and a service
-runs them only when no candidate of the run is waiting for that queue,
-so a base job never delays a candidate. `idle` is not part of the job's
-identity: a receipt for the same commit, tree and command answers both.
+`Batches` gains `base(line, attempt)`, the commit the try's folder
+started from and its tree, while the try is open; a host that doesn't
+know answers none. Once the try's agent is at work, the run checks each
+of the eval's commands on that commit in turn, one try at a time. A host
+without batches checks no base, and its landings are checked or
+unchecked as today.
+
+The run keeps base jobs out of a candidate's way itself, so no service
+needs an idle queue. A base command runs in an evaluator slot of its
+own, the one after the service's slots, so it never shares a folder
+with a candidate. It runs only while no batch or round is under way and
+nothing is landing. When one starts, the command gives way and runs
+again from the start once the run is idle. Each has the checker's slow
+limit. A host's own service, a team's, checks no base yet: it has no way
+to keep base jobs out of a candidate's way.
 
 `base_checked` keeps each command's result: passed, failed (with its
-mark, see below) or unknown (timed out, cancelled, not yet run). The base
+mark, see below) or unknown (timed out, or couldn't run). The base
 does not stop anything, because an eval written for new behaviour is
 meant to fail before the work. It decides the landing's check. And a
 failure on the base counts as one sighting of its mark, so a candidate
@@ -197,12 +204,19 @@ plus 15 minutes for the queue. A run refuses to start with an
 `eval_wait` at or under its checker's `slow_limit`, or one whose double
 is at or under a round's slow limit.
 
+The host chooses the limits; AGK hard-codes only their defaults. PiGit
+reads `eval_wait` from Settings › Agents, "Wait for an eval", in minutes
+from 20 to 240, in the settings of the thread's project when its run
+starts. Its checker's slow limit is ten minutes, so a round's slow limit
+is thirty and the wait must be over fifteen.
+
 The limits hold for each try. A conflict that sets a try aside starts a
 new try with its own counts, as `failures` does today.
 
 ## What the run records
 
-- `base_checked { task, attempt, results }`, one result per command.
+- `base_checked { task, attempt, commands, results }`, one result per
+  command. `TaskStatus` gains `guarded`.
 - `eval_failed` gains `mark` (`serde(default)`).
 - `turn_ended` gains `spent_ms` (`serde(default)`).
 - `eval_unchecked { task, why }`, with `no_commands` or
@@ -229,8 +243,8 @@ These belong to each host. PiGit's bot is the first.
   with no event from its agent. PiGit's `SessionHarness` sees every
   session event, so it can.
 - **Words.** The landed line says "(unchecked, no command checks it)" or
-  "(its eval passed before the change too)", beside today's "(unchecked,
-  the eval timed out)".
+  "(guarded, its commands passed before the change too)", beside today's
+  "(unchecked, the eval timed out)".
 - **Who writes the eval.** The bot's model writes each task's goal and
   eval and its goal checks judge them. The base check and a visible eval
   keep that in sight without a gate: the task line shows the goal and
@@ -249,7 +263,8 @@ These belong to each host. PiGit's bot is the first.
   waiting for ever, and the round before a push reports the same. The
   team evaluator's `receipt` must end when the run cancels: it sends
   `cancel_eval`, and Mission Control's first terminal write ends the
-  poll. Base jobs go to Mission Control like any job.
+  poll, or a minute after the cancel when it never writes one. A team's
+  run checks no base yet.
 - **Words for a wait.** The landed line says "(unchecked, its eval did not
   finish in 45 min)".
 
@@ -267,9 +282,9 @@ These belong to each host. PiGit's bot is the first.
 - `try_again_resets_the_counts_the_clock_and_the_fresh_start`
 - `a_command_the_checker_refuses_is_refused_when_the_task_is_added`
 - `a_task_with_no_command_lands_unchecked`
-- `an_eval_that_passed_on_the_base_lands_guarded`
-- `a_failure_on_the_base_counts_as_one_sighting_of_its_mark`
-- `a_base_job_never_takes_a_slot_a_candidate_waits_for`
+- `a_pass_whose_commands_passed_on_the_base_too_is_guarded`
+- `a_failure_on_the_base_is_one_sighting_of_its_mark_for_its_try_only`
+- `a_task_whose_command_passed_before_the_change_lands_guarded` (PiGit)
 - `an_eval_past_its_wait_is_cancelled_and_the_task_lands_unchecked`
 - `the_tasks_behind_a_batch_past_its_wait_go_on`
 - `a_service_that_never_answers_the_cancel_holds_the_task_one_minute`
@@ -277,7 +292,6 @@ These belong to each host. PiGit's bot is the first.
 - `a_round_probe_past_its_wait_finishes_the_round_unanswered`
 - `an_eval_whose_commands_outlast_its_wait_lands_the_task_unchecked`
 - `a_run_with_an_eval_wait_under_the_slow_limit_does_not_start`
-- `a_landing_does_not_wait_for_its_base_answer`
 - `a_log_from_before_the_marks_replays_with_its_counts`
 
 ## Order of work
@@ -289,7 +303,7 @@ These belong to each host. PiGit's bot is the first.
 4. The try time.
 5. `Checker::admit`.
 6. `eval_unchecked` for an eval with no commands.
-7. Base jobs, `EvalJob::idle` in `LocalEvals`, and the guarded check.
+7. Base jobs in a slot of their own, and the guarded check.
 8. PiGit's host changes, with the team evaluator ending its poll on a
    cancel.
 

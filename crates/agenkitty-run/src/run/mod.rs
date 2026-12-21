@@ -5,6 +5,7 @@
 //! restart carries on from it.
 
 mod absorb;
+mod base;
 mod batches;
 mod book;
 mod changes;

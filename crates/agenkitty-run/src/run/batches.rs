@@ -524,7 +524,10 @@ impl Inner {
                         task,
                         why: super::Unchecked::NoCommands,
                     },
-                    _ => RunEvent::EvalPassed { task },
+                    _ => RunEvent::EvalPassed {
+                        task,
+                        guarded: self.book().guarded(task, &receipt.commands),
+                    },
                 });
                 results.push(RunEvent::Landed {
                     task,

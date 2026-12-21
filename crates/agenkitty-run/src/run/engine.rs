@@ -314,6 +314,12 @@ pub(crate) async fn drive(inner: Arc<Inner>, mut wake: mpsc::UnboundedReceiver<(
     let batches = inner.host.workspaces.batches().is_some();
     let mut landing = false;
     let mut changed = inner.updates.subscribe();
+    // Base jobs run one at a time, on the run's own evaluator slots only:
+    // a host's own service has no idle queue to keep them out of a
+    // candidate's way.
+    let checks_bases = batches && inner.service.is_none();
+    let mut bases = FuturesUnordered::new();
+    let mut started: HashSet<(TaskId, u32, Vec<String>)> = HashSet::new();
     loop {
         let direct = inner.book().direct.ready(&running, inner.holding());
         for agent in direct {
@@ -331,6 +337,14 @@ pub(crate) async fn drive(inner: Arc<Inner>, mut wake: mpsc::UnboundedReceiver<(
             );
         }
         if !inner.holding() {
+            if checks_bases
+                && bases.is_empty()
+                && let Some((attempt, commands)) = inner.book().base_due(&started)
+            {
+                let task = TaskId(attempt.task);
+                started.insert((task, attempt.number, commands.clone()));
+                bases.push(super::base::check(inner.clone(), task, attempt, commands).boxed());
+            }
             if batches && !landing {
                 let first = {
                     let book = inner.book();
@@ -364,13 +378,21 @@ pub(crate) async fn drive(inner: Arc<Inner>, mut wake: mpsc::UnboundedReceiver<(
         }
         if workers.is_empty() && (inner.holding() || !handled) {
             inner.asks().clear();
+            // Nothing waits for a base job: one under way is let go.
             return Ok(());
         }
         let next = tokio::select! {
             done=workers.next(),if !workers.is_empty()=>Either::Left(done),
             woke=wake.next(),if handled=>Either::Right(woke),
-            // Staging releases an agent before the receipt arrives.
-            _=changed.changed(),if landing=>continue,
+            // Staging releases an agent before the receipt arrives; a try
+            // whose agent is at work may have a base to check.
+            _=changed.changed(),if landing || (checks_bases && bases.is_empty())=>continue,
+            checked=bases.next(),if !bases.is_empty()=>{
+                if let Some(Err(error))=checked{
+                    tracing::warn!(%error,"a try's base wasn't checked");
+                }
+                continue
+            }
         };
         match next {
             Either::Left(Some((None, _, result))) => {
@@ -790,7 +812,10 @@ async fn eval(inner: &Inner, task: TaskId) -> Result<()> {
         })?;
         return inner.stop_if_due(task);
     }
-    inner.record(RunEvent::EvalPassed { task })
+    inner.record(RunEvent::EvalPassed {
+        task,
+        guarded: false,
+    })
 }
 
 async fn land(inner: &Inner, task: TaskId) -> Result<()> {

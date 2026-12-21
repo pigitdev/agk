@@ -499,6 +499,16 @@ pub trait Batches: Send + Sync {
         line: &'a Line,
         commit: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Revision>>;
+    /// The commit the try's folder started from, with its tree, while the
+    /// try is open. A host that doesn't know answers None, and the run
+    /// checks no base for the try.
+    fn base<'a>(
+        &'a self,
+        _line: &'a Line,
+        _attempt: Attempt,
+    ) -> BoxFuture<'a, Result<Option<Revision>>> {
+        Box::pin(async { Ok(None) })
+    }
     /// Remove the unchecked mark from this landed revision. Repeatable.
     fn checked_landing<'a>(&'a self, line: &'a Line, commit: &'a str) -> BoxFuture<'a, Result<()>>;
     fn stage<'a>(

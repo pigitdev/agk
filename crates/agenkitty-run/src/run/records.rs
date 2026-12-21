@@ -163,6 +163,9 @@ pub struct TaskStatus {
     /// Why it is unchecked, when it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unchecked_why: Option<Unchecked>,
+    /// Its eval passed, and its commands had passed on the try's base too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guarded: bool,
     pub id: TaskId,
     pub sentence: String,
     pub goal: String,

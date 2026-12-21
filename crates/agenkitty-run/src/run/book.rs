@@ -73,6 +73,10 @@ pub(crate) struct TaskBook {
     pub phase: Phase,
     /// What its try has come to so far, for the stops.
     pub(super) tried: super::stops::Tried,
+    /// What its eval's commands did on the commit its try started from.
+    pub(super) base: Option<super::base::Base>,
+    /// Its eval passed, and its commands had passed on the base too.
+    pub(super) guarded: bool,
     /// What its agent hears at its next turn, besides the task.
     pub notes: Vec<Note>,
     /// It changed during the turn under way, which hears of it next.
@@ -90,6 +94,33 @@ pub(crate) struct TaskBook {
     /// The branch that keeps the work of an agent that ended on it, which
     /// the next agent hears of with the task.
     pub before: Option<String>,
+}
+
+impl TaskBook {
+    /// Start the try's counts again, with what its base showed.
+    fn fresh_try(&mut self) {
+        self.tried = super::stops::Tried::default();
+        self.see_base();
+    }
+
+    /// Count each failure on the try's base as one sighting of its mark,
+    /// while the base is the try's own and for its present commands.
+    fn see_base(&mut self) {
+        let Some(base) = self
+            .base
+            .as_ref()
+            .filter(|b| b.attempt == self.attempt && b.commands == self.new.eval.commands)
+        else {
+            return;
+        };
+        for (mark, command) in base.failures() {
+            self.tried
+                .sightings
+                .entry(mark.clone())
+                .or_insert_with(|| (command.to_owned(), 0))
+                .1 += 1;
+        }
+    }
 }
 
 /// Where a task is in its loop.
@@ -404,6 +435,8 @@ impl Book {
                         attempt: 1,
                         phase: Phase::Queued,
                         tried: super::stops::Tried::default(),
+                        base: None,
+                        guarded: false,
                         notes: Vec::new(),
                         changed: false,
                         aside: false,
@@ -547,7 +580,24 @@ impl Book {
                         .insert(receipt.tree.clone(), *receipt.clone());
                 }
             }
-            RunEvent::EvalPassed { task }
+            RunEvent::BaseChecked {
+                task,
+                attempt,
+                commands,
+                results,
+            } => {
+                if let Some(task) = self.tasks.get_mut(task)
+                    && task.attempt == *attempt
+                {
+                    task.base = Some(super::base::Base {
+                        attempt: *attempt,
+                        commands: commands.clone(),
+                        results: results.clone(),
+                    });
+                    task.see_base();
+                }
+            }
+            RunEvent::EvalPassed { task, .. }
             | RunEvent::EvalTimedOut { task, .. }
             | RunEvent::EvalUnchecked { task, .. } => {
                 if self
@@ -564,6 +614,7 @@ impl Book {
                         RunEvent::EvalUnchecked { why, .. } => Some(why.clone()),
                         _ => None,
                     };
+                    task.guarded = matches!(event, RunEvent::EvalPassed { guarded: true, .. });
                     task.phase = Phase::Landing;
                 }
             }
@@ -632,7 +683,7 @@ impl Book {
                 );
                 if let Some(task) = self.tasks.get_mut(task) {
                     task.attempt += 1;
-                    task.tried = super::stops::Tried::default();
+                    task.fresh_try();
                     task.phase = Phase::Turn;
                     task.aside = true;
                     task.notes.push(Note::SetAside {
@@ -652,7 +703,7 @@ impl Book {
                 self.cards.retain(|_, (c, _)| c.task != Some(*task));
                 if let Some(task) = self.tasks.get_mut(task) {
                     task.phase = Phase::Turn;
-                    task.tried = super::stops::Tried::default();
+                    task.fresh_try();
                     task.returned = None;
                     task.card = None;
                     task.notes.push(Note::Retried);
@@ -794,7 +845,8 @@ impl Book {
             | RunEvent::Completed { task, .. }
             | RunEvent::EvalTimedOut { task, .. }
             | RunEvent::EvalUnchecked { task, .. }
-            | RunEvent::EvalPassed { task }
+            | RunEvent::EvalPassed { task, .. }
+            | RunEvent::BaseChecked { task, .. }
             | RunEvent::EvalFailed { task, .. }
             | RunEvent::TryStopped { task, .. }
             | RunEvent::Restarted { task, .. }
@@ -843,7 +895,7 @@ impl Book {
             task.own.clear();
             task.returned = None;
             task.phase = Phase::Queued;
-            task.tried = super::stops::Tried::default();
+            task.fresh_try();
             task.notes.clear();
             task.changed = false;
             task.aside = false;
@@ -863,6 +915,7 @@ impl Book {
         };
         let tried = std::mem::take(&mut entry.tried);
         entry.tried.restarts = tried.restarts + 1;
+        entry.see_base();
         entry.phase = Phase::Turn;
         entry.notes.push(Note::Restarted {
             why: why.clone(),
@@ -977,6 +1030,50 @@ impl Book {
         self.tasks.get(&task).map(|task| &task.tried)
     }
 
+    /// The task's `commands` passed on its try's base too.
+    pub(crate) fn guarded(&self, task: TaskId, commands: &[String]) -> bool {
+        self.tasks.get(&task).is_some_and(|t| {
+            t.base
+                .as_ref()
+                .is_some_and(|base| base.guards(t.attempt, commands))
+        })
+    }
+
+    /// A try whose base is due: its agent is at work or its work is on
+    /// the way to landing, its eval has commands, and its base hasn't been
+    /// checked for those commands, nor started in `started`.
+    pub(crate) fn base_due(
+        &self,
+        started: &HashSet<(TaskId, u32, Vec<String>)>,
+    ) -> Option<(Attempt, Vec<String>)> {
+        self.tasks.iter().find_map(|(id, t)| {
+            let commands = &t.new.eval.commands;
+            let checked = t
+                .base
+                .as_ref()
+                .is_some_and(|b| b.attempt == t.attempt && &b.commands == commands);
+            (matches!(
+                t.phase,
+                Phase::Working | Phase::Completing | Phase::Evaluating
+            ) && !commands.is_empty()
+                && !checked
+                && !started.contains(&(*id, t.attempt, commands.clone())))
+            .then(|| Some((self.attempt(*id)?, commands.clone())))
+            .flatten()
+        })
+    }
+
+    /// The task's try `attempt` hasn't reached its landing yet.
+    pub(crate) fn before_landing(&self, attempt: Attempt) -> bool {
+        self.attempt(TaskId(attempt.task)) == Some(attempt)
+            && self.task(TaskId(attempt.task)).is_some_and(|t| {
+                matches!(
+                    t.phase,
+                    Phase::Turn | Phase::Working | Phase::Completing | Phase::Evaluating
+                )
+            })
+    }
+
     /// The try the task is on.
     pub(crate) fn attempt(&self, task: TaskId) -> Option<Attempt> {
         let book = self.tasks.get(&task)?;
@@ -1051,6 +1148,7 @@ impl Book {
                 .map(|(id, task)| TaskStatus {
                     unchecked: task.unchecked.is_some(),
                     unchecked_why: task.unchecked.clone(),
+                    guarded: task.guarded,
                     id: *id,
                     sentence: task.new.sentence.clone(),
                     goal: task.new.goal.clone(),
@@ -1241,6 +1339,118 @@ mod tests {
         );
     }
 
+    fn base(attempt: u32, results: Vec<super::super::base::BaseResult>) -> RunEvent {
+        RunEvent::BaseChecked {
+            task: TaskId(1),
+            attempt,
+            commands: vec!["true".to_owned()],
+            results,
+        }
+    }
+
+    fn failed_mark() -> super::super::stops::Mark {
+        super::super::stops::Mark {
+            index: 0,
+            ending: "exit 1".to_owned(),
+            digest: "0123456789abcdef".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_pass_whose_commands_passed_on_the_base_too_is_guarded() {
+        use super::super::base::BaseResult;
+        let mut book = Book::read([
+            agent(),
+            task(1),
+            RunEvent::Assigned {
+                task: TaskId(1),
+                agent: AgentId(1),
+            },
+        ]);
+        book.apply(&started(1, 1));
+        assert_eq!(
+            book.base_due(&HashSet::new()).map(|(a, c)| (a.number, c)),
+            Some((1, vec!["true".to_owned()]))
+        );
+        book.apply(&base(1, vec![BaseResult::Passed]));
+        assert_eq!(book.base_due(&HashSet::new()), None, "checked once a try");
+        assert!(book.guarded(TaskId(1), &["true".to_owned()]));
+        assert!(
+            !book.guarded(TaskId(1), &["other".to_owned()]),
+            "another eval was not checked on the base"
+        );
+        book.apply(&RunEvent::TurnEnded {
+            task: TaskId(1),
+            goal: Goal::Met,
+            spent_ms: 0,
+        });
+        book.apply(&RunEvent::Completed {
+            task: TaskId(1),
+            commit: Some("abc".to_owned()),
+        });
+        book.apply(&RunEvent::EvalPassed {
+            task: TaskId(1),
+            guarded: true,
+        });
+        let status = book.status("thread/one");
+        assert!(status.tasks[0].guarded);
+        assert!(!status.tasks[0].unchecked);
+        assert_eq!(
+            serde_json::to_string(&RunEvent::EvalPassed {
+                task: TaskId(1),
+                guarded: false,
+            })
+            .unwrap(),
+            r#"{"event":"eval_passed","task":1}"#,
+            "an unguarded pass is written as before"
+        );
+    }
+
+    #[test]
+    fn a_failure_on_the_base_is_one_sighting_of_its_mark_for_its_try_only() {
+        use super::super::base::BaseResult;
+        let mut book = Book::read([
+            agent(),
+            task(1),
+            RunEvent::Assigned {
+                task: TaskId(1),
+                agent: AgentId(1),
+            },
+            started(1, 1),
+            base(
+                1,
+                vec![BaseResult::Failed {
+                    mark: failed_mark(),
+                }],
+            ),
+        ]);
+        let sightings = |book: &Book| {
+            book.tried(TaskId(1))
+                .and_then(|t| t.sightings.get(&failed_mark()).map(|s| s.1))
+        };
+        assert_eq!(sightings(&book), Some(1));
+        assert!(!book.guarded(TaskId(1), &["true".to_owned()]));
+        book.apply(&RunEvent::Retried { task: TaskId(1) });
+        assert_eq!(sightings(&book), Some(1), "the same try keeps its base");
+        book.apply(&RunEvent::SetAside {
+            task: TaskId(1),
+            saved: "kept".into(),
+            files: vec![],
+        });
+        assert_eq!(sightings(&book), None, "a new try has a base of its own");
+        book.apply(&base(
+            1,
+            vec![BaseResult::Failed {
+                mark: failed_mark(),
+            }],
+        ));
+        assert_eq!(
+            sightings(&book),
+            None,
+            "an old try's base is not this one's"
+        );
+    }
+
     #[test]
     fn an_eval_let_go_after_its_wait_lands_the_task_unchecked_with_its_reason() {
         let mut book = Book::read([
@@ -1307,7 +1517,10 @@ mod tests {
             commit: Some("abc".to_owned()),
         });
         assert_eq!(book.step(TaskId(1)), Some(Step::Eval));
-        book.apply(&RunEvent::EvalPassed { task: TaskId(1) });
+        book.apply(&RunEvent::EvalPassed {
+            task: TaskId(1),
+            guarded: false,
+        });
         assert_eq!(book.step(TaskId(1)), Some(Step::Land));
         book.apply(&RunEvent::Landed {
             files: Vec::new(),
@@ -1427,7 +1640,10 @@ mod tests {
             number: 1,
         });
         let results = vec![
-            RunEvent::EvalPassed { task: TaskId(1) },
+            RunEvent::EvalPassed {
+                task: TaskId(1),
+                guarded: false,
+            },
             RunEvent::Landed {
                 task: TaskId(1),
                 commit: Some("first".into()),
@@ -1734,7 +1950,10 @@ mod tests {
                 task: TaskId(1),
                 commit: Some("abc".to_owned()),
             },
-            RunEvent::EvalPassed { task: TaskId(1) },
+            RunEvent::EvalPassed {
+                task: TaskId(1),
+                guarded: false,
+            },
             RunEvent::SetAside {
                 task: TaskId(1),
                 saved: "line.t1.try1".to_owned(),

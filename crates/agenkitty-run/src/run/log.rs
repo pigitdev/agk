@@ -162,6 +162,19 @@ pub(crate) enum RunEvent {
     },
     EvalPassed {
         task: TaskId,
+        /// Its commands had passed on the try's base too, so they guard
+        /// what was there rather than show the goal holds.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        guarded: bool,
+    },
+    /// What each of the eval's commands did on the commit the try started
+    /// from, in order.
+    BaseChecked {
+        task: TaskId,
+        /// Which try, counted from 1.
+        attempt: u32,
+        commands: Vec<String>,
+        results: Vec<super::base::BaseResult>,
     },
     EvalFailed {
         task: TaskId,

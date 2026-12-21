@@ -1,0 +1,244 @@
+# RFC-127: when a try stops, and what counts as checked
+
+**Status:** Proposed.
+**Crate:** `agenkitty-run` (`src/run/`, `src/evals/`)
+**Relates to:** RFC-123 (a task's goal), RFC-124 (evals on an exact commit),
+RFC-126 (the round before a push)
+
+## Summary
+
+A task lands when its eval passes on the commit it would land as. A try
+fails today in one way: the same command fails three times
+(`FAILURES` in `run/engine.rs`). That leaves four gaps:
+
+- **Alternating failures never stop.** An agent whose eval fails on `a`,
+  then `b`, then `a` again carries on, because each command is counted
+  apart.
+- **Busy work never stops.** An agent that changes a file every turn and
+  gets the same failure back carries on too. PiGit's harness calls a turn
+  stuck only when nothing changed between two goal checks.
+- **Time is unbounded.** Nothing limits how long a try works, so one turn
+  that runs for hours holds the task.
+- **Some passes check nothing.** An eval with no commands passes. An eval
+  whose commands passed before the work began passes too, though it
+  cannot tell done from not done.
+
+This RFC stops a try when its failures stop changing, when it has failed
+too often in total, or when it has worked too long. Before a person is
+asked, the try gets one fresh start. A landing then says how it was
+checked: **checked**, **guarded** (its commands passed before the change
+too) or **unchecked**.
+
+Codex's goal loop stops after three empty turns or three turns of failed
+commands, and Claude Code's after eight continuations without a tool
+call. Both judge the conversation. AGK has the evidence of a pinned
+commit, so its stops can use that evidence.
+
+## What counts as checked
+
+A landing records one of three checks.
+
+| Check | When |
+| --- | --- |
+| Checked | Every command passed on the candidate, and at least one of them failed on the base or was not run there. |
+| Guarded | Every command passed on the candidate and had passed on the base too. |
+| Unchecked | The eval has no commands, or its final try timed out (RFC-124). |
+
+An eval with no commands no longer passes. It records `eval_unchecked`
+with the reason "no command checks it", and the task lands unchecked. It
+owes no eval to a round, so its mark stays. Reading statements are still
+kept and shown, and still not judged.
+
+A guarded task's commands are guards, not evidence. `cargo test` passing
+before and after a change shows that nothing broke, not that the goal
+holds. A guarded landing is not a failure, and the person sees which it
+was.
+
+## Before the first turn
+
+### Commands the host won't run
+
+`Checker` gains `admit(command) -> Result<(), String>`, which answers
+`Ok` by default. `RunHandle::add_task` and `change_task` refuse a task
+whose eval holds a command the checker refuses, with the checker's
+reason: "`curl ...` can't run here: it reaches the network." The author
+can fix the eval before any agent starts. A command refused later, when
+the policy changed in between, still fails as it does today.
+
+### The base
+
+`Workspace` gains `base`, the commit the try's folder started from, and
+`Batches::revision` names its tree. When a try opens, the run submits one
+job for each command on that commit. Each command needs its own job
+because the first failure ends a job. A host without batches runs no
+base jobs, and its landings are checked or unchecked as today. These jobs set `EvalJob::idle`, and a service
+runs them only when no candidate of the run is waiting for that queue,
+so a base job never delays a candidate. `idle` is not part of the job's
+identity: a receipt for the same commit, tree and command answers both.
+
+`base_checked` keeps each command's result: passed, failed (with its
+mark, see below) or unknown (timed out, cancelled, not yet run). The base
+does not stop anything, because an eval written for new behaviour is
+meant to fail before the work. It decides the landing's check. And a
+failure on the base counts as one sighting of its mark, so a candidate
+that fails the same way shows the change did not touch the failure.
+
+## When a try stops
+
+### A failure's mark
+
+`eval_failed` gains a mark: the failing command's place in the list, how
+it ended, and a digest of the last 200 lines of its log. The digest is
+taken with the try's folder and durations removed. A duration is a
+number followed directly by `ns`, `µs`, `ms`, `s`, `m` or `h`. Noise
+that survives makes two equal failures look different, so a try stops
+later than it should, never sooner. Older events have no mark and count
+only toward the total.
+
+### Three stops
+
+| Stop | When | The card says |
+| --- | --- | --- |
+| Repeat | A mark is seen `repeats` times in the try, counting the base. | "`cmd` failed the same way 3 times" |
+| Total | `failed_evals` evals have failed in the try. | "6 evals failed in this try" |
+| Time | The try's turns have taken `try_time` in all. | "Worked 2 h without its eval passing" |
+
+A candidate whose tree an earlier failed candidate of the try already had
+is that failure again. It is not run; it counts as one more sighting of
+the earlier mark.
+
+The time counts turns only, from each `turn_started` to its `turn_ended`,
+read from the log's `at_ms`. Waiting for an eval slot does not count. The
+run keeps one deadline, for the working task nearest to its limit. When
+it passes during a turn, the run stops the turn as `drop_task` does,
+keeps the work and records the stop. The goal check's own continuations
+have no count in the run, and this time bounds them.
+
+Each stop records `try_stopped { task, why }`. `FAILURES` goes away: a
+command that fails the same way three times stops on Repeat, and one
+that fails differently each time stops on Total.
+
+### One fresh start
+
+The first stop in a try starts the agent again instead of asking.
+`restarted { task, why }` sets the agent's thread aside, so its next
+turn opens a new conversation in the same folder with the work kept.
+That turn's prompt gains a note listing what was tried: each mark's
+command, how it ended, how often, and the goal check's last reason when
+there was one. The counts and the clock start again. A second stop in
+the same try puts the task on a "Task N failed" card with its reason, as
+today. The person's Try again (`retried`) resets the counts, the clock
+and the fresh start.
+
+A long conversation can keep an agent on a path that fails. A new one
+reads the code again with only the facts the run kept. The note is
+written by the run from its log, with no model call.
+
+## Limits
+
+`RunStart` gains `limits: Limits`, read each time the run starts.
+
+| Field | Default | Off |
+| --- | --- | --- |
+| `repeats` | 3 | `0` |
+| `failed_evals` | 6 | `0` |
+| `try_time` | 2 h | `None` |
+| `fresh_starts` | 1 | `0` |
+
+The limits hold for each try. A conflict that sets a try aside starts a
+new try with its own counts, as `failures` does today.
+
+## What the run records
+
+- `base_checked { task, attempt, results }`, one result per command.
+- `eval_failed` gains `mark` (`serde(default)`).
+- `eval_unchecked { task, why }` for an eval with no commands.
+- `eval_passed` gains `guarded` (`serde(default)`).
+- `try_stopped { task, why }` with `repeat { command, ending, times }`,
+  `total { count }` or `time { spent_ms }`.
+- `restarted { task, why }`.
+
+A log written before this change replays with the counts it recorded. A
+task under way when the run is upgraded gets the new rules from its next
+event on.
+
+## What a host does
+
+These belong to each host. PiGit's bot is the first.
+
+- **Admit.** `ShellChecker::admit` answers from `tiers::classify_command`,
+  which its `check` already uses.
+- **Idle turns.** A harness may end a turn with an error after a stretch
+  with no event from its agent. PiGit's `SessionHarness` sees every
+  session event, so it can.
+- **Words.** The landed line says "(unchecked, no command checks it)" or
+  "(its eval passed before the change too)", beside today's "(unchecked,
+  the eval timed out)".
+- **Who writes the eval.** The bot's model writes each task's goal and
+  eval and its goal checks judge them. The base check and a visible eval
+  keep that in sight without a gate: the task line shows the goal and
+  eval, a person can change them at any time with `change_task`, and the
+  agent hears of it when its turn ends. Work starts without a person's
+  yes.
+- **How the bot writes an eval.** Its prompt asks for a command that
+  fails before the work and passes once the goal holds, the constraints
+  that must not change, and when to stop with `BLOCKED:`. This follows
+  OpenAI's pattern for Codex goals, "<desired end state> verified by
+  <specific evidence> while preserving <constraints>". A filter that
+  matches no test passes on the base, so the prompt names the test
+  exactly.
+- **Teams.** Base jobs go to Mission Control like any job. They wait, as
+  candidates do, for a client of the team's queue (RFC-124, What is left).
+
+## Tests
+
+- `a_failure_seen_three_times_starts_the_agent_fresh_once`
+- `a_second_stop_in_a_try_puts_the_task_on_a_failed_card`
+- `failures_that_alternate_between_two_commands_stop_at_the_total`
+- `a_failure_that_changes_each_time_carries_on_until_the_total`
+- `a_candidate_with_an_earlier_failed_tree_is_not_run_again`
+- `durations_and_the_try_folder_do_not_change_a_mark`
+- `a_turn_past_the_try_time_stops_with_its_work_kept`
+- `waiting_for_an_eval_slot_does_not_count_toward_the_try_time`
+- `a_fresh_start_opens_a_new_thread_with_what_was_tried`
+- `try_again_resets_the_counts_the_clock_and_the_fresh_start`
+- `a_command_the_checker_refuses_is_refused_when_the_task_is_added`
+- `a_task_with_no_command_lands_unchecked`
+- `an_eval_that_passed_on_the_base_lands_guarded`
+- `a_failure_on_the_base_counts_as_one_sighting_of_its_mark`
+- `a_base_job_never_takes_a_slot_a_candidate_waits_for`
+- `a_log_from_before_the_marks_replays_with_its_counts`
+
+## Order of work
+
+1. Marks, the Repeat and Total stops, and `Limits`, in place of
+   `FAILURES`.
+2. The fresh start.
+3. The try time.
+4. `Checker::admit`.
+5. `eval_unchecked` for an eval with no commands.
+6. Base jobs, `EvalJob::idle` in `LocalEvals`, and the guarded check.
+7. PiGit's host changes.
+
+Each step lands on its own. Steps 1 to 5 need nothing from a service.
+
+## Not in this RFC
+
+- Running a failed command again before its receipt is final, and
+  applying a runner's known failures. A failure stays final, as RFC-124
+  has it.
+- A token or cost budget. A host that pays per token can stop a turn
+  through its harness.
+- Judging reading statements, for example by a reader with the diff and
+  tools.
+- Noticing a task that edits the files its own eval runs.
+- The client of a team's queue.
+
+## Questions for the person
+
+1. Are 3 sightings, 6 failed evals, 2 h and one fresh start the right
+   defaults?
+2. Should a guarded landing be marked on its line, or count as checked?
+3. Should base jobs run only on an idle slot, as above, or always?
+4. Is a visible eval the person can change enough, with no yes before
+   work starts?

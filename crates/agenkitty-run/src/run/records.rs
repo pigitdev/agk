@@ -134,6 +134,9 @@ impl TaskState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum Unchecked {
+    /// Its eval has no command, so nothing checks it. It owes no eval to a
+    /// round, and stays unchecked.
+    NoCommands,
     /// Its eval's final try ran out of time.
     TimedOut,
     /// Its eval's answer didn't come within the run's wait.
@@ -141,6 +144,14 @@ pub enum Unchecked {
         /// How long the run waited.
         after_ms: u64,
     },
+}
+
+impl Unchecked {
+    /// Whether a round's check on the tip can still settle it.
+    #[must_use]
+    pub fn owes(&self) -> bool {
+        !matches!(self, Self::NoCommands)
+    }
 }
 
 /// A task as its run's status shows it.

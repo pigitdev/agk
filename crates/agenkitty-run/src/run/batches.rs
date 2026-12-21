@@ -289,6 +289,15 @@ impl Inner {
             previous
         } else if let Some(saved) = previous.filter(|r| r.matches(&job, service.environment())) {
             Some(saved)
+        } else if job.commands.is_empty() {
+            // Nothing to run: no runner needs to see it, and the task lands
+            // unchecked.
+            Some(Receipt::by_run(
+                &job,
+                crate::evals::JobId(0),
+                service.environment(),
+                Outcome::Passed,
+            ))
         } else if let Some(earlier) = self.failed_tree(task, &job, service.environment()) {
             // The same tree failed earlier in this try: the same failure again.
             Some(earlier)
@@ -510,6 +519,10 @@ impl Inner {
                         why: super::Unchecked::Wait {
                             after_ms: u64::try_from(after.as_millis()).unwrap_or(u64::MAX),
                         },
+                    },
+                    _ if receipt.commands.is_empty() => RunEvent::EvalUnchecked {
+                        task,
+                        why: super::Unchecked::NoCommands,
                     },
                     _ => RunEvent::EvalPassed { task },
                 });

@@ -158,7 +158,7 @@ impl RunHandle {
                         commit: l.commit.clone(),
                         owed: book
                             .task(l.task)
-                            .filter(|t| t.unchecked.is_some())
+                            .filter(|t| t.unchecked.as_ref().is_some_and(super::Unchecked::owes))
                             .map(|t| t.new.eval.clone()),
                     })
                     .collect();

@@ -163,6 +163,17 @@ impl Receipt {
         environment: &EnvironmentDigest,
         after: Duration,
     ) -> Self {
+        Self::by_run(job, id, environment, Outcome::Unanswered { after })
+    }
+
+    /// The run's own record of `job`, which no runner answered.
+    #[must_use]
+    pub fn by_run(
+        job: &EvalJob,
+        id: JobId,
+        environment: &EnvironmentDigest,
+        outcome: Outcome,
+    ) -> Self {
         Self {
             job: id,
             reading: job.reading.clone(),
@@ -174,7 +185,7 @@ impl Receipt {
             queue: Queue::Slow,
             elapsed: Duration::ZERO,
             logs: Vec::new(),
-            outcome: Outcome::Unanswered { after },
+            outcome,
         }
     }
 }

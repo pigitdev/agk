@@ -12,7 +12,7 @@ use futures::future::BoxFuture;
 use super::book::{Book, Phase};
 use super::engine::{Inner, drive};
 use super::log::{CardKind, DROP_IT, RunEvent, RunLog, TRY_AGAIN};
-use super::records::{AgentChange, AgentId, NewAgent, NewTask, Status, TaskChange, TaskId};
+use super::records::{AgentChange, AgentId, Eval, NewAgent, NewTask, Status, TaskChange, TaskId};
 use crate::harness::{AgentHarness, Checker, RunWatcher};
 use crate::workspaces::{HostLog, Line, LineStart, Workspaces};
 
@@ -322,6 +322,7 @@ impl RunHandle {
     pub async fn add_task(&self, task: NewTask) -> Result<TaskId> {
         ensure!(!task.sentence.trim().is_empty(), "A task needs a sentence");
         ensure!(!task.goal.trim().is_empty(), "A task needs a goal");
+        self.admit(&task.eval)?;
         let id = self.inner.record_with(|book| {
             let id = book.next_task();
             Ok((
@@ -336,6 +337,16 @@ impl RunHandle {
         Ok(id)
     }
 
+    /// Refused when the checker won't run one of `eval`'s commands.
+    fn admit(&self, eval: &Eval) -> Result<()> {
+        for command in &eval.commands {
+            if let Err(why) = self.inner.host.checker.admit(command) {
+                bail!("`{command}` can't run here: {why}");
+            }
+        }
+        Ok(())
+    }
+
     /// Change a task. Its agent hears of it once its turn under way ends.
     /// Refused for a task that has landed, is landing or was dropped, and
     /// for an empty goal.
@@ -345,6 +356,9 @@ impl RunHandle {
         }
         if let Some(sentence) = &change.sentence {
             ensure!(!sentence.trim().is_empty(), "A task needs a sentence");
+        }
+        if let Some(eval) = &change.eval {
+            self.admit(eval)?;
         }
         self.inner.record_with(|book| {
             let book_task = book

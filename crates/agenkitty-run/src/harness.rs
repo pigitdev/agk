@@ -250,6 +250,14 @@ pub trait Checker: Send + Sync {
         crate::evals::LocalSettings::default()
     }
 
+    /// Whether this checker would run `command`, or why not, such as
+    /// "it reaches the network". A task whose eval holds a refused command
+    /// is refused when it is added or changed, before any agent starts.
+    fn admit(&self, command: &str) -> Result<(), String> {
+        let _ = command;
+        Ok(())
+    }
+
     /// Stop the whole command at the deadline. None means time ran out.
     fn within<'a>(
         &'a self,

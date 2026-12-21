@@ -174,9 +174,16 @@ pub(super) struct Checks {
     takes: Mutex<HashMap<String, std::time::Duration>>,
     /// Commands whose output differs on every run.
     varies: Mutex<HashSet<String>>,
+    /// Commands it won't run, with why.
+    refuses: Mutex<HashMap<String, String>>,
 }
 
 impl Checks {
+    /// It won't run `command`, for this reason.
+    pub(super) fn refuses(&self, command: &str, why: &str) {
+        lock(&self.refuses).insert(command.to_owned(), why.to_owned());
+    }
+
     /// Each run of `command` writes something new, so no two of its
     /// failures look the same.
     pub(super) fn varies(&self, command: &str) {
@@ -199,6 +206,12 @@ impl Checks {
 }
 
 impl Checker for Checks {
+    fn admit(&self, command: &str) -> Result<(), String> {
+        lock(&self.refuses)
+            .get(command)
+            .map_or(Ok(()), |why| Err(why.clone()))
+    }
+
     fn check<'a>(&'a self, job: CheckJob<'a>) -> BoxFuture<'a, Result<CheckRun>> {
         Box::pin(async move {
             let span = lock(&self.takes).get(job.command).copied();
@@ -590,6 +603,60 @@ async fn a_failed_eval_command_is_the_agents_next_message() {
     );
     assert!(turns[1].prompt.contains("it failed"), "{}", turns[1].prompt);
     assert_eq!(bench.checks.runs().len(), 2);
+    finish(handle, driver).await;
+}
+
+#[tokio::test]
+async fn a_command_the_checker_refuses_is_refused_when_the_task_is_added() {
+    let bench = Bench::new();
+    bench
+        .checks
+        .refuses("curl example.com", "it reaches the network");
+    let (handle, driver, _heard) = bench.start().await;
+    let refused = handle
+        .add_task(task("Fetch it", &["true", "curl example.com"]))
+        .await
+        .expect_err("a command the checker won't run");
+    assert_eq!(
+        refused.to_string(),
+        "`curl example.com` can't run here: it reaches the network"
+    );
+    let one = handle
+        .add_task(task("Fetch it", &["true"]))
+        .await
+        .expect("a task");
+    let refused = handle
+        .change_task(
+            one,
+            TaskChange {
+                eval: Some(task("Fetch it", &["curl example.com"]).eval),
+                ..TaskChange::default()
+            },
+        )
+        .await
+        .expect_err("a change to a command the checker won't run");
+    assert!(refused.to_string().contains("can't run here"), "{refused}");
+    assert_eq!(handle.status().tasks.len(), 1);
+    finish(handle, driver).await;
+}
+
+#[tokio::test]
+async fn a_task_with_no_command_lands_unchecked() {
+    let bench = Bench::new();
+    let (handle, mut driver, mut heard) = bench.start().await;
+    let ada = handle.add_agent(agent("Ada")).await.expect("an agent");
+    let one = handle
+        .add_task(task("Tidy the notes", &[]))
+        .await
+        .expect("a task");
+    handle.assign(one, ada).await.expect("assigned");
+    let status = until(&mut driver, &mut heard, landed(1)).await;
+    assert!(status.tasks[0].unchecked);
+    assert_eq!(
+        status.tasks[0].unchecked_why,
+        Some(super::Unchecked::NoCommands)
+    );
+    assert!(bench.checks.runs().is_empty());
     finish(handle, driver).await;
 }
 

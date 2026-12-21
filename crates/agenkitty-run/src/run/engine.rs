@@ -698,6 +698,12 @@ async fn eval(inner: &Inner, task: TaskId) -> Result<()> {
             book_task.new.eval.commands.clone(),
         )
     };
+    if commands.is_empty() {
+        return inner.record(RunEvent::EvalUnchecked {
+            task,
+            why: super::Unchecked::NoCommands,
+        });
+    }
     // Without batches one eval runs at a time. The wait covers the task's
     // turn for the lock and its commands, each of which has no more than
     // the slow limit.

@@ -9,7 +9,7 @@ RFC-126 (the round before a push)
 
 A task lands when its eval passes on the commit it would land as. A try
 fails today in one way: the same command fails three times
-(`FAILURES` in `run/engine.rs`). That leaves four gaps:
+(`FAILURES` in `run/engine.rs`). That leaves five gaps:
 
 - **Alternating failures never stop.** An agent whose eval fails on `a`,
   then `b`, then `a` again carries on, because each command is counted
@@ -19,15 +19,22 @@ fails today in one way: the same command fails three times
   stuck only when nothing changed between two goal checks.
 - **Time is unbounded.** Nothing limits how long a try works, so one turn
   that runs for hours holds the task.
+- **A wait for an eval is unbounded.** A batch waits for its receipt with
+  no deadline (`Position::check` in `run/batches.rs`). A team's eval waits
+  in Mission Control's queue, which no runner leases yet, while PiGit's
+  bot asks for the result every second. The tasks behind that batch wait
+  with it.
 - **Some passes check nothing.** An eval with no commands passes. An eval
   whose commands passed before the work began passes too, though it
   cannot tell done from not done.
 
 This RFC stops a try when its failures stop changing, when it has failed
 too often in total, or when it has worked too long. Before a person is
-asked, the try gets one fresh start. A landing then says how it was
-checked: **checked**, **guarded** (its commands passed before the change
-too) or **unchecked**.
+asked, the try gets one fresh start. No task waits for an eval longer
+than `eval_wait`: past it, the work lands unchecked and owes its eval to
+the next round. A landing then says how it was checked: **checked**,
+**guarded** (its commands passed before the change too) or
+**unchecked**.
 
 Codex's goal loop stops after three empty turns or three turns of failed
 commands, and Claude Code's after eight continuations without a tool
@@ -42,7 +49,7 @@ A landing records one of three checks.
 | --- | --- |
 | Checked | Every command passed on the candidate, and at least one of them failed on the base or was not run there. |
 | Guarded | Every command passed on the candidate and had passed on the base too. |
-| Unchecked | The eval has no commands, or its final try timed out (RFC-124). |
+| Unchecked | The eval has no commands, its final try timed out (RFC-124), or its answer did not come within `eval_wait`. |
 
 An eval with no commands no longer passes. It records `eval_unchecked`
 with the reason "no command checks it", and the task lands unchecked. It
@@ -82,6 +89,30 @@ does not stop anything, because an eval written for new behaviour is
 meant to fail before the work. It decides the landing's check. And a
 failure on the base counts as one sighting of its mark, so a candidate
 that fails the same way shows the change did not touch the failure.
+
+## Waiting for an eval
+
+A task waits for its candidate's answer at most `eval_wait`, counted from
+the moment the run submits the job. A fast timeout's slow retry counts
+in the same wait. When the wait passes, the run cancels the job, records
+`eval_unchecked { task, why: wait { after_ms } }`, and the task lands
+unchecked as after a final timeout. It owes its eval to the next round,
+which checks it on the tip. The batch's window shrinks as after a
+failure, and the tasks behind it go on.
+
+The run waits at most a minute for the answer to the cancel, so a service
+that has stopped answering cannot hold the task either.
+
+The time a task waits for an eval still does not count toward its try's
+time. An agent is not stopped for a slow queue, and a slow queue never
+holds a task longer than `eval_wait`. Nothing waits for a base job: a
+landing whose base answer has not come is checked as if the base had not
+run.
+
+A round's probe waits at most `eval_wait` as well. Past it, the round
+finishes as timed out on that command with the reason "its eval did not
+start in time". The host reports it and does not push, as for any
+timed-out round. Landing resumes.
 
 ## When a try stops
 
@@ -144,6 +175,12 @@ written by the run from its log, with no model call.
 | `failed_evals` | 6 | `0` |
 | `try_time` | 2 h | `None` |
 | `fresh_starts` | 1 | `0` |
+| `eval_wait` | 45 min | `None` |
+
+`eval_wait` must be longer than the eval's own time limit, or every slow
+eval would land unchecked. The default is the local slow limit (30 min)
+plus 15 minutes for the queue. A run refuses to start with an
+`eval_wait` at or under its checker's `slow_limit`.
 
 The limits hold for each try. A conflict that sets a try aside starts a
 new try with its own counts, as `failures` does today.
@@ -152,7 +189,8 @@ new try with its own counts, as `failures` does today.
 
 - `base_checked { task, attempt, results }`, one result per command.
 - `eval_failed` gains `mark` (`serde(default)`).
-- `eval_unchecked { task, why }` for an eval with no commands.
+- `eval_unchecked { task, why }`, with `no_commands` or
+  `wait { after_ms }`.
 - `eval_passed` gains `guarded` (`serde(default)`).
 - `try_stopped { task, why }` with `repeat { command, ending, times }`,
   `total { count }` or `time { spent_ms }`.
@@ -187,8 +225,14 @@ These belong to each host. PiGit's bot is the first.
   <specific evidence> while preserving <constraints>". A filter that
   matches no test passes on the base, so the prompt names the test
   exactly.
-- **Teams.** Base jobs go to Mission Control like any job. They wait, as
-  candidates do, for a client of the team's queue (RFC-124, What is left).
+- **Teams.** Until a client of the team's queue exists (RFC-124, What is
+  left), a team's tasks land unchecked after `eval_wait` instead of
+  waiting for ever, and the round before a push reports the same. The
+  team evaluator's `receipt` must end when the run cancels: it sends
+  `cancel_eval`, and Mission Control's first terminal write ends the
+  poll. Base jobs go to Mission Control like any job.
+- **Words for a wait.** The landed line says "(unchecked, its eval did not
+  finish in 45 min)".
 
 ## Tests
 
@@ -207,20 +251,29 @@ These belong to each host. PiGit's bot is the first.
 - `an_eval_that_passed_on_the_base_lands_guarded`
 - `a_failure_on_the_base_counts_as_one_sighting_of_its_mark`
 - `a_base_job_never_takes_a_slot_a_candidate_waits_for`
+- `an_eval_past_its_wait_is_cancelled_and_the_task_lands_unchecked`
+- `the_tasks_behind_a_batch_past_its_wait_go_on`
+- `a_service_that_never_answers_the_cancel_holds_the_task_one_minute`
+- `a_slow_retry_counts_in_the_same_wait`
+- `a_round_probe_past_its_wait_finishes_the_round_as_timed_out`
+- `a_run_with_an_eval_wait_under_the_slow_limit_does_not_start`
+- `a_landing_does_not_wait_for_its_base_answer`
 - `a_log_from_before_the_marks_replays_with_its_counts`
 
 ## Order of work
 
-1. Marks, the Repeat and Total stops, and `Limits`, in place of
-   `FAILURES`.
-2. The fresh start.
-3. The try time.
-4. `Checker::admit`.
-5. `eval_unchecked` for an eval with no commands.
-6. Base jobs, `EvalJob::idle` in `LocalEvals`, and the guarded check.
-7. PiGit's host changes.
+1. `Limits` with `eval_wait`, for candidates and round probes, and
+   `eval_unchecked`. A team's tasks stop waiting for ever.
+2. Marks and the Repeat and Total stops, in place of `FAILURES`.
+3. The fresh start.
+4. The try time.
+5. `Checker::admit`.
+6. `eval_unchecked` for an eval with no commands.
+7. Base jobs, `EvalJob::idle` in `LocalEvals`, and the guarded check.
+8. PiGit's host changes, with the team evaluator ending its poll on a
+   cancel.
 
-Each step lands on its own. Steps 1 to 5 need nothing from a service.
+Each step lands on its own. Steps 1 to 6 need nothing from a service.
 
 ## Not in this RFC
 
@@ -236,8 +289,8 @@ Each step lands on its own. Steps 1 to 5 need nothing from a service.
 
 ## Questions for the person
 
-1. Are 3 sightings, 6 failed evals, 2 h and one fresh start the right
-   defaults?
+1. Are 3 sightings, 6 failed evals, 2 h, one fresh start and a 45 min
+   wait for an eval the right defaults?
 2. Should a guarded landing be marked on its line, or count as checked?
 3. Should base jobs run only on an idle slot, as above, or always?
 4. Is a visible eval the person can change enough, with no yes before

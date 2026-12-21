@@ -205,10 +205,12 @@ plus 15 minutes for the queue. A run refuses to start with an
 under a round's slow limit. The slow limit is the eval service's when it
 names one (`Evals::slow_limit`, a team's runner), else the checker's.
 
-The host chooses the limits; AGK hard-codes only their defaults. PiGit
-reads `eval_wait` from Settings › Agents, "Wait for an eval", in minutes
-from 20 to 240, in the settings of the thread's project when its run
-starts. Its checker's slow limit is ten minutes, so a round's slow limit
+The host chooses the limits; AGK hard-codes only their defaults. In
+PiGit the project sets `eval_wait`: `[assist] eval-wait` in its own
+`.pigit/settings.toml`, "Wait for an eval" on its page in Settings, in
+minutes from 20 to 240, read when a thread's run starts. A person's own
+settings file cannot set it, so everyone running the project's threads
+waits as long. Its checker's slow limit is ten minutes, so a round's slow limit
 is thirty and the wait must be over fifteen. A team's runner names its
 own, and a thread whose wait does not outlast it does not start.
 

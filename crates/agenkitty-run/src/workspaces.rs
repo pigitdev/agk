@@ -486,6 +486,16 @@ pub struct Revision {
     pub files: Vec<PathBuf>,
 }
 
+/// What came of putting landed commits on another commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Composed {
+    /// The end of the branch this made. It is the commit it started from
+    /// when that had every change already.
+    Ready(String),
+    /// This one doesn't apply there, for these files.
+    Conflict { commit: String, files: Vec<PathBuf> },
+}
+
 /// An id names one ordered group for the lifetime of the line. Repeating
 /// stage after a restart must give the same commits and any saved receipts.
 /// After staging, opening the agent's next task may displace a frozen
@@ -508,6 +518,18 @@ pub trait Batches: Send + Sync {
         _attempt: Attempt,
     ) -> BoxFuture<'a, Result<Option<Revision>>> {
         Box::pin(async { Ok(None) })
+    }
+    /// Put `commits` of the line's history on `onto`, in their order: a
+    /// commit in the line's history, or the end of another branch made here.
+    /// The line stays where it is. The same request gives the same commits,
+    /// also after a restart, and `revision` and `evaluator` know them.
+    fn compose<'a>(
+        &'a self,
+        _line: &'a Line,
+        _onto: &'a str,
+        _commits: &'a [String],
+    ) -> BoxFuture<'a, Result<Composed>> {
+        Box::pin(async { anyhow::bail!("This host cannot make a branch from landed commits") })
     }
     /// Remove the unchecked mark from this landed revision. Repeatable.
     fn checked_landing<'a>(&'a self, line: &'a Line, commit: &'a str) -> BoxFuture<'a, Result<()>>;

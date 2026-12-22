@@ -55,3 +55,22 @@ Only the host knows its destination. It can use `record_host` and
 `host_records` to keep its intents and results with the run. After an
 interruption it reads the destination before it writes. A receipt for
 a local check says nothing about whether a remote write took effect.
+
+## Part of the line on a branch of its own
+
+A line can hold work that ships apart: two milestones whose tasks landed in
+turn. `RunHandle::compose` puts chosen landed commits on another commit, by
+`Batches::compose`, and leaves the line where it is. It answers with the end
+of that branch, or with the first commit that doesn't apply and the files it
+conflicts in. The same request gives the same commits, so a host that was
+interrupted asks again rather than keeping a plan of its own.
+
+The round says the line is good and nothing about such a branch, which may
+lack what another task did. `RunHandle::check_beside` runs the round's suite
+on it. Only `Push::publish` may ask, while the line is held for the push, so
+nothing lands between the checks and what leaves. Its receipts are kept with
+the round's. A failure there names no task: the line passed, so the branch
+lacks something. The host decides what it goes on instead.
+
+A run on hold starts no check. One that was to start waits until the run
+goes on.

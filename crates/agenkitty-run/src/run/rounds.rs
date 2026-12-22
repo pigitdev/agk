@@ -3,7 +3,7 @@
 use super::limits::CANCEL_WAIT;
 use super::{Eval, RunHandle, TaskId, log::RunEvent};
 use crate::{
-    Evals, HostRecord, Line, Receipt, Revision,
+    Composed, Evals, HostRecord, Line, Receipt, Revision,
     evals::{EnvironmentDigest, EvalJob, Outcome},
 };
 use anyhow::{Context as _, Result, ensure};
@@ -97,6 +97,52 @@ impl RunHandle {
             .batches()
             .context("This host cannot check an exact revision")?
             .revision(self.line(), commit)
+            .await
+    }
+
+    /// Put landed commits on `onto`, for a host that publishes part of the
+    /// line on a branch of its own. See [`crate::Batches::compose`].
+    pub async fn compose(&self, onto: &str, commits: &[String]) -> Result<Composed> {
+        self.inner
+            .host
+            .workspaces
+            .batches()
+            .context("This host cannot make a branch from landed commits")?
+            .compose(self.line(), onto, commits)
+            .await
+    }
+
+    /// Check a branch made from landed commits with the suite of the round
+    /// `key`, which passed on the line. Only [`Push::publish`] may ask,
+    /// while the line is held for it. The answer is kept with the round's,
+    /// so a restart doesn't ask for it again. A run on hold starts no check,
+    /// so this waits for it to go on.
+    pub async fn check_beside(&self, key: &str, commit: &str) -> Result<Outcome> {
+        ensure!(
+            self.inner.landing.try_lock().is_none(),
+            "Only a push checks a branch beside the line"
+        );
+        let round = self
+            .inner
+            .book()
+            .rounds
+            .last()
+            .filter(|r| r.key == key && r.result == Some(RoundResult::Passed))
+            .cloned()
+            .context("A passing round is required")?;
+        let mut changed = self.changes();
+        while self.inner.on_hold() {
+            ensure!(!self.inner.ending(), "The run has stopped");
+            changed.changed().await?;
+        }
+        ensure!(!self.inner.ending(), "The run has stopped");
+        let runner = self.inner.service(true)?;
+        ensure!(
+            runner.environment() == &round.environment,
+            "The runner changed after the round"
+        );
+        let revision = self.revision(Some(commit)).await?;
+        self.probe(&round, runner.as_ref(), &revision, &round.suite)
             .await
     }
 

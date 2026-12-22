@@ -14,6 +14,9 @@ mod engine;
 #[cfg(test)]
 mod git_tests;
 mod handle;
+mod hold;
+#[cfg(test)]
+mod hold_tests;
 mod limits;
 mod log;
 mod prompt;
@@ -33,6 +36,7 @@ mod tools;
 pub use batches::Proposal;
 pub use direct::{Delivery, DirectStatus, DirectTurn, DirectWords};
 pub use handle::{RunHandle, RunHost, RunStart, start, start_with_answerer, start_with_evals};
+pub use hold::Held;
 pub use limits::{EVAL_WAIT, Limits};
 pub use records::{
     AgentChange, AgentId, AgentStatus, Card, Eval, NewAgent, NewTask, RunState, Status, TaskChange,

@@ -96,6 +96,22 @@ pub trait TurnEvents: Send + Sync {
         None
     }
 
+    /// Whether the run is on hold, as it changes, for a harness whose agent
+    /// runs calls it never asks about ([`before_tool`](Self::before_tool)
+    /// waits out a hold by itself). It stops its agent after the call under
+    /// way, keeps the session, and has it go on with
+    /// [`carry_on`](Self::carry_on)'s words once the hold ends. A plan is
+    /// never on hold.
+    fn hold(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        None
+    }
+
+    /// What an agent stopped by a hold hears when the run goes on. Asked for
+    /// once, as the words are sent.
+    fn carry_on(&self) -> String {
+        "Carry on from where you stopped.".into()
+    }
+
     /// The agent read the steer, or the harness couldn't deliver it.
     fn steered(&self, id: SteerId, read: Result<(), String>) {
         let _ = (id, read);

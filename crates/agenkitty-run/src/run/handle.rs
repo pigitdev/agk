@@ -327,13 +327,16 @@ impl RunHandle {
     }
 
     /// Add a task, queued until it is assigned. Refused with no sentence or
-    /// no goal.
+    /// no goal, and for one that waits for a task that isn't there.
     pub async fn add_task(&self, task: NewTask) -> Result<TaskId> {
         ensure!(!task.sentence.trim().is_empty(), "A task needs a sentence");
         ensure!(!task.goal.trim().is_empty(), "A task needs a goal");
         self.admit(&task.eval)?;
         let id = self.inner.record_with(|book| {
             let id = book.next_task();
+            if let Some(after) = task.after {
+                book.may_wait(id, after)?;
+            }
             Ok((
                 RunEvent::TaskAdded {
                     task: id,
@@ -381,7 +384,16 @@ impl RunHandle {
                 Phase::Landing => bail!("Task {task} is landing"),
                 Phase::Landed(_) => bail!("Task {task} has landed"),
                 Phase::Dropped => bail!("Task {task} was dropped"),
-                _ => Ok((RunEvent::TaskChanged { task, change }, ())),
+                _ => {
+                    if let Some(Some(after)) = change.after {
+                        ensure!(
+                            book_task.phase == Phase::Queued,
+                            "Task {task} has started, so it waits for nothing"
+                        );
+                        book.may_wait(task, after)?;
+                    }
+                    Ok((RunEvent::TaskChanged { task, change }, ()))
+                }
             }
         })?;
         self.wake();

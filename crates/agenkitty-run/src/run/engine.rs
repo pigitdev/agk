@@ -50,6 +50,9 @@ pub(crate) struct Inner {
     heard: Mutex<u64>,
     pausing: AtomicBool,
     pub(super) stopping: AtomicBool,
+    /// Whether its people hold the run, and for how long they have.
+    pub(super) hold: tokio::sync::watch::Sender<bool>,
+    pub(super) held: Mutex<super::hold::HeldTime>,
 }
 
 /// A worker under way: the agent it works for, and how to stop it.
@@ -75,7 +78,8 @@ impl Inner {
         book: Book,
         answerer: Option<Arc<dyn super::Answerer>>,
     ) -> Self {
-        Self {
+        let held = book.held.is_some();
+        let inner = Self {
             host,
             answerer,
             line,
@@ -93,7 +97,11 @@ impl Inner {
             heard: Mutex::new(0),
             pausing: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
-        }
+            hold: tokio::sync::watch::channel(false).0,
+            held: Mutex::default(),
+        };
+        inner.set_held(held);
+        inner
     }
 
     /// The run's state, for as long as the guard lives. Never held across an
@@ -247,8 +255,14 @@ impl Inner {
         !self.stopping.swap(true, Ordering::SeqCst)
     }
 
-    pub(super) fn holding(&self) -> bool {
+    /// The run ends once what is under way is done.
+    pub(super) fn ending(&self) -> bool {
         self.pausing.load(Ordering::SeqCst) || self.stopping.load(Ordering::SeqCst)
+    }
+
+    /// Nothing new starts: the run ends, or its people hold it.
+    pub(super) fn holding(&self) -> bool {
+        self.ending() || self.on_hold()
     }
 
     /// Keep what a dropped task's try did, and free its folder; and the
@@ -376,7 +390,7 @@ pub(crate) async fn drive(inner: Arc<Inner>, mut wake: mpsc::UnboundedReceiver<(
                 );
             }
         }
-        if workers.is_empty() && (inner.holding() || !handled) {
+        if workers.is_empty() && (inner.ending() || !handled) {
             inner.asks().clear();
             // Nothing waits for a base job: one under way is let go.
             return Ok(());
@@ -590,11 +604,11 @@ async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
         goal: Some(plan.goal),
     };
     let _active = super::steers::Active(&events);
-    let began = tokio::time::Instant::now();
+    let working = inner.begin_work();
     let run = Box::pin(events.run(&*harness, turn, carried));
     // A turn past the try's time stops as a dropped task's does, and its
-    // work stays in the folder.
-    let cut = futures::future::select(blocked, Box::pin(super::batches::expire(left)));
+    // work stays in the folder. Time on hold doesn't count.
+    let cut = futures::future::select(blocked, Box::pin(inner.run_out(&working, left)));
     let mut timed_out = false;
     let reply = match futures::future::select(cut, run).await {
         Either::Right((reply, _)) => reply?,
@@ -607,7 +621,7 @@ async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
             }
         }
     };
-    let spent_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let spent_ms = u64::try_from(inner.worked(&working).as_millis()).unwrap_or(u64::MAX);
     events.started(&reply.thread);
     drop(_active);
     events.settled(false).await;
@@ -873,6 +887,17 @@ impl TurnEvents for TaskEvents {
         Some((self.agent, self.task))
     }
 
+    fn hold(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        Some(self.inner.hold_signal())
+    }
+
+    fn carry_on(&self) -> String {
+        self.inner.carry_on(self.task).unwrap_or_else(|error| {
+            tracing::warn!(%error, "an agent couldn't be told of its task's change");
+            super::hold::CARRY_ON.to_owned()
+        })
+    }
+
     fn compacted(&self) {
         self.restore();
     }
@@ -892,7 +917,10 @@ impl TurnEvents for TaskEvents {
     }
 
     fn stopping<'a>(&'a self, _: &'a str) -> BoxFuture<'a, super::Stopping> {
-        Box::pin(async move { self.stop_check().await })
+        Box::pin(async move {
+            self.inner.released().await;
+            self.stop_check().await
+        })
     }
     fn started(&self, thread: &str) {
         if !self.active.load(Ordering::SeqCst) || self.started.swap(true, Ordering::SeqCst) {
@@ -917,6 +945,7 @@ impl TurnEvents for TaskEvents {
 
     fn before_tool<'a>(&'a self, call: &'a ToolCall) -> BoxFuture<'a, ToolDecision> {
         Box::pin(async move {
+            self.inner.released().await;
             let answer = self
                 .inner
                 .host

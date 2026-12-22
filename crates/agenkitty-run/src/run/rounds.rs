@@ -107,7 +107,11 @@ impl RunHandle {
             "A round needs a key and the whole suite"
         );
         let _landing = self.inner.landing.lock().await;
-        ensure!(!self.inner.holding(), "The run has stopped");
+        ensure!(!self.inner.ending(), "The run has stopped");
+        ensure!(
+            !self.inner.on_hold(),
+            "The run is paused. Let it go on first."
+        );
         ensure!(
             self.inner.book().batches.active.is_empty(),
             "A landing is still being recovered"
@@ -276,7 +280,7 @@ impl RunHandle {
             return Ok(r.outcome.clone());
         }
         let mut changed = self.changes();
-        ensure!(!self.inner.holding(), "The round stopped");
+        ensure!(!self.inner.ending(), "The round stopped");
         let id = service.submit(job.clone()).await?;
         let mut answer = service.receipt(id);
         let wait = self.inner.limits.round_wait();
@@ -284,7 +288,7 @@ impl RunHandle {
         let r = loop {
             tokio::select! {
                 receipt=&mut answer=>break receipt?.context("The check was cancelled")?,
-                _=changed.changed()=>if self.inner.holding(){
+                _=changed.changed()=>if self.inner.ending(){
                     service.cancel(id);
                     let _ = tokio::time::timeout(CANCEL_WAIT, &mut answer).await;
                     anyhow::bail!("The round stopped")
@@ -334,7 +338,7 @@ impl RunHandle {
             .cloned()
             .context("That round is no longer current")?;
         ensure!(
-            !self.inner.holding() && r.result == Some(RoundResult::Passed),
+            !self.inner.ending() && r.result == Some(RoundResult::Passed),
             "A passing round is required"
         );
         ensure!(

@@ -234,7 +234,7 @@ impl RunHandle {
     pub async fn deliver(&self, agent: AgentId, by: String, text: String) -> Result<Delivery> {
         ensure!(!text.trim().is_empty(), "A message needs words.");
         let receipt = self.inner.record_with(|book| {
-            ensure!(!self.inner.holding(), "The run is stopping.");
+            ensure!(!self.inner.ending(), "The run is stopping.");
             ensure!(
                 book.agent(agent).is_some_and(|a| !a.ended),
                 "This agent has ended."
@@ -338,7 +338,7 @@ impl RunHandle {
         let agent = AgentId(work.agent);
         let mut updates = self.inner.updates.subscribe();
         let (id, task) = self.inner.record_with(|book| {
-            ensure!(!self.inner.holding(), "The run is stopping.");
+            ensure!(!self.inner.ending(), "The run is stopping.");
             book.direct.check(work, turn)?;
             ensure!(
                 book.current(agent).is_none(),
@@ -560,6 +560,9 @@ impl TurnEvents for Events {
     fn direct(&self) -> Option<(AgentId, SteerId)> {
         Some((self.agent, self.opening))
     }
+    fn hold(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        Some(self.inner.hold_signal())
+    }
     fn started(&self, thread: &str) {
         if let Err(error) = self.record(Change::Started {
             thread: thread.into(),
@@ -581,14 +584,18 @@ impl TurnEvents for Events {
         &'a self,
         call: &'a agk::server::ToolCall,
     ) -> BoxFuture<'a, agk::server::ToolDecision> {
-        match self.inner.host.workspaces.direct() {
-            Some(host) => host.before_direct_tool(&self.inner.line, self.attempt, call),
-            None => Box::pin(async {
-                agk::server::ToolDecision::Block {
-                    reason: "Direct work is unavailable".to_owned(),
+        Box::pin(async move {
+            self.inner.released().await;
+            match self.inner.host.workspaces.direct() {
+                Some(host) => {
+                    host.before_direct_tool(&self.inner.line, self.attempt, call)
+                        .await
                 }
-            }),
-        }
+                None => agk::server::ToolDecision::Block {
+                    reason: "Direct work is unavailable".to_owned(),
+                },
+            }
+        })
     }
     fn tools_ended<'a>(&'a self, ended: &'a [ToolEnded]) -> BoxFuture<'a, ()> {
         Box::pin(async move {

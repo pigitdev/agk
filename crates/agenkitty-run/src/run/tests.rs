@@ -314,21 +314,22 @@ pub(super) fn task(sentence: &str, commands: &[&str]) -> NewTask {
             commands: commands.iter().map(|&command| command.to_owned()).collect(),
         },
         origin: "test".to_owned(),
+        ..NewTask::default()
     }
 }
 
 /// A run on workspaces in memory, with its parts kept to look at.
-struct Bench {
+pub(super) struct Bench {
     _dir: tempfile::TempDir,
     workspace: PathBuf,
-    log: PathBuf,
+    pub(super) log: PathBuf,
     spaces: Arc<MemoryWorkspaces>,
-    harness: Arc<Scripted>,
+    pub(super) harness: Arc<Scripted>,
     checks: Arc<Checks>,
 }
 
 impl Bench {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().expect("a folder");
         let root = dir.path().canonicalize().expect("a path");
         let workspace = root.join("repo");
@@ -346,7 +347,7 @@ impl Bench {
         }
     }
 
-    async fn start(&self) -> (RunHandle, Driver, mpsc::UnboundedReceiver<Status>) {
+    pub(super) async fn start(&self) -> (RunHandle, Driver, mpsc::UnboundedReceiver<Status>) {
         self.start_with(Limits::default()).await
     }
 
@@ -354,13 +355,26 @@ impl Bench {
         &self,
         limits: Limits,
     ) -> (RunHandle, Driver, mpsc::UnboundedReceiver<Status>) {
+        self.begin(limits, self.harness.clone()).await
+    }
+
+    /// The same run, its agents on another harness.
+    pub(super) async fn start_on(
+        &self,
+        harness: Arc<dyn AgentHarness>,
+    ) -> (RunHandle, Driver, mpsc::UnboundedReceiver<Status>) {
+        self.begin(Limits::default(), harness).await
+    }
+
+    async fn begin(
+        &self,
+        limits: Limits,
+        harness: Arc<dyn AgentHarness>,
+    ) -> (RunHandle, Driver, mpsc::UnboundedReceiver<Status>) {
         let (watch, heard) = mpsc::unbounded();
         let (handle, driver) = start(
             RunHost {
-                harnesses: HashMap::from([(
-                    "scripted".to_owned(),
-                    self.harness.clone() as Arc<dyn AgentHarness>,
-                )]),
+                harnesses: HashMap::from([("scripted".to_owned(), harness)]),
                 workspaces: self.spaces.clone(),
                 checker: self.checks.clone(),
                 watcher: Arc::new(Heard(watch)),
@@ -380,13 +394,13 @@ impl Bench {
     }
 
     /// The run's state as its log reads back.
-    fn replayed(&self) -> Status {
+    pub(super) fn replayed(&self) -> Status {
         Book::read(RunLog::new(self.log.clone()).read().expect("the log reads"))
             .status("thread/one")
     }
 }
 
-async fn finish(handle: RunHandle, driver: Driver) {
+pub(super) async fn finish(handle: RunHandle, driver: Driver) {
     handle.stop();
     driver.await.expect("the run ends cleanly");
 }

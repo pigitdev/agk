@@ -29,7 +29,7 @@ impl std::fmt::Display for AgentId {
 }
 
 /// A task to add to a run.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewTask {
     /// What to do, written for the agent.
     pub sentence: String,
@@ -41,6 +41,13 @@ pub struct NewTask {
     /// reads it.
     #[serde(default)]
     pub origin: String,
+    /// The host's own number for the milestone the task is part of. The run
+    /// never reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<u32>,
+    /// The task it waits for: it doesn't start before that one is over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<TaskId>,
 }
 
 /// How a task's goal is judged.
@@ -97,6 +104,38 @@ pub struct TaskChange {
     pub goal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval: Option<Eval>,
+    /// `Some(None)` takes it out of its milestone.
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub milestone: Option<Option<u32>>,
+    /// `Some(None)` lets it start at once.
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub after: Option<Option<TaskId>>,
+}
+
+/// A field that was written, `null` included; one left out reads as `None`.
+fn given<'de, D, T>(field: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(field).map(Some)
+}
+
+impl TaskChange {
+    /// Whether it changes what the agent is told, rather than only the
+    /// task's milestone or the task it waits for.
+    #[must_use]
+    pub fn says_more(&self) -> bool {
+        self.sentence.is_some() || self.goal.is_some() || self.eval.is_some()
+    }
 }
 
 /// Where a task stands.
@@ -171,6 +210,11 @@ pub struct TaskStatus {
     pub goal: String,
     pub eval: Eval,
     pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<u32>,
+    /// The task it waits for, or waited for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<TaskId>,
     pub agent: Option<AgentId>,
     pub state: TaskState,
     /// Which try it is on, counted from 1.
@@ -221,8 +265,10 @@ pub struct Card {
 #[serde(rename_all = "snake_case")]
 pub enum RunState {
     Running,
-    /// No new turn starts; the run stops once the turns under way end.
+    /// No new turn starts. A run its people hold waits for them, and any
+    /// other stops once the turns under way end.
     Paused,
+    /// Its turns were stopped. A run its people hold waits for them.
     Stopped,
 }
 
@@ -232,6 +278,9 @@ pub struct Status {
     /// The line the run lands on.
     pub line: String,
     pub state: RunState,
+    /// Its people hold it: who, and whether its turns were stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<super::Held>,
     pub tasks: Vec<TaskStatus>,
     pub agents: Vec<AgentStatus>,
     pub cards: Vec<Card>,

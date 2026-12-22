@@ -33,6 +33,8 @@ pub(crate) struct Book {
     /// Where the line stood when adopted, and where the run's folders are.
     pub adopted: Option<(String, PathBuf)>,
     pub state: Option<RunState>,
+    /// Its people hold it, which a restart keeps.
+    pub(super) held: Option<super::Held>,
     pub(super) direct: super::direct::DirectBook,
     pub(super) agents: BTreeMap<AgentId, AgentBook>,
     pub(super) tasks: BTreeMap<TaskId, TaskBook>,
@@ -80,7 +82,7 @@ pub(crate) struct TaskBook {
     /// What its agent hears at its next turn, besides the task.
     pub notes: Vec<Note>,
     /// It changed during the turn under way, which hears of it next.
-    changed: bool,
+    pub(super) changed: bool,
     /// Its last try was set aside and the next hasn't started. Setting it
     /// aside is done again first, in case the run stopped in between.
     pub aside: bool,
@@ -372,21 +374,19 @@ impl Book {
             }
             RunEvent::Resumed => {
                 self.state = Some(RunState::Running);
-                for question in self.questions.values_mut() {
-                    question.turn_gone = true;
-                }
                 // A turn under way when the run stopped starts again, and
                 // what it asked goes with it.
-                for task in self.tasks.values_mut() {
-                    if task.phase == Phase::Working {
-                        task.phase = Phase::Turn;
-                        task.notes.push(Note::CarryOn);
-                    }
-                }
-                self.cards.retain(|_, (_, kind)| *kind != CardKind::Turn);
+                self.cut_turns();
             }
             RunEvent::Paused => self.state = Some(RunState::Paused),
             RunEvent::Stopped => self.state = Some(RunState::Stopped),
+            RunEvent::Held(held) => self.hold(held),
+            RunEvent::WentOn { .. } => self.held = None,
+            RunEvent::ChangeHeard { task } => {
+                if let Some(task) = self.tasks.get_mut(task) {
+                    task.changed = false;
+                }
+            }
             RunEvent::AgentAdded { agent, new } => {
                 self.agents.insert(
                     *agent,
@@ -459,6 +459,15 @@ impl Book {
                 }
                 if let Some(eval) = &change.eval {
                     task.new.eval = eval.clone();
+                }
+                if let Some(milestone) = change.milestone {
+                    task.new.milestone = milestone;
+                }
+                if let Some(after) = change.after {
+                    task.new.after = after;
+                }
+                if !change.says_more() {
+                    return;
                 }
                 match task.phase {
                     Phase::Working => task.changed = true,
@@ -1090,14 +1099,45 @@ impl Book {
         let mut held = self.held(agent).into_iter();
         if let Some(front) = held.next()
             && self.batches.checking.contains(&front)
-            && let Some(next) = held.next()
+            && let Some(next) = held.find(|task| self.waits_for(*task).is_none())
             && self.task(next).is_some_and(|t| t.phase == Phase::Queued)
         {
             self.ahead.insert(agent, next);
         }
     }
 
-    /// The task whose turn owns the agent, or the oldest task it still holds.
+    /// The task that `task` waits for, while it hasn't started and the
+    /// other isn't over.
+    pub(crate) fn waits_for(&self, task: TaskId) -> Option<TaskId> {
+        let entry = self.tasks.get(&task)?;
+        let after = entry.new.after.filter(|_| entry.phase == Phase::Queued)?;
+        self.tasks
+            .get(&after)
+            .is_some_and(|other| !matches!(other.phase, Phase::Landed(_) | Phase::Dropped))
+            .then_some(after)
+    }
+
+    /// Refused when `task` can't wait for `after`: there is no such task, it
+    /// is the task itself, it was dropped, or it waits for `task` in turn.
+    pub(crate) fn may_wait(&self, task: TaskId, after: TaskId) -> anyhow::Result<()> {
+        anyhow::ensure!(task != after, "A task can't wait for itself");
+        let Some(other) = self.tasks.get(&after) else {
+            anyhow::bail!("There is no task {after} to wait for");
+        };
+        anyhow::ensure!(other.phase != Phase::Dropped, "Task {after} was dropped");
+        let mut next = other.new.after;
+        // Each step is an earlier link, and a chain has no more than every task.
+        for _ in 0..self.tasks.len() {
+            let Some(link) = next else { return Ok(()) };
+            anyhow::ensure!(link != task, "Task {after} waits for task {task}");
+            next = self.tasks.get(&link).and_then(|link| link.new.after);
+        }
+        Ok(())
+    }
+
+    /// The task whose turn owns the agent, or the oldest task it holds that
+    /// can start. One that has started comes before one that waited for
+    /// another meanwhile.
     pub(crate) fn current(&self, agent: AgentId) -> Option<TaskId> {
         if self.direct.held(agent) {
             return None;
@@ -1107,11 +1147,26 @@ impl Book {
         {
             return Some(*next);
         }
-        self.agents.get(&agent)?.queue.iter().copied().find(|task| {
+        let queue = &self.agents.get(&agent)?.queue;
+        let under_way = |task: &TaskId| {
+            self.tasks.get(task).is_some_and(|task| {
+                !matches!(
+                    task.phase,
+                    Phase::Queued | Phase::Landed(_) | Phase::Dropped
+                )
+            })
+        };
+        let can_start = |task: &TaskId| {
             self.tasks
                 .get(task)
-                .is_some_and(|task| !matches!(task.phase, Phase::Landed(_) | Phase::Dropped))
-        })
+                .is_some_and(|entry| entry.phase == Phase::Queued)
+                && self.waits_for(*task).is_none()
+        };
+        queue
+            .iter()
+            .copied()
+            .find(under_way)
+            .or_else(|| queue.iter().copied().find(can_start))
     }
 
     /// What the task's worker does next, or `None` when it waits or is over.
@@ -1141,7 +1196,12 @@ impl Book {
     pub(crate) fn status(&self, line: &str) -> Status {
         Status {
             line: line.to_owned(),
-            state: self.state.unwrap_or(RunState::Running),
+            state: match &self.held {
+                Some(held) if held.stopped => RunState::Stopped,
+                Some(_) => RunState::Paused,
+                None => self.state.unwrap_or(RunState::Running),
+            },
+            held: self.held.clone(),
             tasks: self
                 .tasks
                 .iter()
@@ -1154,6 +1214,8 @@ impl Book {
                     goal: task.new.goal.clone(),
                     eval: task.new.eval.clone(),
                     origin: task.new.origin.clone(),
+                    milestone: task.new.milestone,
+                    after: task.new.after,
                     agent: task.agent,
                     state: match &task.phase {
                         Phase::Queued => TaskState::Queued,
@@ -1232,7 +1294,7 @@ mod tests {
                     reading: Vec::new(),
                     commands: vec!["true".to_owned()],
                 },
-                origin: String::new(),
+                ..NewTask::default()
             },
         }
     }

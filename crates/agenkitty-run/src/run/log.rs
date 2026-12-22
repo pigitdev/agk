@@ -37,6 +37,13 @@ pub(crate) enum RunEvent {
     Resumed,
     Paused,
     Stopped,
+    /// Its people put it on hold, which a restart keeps.
+    Held(super::Held),
+    /// They let it go on.
+    WentOn {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        by: String,
+    },
     Direct {
         agent: AgentId,
         change: super::direct::Change,
@@ -71,6 +78,11 @@ pub(crate) enum RunEvent {
         change: TaskChange,
     },
     TaskDropped {
+        task: TaskId,
+    },
+    /// The agent heard of the task's change within the turn that was under
+    /// way, as the run went on after a hold.
+    ChangeHeard {
         task: TaskId,
     },
     Assigned {

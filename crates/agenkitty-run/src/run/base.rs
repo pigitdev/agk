@@ -117,7 +117,7 @@ async fn command_on(
 ) -> Result<Option<BaseResult>> {
     let mut changes = inner.updates.subscribe();
     loop {
-        if inner.holding() || !inner.book().before_landing(attempt) {
+        if inner.ending() || !inner.book().before_landing(attempt) {
             return Ok(None);
         }
         if !idle(inner) {
@@ -130,7 +130,7 @@ async fn command_on(
         let run = run_command(inner, base, attempt, index, command);
         let given_way = async {
             loop {
-                if changes.changed().await.is_err() || inner.holding() || !idle(inner) {
+                if changes.changed().await.is_err() || inner.ending() || !idle(inner) {
                     return;
                 }
             }

@@ -496,6 +496,11 @@ impl Inner {
                 commit: check.commit.clone(),
             })?;
         }
+        if !published && self.on_hold() {
+            // The receipts are written, so once the run goes on this batch
+            // is taken up again and lands without another check.
+            return Ok(());
+        }
         let mut results = Vec::new();
         if !passed.is_empty() {
             let Some(published) = host.publish(&self.line, id, passed).await? else {

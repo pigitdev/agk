@@ -1,5 +1,5 @@
 //! Plan drafts as the conversation sees them: news of a draft, a replayed
-//! draft in a session that opens again, and asking agk to run a failed draft
+//! draft in a session that opens again, and asking Snout to run a failed draft
 //! again or let it go.
 
 use anyhow::Result;
@@ -11,7 +11,7 @@ use super::plans::DraftNews;
 use crate::bindings::Action;
 
 impl App<'_> {
-    /// Take in a draft's state from agk.
+    /// Take in a draft's state from Snout.
     pub(super) fn plan_draft_status(&mut self, status: &Value) {
         if status["replayed"] == true {
             self.replay_plan_draft(status);
@@ -81,7 +81,7 @@ impl App<'_> {
         }
     }
 
-    /// Ask agk to run the failed draft `draft` again, or to let it go.
+    /// Ask Snout to run the failed draft `draft` again, or to let it go.
     pub(super) async fn plan_draft_action(&mut self, draft: &str, retry: bool) -> Result<()> {
         match self.client.as_mut() {
             Some(client) => {

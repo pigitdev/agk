@@ -13,7 +13,7 @@ use super::notice::Notice;
 use super::{App, PromptSource};
 use crate::text::safe_text;
 
-/// What a planning request asked agk.
+/// What a planning request asked Snout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PlanningAsk {
     On,
@@ -37,7 +37,7 @@ impl App<'_> {
             client.planning = true;
             self.planning_request = Some((id, PlanningAsk::On));
         }
-        // agk reads requests in order, so the turn plans.
+        // Snout reads requests in order, so the turn plans.
         let draft = PromptDraft {
             text: words.to_owned(),
             tray: std::mem::take(&mut self.tray),
@@ -89,7 +89,7 @@ impl App<'_> {
         Ok(())
     }
 
-    /// agk's answer to a planning request. True when `frame` was it.
+    /// Snout's answer to a planning request. True when `frame` was it.
     pub(super) fn planning_answered(&mut self, frame: &Value) -> bool {
         let Some((request, ask)) = self.planning_request else {
             return false;

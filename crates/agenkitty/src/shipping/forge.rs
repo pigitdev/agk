@@ -1,4 +1,4 @@
-//! The pull request, through the person's own `gh`. agk keeps no token.
+//! The pull request, through the person's own `gh`. Snout keeps no token.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -518,7 +518,7 @@ mod tests {
         let page = |id: u64, reply: Value| {
             json!([{"id": id, "in_reply_to_id": reply, "user": {"login": "dana"},
                 "author_association": "COLLABORATOR", "body": "Rename this",
-                "path": "src/a.rs", "line": 4, "diff_hunk": "@@"}])
+                "path": "src/a.rs", "line": 4, "diff_hunk": "AGK"}])
             .to_string()
         };
         let pull = read_pull(&view, &(page(7, Value::Null) + &page(8, json!(7))))?;

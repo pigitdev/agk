@@ -46,7 +46,7 @@ type Answers = BTreeMap<String, u64>;
 
 impl Store {
     /// Read the saved machines and `~/.ssh/config` under `home`. A
-    /// `machines.toml` that can't be read doesn't stop AGK: `/machines` shows
+    /// `machines.toml` that can't be read doesn't stop Snout: `/machines` shows
     /// why, and nothing is saved over it.
     pub fn load(
         config_root: Option<&Path>,
@@ -90,7 +90,7 @@ impl Store {
         }
         self.file
             .as_deref()
-            .context("AGK has no configuration directory to keep machines in")
+            .context("Snout has no configuration directory to keep machines in")
     }
 
     fn answered_at(&self, name: &str) -> Option<SystemTime> {
@@ -151,7 +151,7 @@ impl MachineStore for Store {
             let entry = machines
                 .iter_mut()
                 .find(|machine| machine.name.eq_ignore_ascii_case(&original_name))
-                .context("This machine was removed in another AGK window")?;
+                .context("This machine was removed in another Snout window")?;
             *entry = spec.clone();
             Ok(())
         })?;
@@ -371,7 +371,7 @@ mod tests {
             &MachineDraft {
                 name: "build-box".to_owned(),
                 host: "build-box".to_owned(),
-                folder: "~/agk-work".to_owned(),
+                folder: "~/snout-work".to_owned(),
                 use_for: TuiUse::Build,
                 when: TuiWhen::Idle,
             },
@@ -384,7 +384,7 @@ mod tests {
             &MachineDraft {
                 name: "build-box".to_owned(),
                 host: "build-box".to_owned(),
-                folder: "~/agk-work".to_owned(),
+                folder: "~/snout-work".to_owned(),
                 use_for: TuiUse::Both,
                 when: TuiWhen::OnBattery,
             },
@@ -408,7 +408,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         fs::write(
             dir.path().join("machines.toml"),
-            "[[machine]]\nname = \"build-box\"\nhost = \"build-box\"\nfolder = \"~/agk-work\"\nuse = \"build\"\nwhen = \"idle\"\n",
+            "[[machine]]\nname = \"build-box\"\nhost = \"build-box\"\nfolder = \"~/snout-work\"\nuse = \"build\"\nwhen = \"idle\"\n",
         )?;
         let (store, machines, _) = Store::load(Some(dir.path()), None);
         assert_eq!(machines[0].last_answered, None);
@@ -438,7 +438,7 @@ mod tests {
                 &MachineDraft {
                     name: "gpu-1".to_owned(),
                     host: "gpu-1".to_owned(),
-                    folder: "~/agk-work".to_owned(),
+                    folder: "~/snout-work".to_owned(),
                     use_for: TuiUse::Build,
                     when: TuiWhen::Always,
                 },

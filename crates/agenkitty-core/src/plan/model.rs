@@ -60,7 +60,7 @@ pub const PLAN_RUN_PAUSE_REQUEST: &str = "_agk/plan/run_pause";
 pub const PLAN_RUN_TRANSCRIPT_REQUEST: &str = "_agk/plan/run_transcript";
 
 /// ACP extension method asking whether a plan is trusted to run as it
-/// stands: agk drafted it here, or the person started it after reading it.
+/// stands: Snout drafted it here, or the person started it after reading it.
 pub const PLAN_TRUST_REQUEST: &str = "_agk/plan/trust";
 
 /// ACP extension method to stop a running plan now: its agents stop where
@@ -508,7 +508,7 @@ impl ProgressNote {
             .filter(|meta| !meta.is_empty())
     }
 
-    /// Why, as the coordinator or agk wrote it: the lines under the note, or
+    /// Why, as the coordinator or Snout wrote it: the lines under the note, or
     /// for a note written as one long line, what comes after its first `: `.
     pub fn reasons(&self) -> String {
         if !self.body.is_empty() {

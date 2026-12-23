@@ -24,7 +24,7 @@ pub const DEFAULT_PROBE_TOOLS: &[&str] =
 /// Parameters for one read-only SSH check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckRequest {
-    /// Working folder on the machine (e.g. `~/agk-work`). Never created by the check.
+    /// Working folder on the machine (e.g. `~/snout-work`). Never created by the check.
     pub folder: String,
     /// Tools to probe with `command -v`. Always includes `git`, `rsync`, and `sh`.
     pub tools: Vec<String>,
@@ -205,7 +205,7 @@ pub fn build_check_script(request: &CheckRequest) -> String {
             continue;
         }
         let quoted = shell_quote(tool);
-        // Only tools AGK knows are asked for a version. A tool a plan names is
+        // Only tools Snout knows are asked for a version. A tool a plan names is
         // looked up with `command -v` and never run.
         let known = DEFAULT_PROBE_TOOLS.contains(&tool.as_str());
         let version_cmd = if request.own_plan.is_some() || !known || tool == "sh" || tool == "rsync"
@@ -717,7 +717,7 @@ AGK_CHECK_END
 
     #[tokio::test]
     async fn check_machine_distinguishes_ready_unknown_host_key_and_offline() {
-        let request = CheckRequest::new("~/agk-work");
+        let request = CheckRequest::new("~/snout-work");
 
         let ready_runner = RecordedRunner {
             output: SshCommandOutput {
@@ -777,7 +777,7 @@ AGK_CHECK_END
     #[test]
     fn numbers_print_in_full_and_plan_tools_are_never_run() {
         let script = build_check_script(
-            &CheckRequest::new("~/agk-work").with_extra_tools(&["deploy-prod".to_owned()]),
+            &CheckRequest::new("~/snout-work").with_extra_tools(&["deploy-prod".to_owned()]),
         );
         assert!(!script.contains("print $2 * 1024"));
         assert!(!script.contains("print $4 * 1024"));
@@ -789,7 +789,7 @@ AGK_CHECK_END
 
     #[test]
     fn check_script_is_read_only_and_never_creates_directories() {
-        let script = build_check_script(&CheckRequest::new("~/agk-work"));
+        let script = build_check_script(&CheckRequest::new("~/snout-work"));
         assert!(!script.contains("mkdir"));
         assert!(!script.contains("touch "));
         assert!(script.contains("uname -sr"));

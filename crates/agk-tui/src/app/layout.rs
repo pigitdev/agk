@@ -1,6 +1,6 @@
 // Copyright 2025 OpenAI
 // SPDX-License-Identifier: Apache-2.0
-// Adapted for AGK from Codex's owned transcript and bottom pane layout.
+// Adapted for Snout from Codex's owned transcript and bottom pane layout.
 
 use ratatui::{
     Frame,

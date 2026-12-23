@@ -29,7 +29,7 @@ impl Cli {
     }
 
     fn command(&self, provider: &str, endpoint: &str) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_agk"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_snout"));
         command
             .env_clear()
             .current_dir(self.root.path())
@@ -43,12 +43,12 @@ impl Cli {
             ("XDG_RUNTIME_DIR", "xdg-runtime"),
             ("APPDATA", "appdata"),
             ("LOCALAPPDATA", "localappdata"),
-            ("AGK_CONFIG_DIR", "config"),
-            ("AGK_CACHE_DIR", "cache"),
+            ("SNOUT_CONFIG_DIR", "config"),
+            ("SNOUT_CACHE_DIR", "cache"),
         ] {
             command.env(variable, self.path(directory));
         }
-        command.env("AGK_MODELS_DEV", "0");
+        command.env("SNOUT_MODELS_DEV", "0");
         let prefix = provider.to_ascii_uppercase();
         command.env(format!("{prefix}_BASE_URL"), endpoint);
         command.env(format!("{prefix}_API_KEY"), self.credential.expose());
@@ -299,7 +299,7 @@ async fn cache_separates_providers_and_endpoints_and_refresh_requires_a_key() {
     assert!(output.stdout.is_empty());
     assert!(
         String::from_utf8_lossy(&output.stderr)
-            .contains("No API key for OpenAI. Run `agk auth set openai`")
+            .contains("No API key for OpenAI. Run `snout auth set openai`")
     );
 }
 
@@ -340,7 +340,7 @@ async fn prices_follow_flag_environment_toml_json_order_even_with_a_fresh_cache(
         let mut command = cli.command("openai", &endpoint);
         command.arg("--all");
         if expected <= 2 {
-            command.env("AGK_MODEL_PRICES", cli.path("env.json"));
+            command.env("SNOUT_MODEL_PRICES", cli.path("env.json"));
         }
         if expected == 1 {
             command.arg("--model-prices").arg(cli.path("flag.json"));
@@ -371,20 +371,24 @@ async fn cache_uses_absolute_xdg_then_home() {
     let filename = format!("openai-{}.json", &hash[..12]);
     success(
         cli.command("openai", &endpoint)
-            .env_remove("AGK_CACHE_DIR")
+            .env_remove("SNOUT_CACHE_DIR")
             .arg("--refresh"),
     )
     .await;
-    assert!(cli.path("xdg-cache/agk/models").join(&filename).is_file());
+    assert!(cli.path("xdg-cache/snout/models").join(&filename).is_file());
 
     success(
         cli.command("openai", &endpoint)
-            .env_remove("AGK_CACHE_DIR")
+            .env_remove("SNOUT_CACHE_DIR")
             .env("XDG_CACHE_HOME", "relative-cache")
             .arg("--refresh"),
     )
     .await;
-    assert!(cli.path("home/.cache/agk/models").join(filename).is_file());
+    assert!(
+        cli.path("home/.cache/snout/models")
+            .join(filename)
+            .is_file()
+    );
     assert!(!cli.path("relative-cache").exists());
 }
 

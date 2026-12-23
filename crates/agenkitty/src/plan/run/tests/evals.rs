@@ -1,4 +1,4 @@
-//! A plan whose tasks have evals (RFC-129), judged in agk's own sandbox.
+//! A plan whose tasks have evals (RFC-129), judged in Snout's own sandbox.
 
 use std::sync::Mutex;
 

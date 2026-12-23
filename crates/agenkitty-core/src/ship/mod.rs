@@ -1,4 +1,4 @@
-//! Shipping: the `ship` tool's result, and a pushed branch as agk reviews
+//! Shipping: the `ship` tool's result, and a pushed branch as Snout reviews
 //! and watches it (RFC-131).
 
 mod names;

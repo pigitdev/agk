@@ -55,11 +55,11 @@ pub struct ShipInput {
     /// Leave out what someone else changed.
     #[serde(default)]
     pub files: Vec<String>,
-    /// The recipes agk let this call run, by hash. agk sets it.
+    /// The recipes Snout let this call run, by hash. Snout sets it.
     #[serde(default)]
     #[schemars(skip)]
     recipes: Option<String>,
-    /// What the person allowed to go out, by hash. agk sets it.
+    /// What the person allowed to go out, by hash. Snout sets it.
     #[serde(default)]
     #[schemars(skip)]
     seal: Option<String>,
@@ -178,7 +178,7 @@ impl AiTool for ShipTool {
              runs `[ship] before` from .agenkitty/recipes.toml, makes a branch when the work is \
              on the base branch, and commits the files you name. When a check fails nothing is \
              committed: fix the code and call it again. Then `push`: the person is asked, the \
-             branch goes to their own remote and a pull request opens. After that agk reviews \
+             branch goes to their own remote and a pull request opens. After that Snout reviews \
              the change and watches the pull request by itself, so end your turn. Use this \
              instead of git commit, git push and gh. It never merges and never force-pushes.",
         )

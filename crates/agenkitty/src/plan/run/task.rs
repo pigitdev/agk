@@ -25,11 +25,11 @@ pub const WORKER: &str = "plan-worker";
 
 const RULES: &str = "\
 You are a worker on a plan. You work in a git worktree of your own. Other \
-workers do the plan's other tasks at the same time in theirs, and agk merges \
+workers do the plan's other tasks at the same time in theirs, and Snout merges \
 and commits the work when your group is done.
 
 - Do your task and only your task. Leave files it doesn't need alone.
-- Don't commit or change git's state: agk commits your work when you finish.
+- Don't commit or change git's state: Snout commits your work when you finish.
 - When you're done, reply with a short summary of what you changed.
 - If something outside your task stops you, such as a tool that doesn't \
 work, a file or command the task needs that isn't there, or access you \
@@ -96,7 +96,7 @@ pub(super) struct Crew {
     pub plan_title: String,
     pub goal: String,
     pub decisions: Vec<String>,
-    /// The person's machines, when agk knows where they are listed.
+    /// The person's machines, when Snout knows where they are listed.
     pub machines: Option<PlanMachines>,
     /// The machines the plan may use.
     pub allowed: Vec<String>,

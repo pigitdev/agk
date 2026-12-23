@@ -472,7 +472,7 @@ impl MachineForm {
                     Span::styled("× ", surface::fault()),
                     Span::styled(
                         surface::fit(
-                            "Host key is not in ~/.ssh/known_hosts. AGK never accepts a new host key for you.",
+                            "Host key is not in ~/.ssh/known_hosts. Snout never accepts a new host key for you.",
                             room.saturating_sub(2),
                         ),
                         surface::foreground(),
@@ -607,7 +607,7 @@ fn cycle_index(current: usize, len: usize, forward: bool) -> usize {
 impl App<'_> {
     pub(super) fn open_add_machine(&mut self) {
         if !self.can_add_machines() {
-            self.flash("This AGK cannot save machines");
+            self.flash("This Snout cannot save machines");
             return;
         }
         self.panel = Panel::MachineForm(Box::new(MachineForm::new_add()));
@@ -615,7 +615,7 @@ impl App<'_> {
 
     pub(super) fn open_edit_machine(&mut self, index: usize) {
         if !self.can_add_machines() {
-            self.flash("This AGK cannot save machines");
+            self.flash("This Snout cannot save machines");
             return;
         }
         let Some(machine) = self.options.machines.get(index) else {
@@ -898,7 +898,7 @@ impl App<'_> {
         let (draft, report, editing) = (form.draft(), form.ready_report().cloned(), form.editing);
         let Some(store) = self.machine_store else {
             if let Panel::MachineForm(form) = &mut self.panel {
-                form.problem = Some("This AGK cannot save machines.".to_owned());
+                form.problem = Some("This Snout cannot save machines.".to_owned());
             }
             return;
         };
@@ -951,7 +951,7 @@ impl App<'_> {
                 match answered {
                     Ok(()) => self.flash(format!("{verb} {name}")),
                     Err(error) => self.flash(format!(
-                        "{verb} {name}, but AGK couldn't note when it answered: {error}"
+                        "{verb} {name}, but Snout couldn't note when it answered: {error}"
                     )),
                 }
             }
@@ -1133,7 +1133,7 @@ mod tests {
                 name: "build-box".to_owned(),
                 host: "build-box".to_owned(),
                 address: "mambisi@build-box".to_owned(),
-                folder: "~/agk-work".to_owned(),
+                folder: "~/snout-work".to_owned(),
                 use_for: MachineUse::Build,
                 when: MachineWhen::Idle,
                 offline: false,
@@ -1147,7 +1147,7 @@ mod tests {
                 name: "gpu-1".to_owned(),
                 host: "gpu-1".to_owned(),
                 address: "ops@gpu-1.lan".to_owned(),
-                folder: "~/agk-work".to_owned(),
+                folder: "~/snout-work".to_owned(),
                 use_for: MachineUse::Run,
                 when: MachineWhen::Idle,
                 offline: false,
@@ -1166,7 +1166,7 @@ mod tests {
                 name: "mini".to_owned(),
                 host: "mini".to_owned(),
                 address: "pi@mini.local".to_owned(),
-                folder: "~/agk-work".to_owned(),
+                folder: "~/snout-work".to_owned(),
                 use_for: MachineUse::Run,
                 when: MachineWhen::Always,
                 offline: true,
@@ -1223,7 +1223,7 @@ mod tests {
         app.options.check_machine = Some(Box::new(|host, folder| {
             Box::pin(async move {
                 assert_eq!(host, "build-box");
-                assert_eq!(folder, "~/agk-work");
+                assert_eq!(folder, "~/snout-work");
                 MachineCheckResult::Ready(sample_report())
             })
         }));
@@ -1238,7 +1238,7 @@ mod tests {
         app.machine_form_key(press(KeyCode::Tab)).unwrap();
         if let Panel::MachineForm(form) = &app.panel {
             assert_eq!(form.host, "build-box");
-            assert_eq!(form.folder, "~/agk-work");
+            assert_eq!(form.folder, "~/snout-work");
             assert_eq!(form.use_for, MachineUse::Build);
             assert_eq!(form.when, MachineWhen::Idle);
         } else {
@@ -1309,7 +1309,7 @@ mod tests {
         let screen = render_rows(&mut app, 110, 18).join("\n");
         assert!(screen.contains("host key not in known_hosts"), "{screen}");
         assert!(
-            screen.contains("AGK never accepts a new host key"),
+            screen.contains("Snout never accepts a new host key"),
             "{screen}"
         );
     }
@@ -1323,7 +1323,7 @@ mod tests {
             name: "build-box".to_owned(),
             host: "build-box".to_owned(),
             address: "mambisi@build-box".to_owned(),
-            folder: "~/agk-work".to_owned(),
+            folder: "~/snout-work".to_owned(),
             use_for: MachineUse::Build,
             when: MachineWhen::Always,
             offline: false,
@@ -1391,7 +1391,7 @@ mod tests {
             name: "battery-box".to_owned(),
             host: "battery-box".to_owned(),
             address: "user@battery-box".to_owned(),
-            folder: "~/agk-work".to_owned(),
+            folder: "~/snout-work".to_owned(),
             use_for: MachineUse::Build,
             when: MachineWhen::OnBattery,
             offline: false,
@@ -1430,7 +1430,7 @@ mod tests {
             name: name.to_owned(),
             host: name.to_owned(),
             address: name.to_owned(),
-            folder: "~/agk-work".to_owned(),
+            folder: "~/snout-work".to_owned(),
             use_for: MachineUse::Build,
             when: MachineWhen::Always,
             offline: false,

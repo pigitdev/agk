@@ -365,7 +365,7 @@ impl ProviderWeb {
     }
 
     /// Anthropic requires `max_tokens`. Without a `[web]` limit, send the
-    /// model's own output maximum, so the answer is never cut short by AGK.
+    /// model's own output maximum, so the answer is never cut short by Snout.
     async fn anthropic_output(&self, model: &str) -> AgenkitResult<u32> {
         if let Some(output) = self.limits.max_output_tokens {
             return Ok(output);
@@ -493,7 +493,7 @@ impl Answer {
                 format!("{} did not search the web", passed.join(", "))
             };
             self.note = Some(format!(
-                "{skipped}, so {model} from the same plan searched instead. AGK keeps using {model} for web search with this endpoint; to choose the model, set [web] search_model in .agenkitty/config.toml.",
+                "{skipped}, so {model} from the same plan searched instead. Snout keeps using {model} for web search with this endpoint; to choose the model, set [web] search_model in .agenkitty/config.toml.",
                 model = self.model
             ));
         }
@@ -685,7 +685,7 @@ impl ResearchJob {
 fn thread(ctx: &AiToolContext) -> AgenkitResult<&str> {
     ctx.thread_id()
         .map(|thread| thread.as_str())
-        .ok_or_else(|| AgenkitError::config("research requires an active AGK session"))
+        .ok_or_else(|| AgenkitError::config("research requires an active Snout session"))
 }
 
 pub(crate) struct StartResearchTool(pub ProviderWeb);

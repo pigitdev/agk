@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 pub const LOCAL_MACHINE_NAME: &str = "here";
 
 /// Default remote working folder for plan copies on a machine.
-pub const DEFAULT_MACHINE_FOLDER: &str = "~/agk-work";
+pub const DEFAULT_MACHINE_FOLDER: &str = "~/snout-work";
 
 /// What kind of work a machine may take.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -68,7 +68,7 @@ impl WorkKind {
 pub enum MachineWhen {
     /// Any time the machine answers and meets the work's tool requirements.
     Always,
-    /// No other agk plan is using the machine and its 1-minute load average is
+    /// No other Snout plan is using the machine and its 1-minute load average is
     /// below its core count.
     #[default]
     Idle,
@@ -100,7 +100,7 @@ impl MachineWhen {
 
 /// One `[[machine]]` entry in `<config>/machines.toml`.
 ///
-/// Unknown keys are rejected (`deny_unknown_fields`): AGK stores no SSH keys
+/// Unknown keys are rejected (`deny_unknown_fields`): Snout stores no SSH keys
 /// or passwords in this file, and typos must never be ignored silently.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -398,7 +398,7 @@ pub struct MachineCheck {
     pub load_1m: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu: Option<String>,
-    /// Number of other active agk plans currently using this machine.
+    /// Number of other active Snout plans currently using this machine.
     #[serde(default)]
     pub active_plans: u32,
     #[serde(default)]
@@ -407,7 +407,7 @@ pub struct MachineCheck {
     pub remotes: Vec<RemoteReachability>,
     #[serde(default)]
     pub has_sudo: bool,
-    /// Always `true` when produced by AGK's strict `known_hosts` check.
+    /// Always `true` when produced by Snout's strict `known_hosts` check.
     #[serde(default)]
     pub known_host: bool,
     /// Wall-clock duration of the SSH check in milliseconds.
@@ -542,7 +542,7 @@ pub enum MachineRuleFailure {
     UnknownHostKey { detail: String },
     /// The read-only check output failed to parse.
     ParseError { detail: String },
-    /// `when = "idle"` failed because another agk plan is using the machine.
+    /// `when = "idle"` failed because another Snout plan is using the machine.
     BusyOtherPlan { active_plans: u32 },
     /// `when = "idle"` failed because 1-minute load average is at or above core count.
     BusyLoad { load_1m: f64, cores: u32 },
@@ -605,7 +605,7 @@ impl MachineRuleFailure {
             Self::Unchecked => vec![format!("{machine_name} has not been checked over SSH yet.")],
             Self::UnknownHostKey { .. } => vec![
                 format!("{machine_name}'s host key is not in known_hosts."),
-                "AGK never accepts a new host key for you.".to_owned(),
+                "Snout never accepts a new host key for you.".to_owned(),
             ],
             Self::ParseError { detail } => vec![
                 format!("{machine_name}'s check output could not be read."),
@@ -935,14 +935,14 @@ mod tests {
 [[machine]]
 name = "build-box"
 host = "build-box"
-folder = "~/agk-work"
+folder = "~/snout-work"
 use = "build"
 when = "idle"
 
 [[machine]]
 name = "gpu-1"
 host = "ops@gpu-1.lan:2222"
-folder = "/srv/agk-work"
+folder = "/srv/snout-work"
 use = "both"
 when = "on-battery"
 "#;
@@ -974,7 +974,7 @@ when = "on-battery"
 [[machine]]
 name = "build-box"
 host = "build-box"
-folder = "~/agk-work"
+folder = "~/snout-work"
 use = "build"
 when = "idle"
 private_key = "never-allowed"
@@ -986,7 +986,7 @@ private_key = "never-allowed"
 [[machine]]
 name = "build-box"
 host = "build-box"
-folder = "~/agk-work"
+folder = "~/snout-work"
 use = "build"
 when = "weekends"
 "#;
@@ -996,7 +996,7 @@ when = "weekends"
         let reserved = MachineSpec {
             name: "here".to_owned(),
             host: "localhost".to_owned(),
-            folder: "~/agk-work".to_owned(),
+            folder: "~/snout-work".to_owned(),
             use_for: MachineUse::Build,
             when: MachineWhen::Always,
         };
@@ -1009,7 +1009,7 @@ when = "weekends"
         let injected = MachineSpec {
             name: "box".to_owned(),
             host: "-oProxyCommand=evil".to_owned(),
-            folder: "~/agk-work".to_owned(),
+            folder: "~/snout-work".to_owned(),
             use_for: MachineUse::Build,
             when: MachineWhen::Always,
         };
@@ -1049,7 +1049,7 @@ when = "weekends"
         let bad_port = MachineSpec {
             name: "box".to_owned(),
             host: "ops@box:0".to_owned(),
-            folder: "~/agk-work".to_owned(),
+            folder: "~/snout-work".to_owned(),
             use_for: MachineUse::Build,
             when: MachineWhen::Always,
         };
@@ -1064,14 +1064,14 @@ when = "weekends"
                 MachineSpec {
                     name: "build-box".to_owned(),
                     host: "build-box".to_owned(),
-                    folder: "~/agk-work".to_owned(),
+                    folder: "~/snout-work".to_owned(),
                     use_for: MachineUse::Build,
                     when: MachineWhen::Always,
                 },
                 MachineSpec {
                     name: "Build-Box".to_owned(),
                     host: "other".to_owned(),
-                    folder: "~/agk-work".to_owned(),
+                    folder: "~/snout-work".to_owned(),
                     use_for: MachineUse::Run,
                     when: MachineWhen::Idle,
                 },
@@ -1128,7 +1128,7 @@ when = "weekends"
         let spec = MachineSpec {
             name: "build-box".to_owned(),
             host: "build-box".to_owned(),
-            folder: "~/agk-work".to_owned(),
+            folder: "~/snout-work".to_owned(),
             use_for: MachineUse::Build,
             when: MachineWhen::Idle,
         };

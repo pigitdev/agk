@@ -240,12 +240,12 @@ pub(in crate::args) fn options_for_run(
     wanted: &str,
 ) -> Result<ProviderOptions> {
     let path = preferences::config_directory()
-        .context("AGK could not find its settings folder")?
+        .context("Snout could not find its settings folder")?
         .join("accounts.toml");
     let accounts = accounts_file::load(&path)?;
     let saved = find_saved(&accounts, wanted)?;
     let mut options = saved_options(template, saved)
-        .with_context(|| format!("AGK could not use the account {}", saved.name))?;
+        .with_context(|| format!("Snout could not use the account {}", saved.name))?;
     if template.model.is_some() {
         options.model.clone_from(&template.model);
     }
@@ -340,14 +340,14 @@ impl Store {
     fn file(&self) -> Result<&std::path::Path> {
         self.file
             .as_deref()
-            .context("AGK has no configuration directory to keep accounts in")
+            .context("Snout has no configuration directory to keep accounts in")
     }
 
     /// The draft's provider, once its name, endpoint and model are usable.
     fn validate(&self, draft: &AccountDraft, except: Option<usize>) -> Result<ProviderArg> {
         let provider = provider_from_kind(&draft.kind)
             .filter(|provider| *provider != ProviderArg::Mock)
-            .context("AGK cannot add accounts for this provider")?;
+            .context("Snout cannot add accounts for this provider")?;
         let name = draft.name.trim();
         ensure!(!name.is_empty(), "Give the account a name");
         ensure!(
@@ -373,7 +373,7 @@ impl Store {
                     && !model
                         .chars()
                         .any(|ch| ch.is_whitespace() || ch.is_control()),
-                "The endpoint listed a model name AGK cannot use"
+                "The endpoint listed a model name Snout cannot use"
             );
         }
         Ok(provider)
@@ -415,7 +415,7 @@ impl agk_tui::AccountStore for Store {
             Ok(saved)
         })?;
         let options =
-            saved_options(&self.template, &saved).context("AGK could not use this account")?;
+            saved_options(&self.template, &saved).context("Snout could not use this account")?;
         let account = saved_account(&options, &saved)?;
         self.shared
             .borrow_mut()
@@ -445,7 +445,7 @@ impl agk_tui::AccountStore for Store {
             let entry = accounts
                 .iter_mut()
                 .find(|account| account.id == id)
-                .context("This account was removed in another AGK window")?;
+                .context("This account was removed in another Snout window")?;
             entry.name = draft.name.trim().to_owned();
             entry.base_url = draft.base_url.trim().to_owned();
             if draft.model.is_some() {
@@ -454,7 +454,7 @@ impl agk_tui::AccountStore for Store {
             Ok(entry.clone())
         })?;
         let options =
-            saved_options(&self.template, &saved).context("AGK could not use this account")?;
+            saved_options(&self.template, &saved).context("Snout could not use this account")?;
         let account = saved_account(&options, &saved)?;
         let mut state = self.shared.borrow_mut();
         state[index].options = options;
@@ -500,7 +500,8 @@ mod tests {
     fn default_template() -> ProviderOptions {
         use crate::args::{Cli, Command};
         use clap::Parser;
-        let Some(Command::Tui(args)) = Cli::try_parse_from(["agk", "tui"]).unwrap().command else {
+        let Some(Command::Tui(args)) = Cli::try_parse_from(["snout", "tui"]).unwrap().command
+        else {
             panic!("expected the TUI command");
         };
         args.options.provider

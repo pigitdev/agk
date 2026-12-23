@@ -27,7 +27,7 @@ pub(crate) async fn gate(
     if !args.is_object() {
         args = json!({});
     }
-    // Only agk says what was allowed.
+    // Only Snout says what was allowed.
     for ours in ["recipes", "seal"] {
         if let Some(args) = args.as_object_mut() {
             args.remove(ours);
@@ -98,9 +98,9 @@ async fn push(
         .collect();
     detail["pull_request"] = json!(pull_request.word());
     detail["then"] = json!(if pull_request == PullRequest::None {
-        "agk reviews it and pushes fixes to this branch"
+        "Snout reviews it and pushes fixes to this branch"
     } else {
-        "agk reviews it, pushes fixes to this branch and answers reviewers until it is merged or closed"
+        "Snout reviews it, pushes fixes to this branch and answers reviewers until it is merged or closed"
     });
     if !before.is_empty() {
         detail["checks"] = json!(before);

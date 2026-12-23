@@ -377,7 +377,7 @@ impl ProcessRunTool {
     }
 }
 
-/// The `PATH` a command gets: agk's own, or the usual folders without one.
+/// The `PATH` a command gets: Snout's own, or the usual folders without one.
 pub(crate) fn default_path() -> String {
     std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string())
 }

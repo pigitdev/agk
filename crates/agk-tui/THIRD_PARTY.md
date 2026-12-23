@@ -1,9 +1,9 @@
 # OpenAI Codex TUI
 
-AGK vendors Rust terminal rendering code from OpenAI Codex revision
+Snout vendors Rust terminal rendering code from OpenAI Codex revision
 [6aaac694803004a63c6f393d153c96d22521a6b9](https://github.com/openai/codex/commit/6aaac694803004a63c6f393d153c96d22521a6b9).
 
-| AGK source under `src/` | Codex source under `codex-rs/tui/src/` |
+| Snout source under `src/` | Codex source under `codex-rs/tui/src/` |
 | --- | --- |
 | `app/layout.rs` | `app/owned_transcript.rs`, `bottom_pane/chat_composer/composer_layout.rs`, `bottom_pane/chat_composer.rs` |
 | `composer/wrapping.rs` | `bottom_pane/textarea/wrapping.rs`, `bottom_pane/textarea.rs` |
@@ -19,12 +19,12 @@ AGK vendors Rust terminal rendering code from OpenAI Codex revision
 | `transcript.rs`, `text/sanitize.rs` | `history_cell/messages.rs`, `transcript_view/disclosure.rs` |
 | `transcript/highlight.rs`, `surface.rs` | `render/highlight.rs`, `color.rs`, `style.rs` |
 
-The vendored code uses AGK's ACP sessions, Ratatui buffers, theme detection,
+The vendored code uses Snout's ACP sessions, Ratatui buffers, theme detection,
 and key routing. Markdown includes the upstream block, list, and responsive
-table renderer, using AGK's embedded syntax themes. Link destinations are
+table renderer, using Snout's embedded syntax themes. Link destinations are
 displayed as text. Math and Mermaid fences remain source text. The transcript
 includes the compact history, detailed pager, and disclosure of ACP file
-changes. AGK computes the display hunks from the before-and-after snapshots
+changes. Snout computes the display hunks from the before-and-after snapshots
 already delivered by ACP.
 
 The grouping and preview behavior follows Codex's

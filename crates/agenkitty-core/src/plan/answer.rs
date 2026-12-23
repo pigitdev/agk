@@ -1,6 +1,6 @@
 //! Answer an open question by editing the plan file's own text.
 //!
-//! The file belongs to the person as much as to agk: comments, spacing and
+//! The file belongs to the person as much as to Snout: comments, spacing and
 //! wording they added stay. Only the answered question's lines go, the rest
 //! are renumbered, and one decision line is added.
 

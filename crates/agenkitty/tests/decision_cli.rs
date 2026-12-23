@@ -33,7 +33,7 @@ async fn decide_uses_explicit_credentials_and_prints_the_normalized_result() {
         .to_string(),
     )
     .unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_agk"))
+    let result = Command::new(env!("CARGO_BIN_EXE_snout"))
         .args([
             "decide",
             "--endpoint",
@@ -43,8 +43,8 @@ async fn decide_uses_explicit_credentials_and_prints_the_normalized_result() {
         .arg(&env_file)
         .arg(&input)
         .env("GEMINI_API_KEY", "other-fixture-key")
-        .env("AGK_CACHE_DIR", tmp.path().join("model-cache"))
-        .env("AGK_MODELS_DEV", "0")
+        .env("SNOUT_CACHE_DIR", tmp.path().join("model-cache"))
+        .env("SNOUT_MODELS_DEV", "0")
         .output()
         .await
         .unwrap();

@@ -9,7 +9,7 @@
 //! - **Library**: embed [`SkillLoader`] / [`SkillCatalog`] directly. Sync,
 //!   deterministic, no runtime dependencies; every output is sanitized and
 //!   byte-bounded by construction.
-//! - **CLI**: the `agk skills` subcommand
+//! - **CLI**: the `snout skills` subcommand
 //!   exposes the same loader as `validate` / `list` / `inspect` / `index`
 //!   with stable versioned JSON output.
 //!

@@ -1,5 +1,5 @@
 //! What a plan run (RFC-122) needs from its host, so a host can link the
-//! run's seams without agk's terminal, command line or script reader.
+//! run's seams without Snout's terminal, command line or script reader.
 //!
 //! A run asks its host for agent turns and checks through [`AgentHarness`]
 //! and [`Checker`], and tells it how it stands through [`RunWatcher`]. Its
@@ -12,7 +12,7 @@
 //! check the whole line before handing that revision to [`run::Push`].
 //!
 //! [`goal::check`] says whether a turn's goal holds, for a host whose agent
-//! runs outside agk as for agk's own loop.
+//! runs outside Snout as for Snout's own loop.
 //!
 //! With the `testing` feature, `MemoryWorkspaces` answers in memory, and
 //! `conformance` holds the checks every answer must pass.

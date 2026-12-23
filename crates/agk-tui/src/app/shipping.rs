@@ -65,7 +65,7 @@ impl App<'_> {
         changed.unwrap_or(true) || unpushed.unwrap_or(true)
     }
 
-    /// Take in a ship's state from agk.
+    /// Take in a ship's state from Snout.
     pub(super) fn ship_status(&mut self, params: &Value) {
         let Ok(status) = serde_json::from_value::<ShipStatus>(params.clone()) else {
             return;
@@ -183,7 +183,7 @@ impl App<'_> {
             .await
     }
 
-    /// agk's answer to something asked of a ship. `false` when the frame
+    /// Snout's answer to something asked of a ship. `false` when the frame
     /// answers something else.
     pub(super) fn ship_answered(&mut self, frame: &Value) -> bool {
         let Some(at) = frame["id"].as_u64().and_then(|id| {

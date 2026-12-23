@@ -1,4 +1,4 @@
-//! A running plan's state as clients see it. agk sends the whole of it on
+//! A running plan's state as clients see it. Snout sends the whole of it on
 //! every change, so a client never has to piece a run together.
 
 use serde::{Deserialize, Serialize};
@@ -84,7 +84,7 @@ pub struct RunTask {
     pub effort: String,
     pub state: TaskRunState,
     /// Tries so far: a retry after a failure makes it 2, carrying on after
-    /// agk stopped doesn't.
+    /// Snout stopped doesn't.
     pub attempt: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<u64>,
@@ -330,7 +330,7 @@ pub struct PlanRunStatus {
 
 impl PlanRunStatus {
     /// How far the run is and what it cost: `2 of 9 · $3.10 of $5.00`. A cost
-    /// that leaves something out ends in `+`, and one agk can't tell at all
+    /// that leaves something out ends in `+`, and one Snout can't tell at all
     /// isn't shown.
     pub fn tally(&self) -> String {
         let counted = self

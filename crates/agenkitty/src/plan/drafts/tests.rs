@@ -143,7 +143,7 @@ async fn a_draft_runs_once_however_many_ask() {
     let parent = parent(&runner).await;
     let (store, record) = saved(dir.path(), &runner, &parent).await;
 
-    // Another agk holds it.
+    // Another Snout holds it.
     let held = store
         .lock(&record.id)
         .unwrap()

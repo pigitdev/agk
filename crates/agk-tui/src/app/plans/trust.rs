@@ -1,7 +1,7 @@
-//! Plans from elsewhere, such as one that came with a fetched branch. agk
+//! Plans from elsewhere, such as one that came with a fetched branch. Snout
 //! says which plans it trusts to run as they stand. One it doesn't opens
 //! with Start off, and starts once the person has read it and held `s` for
-//! a second. agk refuses it otherwise, whatever the client.
+//! a second. Snout refuses it otherwise, whatever the client.
 
 use std::time::{Duration, Instant};
 
@@ -12,7 +12,7 @@ use super::state::{PaneTab, PlanKeyAction, PlanPane};
 /// How long `s` is held to start a plan from elsewhere.
 pub(super) const HOLD: Duration = Duration::from_secs(1);
 
-/// Whether a plan runs as it stands, as agk last said.
+/// Whether a plan runs as it stands, as Snout last said.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Trust {
     Trusted,
@@ -29,7 +29,7 @@ pub(crate) struct Hold {
 }
 
 impl PlanPane {
-    /// Whether the plan `slug` came from elsewhere, as far as agk has said.
+    /// Whether the plan `slug` came from elsewhere, as far as Snout has said.
     pub(crate) fn came_from_elsewhere(&self, slug: &str) -> bool {
         self.trust.get(slug) == Some(&Trust::FromElsewhere)
     }
@@ -68,7 +68,7 @@ impl PlanPane {
         }
     }
 
-    /// The open plan whose trust agk hasn't been asked about since its
+    /// The open plan whose trust Snout hasn't been asked about since its
     /// files were last read.
     pub(crate) fn trust_to_ask(&self) -> Option<String> {
         match self.active()? {
@@ -83,7 +83,7 @@ impl PlanPane {
         self.trust_asked.insert(slug, Some(id));
     }
 
-    /// agk's answer about a plan's trust. True when `frame` was it.
+    /// Snout's answer about a plan's trust. True when `frame` was it.
     pub(crate) fn trust_answered(&mut self, frame: &Value) -> bool {
         let Some(id) = frame["id"].as_u64() else {
             return false;
@@ -113,7 +113,7 @@ impl PlanPane {
         self.trust.insert(slug.to_owned(), trust);
     }
 
-    /// agk refused to start `slug` for coming from elsewhere: its tab goes
+    /// Snout refused to start `slug` for coming from elsewhere: its tab goes
     /// back to the plan, to be read.
     pub(crate) fn refused_from_elsewhere(&mut self, slug: &str) {
         self.set_trust(slug, Trust::FromElsewhere);

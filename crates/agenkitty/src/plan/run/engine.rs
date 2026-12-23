@@ -128,10 +128,10 @@ pub struct RunHost {
     pub harness: Arc<dyn AgentHarness>,
     pub checker: Arc<dyn Checker>,
     pub watcher: Arc<dyn RunWatcher>,
-    /// Where the run's tasks work and how their work lands: agk's own
+    /// Where the run's tasks work and how their work lands: Snout's own
     /// answer is [`agenkitty_run::GitWorktrees`].
     pub workspaces: Arc<dyn Workspaces>,
-    /// Where agk keeps the plans it trusts. A plan its coordinator rewrote
+    /// Where Snout keeps the plans it trusts. A plan its coordinator rewrote
     /// stays trusted.
     pub trust: Option<crate::plan::PlanTrust>,
     /// The person's machines, for a plan whose script sends work to them.
@@ -156,7 +156,7 @@ impl RunLock {
         match file.try_lock() {
             Ok(()) => Ok(Self { _file: file }),
             Err(std::fs::TryLockError::WouldBlock) => {
-                bail!("This plan is running in another agk")
+                bail!("This plan is running in another Snout")
             }
             Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
         }

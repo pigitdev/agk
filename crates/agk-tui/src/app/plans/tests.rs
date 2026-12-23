@@ -518,7 +518,7 @@ fn drafting_view_transitions_to_doc_view_and_adds_transcript_notice() {
         "{drafting_screen}"
     );
 
-    // agk tells how it went.
+    // Snout tells how it went.
     assert!(app.plans.is_drafting());
     write_plan_file(dir.path(), "stacked-reviews.md", STACKED_REVIEWS_MD);
     app.receive(&drafted("draft-1", "session-1"));

@@ -1,4 +1,4 @@
-//! agk's two answers to [`Workspaces`](crate::Workspaces) pass every check.
+//! Snout's two answers to [`Workspaces`](crate::Workspaces) pass every check.
 
 use std::path::{Path, PathBuf};
 

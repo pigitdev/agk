@@ -1896,7 +1896,7 @@ impl FrameworkRunner {
         writeln!(
             output,
             "# {}\n",
-            identity.display_title().unwrap_or("AGK session")
+            identity.display_title().unwrap_or("Snout session")
         )?;
         for message in history {
             let role = match message.role {
@@ -2292,7 +2292,7 @@ fn tool_call_ref(call_id: &str, tool_id: &str) -> SessionSourceRef {
 }
 
 /// How long the settings let a model send nothing before its request fails:
-/// a provider that stops answering doesn't hold a turn forever. Unset, agk
+/// a provider that stops answering doesn't hold a turn forever. Unset, Snout
 /// waits as long as the model takes.
 fn model_silence(config: &agenkitty_core::config::AgenkittyConfig) -> Option<std::time::Duration> {
     config

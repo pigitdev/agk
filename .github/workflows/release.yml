@@ -1,7 +1,7 @@
 name: Release
 
 # Push a tag that matches the workspace version (v0.2.0 for 0.2.0) to build
-# agk for every platform and attach it to a draft GitHub release. Run it by
+# snout for every platform and attach it to a draft GitHub release. Run it by
 # hand from the Actions tab to build the same archives without releasing.
 
 on:
@@ -80,9 +80,9 @@ jobs:
         run: just package ${{ matrix.target }}
       - name: Check the binary
         run: |
-          archive="dist/agk-v${{ needs.version.outputs.version }}-${{ matrix.target }}.tar.gz"
+          archive="dist/snout-v${{ needs.version.outputs.version }}-${{ matrix.target }}.tar.gz"
           tar -xzf "$archive" -C "$RUNNER_TEMP"
-          binary="$RUNNER_TEMP/$(basename "$archive" .tar.gz)/agk"
+          binary="$RUNNER_TEMP/$(basename "$archive" .tar.gz)/snout"
           file "$binary"
           if [[ "$RUNNER_OS" == Linux ]] && ! file "$binary" | grep -q static; then
             echo "::error::The Linux binary isn't statically linked."
@@ -94,7 +94,7 @@ jobs:
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: agk-${{ matrix.target }}
+          name: snout-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
 
@@ -110,7 +110,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: agk-*
+          pattern: snout-*
           path: dist
           merge-multiple: true
       - name: Write SHA256SUMS
@@ -130,7 +130,7 @@ jobs:
             # A rerun replaces the archives on the existing release.
             gh release upload "$TAG" dist/* --clobber
           else
-            flags=(--draft --verify-tag --generate-notes --title "agk $VERSION")
+            flags=(--draft --verify-tag --generate-notes --title "Snout $VERSION")
             if [[ "$TAG" == *-* ]]; then
               flags+=(--prerelease)
             fi

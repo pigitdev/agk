@@ -79,7 +79,7 @@ impl super::App<'_> {
                 if let Some(cwd) = elsewhere {
                     let place = super::header::workspace_label(cwd);
                     self.flash(format!(
-                        "This session ran in {place}. Start AGK there to resume it"
+                        "This session ran in {place}. Start Snout there to resume it"
                     ));
                     return Ok(());
                 }

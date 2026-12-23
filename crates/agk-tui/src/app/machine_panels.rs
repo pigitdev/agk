@@ -153,7 +153,7 @@ impl Machines {
             lines.push(Line::from(vec![
                 Span::raw("    "),
                 Span::styled(
-                    "Nothing is saved over it. Fix the file, then open AGK again.",
+                    "Nothing is saved over it. Fix the file, then open Snout again.",
                     surface::quiet(),
                 ),
             ]));
@@ -627,7 +627,7 @@ impl App<'_> {
         };
         if let Err(error) = saved {
             self.flash(format!(
-                "{name} answered, but AGK couldn't note it: {error}"
+                "{name} answered, but Snout couldn't note it: {error}"
             ));
         } else if announce {
             self.flash(message);
@@ -636,7 +636,7 @@ impl App<'_> {
 
     fn remove_machine(&mut self, index: usize) {
         let Some(store) = self.machine_store else {
-            self.flash("This AGK cannot save machines");
+            self.flash("This Snout cannot save machines");
             return;
         };
         let Some(name) = self.options.machines.get(index).map(|m| m.name.clone()) else {

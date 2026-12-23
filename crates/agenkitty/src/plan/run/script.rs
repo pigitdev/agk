@@ -20,7 +20,7 @@ pub(crate) const HERE: &str = "here";
 
 // The context has the language and nothing else: no clock, no randomness,
 // no files, network or environment. The script is the body of an async
-// function whose only names of agk's are `task`, `group` and `check`.
+// function whose only names of Snout's are `task`, `group` and `check`.
 const READER: &str = r#"
     (source) => {
         delete globalThis.Date;
@@ -101,7 +101,7 @@ fn read_script(source: &str, stop: Arc<AtomicBool>) -> Result<Vec<Value>> {
         }
     });
     let steps = steps.map_err(|error| anyhow!("The plan's script failed: {error}"))?;
-    serde_json::from_str(&steps).context("The plan's script gave steps agk can't read")
+    serde_json::from_str(&steps).context("The plan's script gave steps Snout can't read")
 }
 
 /// Read `source` and check its steps against `plan`: every task of the plan

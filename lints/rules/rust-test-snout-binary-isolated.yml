@@ -1,0 +1,29 @@
+id: rust-test-snout-binary-isolated
+language: Rust
+severity: error
+message: A test that launches snout sets SNOUT_CACHE_DIR and SNOUT_MODELS_DEV.
+note: Without them the child writes to the real ~/.cache/snout and fetches Models.dev over the network. Set both in the function that builds the command, for example `.env("SNOUT_CACHE_DIR", dir).env("SNOUT_MODELS_DEV", "0")`.
+files:
+  - 'crates/*/tests/**/*.rs'
+rule:
+  kind: call_expression
+  all:
+    - has:
+        field: function
+        regex: '(?:^|::)Command::new$'
+    - has:
+        field: arguments
+        regex: 'CARGO_BIN_EXE_snout"|^\(\s*SNOUT\s*\)$'
+  not:
+    inside:
+      kind: function_item
+      stopBy: end
+      all:
+        - has:
+            kind: string_literal
+            regex: '^"SNOUT_CACHE_DIR"$'
+            stopBy: end
+        - has:
+            kind: string_literal
+            regex: '^"SNOUT_MODELS_DEV"$'
+            stopBy: end

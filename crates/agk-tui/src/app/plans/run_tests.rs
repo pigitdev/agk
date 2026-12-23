@@ -485,7 +485,7 @@ fn a_plan_from_elsewhere_opens_with_start_held_and_a_refusal_comes_back_to_it() 
     ));
     assert_eq!(view_of(&app.plans), PlanViewTab::Doc);
 
-    // agk refuses a plain start of a plan it doesn't trust.
+    // Snout refuses a plain start of a plan it doesn't trust.
     app.plans.set_trust("docs-for-plan", super::Trust::Trusted);
     press(&mut app.plans, KeyCode::Char('s'), dir.path());
     assert_eq!(view_of(&app.plans), PlanViewTab::Run);
@@ -548,7 +548,7 @@ fn a_deleted_plan_closes_its_tabs_and_leaves_the_list() {
     app.plans
         .delete_requests
         .push((21, "docs-for-plan".to_owned()));
-    std::fs::remove_dir_all(dir.path().join(".agenkitty")).expect("agk deletes the files");
+    std::fs::remove_dir_all(dir.path().join(".agenkitty")).expect("Snout deletes the files");
     app.receive(&json!({
         "jsonrpc": "2.0", "id": 21,
         "result": {"slug": "docs-for-plan", "kept": ["plan/docs-for-plan"]}
@@ -885,7 +885,7 @@ fn a_new_task_is_written_in_the_pane_and_its_draft_answered_there() {
     assert!(text.contains("› zap xtwo lines"), "{text}");
     assert!(text.contains("⏎ draft it"), "{text}");
     let PlanKeyAction::AddTask(line) = press(&mut app, KeyCode::Enter) else {
-        panic!("the words go to agk");
+        panic!("the words go to Snout");
     };
     assert_eq!(line.words, "zap xtwo lines");
     // Refused, they come back.

@@ -1,6 +1,6 @@
 //! The ACP side of plan runs: starting a plan or carrying it on, pausing
 //! or stopping it, answering its cards, deleting a plan, telling clients
-//! how runs go, and carrying on the runs that were going when agk last
+//! how runs go, and carrying on the runs that were going when Snout last
 //! stopped.
 
 use std::path::Path;
@@ -456,7 +456,7 @@ fn runs_thread(status: &PlanRunStatus, thread: &str) -> bool {
         )
 }
 
-/// Carry on the workspace's runs that were going when agk last stopped,
+/// Carry on the workspace's runs that were going when Snout last stopped,
 /// now that a session in it is open, and return the state of every other
 /// run of the workspace for the client: one that starts is heard from like
 /// any running plan.

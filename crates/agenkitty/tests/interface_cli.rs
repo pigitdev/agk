@@ -5,29 +5,29 @@ use std::process::{Command, Stdio};
 use rmcp::{ClientHandler, ServiceExt, model::CallToolRequestParams};
 use serde_json::Value;
 
-fn agk() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_agk"));
+fn snout() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_snout"));
     command
         .env(
-            "AGK_CACHE_DIR",
-            std::env::temp_dir().join("agk-interface-cli-cache"),
+            "SNOUT_CACHE_DIR",
+            std::env::temp_dir().join("snout-interface-cli-cache"),
         )
         // Sessions opened here go on this list, not the developer's.
         .env(
-            "AGK_CONFIG_DIR",
-            std::env::temp_dir().join("agk-interface-cli-config"),
+            "SNOUT_CONFIG_DIR",
+            std::env::temp_dir().join("snout-interface-cli-config"),
         )
-        .env("AGK_MODELS_DEV", "0");
+        .env("SNOUT_MODELS_DEV", "0");
     command
 }
 
 #[test]
 fn version_prints_the_package_version() {
-    let output = agk().arg("--version").output().unwrap();
+    let output = snout().arg("--version").output().unwrap();
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap().trim(),
-        format!("agk {}", env!("CARGO_PKG_VERSION"))
+        format!("snout {}", env!("CARGO_PKG_VERSION"))
     );
 }
 
@@ -35,14 +35,14 @@ fn version_prints_the_package_version() {
 fn a_noninteractive_launch_prints_help_without_reading_the_default() {
     let config = tempfile::tempdir().unwrap();
     std::fs::write(config.path().join("launch-mode"), "mcp\n").unwrap();
-    let output = agk()
-        .env("AGK_CONFIG_DIR", config.path())
+    let output = snout()
+        .env("SNOUT_CONFIG_DIR", config.path())
         .stdin(Stdio::null())
         .output()
         .unwrap();
     assert!(output.status.success());
     let output = String::from_utf8(output.stdout).unwrap();
-    assert!(output.contains("Usage: agk"));
+    assert!(output.contains("Usage: snout"));
     assert!(output.contains("launcher"));
 }
 
@@ -52,7 +52,7 @@ async fn mcp_lists_models_and_only_sessions_in_its_workspace() {
     let other = tempfile::tempdir().unwrap();
     let sessions = tempfile::tempdir().unwrap();
     let open_session = |path: &std::path::Path| {
-        let output = agk()
+        let output = snout()
             .args(["run", "--path"])
             .arg(path)
             .arg("--session-root")
@@ -62,7 +62,7 @@ async fn mcp_lists_models_and_only_sessions_in_its_workspace() {
             .unwrap();
         assert!(
             output.status.success(),
-            "AGK could not open a fixture session"
+            "Snout could not open a fixture session"
         );
         let event: Value =
             serde_json::from_slice(output.stdout.split(|&byte| byte == b'\n').next().unwrap())
@@ -82,17 +82,17 @@ async fn mcp_lists_models_and_only_sessions_in_its_workspace() {
         ))
         .mount(&discovery)
         .await;
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_agk"))
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_snout"))
         .args(["mcp", "--path"])
         .arg(workspace.path())
         .arg("--session-root")
         .arg(sessions.path())
         .args(["--provider", "gemini", "--allow-model", "gemini-3.8-flash"])
-        .env("AGK_CACHE_DIR", sessions.path().join("model-cache"))
+        .env("SNOUT_CACHE_DIR", sessions.path().join("model-cache"))
         // With no model chosen, the default comes from the served list, not
         // from the models the developer last used.
-        .env("AGK_CONFIG_DIR", sessions.path().join("config"))
-        .env("AGK_MODELS_DEV", "0")
+        .env("SNOUT_CONFIG_DIR", sessions.path().join("config"))
+        .env("SNOUT_MODELS_DEV", "0")
         .env_remove("GEMINI_MODEL")
         .env(
             "GEMINI_BASE_URL",
@@ -119,14 +119,14 @@ async fn mcp_lists_models_and_only_sessions_in_its_workspace() {
     let tools = client.list_all_tools().await.unwrap();
     assert_eq!(tools.len(), 2);
     let models = client
-        .call_tool(CallToolRequestParams::new("agk_models"))
+        .call_tool(CallToolRequestParams::new("snout_models"))
         .await
         .unwrap();
     let models = models.structured_content.unwrap();
     assert_eq!(models["models"][0]["id"], "gemini/gemini-3.8-pro");
     assert_eq!(models["models"][1]["id"], "gemini/gemini-3.8-flash");
     let sessions = client
-        .call_tool(CallToolRequestParams::new("agk_sessions"))
+        .call_tool(CallToolRequestParams::new("snout_sessions"))
         .await
         .unwrap();
     assert_eq!(
@@ -182,13 +182,13 @@ async fn openai_and_openrouter_use_their_own_environment_credentials_and_model_i
             .expect(1)
             .mount(&server)
             .await;
-        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_agk"))
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_snout"))
             .args(["run", "--provider", provider, "--effort", effort, "--path"])
             .arg(workspace.path())
             .args(["--format", "stream-jsonl", "Test the fixture"])
             .env_clear()
-            .env("AGK_CACHE_DIR", cache.path())
-            .env("AGK_MODELS_DEV", "0")
+            .env("SNOUT_CACHE_DIR", cache.path())
+            .env("SNOUT_MODELS_DEV", "0")
             .env(format!("{prefix}_API_KEY"), &key)
             .env(
                 format!("{prefix}_BASE_URL"),

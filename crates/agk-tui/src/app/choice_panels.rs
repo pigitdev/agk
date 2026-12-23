@@ -418,7 +418,7 @@ impl Queue {
         );
         if queue.queued.is_empty() {
             let text = if queue.steering.is_empty() {
-                "Tab queues a follow-up while AGK is working"
+                "Tab queues a follow-up while Snout is working"
             } else {
                 "Waiting for the current turn to read the steering message"
             };

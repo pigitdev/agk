@@ -45,7 +45,7 @@ pub(crate) enum PaneTab {
         prompt: String,
         started_at: Instant,
         error: Option<String>,
-        /// The draft agk saved and runs.
+        /// The draft Snout saved and runs.
         draft: String,
     },
     Plan {
@@ -135,7 +135,7 @@ pub(crate) struct PlanPane {
     pub entries: Vec<PlanEntry>,
     /// Requests to retry or let go of a draft, whose failure is shown.
     pub draft_actions: Vec<u64>,
-    /// The last state agk sent of each of this workspace's plan runs.
+    /// The last state Snout sent of each of this workspace's plan runs.
     pub runs: HashMap<String, PlanRunStatus>,
     /// Requests to start, pause, stop or answer a run, whose failure is
     /// shown.
@@ -156,11 +156,11 @@ pub(crate) struct PlanPane {
     pub pick: super::eval_view::TaskPick,
     /// The line a new task is written on, over the foot of the Run view.
     pub add: Option<super::adding::AddLine>,
-    /// The words agk was asked to draft from, until it takes them.
+    /// The words Snout was asked to draft from, until it takes them.
     pub add_sent: Option<(u64, super::adding::AddLine)>,
-    /// Whether each plan runs as it stands, as agk last said.
+    /// Whether each plan runs as it stands, as Snout last said.
     pub trust: HashMap<String, super::trust::Trust>,
-    /// Plans agk was asked about since their files were last read, with
+    /// Plans Snout was asked about since their files were last read, with
     /// the request while it is out.
     pub trust_asked: HashMap<String, Option<u64>>,
     /// `s` held on a plan from elsewhere.
@@ -216,7 +216,7 @@ impl PlanPane {
 
 impl PlanPane {
     pub(crate) fn refresh(&mut self, workspace: &Path) {
-        // The files may have changed: agk is asked about them again.
+        // The files may have changed: Snout is asked about them again.
         self.trust_asked.retain(|_, asked| asked.is_some());
         self.entries = scan_plans(workspace);
         for entry in &mut self.entries {

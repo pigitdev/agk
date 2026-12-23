@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use agk_tui::{ModelActivity, ModelHistory};
 use anyhow::{Context, Result};
 
+use super::names;
+
 pub(super) fn config_directory() -> Option<PathBuf> {
-    if let Some(path) = env::var_os("AGK_CONFIG_DIR").filter(|path| !path.is_empty()) {
+    if let Some(path) = names::variable("CONFIG_DIR") {
         return Some(PathBuf::from(path));
     }
     let root = if cfg!(windows) {
@@ -18,18 +20,18 @@ pub(super) fn config_directory() -> Option<PathBuf> {
             .filter(|path| path.is_absolute())
             .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
     };
-    root.map(|path| path.join("agk"))
+    root.map(|path| names::folder(&path))
 }
 
-/// Where agk keeps data of its own that isn't settings or a cache, such as
-/// plan worktrees: `AGK_DATA_DIR`, or the system's data folder.
+/// Where Snout keeps data of its own that isn't settings or a cache, such as
+/// plan worktrees: `SNOUT_DATA_DIR`, or the system's data folder.
 pub(super) fn data_directory() -> Option<PathBuf> {
-    if let Some(path) = env::var_os("AGK_DATA_DIR").filter(|path| !path.is_empty()) {
+    if let Some(path) = names::variable("DATA_DIR") {
         return Some(PathBuf::from(path));
     }
     if cfg!(windows) {
         return env::var_os("LOCALAPPDATA")
-            .map(|path| PathBuf::from(path).join("agk").join("data"));
+            .map(|path| names::folder(Path::new(&path)).join("data"));
     }
     env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
@@ -37,14 +39,14 @@ pub(super) fn data_directory() -> Option<PathBuf> {
         .or_else(|| {
             env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share"))
         })
-        .map(|root| root.join("agk"))
+        .map(|root| names::folder(&root))
 }
 
 pub(super) fn save(path: &Path, contents: &[u8]) -> Result<()> {
     let parent = path
         .parent()
-        .context("AGK preference directory is required")?;
-    fs::create_dir_all(parent).context("Create AGK preference directory")?;
+        .context("Snout preference directory is required")?;
+    fs::create_dir_all(parent).context("Create Snout preference directory")?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(contents)?;
     file.persist(path).map_err(|error| error.error)?;
@@ -76,7 +78,7 @@ pub(super) fn record_prompt(path: &Path, prompt: &str) -> Result<()> {
     }
     let parent = path
         .parent()
-        .context("AGK prompt history directory is required")?;
+        .context("Snout prompt history directory is required")?;
     fs::create_dir_all(parent)?;
     let lock = fs::OpenOptions::new()
         .write(true)
@@ -102,7 +104,7 @@ pub(super) fn load_command_history(path: Option<&Path>) -> Vec<agk_tui::CommandU
 pub(super) fn record_command(path: &Path, name: &str) -> Result<()> {
     let parent = path
         .parent()
-        .context("AGK command history directory is required")?;
+        .context("Snout command history directory is required")?;
     fs::create_dir_all(parent)?;
     let lock = fs::OpenOptions::new()
         .write(true)
@@ -122,7 +124,7 @@ pub(super) fn record_model(
 ) -> Result<ModelHistory> {
     let parent = path
         .parent()
-        .context("AGK model history directory is required")?;
+        .context("Snout model history directory is required")?;
     fs::create_dir_all(parent)?;
     let lock = fs::OpenOptions::new()
         .write(true)
@@ -145,7 +147,7 @@ pub(super) fn claim_model_notice(path: &Path, model: &str, day: u64) -> Result<b
 
     let parent = path
         .parent()
-        .context("AGK model notice directory is required")?;
+        .context("Snout model notice directory is required")?;
     fs::create_dir_all(parent)?;
     let lock = fs::OpenOptions::new()
         .write(true)

@@ -524,7 +524,7 @@ impl AccountForm {
             "Leave it empty if the server does not ask for a key.".to_owned()
         } else {
             self.kind.key_help.clone().unwrap_or_else(|| {
-                "Paste the key. AGK shows how long it is, never what it says.".to_owned()
+                "Paste the key. Snout shows how long it is, never what it says.".to_owned()
             })
         };
         lines.push(Line::from(vec![
@@ -640,7 +640,7 @@ impl AccountForm {
 impl App<'_> {
     pub(super) fn open_add_account(&mut self) {
         if !self.can_add_accounts() {
-            self.flash("This AGK cannot save accounts");
+            self.flash("This Snout cannot save accounts");
             return;
         }
         self.panel = Panel::AddAccount(AddProvider {
@@ -669,7 +669,7 @@ impl App<'_> {
             .find(|kind| kind.id == details.kind)
             .cloned()
         else {
-            self.flash("AGK no longer offers this account's provider");
+            self.flash("Snout no longer offers this account's provider");
             return;
         };
         let url = details.base_url.clone().unwrap_or_default();

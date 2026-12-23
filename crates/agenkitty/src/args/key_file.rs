@@ -1,5 +1,5 @@
-//! `keys.toml`: API keys AGK saves when the computer has no system keyring,
-//! such as a server reached over SSH. Only its owner can read it, and AGK
+//! `keys.toml`: API keys Snout saves when the computer has no system keyring,
+//! such as a server reached over SSH. Only its owner can read it, and Snout
 //! refuses to read it when anyone else can.
 
 use std::collections::BTreeMap;
@@ -13,12 +13,12 @@ use zeroize::Zeroizing;
 
 use super::preferences;
 
-const HEADER: &str = "# API keys AGK saved because this computer has no system keyring.\n\
-# Only you can read this file. Remove a key in /accounts or with `agk auth remove`.\n\n";
+const HEADER: &str = "# API keys Snout saved because this computer has no system keyring.\n\
+# Only you can read this file. Remove a key in /accounts or with `snout auth remove`.\n\n";
 
 type Keys = BTreeMap<String, Zeroizing<String>>;
 
-/// Where AGK keeps keys on a computer without a system keyring.
+/// Where Snout keeps keys on a computer without a system keyring.
 pub(super) fn path() -> Option<PathBuf> {
     preferences::config_directory().map(|dir| dir.join("keys.toml"))
 }
@@ -53,17 +53,19 @@ fn read(path: &Path) -> Result<Keys> {
         .with_context(|| format!("read `{}`", path.display()))?;
     // The parser's message quotes the line it stopped at, which can hold a key.
     let keys: BTreeMap<String, String> = toml::from_str(&text)
-        .map_err(|_| anyhow!("`{}` is not a valid AGK key file", path.display()))?;
+        .map_err(|_| anyhow!("`{}` is not a valid Snout key file", path.display()))?;
     Ok(keys
         .into_iter()
         .map(|(name, key)| (name, Zeroizing::new(key)))
         .collect())
 }
 
-/// Change the keys under a lock, so two AGK windows don't lose each other's
+/// Change the keys under a lock, so two Snout windows don't lose each other's
 /// keys. The file goes away with its last key.
 fn update<T>(path: &Path, change: impl FnOnce(&mut Keys) -> T) -> Result<T> {
-    let parent = path.parent().context("AGK's settings folder is required")?;
+    let parent = path
+        .parent()
+        .context("Snout's settings folder is required")?;
     fs::create_dir_all(parent).with_context(|| format!("create `{}`", parent.display()))?;
     let lock = fs::OpenOptions::new()
         .write(true)
@@ -88,7 +90,7 @@ fn update<T>(path: &Path, change: impl FnOnce(&mut Keys) -> T) -> Result<T> {
         .map(|(name, key)| (name.as_str(), key.as_str()))
         .collect();
     let body = Zeroizing::new(
-        toml::to_string(&view).map_err(|_| anyhow!("AGK could not write its key file"))?,
+        toml::to_string(&view).map_err(|_| anyhow!("Snout could not write its key file"))?,
     );
     let mut contents = Zeroizing::new(String::with_capacity(HEADER.len() + body.len()));
     contents.push_str(HEADER);
@@ -158,7 +160,7 @@ mod tests {
         assert!(
             fs::read_to_string(&path)
                 .unwrap()
-                .starts_with("# API keys AGK saved")
+                .starts_with("# API keys Snout saved")
         );
 
         assert!(remove(&path, "account:acc_1").unwrap());
@@ -189,7 +191,7 @@ mod tests {
         let path = dir.path().join("keys.toml");
         write_private(dir.path(), &path, b"\"account:acc_1\" = sk-secret-value\n").unwrap();
         let error = format!("{:#}", load(&path, "account:acc_1").unwrap_err());
-        assert!(error.contains("not a valid AGK key file"), "{error}");
+        assert!(error.contains("not a valid Snout key file"), "{error}");
         assert!(!error.contains("sk-secret-value"), "{error}");
     }
 }

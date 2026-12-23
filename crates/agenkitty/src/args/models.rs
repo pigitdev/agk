@@ -36,7 +36,7 @@ pub(super) async fn run(args: ModelsArgs) -> Result<()> {
         } else {
             Some(env.key(provider).ok().with_context(|| {
                 format!(
-                    "No API key for {}. Run `agk auth set {}` to add one.",
+                    "No API key for {}. Run `snout auth set {}` to add one.",
                     provider.display_name(),
                     provider.model_namespace()
                 )

@@ -9,7 +9,7 @@ const FILE: &str = "[test]\ndefault = [\"just test\"]\n\n[[test.scope]]         
 
 fn repository(text: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("a folder");
-    std::fs::create_dir(dir.path().join(".agenkitty")).expect("agk's folder");
+    std::fs::create_dir(dir.path().join(".agenkitty")).expect("Snout's folder");
     std::fs::write(dir.path().join(RECIPES_FILE), text).expect("the recipes");
     dir
 }
@@ -103,7 +103,8 @@ async fn test_alone_lists_what_can_run_and_missing_recipes_offer_to_write_them()
     app.show_recipes();
     let (rows, _) = render_text(&mut app, 140, 30);
     assert!(
-        rows.iter().any(|row| row.contains("ask agk to write them")),
+        rows.iter()
+            .any(|row| row.contains("ask Snout to write them")),
         "{rows:#?}"
     );
 }

@@ -1,0 +1,22 @@
+id: rust-test-snout-binary-isolated
+valid:
+  - |
+    fn snout() -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_snout"));
+        command.env("SNOUT_CACHE_DIR", cache()).env("SNOUT_MODELS_DEV", "0");
+        command
+    }
+  - |
+    fn snout() -> Command {
+        let mut command = Command::new(SNOUT);
+        for (name, dir) in [("SNOUT_CACHE_DIR", "cache"), ("HOME", "home")] {
+            command.env(name, root.join(dir));
+        }
+        command.env("SNOUT_MODELS_DEV", "0");
+        command
+    }
+  - 'fn fixture() { Command::new(env!("CARGO_BIN_EXE_mcp_fixture_server")); }'
+invalid:
+  - 'fn snout() -> Command { Command::new(env!("CARGO_BIN_EXE_snout")) }'
+  - 'async fn run() { tokio::process::Command::new(env!("CARGO_BIN_EXE_snout")).env_clear().env("SNOUT_MODELS_DEV", "0"); }'
+  - 'fn launch() { std::process::Command::new(SNOUT).env("SNOUT_CACHE_DIR", dir); }'

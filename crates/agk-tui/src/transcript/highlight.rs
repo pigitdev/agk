@@ -1,6 +1,6 @@
 // Copyright 2025 OpenAI
 // SPDX-License-Identifier: Apache-2.0
-// Adapted from Codex's render/highlight.rs for AGK's built-in terminal themes.
+// Adapted from Codex's render/highlight.rs for Snout's built-in terminal themes.
 
 use std::sync::OnceLock;
 
@@ -167,7 +167,7 @@ fn syntax_theme(palette: &Palette) -> Theme {
         ),
     ];
     Theme {
-        name: Some("AGK".to_owned()),
+        name: Some("Snout".to_owned()),
         settings: ThemeSettings {
             foreground: Some(color(palette.foreground)),
             background: Some(color(palette.background)),

@@ -16,7 +16,7 @@ use super::plans::{AddLine, RunNews, Trust};
 use crate::bindings::Action;
 
 impl App<'_> {
-    /// Take in a run's state from agk.
+    /// Take in a run's state from Snout.
     pub(super) fn plan_run_status(&mut self, params: &Value) {
         let Ok(status) = serde_json::from_value::<PlanRunStatus>(params.clone()) else {
             return;
@@ -57,7 +57,7 @@ impl App<'_> {
         }
     }
 
-    /// Ask agk to start or carry on the plan `slug`, pause it, or answer
+    /// Ask Snout to start or carry on the plan `slug`, pause it, or answer
     /// one of its cards.
     pub(super) async fn plan_run_request(
         &mut self,
@@ -86,7 +86,7 @@ impl App<'_> {
         Ok(())
     }
 
-    /// What the pane needs from agk now: the open agent's thread once its
+    /// What the pane needs from Snout now: the open agent's thread once its
     /// run has changed, and whether the open plan runs as it stands.
     pub(super) async fn plan_upkeep(&mut self) {
         self.reload_agent().await;
@@ -104,7 +104,7 @@ impl App<'_> {
         }
     }
 
-    /// Ask agk for the thread of one of the run's agents, for the pane.
+    /// Ask Snout for the thread of one of the run's agents, for the pane.
     pub(super) async fn load_agent_transcript(&mut self, slug: &str, thread: &str) -> Result<()> {
         let Some(client) = self.client.as_mut() else {
             self.flash("Open a session from /accounts to read an agent");
@@ -146,7 +146,7 @@ impl App<'_> {
     }
 
     /// Have the coordinator draft a task from the words on `line`, which
-    /// come back to the pane if agk can't take them.
+    /// come back to the pane if Snout can't take them.
     pub(super) async fn add_plan_task(&mut self, line: AddLine) -> Result<()> {
         let mut extra = json!({"words": line.words});
         if let Some(draft) = &line.changes {
@@ -167,7 +167,7 @@ impl App<'_> {
             .await
     }
 
-    /// Ask agk to delete the plan `slug`.
+    /// Ask Snout to delete the plan `slug`.
     pub(super) async fn delete_plan(&mut self, slug: &str) -> Result<()> {
         let Some(client) = self.client.as_mut() else {
             self.flash("Open a session from /accounts to delete a plan");
@@ -180,7 +180,7 @@ impl App<'_> {
         Ok(())
     }
 
-    /// agk's answer to deleting the plan `slug`.
+    /// Snout's answer to deleting the plan `slug`.
     pub(super) fn plan_deleted(&mut self, slug: &str, frame: &Value) {
         if let Some(error) = frame["error"]["message"].as_str() {
             self.show_notice(Notice::error(error));

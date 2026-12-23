@@ -72,7 +72,7 @@ impl PlanRun {
                 (
                     "The plan's budget can't be kept".to_owned(),
                     format!(
-                        "A model the plan uses has no known price, so agk can't tell when {} is \
+                        "A model the plan uses has no known price, so Snout can't tell when {} is \
                          spent. Nothing new starts until you choose.",
                         dollars(budget)
                     ),

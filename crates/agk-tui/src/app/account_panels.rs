@@ -110,7 +110,7 @@ fn access_label(app: &App<'_>, account: usize) -> String {
     }
 }
 
-/// Where AGK saves keys on this computer, as the person reads it.
+/// Where Snout saves keys on this computer, as the person reads it.
 pub(super) fn key_place(app: &App<'_>) -> String {
     app.key_file
         .clone()
@@ -450,7 +450,7 @@ pub(super) fn render_key(frame: &mut Frame<'_>, app: &App<'_>, input: &KeyEntry)
     match &input.error {
         None => {
             let help = account.key_help.clone().unwrap_or_else(|| {
-                "Paste the key. AGK shows how long it is, never what it says.".to_owned()
+                "Paste the key. Snout shows how long it is, never what it says.".to_owned()
             });
             lines.push(Line::from(vec![
                 indent.clone(),
@@ -531,7 +531,7 @@ pub(super) fn render_key(frame: &mut Frame<'_>, app: &App<'_>, input: &KeyEntry)
                 None => format!("{saved}."),
             }
         } else {
-            "Held in memory until AGK exits.".to_owned()
+            "Held in memory until Snout exits.".to_owned()
         };
         lines.push(Line::from(vec![
             indent,
@@ -767,10 +767,10 @@ impl App<'_> {
         let save = matches!(check, KeyCheck::Accepted(_)) || self.options.check_key.is_none();
         let previous = self.notice.take();
         if !self.open_with_key(account, key).await {
-            let message = self
-                .notice
-                .take()
-                .map_or_else(|| "AGK could not connect".to_owned(), |notice| notice.text);
+            let message = self.notice.take().map_or_else(
+                || "Snout could not connect".to_owned(),
+                |notice| notice.text,
+            );
             self.notice = previous;
             if let Panel::Key(input) = &mut self.panel {
                 input.error = Some(KeyError::Failed(message));
@@ -779,7 +779,7 @@ impl App<'_> {
         }
         self.options.accounts[account].access = AccountAccess::Session;
         if !save {
-            self.flash("Could not check this key, so AGK uses it for this session only");
+            self.flash("Could not check this key, so Snout uses it for this session only");
             return Ok(());
         }
         if let (Some(save), Some(key)) = (self.save_key, self.keys[account].as_ref()) {
@@ -791,7 +791,7 @@ impl App<'_> {
                 }
                 Err(error) => {
                     self.show_notice(Notice::warning(&format!(
-                        "Key kept for this AGK process only. Could not save it: {error:#}"
+                        "Key kept for this Snout process only. Could not save it: {error:#}"
                     )));
                 }
             }
@@ -881,9 +881,9 @@ mod tests {
         assert_eq!(access_label(&app, 0), "keyring");
         assert_eq!(key_place(&app), "the system keyring");
 
-        app.key_file = Some("~/.config/agk/keys.toml".to_owned());
+        app.key_file = Some("~/.config/snout/keys.toml".to_owned());
         assert_eq!(access_label(&app, 0), "key file");
-        assert_eq!(key_place(&app), "~/.config/agk/keys.toml");
+        assert_eq!(key_place(&app), "~/.config/snout/keys.toml");
         assert_eq!(
             super::super::status_panel::access_label(AccountAccess::Keyring, true),
             "key file"

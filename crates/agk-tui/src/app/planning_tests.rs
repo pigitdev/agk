@@ -17,7 +17,7 @@ fn update(update: Value) -> Value {
            "params": {"sessionId": "", "update": update}})
 }
 
-/// `plan.write` with `plan`, as agk sends it, from start to end.
+/// `plan.write` with `plan`, as Snout sends it, from start to end.
 fn write(app: &mut App<'_>, call: &str, plan: &str) {
     app.receive(&update(json!({
         "sessionUpdate": "tool_call", "toolCallId": call, "title": PLAN_WRITE_TOOL,

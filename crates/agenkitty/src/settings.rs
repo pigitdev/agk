@@ -35,7 +35,7 @@ pub(crate) struct SessionSettings {
     pub thought_summaries: bool,
     pub default_profile: ToolProfile,
     pub overrides: ConfigChange,
-    /// The recipes this user lets agk run (RFC-130).
+    /// The recipes this user lets Snout run (RFC-130).
     pub recipe_trust: Option<crate::recipes::RecipeTrust>,
 }
 

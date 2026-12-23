@@ -72,7 +72,7 @@ fn place(app: &App<'_>, width: usize) -> Vec<Span<'static>> {
 }
 
 /// The workspace and its git branch in `width` cells. The path gives up
-/// its start first, so the folder AGK works in stays readable.
+/// its start first, so the folder Snout works in stays readable.
 pub(super) fn place_spans(path: &str, branch: Option<&str>, width: usize) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let branch_width = branch.map_or(0, |branch| display_width(branch) + 3);
@@ -145,7 +145,7 @@ fn welcome_head(frame: &mut Frame<'_>, app: &App<'_>, area: Rect) {
     let details: [Vec<Span<'static>>; mark::HEIGHT as usize] = [
         Vec::new(),
         vec![
-            Span::styled("AGK", surface::foreground().add_modifier(Modifier::BOLD)),
+            Span::styled("Snout", surface::foreground().add_modifier(Modifier::BOLD)),
             Span::styled(format!(" {version}"), surface::quiet()),
         ],
         place(app, room),
@@ -168,7 +168,7 @@ pub(super) fn welcome(frame: &mut Frame<'_>, app: &mut App<'_>, area: Rect) {
     const TIPS: [&str; 5] = [
         "Type @ to put a workspace file in your prompt.",
         "Type / to see every command.",
-        "Shift+Tab changes what AGK may do without asking.",
+        "Shift+Tab changes what Snout may do without asking.",
         "/model switches models; /accounts adds a provider.",
         "/usage shows context, tokens and cost.",
     ];

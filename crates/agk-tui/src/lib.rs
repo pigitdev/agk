@@ -1,4 +1,4 @@
-//! Native terminal client for AGK's ACP sessions.
+//! Native terminal client for Snout's ACP sessions.
 
 #![cfg(not(target_arch = "wasm32"))]
 

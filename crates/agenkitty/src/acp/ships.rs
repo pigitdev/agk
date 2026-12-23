@@ -1,5 +1,5 @@
 //! Ships as a client sees them: starting the watch once `ship` pushed,
-//! carrying on what an earlier agk watched, and the person's own steps.
+//! carrying on what an earlier Snout watched, and the person's own steps.
 
 use agenkitty_core::ship::{
     SHIP_ANSWER_REQUEST, SHIP_BACK_REQUEST, SHIP_DIFF_REQUEST, SHIP_EDIT_REQUEST,

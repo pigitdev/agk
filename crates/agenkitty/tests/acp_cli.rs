@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-const AGK: &str = env!("CARGO_BIN_EXE_agk");
+const SNOUT: &str = env!("CARGO_BIN_EXE_snout");
 const TIMEOUT: Duration = Duration::from_secs(10);
 const USAGE_CAPABILITY: &str = "io.github.pigitdev.agk/usage";
 const USAGE_NOTIFICATION: &str = "_io.github.pigitdev.agk/session/usage";
@@ -16,20 +16,20 @@ const USAGE_NOTIFICATION: &str = "_io.github.pigitdev.agk/session/usage";
 /// The host under test, with a model cache and config directory of its own
 /// and Models.dev turned off, so a run neither writes to the developer's
 /// cache or list of session stores nor reaches the network for metadata.
-fn agk() -> Command {
+fn snout() -> Command {
     // The mock server can lend the same address to two tests that
     // advertise different models. Keep the cache across restarts of
     // one test only. Each test runs on its own thread.
     thread_local! {
         static HOME: tempfile::TempDir = tempfile::tempdir().expect("a test home");
     }
-    let mut command = Command::new(AGK);
+    let mut command = Command::new(SNOUT);
     HOME.with(|home| {
         command
-            .env("AGK_CACHE_DIR", home.path().join("cache"))
-            .env("AGK_CONFIG_DIR", home.path().join("config"))
-            .env("AGK_DATA_DIR", home.path().join("data"))
-            .env("AGK_MODELS_DEV", "0");
+            .env("SNOUT_CACHE_DIR", home.path().join("cache"))
+            .env("SNOUT_CONFIG_DIR", home.path().join("config"))
+            .env("SNOUT_DATA_DIR", home.path().join("data"))
+            .env("SNOUT_MODELS_DEV", "0");
     });
     command
 }
@@ -52,7 +52,7 @@ impl Client {
         args: &[&str],
         timeout: Duration,
     ) -> Self {
-        let mut command = agk();
+        let mut command = snout();
         command.arg("acp").args(args).current_dir(cwd);
         if let Some(session_root) = session_root {
             command.arg("--session-root").arg(session_root);
@@ -190,7 +190,7 @@ async fn live_provider_smoke_runs_acp_and_headless() {
     );
     acp.shutdown().await;
 
-    let mut command = agk();
+    let mut command = snout();
     command
         .kill_on_drop(true)
         .arg("run")
@@ -345,7 +345,7 @@ async fn gemini_unindexed_tool_calls_keep_arguments_and_private_signatures_acros
     assert_input(&replayed);
     client.shutdown().await;
 
-    let run = agk()
+    let run = snout()
         .arg("run")
         .args(args)
         .args(["--thread-id", &id, "--format", "stream-jsonl", "--path"])
@@ -600,7 +600,7 @@ async fn code_mode_scripts_edit_files_and_run_commands_through_the_normal_approv
     client.shutdown().await;
 }
 
-/// The Code Mode cells the agk process `parent` is running now.
+/// The Code Mode cells the Snout process `parent` is running now.
 #[cfg(target_os = "linux")]
 fn running_cells(parent: u32) -> Vec<u32> {
     std::fs::read_dir("/proc")
@@ -629,7 +629,7 @@ async fn cancelling_a_code_mode_turn_kills_its_cell() {
     let cwd = root.path().canonicalize().unwrap();
     let server = code_mode_model("while (true) {}").await;
     let mut client = launch_with_model(&cwd, &server, &["--tools", "code.run,fs.read"]).await;
-    let agk = client.process.id().unwrap();
+    let snout = client.process.id().unwrap();
     let id = client.open(&cwd).await;
     client
         .send(
@@ -639,7 +639,7 @@ async fn cancelling_a_code_mode_turn_kills_its_cell() {
         )
         .await;
     let started = std::time::Instant::now();
-    while running_cells(agk).is_empty() {
+    while running_cells(snout).is_empty() {
         assert!(started.elapsed() < TIMEOUT, "the cell never started");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -652,7 +652,7 @@ async fn cancelling_a_code_mode_turn_kills_its_cell() {
     let (_, response) = client.collect_until(2).await;
     assert_eq!(response["result"]["stopReason"], "cancelled", "{response}");
     let cancelled = std::time::Instant::now();
-    while !running_cells(agk).is_empty() {
+    while !running_cells(snout).is_empty() {
         assert!(cancelled.elapsed() < TIMEOUT, "the cell outlived its turn");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -1232,7 +1232,7 @@ async fn native_acp_and_headless_cli_share_a_durable_thread() {
     assert_eq!(export["identity"]["thread_id"], id);
     assert!(export["total_events"].as_u64().unwrap() > 0);
 
-    let run = agk()
+    let run = snout()
         .args([
             "run",
             "--format",
@@ -1264,7 +1264,7 @@ async fn native_acp_and_headless_cli_share_a_durable_thread() {
     );
     assert_eq!(events.last().unwrap()["event"], "stopped");
 
-    let mut command = agk();
+    let mut command = snout();
     command.arg("acp").current_dir(&cwd);
     let mut restarted = Client::launch_with_capabilities(
         command,
@@ -1375,7 +1375,7 @@ async fn native_acp_and_headless_cli_share_a_durable_thread() {
 }
 
 async fn session_command(cwd: &Path, session_root: Option<&Path>, args: &[&str]) -> Value {
-    let mut command = agk();
+    let mut command = snout();
     command.arg("session").args(args).arg("--path").arg(cwd);
     if let Some(session_root) = session_root {
         command.arg("--session-root").arg(session_root);
@@ -1521,7 +1521,7 @@ async fn model_and_tool_settings_follow_the_thread_between_acp_and_headless_turn
     assert_eq!(record["configuration"]["tool_ids"], json!(["fs.read"]));
 
     let run = |overrides: &[&str]| {
-        let mut command = agk();
+        let mut command = snout();
         command
             .arg("run")
             .args(args)
@@ -1589,7 +1589,7 @@ async fn tool_profiles_respect_current_workspace_policy_and_the_saved_ceiling() 
         .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({"data":[]})))
         .mount(&discovery)
         .await;
-    let model_list = agk()
+    let model_list = snout()
         .args([
             "models",
             "--provider",
@@ -1611,7 +1611,7 @@ async fn tool_profiles_respect_current_workspace_policy_and_the_saved_ceiling() 
     assert!(models[0]["metadata"].is_null());
     assert_eq!(models[1]["id"], "qwen/qwen-plus");
 
-    let tool_list = agk()
+    let tool_list = snout()
         .arg("tools")
         .args(files)
         .arg("--path")
@@ -1701,7 +1701,7 @@ async fn a_shared_store_keeps_workspace_sessions_separate() {
     assert_eq!(sessions.as_array().unwrap().len(), 1);
     assert_eq!(sessions[0]["identity"]["thread_id"], first_id);
     for action in ["show", "export"] {
-        let result = agk()
+        let result = snout()
             .args(["session", action, &first_id, "--path"])
             .arg(&second)
             .arg("--session-root")
@@ -1712,7 +1712,7 @@ async fn a_shared_store_keeps_workspace_sessions_separate() {
         assert!(!result.status.success());
         assert!(result.stdout.is_empty());
     }
-    let run = agk()
+    let run = snout()
         .args(["run", "--thread-id", &first_id, "--path"])
         .arg(&second)
         .arg("--session-root")
@@ -1792,7 +1792,7 @@ async fn invalid_requests_do_not_create_or_replace_sessions() {
     assert_eq!(client.read().await["error"]["code"], -32602);
     client.shutdown().await;
 
-    let missing = agk()
+    let missing = snout()
         .args([
             "run",
             "--format",
@@ -1885,7 +1885,7 @@ async fn native_mcp_uses_only_host_approved_session_servers() {
         assert_eq!(entries[0]["id"], expected_id);
     }
     let read_tools = || async {
-        let output = agk()
+        let output = snout()
             .current_dir(&root)
             .args(["session", "show", id])
             .output()
@@ -1919,7 +1919,7 @@ async fn native_mcp_uses_only_host_approved_session_servers() {
     client.shutdown().await;
 
     std::fs::write(config, host_config.to_string()).unwrap();
-    let headless = agk()
+    let headless = snout()
         .current_dir(&root)
         .args([
             "run",
@@ -1956,7 +1956,7 @@ async fn native_mcp_resolves_an_operator_credential_into_the_selected_child() {
     std::fs::write(&config, file.to_string()).unwrap();
     const SOURCE: &str = "AGK_MCP_FIXTURE_TOKEN";
     const FIXTURE_VALUE: &str = "synthetic-docs-credential-81fac2";
-    let mut acp = agk();
+    let mut acp = snout();
     acp.current_dir(&root)
         .arg("acp")
         .arg("--mcp-config")
@@ -1967,7 +1967,7 @@ async fn native_mcp_resolves_an_operator_credential_into_the_selected_child() {
     client.shutdown().await;
 
     let run = || {
-        let mut cmd = agk();
+        let mut cmd = snout();
         cmd.current_dir(&root)
             .arg("run")
             .arg("--mcp-config")
@@ -1989,7 +1989,7 @@ async fn native_mcp_resolves_an_operator_credential_into_the_selected_child() {
     );
     let missing_credential = run().env_remove(SOURCE).output().await.unwrap();
     assert!(!missing_credential.status.success());
-    let export = agk()
+    let export = snout()
         .current_dir(&root)
         .args(["session", "export", &id])
         .output()
@@ -2067,7 +2067,7 @@ async fn headless_workspace_image_survives_acp_restart() {
     let root = workspace.path().canonicalize().unwrap();
     std::fs::write(root.join("pixel.png"), base64_decode(PNG).unwrap()).unwrap();
     let model = "local/claude-sonnet-4-6";
-    let run = agk()
+    let run = snout()
         .current_dir(&root)
         .args([
             "run",
@@ -2213,7 +2213,7 @@ async fn native_file_and_embedded_context_replay_and_reject_outside_workspace() 
         "end_turn"
     );
 
-    let run = agk()
+    let run = snout()
         .arg("run")
         .args(["--thread-id", &id, "--file", "included file.txt", "--path"])
         .arg(&cwd)
@@ -2279,7 +2279,7 @@ async fn a_plan_draft_is_part_of_its_session_and_waits_there_after_a_restart() {
     let mut client = Client::launch(&cwd, None).await;
     let id = client.open(&cwd).await;
 
-    // agk names the draft at once and drafts on its own. The mock model
+    // Snout names the draft at once and drafts on its own. The mock model
     // never answers with a plan, so this draft fails.
     client
         .send(
@@ -2450,7 +2450,7 @@ async fn a_push_asks_even_in_auto_and_is_then_reviewed_and_watched() {
     path.extend(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     ));
-    let mut command = agk();
+    let mut command = snout();
     command
         .arg("acp")
         .args(["--provider", "gemini", "--tools", "fs.read,ship"])

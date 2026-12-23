@@ -9,7 +9,7 @@ pub enum AccountAccess {
     NoKeyRequired,
     Environment,
     Configured,
-    /// Saved by AGK: in the system keyring, or in AGK's key file on a
+    /// Saved by Snout: in the system keyring, or in Snout's key file on a
     /// computer without one.
     Keyring,
     Session,
@@ -97,7 +97,7 @@ pub trait AccountStore {
     ) -> anyhow::Result<Account>;
     /// Forget a saved account and its key.
     fn remove(&self, account: usize) -> anyhow::Result<()>;
-    /// Remember the account chosen in `/accounts`, so AGK starts with it.
+    /// Remember the account chosen in `/accounts`, so Snout starts with it.
     fn select(&self, account: usize) -> anyhow::Result<()> {
         let _ = account;
         Ok(())
@@ -113,14 +113,14 @@ pub struct KeyTarget {
     pub account: Option<usize>,
 }
 
-/// What a provider said about a key before AGK saves it.
+/// What a provider said about a key before Snout saves it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyCheck {
     /// The endpoint accepted the key and listed these models.
     Accepted(Vec<String>),
     /// The endpoint refused the key with this HTTP status.
     Rejected(u16),
-    /// The endpoint could not be asked. AGK uses the key for this session
+    /// The endpoint could not be asked. Snout uses the key for this session
     /// only, and does not save it.
     Unchecked,
 }
@@ -185,7 +185,7 @@ pub(crate) fn check_url(text: &str) -> UrlCheck {
     }
     if !url.username().is_empty() || url.password().is_some() {
         return UrlCheck::Invalid(
-            "Leave the key out of the URL. AGK asks for it next.".to_owned(),
+            "Leave the key out of the URL. Snout asks for it next.".to_owned(),
             None,
         );
     }

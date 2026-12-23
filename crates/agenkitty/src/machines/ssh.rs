@@ -1,6 +1,6 @@
 //! SSH runner trait and system `ssh` implementation.
 //!
-//! AGK stores no SSH keys and never accepts a new host key. Connections run the
+//! Snout stores no SSH keys and never accepts a new host key. Connections run the
 //! system `ssh` binary with `-o BatchMode=yes`, `-o StrictHostKeyChecking=yes`,
 //! `-o ForwardAgent=no`, and a child environment the caller chooses. The remote
 //! command is fixed: a login shell starts `sh -s` under `env -i` with `PATH` and
@@ -53,7 +53,7 @@ pub trait SshRunner: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<SshCommandOutput>> + Send + 'a>>;
 }
 
-/// Runs the user's system `ssh` client with AGK's strict non-interactive flags.
+/// Runs the user's system `ssh` client with Snout's strict non-interactive flags.
 #[derive(Clone, Debug)]
 pub struct SystemSshRunner {
     program: String,
@@ -189,7 +189,7 @@ impl SshRunner for SystemSshRunner {
     }
 }
 
-/// The one command AGK asks a machine's login shell to run. It reads `PATH`
+/// The one command Snout asks a machine's login shell to run. It reads `PATH`
 /// and `HOME` from a login, then runs the script from stdin with nothing else
 /// in its environment and the C locale, so numbers always print the same way.
 pub const REMOTE_COMMAND: &str =

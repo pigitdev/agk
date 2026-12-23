@@ -1,5 +1,5 @@
 //! Ships on disk, in the user's own data folder and outside every
-//! repository: agk pushes and answers for a ship it finds here, so no
+//! repository: Snout pushes and answers for a ship it finds here, so no
 //! repository can bring one along.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,7 +55,7 @@ pub(crate) struct Record {
     pub spent: BTreeMap<String, RunCost>,
 }
 
-/// Held while this agk works on a ship.
+/// Held while this Snout works on a ship.
 #[derive(Debug)]
 pub(crate) struct Lock {
     _file: File,
@@ -166,7 +166,7 @@ impl Store {
             .with_context(|| format!("Could not open {}", path.display()))?;
         match file.try_lock() {
             Ok(()) => Ok(Lock { _file: file }),
-            Err(std::fs::TryLockError::WouldBlock) => bail!("Another agk works on this ship"),
+            Err(std::fs::TryLockError::WouldBlock) => bail!("Another Snout works on this ship"),
             Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
         }
     }

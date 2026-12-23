@@ -182,7 +182,7 @@ impl App<'_> {
         };
         if args.is_empty() && matches!(command, BuiltIn::Export | BuiltIn::Rename) {
             let draft = if command == BuiltIn::Export {
-                format!("agk-{}.md", client.session)
+                format!("snout-{}.md", client.session)
             } else {
                 client.title.clone().unwrap_or_default()
             };

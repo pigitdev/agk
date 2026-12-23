@@ -1,10 +1,10 @@
 // Copyright 2025 OpenAI
 // SPDX-License-Identifier: Apache-2.0
 
-//! Codex's styled CommonMark writer, adapted to AGK's Ratatui transcript.
+//! Codex's styled CommonMark writer, adapted to Snout's Ratatui transcript.
 //!
 //! The writer retains Codex's block rendering, list layout, and responsive
-//! table pipeline. AGK supplies its theme and terminal line types.
+//! table pipeline. Snout supplies its theme and terminal line types.
 
 use pulldown_cmark::{
     Alignment, CodeBlockKind, CowStr, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd,

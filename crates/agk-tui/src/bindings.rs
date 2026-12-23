@@ -250,7 +250,7 @@ const BINDINGS: &[Binding] = &[
         "Session",
         Suspend,
         "Ctrl+Z",
-        "Suspend AGK and return to the shell",
+        "Suspend Snout and return to the shell",
         &[(Char('z'), CTRL)],
     ),
 ];

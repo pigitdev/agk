@@ -91,7 +91,7 @@ impl Screen {
     pub fn open(mouse: bool) -> Result<Self> {
         ensure!(
             io::stdin().is_terminal() && stdout().is_terminal(),
-            "agk tui requires an interactive terminal"
+            "snout tui requires an interactive terminal"
         );
         install_panic_hook();
         let enhanced_keyboard = supports_keyboard_enhancement().unwrap_or(false);

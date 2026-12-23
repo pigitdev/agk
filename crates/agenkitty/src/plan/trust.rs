@@ -1,11 +1,11 @@
-//! Plans from elsewhere. A plan agk drafted here, or one the person chose
+//! Plans from elsewhere. A plan Snout drafted here, or one the person chose
 //! to start after reading it, is trusted as it stands. One that came some
 //! other way, such as with a fetched branch, doesn't run until the person
 //! says so.
 //!
 //! Trust is kept outside every repository, so a plan can't bring its own.
 //! It covers what the plan runs: its limits, goal, tasks and briefs, and its
-//! script. What agk writes into a plan as it runs (its state and branch,
+//! script. What Snout writes into a plan as it runs (its state and branch,
 //! task marks, answers, decisions and progress notes) leaves it trusted.
 
 use std::path::{Path, PathBuf};
@@ -124,7 +124,7 @@ mod tests {
         trust.trust(dir.path(), "one").expect("it is trusted");
         assert!(trust.is_trusted(dir.path(), "one").expect("it reads"));
 
-        // agk's own edits as it runs keep it trusted.
+        // Snout's own edits as it runs keep it trusted.
         let plan = dir.path().join(PLANS_DIR).join("one.md");
         let ran = PLAN
             .replace("state: planning", "state: running\nbranch: plan/one")

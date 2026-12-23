@@ -217,7 +217,7 @@ pub(super) async fn place(
     };
     let Some(machines) = machines else {
         return Err(format!(
-            "{on} can't be reached: this agk has no list of machines"
+            "{on} can't be reached: this Snout has no list of machines"
         ));
     };
     let why = if wanted.lost.contains(on) {

@@ -72,7 +72,7 @@ async fn tool_agent(dir: &Path) -> (Agent, String) {
     let id = runner.create_session(&options).await.unwrap();
     options.thread_id = Some(id.clone());
     let agent = Agent {
-        options: TestArgs::parse_from(["agk acp", "--session-root", "sessions"]).session,
+        options: TestArgs::parse_from(["snout acp", "--session-root", "sessions"]).session,
         initialized: true,
         sessions: HashMap::from([(
             id.clone(),
@@ -599,8 +599,14 @@ async fn usage_updates_include_turn_and_session_totals_and_replay_the_latest_sna
     let id = runner.create_session(&options).await.unwrap();
     options.thread_id = Some(id.clone());
     let mut agent = Agent {
-        options: TestArgs::parse_from(["agk acp", "--session-root", "sessions", "--model", model])
-            .session,
+        options: TestArgs::parse_from([
+            "snout acp",
+            "--session-root",
+            "sessions",
+            "--model",
+            model,
+        ])
+        .session,
         initialized: true,
         sessions: HashMap::from([(
             id.clone(),
@@ -770,7 +776,7 @@ async fn image_prompts_reach_vision_models_and_survive_a_switch_to_text() {
     options.thread_id = Some(id.clone());
     let mut agent = Agent {
         options: TestArgs::parse_from([
-            "agk acp",
+            "snout acp",
             "--session-root",
             "sessions",
             "--model",
@@ -1201,7 +1207,7 @@ await group("A", [task(1, "local/default", "low")])
     let session_id = runner.create_session(&options).await.unwrap();
     options.thread_id = Some(session_id.clone());
     let agent = Agent {
-        options: TestArgs::parse_from(["agk acp", "--session-root", "sessions"]).session,
+        options: TestArgs::parse_from(["snout acp", "--session-root", "sessions"]).session,
         initialized: true,
         sessions: HashMap::from([(
             session_id.clone(),
@@ -1346,7 +1352,7 @@ async fn a_goal_carries_the_turn_on_until_it_holds_then_clears_and_replays() {
     let id = runner.create_session(&options).await.unwrap();
     options.thread_id = Some(id.clone());
     let mut agent = Agent {
-        options: TestArgs::parse_from(["agk acp", "--session-root", "sessions"]).session,
+        options: TestArgs::parse_from(["snout acp", "--session-root", "sessions"]).session,
         initialized: true,
         sessions: HashMap::from([(
             id.clone(),
@@ -1789,7 +1795,7 @@ async fn agent_on(
     let id = runner.create_session(&options).await.unwrap();
     options.thread_id = Some(id.clone());
     let agent = Agent {
-        options: TestArgs::parse_from(["agk acp", "--session-root", "sessions"]).session,
+        options: TestArgs::parse_from(["snout acp", "--session-root", "sessions"]).session,
         initialized: true,
         sessions: HashMap::from([(
             id.clone(),
@@ -2138,7 +2144,7 @@ async fn a_goal_that_outgrows_the_session_becomes_a_plan_from_its_work() {
     );
     assert!(
         !git_out(&repo, &["ls-tree", "-r", "--name-only", &hand_off.base]).contains(".agenkitty"),
-        "agk's own files stay out of it"
+        "Snout's own files stay out of it"
     );
     assert_eq!(git_out(&repo, &["rev-parse", "HEAD"]), head);
     assert!(git_out(&repo, &["status", "--porcelain"]).contains("?? jitter.txt"));

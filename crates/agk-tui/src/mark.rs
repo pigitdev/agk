@@ -5,7 +5,7 @@ use ratatui::{
 
 use crate::surface;
 
-// The AGK mark: a 14 × 8 pixel snout with two nostrils cut out. Each terminal
+// The Snout mark: a 14 × 8 pixel snout with two nostrils cut out. Each terminal
 // cell draws two pixels stacked in half blocks, so the pixels stay square. Half
 // a blank row above and below centers the mark on the text beside it.
 const PIXELS: [&str; 8] = [

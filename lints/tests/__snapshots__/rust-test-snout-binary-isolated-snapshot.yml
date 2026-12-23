@@ -1,0 +1,44 @@
+id: rust-test-snout-binary-isolated
+snapshots:
+  async fn run() { tokio::process::Command::new(env!("CARGO_BIN_EXE_snout")).env_clear().env("SNOUT_MODELS_DEV", "0"); }:
+    labels:
+    - source: tokio::process::Command::new(env!("CARGO_BIN_EXE_snout"))
+      style: primary
+      start: 17
+      end: 74
+    - source: tokio::process::Command::new
+      style: secondary
+      start: 17
+      end: 45
+    - source: (env!("CARGO_BIN_EXE_snout"))
+      style: secondary
+      start: 45
+      end: 74
+  fn launch() { std::process::Command::new(SNOUT).env("SNOUT_CACHE_DIR", dir); }:
+    labels:
+    - source: std::process::Command::new(SNOUT)
+      style: primary
+      start: 14
+      end: 47
+    - source: std::process::Command::new
+      style: secondary
+      start: 14
+      end: 40
+    - source: (SNOUT)
+      style: secondary
+      start: 40
+      end: 47
+  fn snout() -> Command { Command::new(env!("CARGO_BIN_EXE_snout")) }:
+    labels:
+    - source: Command::new(env!("CARGO_BIN_EXE_snout"))
+      style: primary
+      start: 24
+      end: 65
+    - source: Command::new
+      style: secondary
+      start: 24
+      end: 36
+    - source: (env!("CARGO_BIN_EXE_snout"))
+      style: secondary
+      start: 36
+      end: 65

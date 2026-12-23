@@ -2,7 +2,7 @@
 //!
 //! Each workspace keeps its sessions in a store of its own; the summary reads
 //! the workspace's store and every other store on the user's list, so a
-//! session counts wherever it ran, `agk run` included.
+//! session counts wherever it ran, `snout run` included.
 //!
 //! Sessions store cumulative usage snapshots. Each snapshot's difference from
 //! the one before it is what that stretch of the session used, so the summary

@@ -2,7 +2,7 @@
 //! plan's own logic doesn't depend on any one of them.
 //!
 //! A plan only ever asks for an agent turn: work in this folder, under this
-//! profile, on this model, with these instructions and this prompt. agk's
+//! profile, on this model, with these instructions and this prompt. Snout's
 //! own agent loop is one [`AgentHarness`]; a host can add others, such as a
 //! coding agent it drives through its own session harness, and choose one by
 //! the model a task names. Checks go through a [`Checker`] the same way.

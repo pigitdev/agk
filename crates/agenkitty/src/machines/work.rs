@@ -6,12 +6,12 @@
 //! travel as Git objects over the user's own `ssh`: a snapshot with no
 //! history and no name on it, holding what Git tracks and what it doesn't
 //! ignore. No Git credential leaves this computer, and nothing the machine
-//! sends back can land in agk's own files or outside the folder.
+//! sends back can land in Snout's own files or outside the folder.
 //!
 //! On the machine, under the folder the user gave it:
 //!
 //! ```text
-//! <folder>/<plan>/.agk-plan               marks the folder as agk's
+//! <folder>/<plan>/.agk-plan               marks the folder as Snout's
 //! <folder>/<plan>/.agk-plan-active.<pid>  a command that runs now
 //! <folder>/<plan>/cache/                  stays between the plan's tasks
 //! <folder>/<plan>/<copy>/                 one task's files, or the checks'
@@ -96,7 +96,7 @@ impl std::fmt::Debug for RemoteCopy {
     }
 }
 
-/// A name agk makes for a folder on a machine.
+/// A name Snout makes for a folder on a machine.
 fn check_name(name: &str) -> Result<()> {
     ensure!(
         !name.is_empty()
@@ -126,7 +126,7 @@ fn find_plan(folder: &str, plan: &str) -> String {
     )
 }
 
-/// Take a plan's folder away from a machine. A folder without agk's mark in
+/// Take a plan's folder away from a machine. A folder without Snout's mark in
 /// it stays.
 pub async fn remove_plan(ssh: &SystemSshRunner, spec: &MachineSpec, plan: &str) -> Result<()> {
     check_name(plan)?;
@@ -200,7 +200,7 @@ impl RemoteCopy {
         lost.into()
     }
 
-    /// Folders of agk's own that neither go nor come back, besides the one
+    /// Folders of Snout's own that neither go nor come back, besides the one
     /// at the worktree's top.
     fn own(&self) -> Vec<PathBuf> {
         if self.prefix.as_os_str().is_empty() {
@@ -517,7 +517,7 @@ impl SystemSshRunner {
         env
     }
 
-    /// `ssh` with agk's options as a shell command, for git to add the host
+    /// `ssh` with Snout's options as a shell command, for git to add the host
     /// and what to run there.
     fn command_line(&self, target: &ParsedHostTarget) -> String {
         let mut line = shell_quote(self.program());

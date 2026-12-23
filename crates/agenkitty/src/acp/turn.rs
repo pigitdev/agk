@@ -240,7 +240,7 @@ impl Turn {
                     return rpc::error(
                         self.request_id,
                         -32603,
-                        "AGK returned an unknown stop reason",
+                        "Snout returned an unknown stop reason",
                     );
                 }
             },
@@ -251,7 +251,7 @@ impl Turn {
                         "data":{"kind":failure, "retryable":failure.retryable() && self.calls.is_empty()}
                     }})
                 } else {
-                    rpc::error(self.request_id, -32603, "AGK turn failed")
+                    rpc::error(self.request_id, -32603, "Snout turn failed")
                 };
                 if let Some(detail) = self.failure_detail {
                     frame["error"]["data"]["detail"] = json!(detail);

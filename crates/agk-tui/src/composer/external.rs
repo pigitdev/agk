@@ -34,7 +34,7 @@ pub(crate) fn edit_file(path: &Path, workspace: &Path) -> Result<()> {
 pub(crate) fn edit(draft: &str, workspace: &Path) -> Result<String> {
     let (program, arguments) = resolve_editor()?;
     let mut draft_file = tempfile::Builder::new()
-        .prefix("agk-draft-")
+        .prefix("snout-draft-")
         .suffix(".md")
         .tempfile()?;
     draft_file.write_all(draft.as_bytes())?;

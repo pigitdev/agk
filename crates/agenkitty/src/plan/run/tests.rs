@@ -1,4 +1,4 @@
-//! Plan runs end to end, on a temporary git repository, with agk's own
+//! Plan runs end to end, on a temporary git repository, with Snout's own
 //! harness over the mock provider.
 
 mod adding;
@@ -78,7 +78,7 @@ struct Fixture {
     _dir: tempfile::TempDir,
     repo: PathBuf,
     worktrees: PathBuf,
-    /// Where agk keeps the plans it trusts.
+    /// Where Snout keeps the plans it trusts.
     trust: PathBuf,
     /// The person's machines, when a test has any.
     machines: Option<super::PlanMachines>,
@@ -151,7 +151,7 @@ fn provider(task_two_fails: bool) -> MockProvider {
     provider
 }
 
-/// agk's runners over the mock provider, saving threads with the main
+/// Snout's runners over the mock provider, saving threads with the main
 /// workspace's sessions.
 struct MockRunners {
     provider: MockProvider,
@@ -510,7 +510,7 @@ async fn a_plan_has_one_run_at_a_time() {
         .err()
         .expect("a second run is refused");
     assert!(
-        error.to_string().contains("running in another agk"),
+        error.to_string().contains("running in another Snout"),
         "{error}"
     );
 }

@@ -1,4 +1,4 @@
-//! agk's own agent loop as an [`AgentHarness`]: a thread of the session the
+//! Snout's own agent loop as an [`AgentHarness`]: a thread of the session the
 //! work belongs to, with the session's provider and tools rooted at the
 //! turn's folder, and whatever it would ask the person sent as a question.
 
@@ -27,7 +27,7 @@ use agenkitty_run::{
 /// agent there runs under the same rules as the session.
 const SETTINGS: [&str; 2] = ["config.toml", "instructions.md"];
 
-/// Gives agk's harness a runner rooted at a folder: the session's provider,
+/// Gives Snout's harness a runner rooted at a folder: the session's provider,
 /// tools and settings, with that folder as the workspace, and `machine.run`
 /// for the machine its turn has.
 pub(crate) trait Runners: Send + Sync {
@@ -254,7 +254,7 @@ fn copy_settings(workspace: &Path, root: &Path) -> Result<()> {
         let target = to.join(name);
         if linked(&to) || linked(&target) {
             bail!(
-                "{} is a symbolic link; agk won't copy settings through it",
+                "{} is a symbolic link; Snout won't copy settings through it",
                 target.display()
             );
         }

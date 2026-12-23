@@ -1420,7 +1420,7 @@ fn render_footer(
         FooterMode::Drafting { has_error: false } => vec![("^/", switch_label)],
         FooterMode::Recipes { missing } => {
             let mut keys = if missing {
-                vec![("⏎", "ask agk")]
+                vec![("⏎", "ask Snout")]
             } else {
                 vec![("e", "edit in $EDITOR")]
             };

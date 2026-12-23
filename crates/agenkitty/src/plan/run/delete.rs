@@ -28,7 +28,7 @@ pub struct Deleted {
 
 /// Delete the plan `slug` of `workspace`. `lock` shows no run holds it.
 ///
-/// On a machine, only a folder agk marked as this plan's goes, whatever the
+/// On a machine, only a folder Snout marked as this plan's goes, whatever the
 /// log says.
 pub(super) async fn delete(
     workspace: &Path,
@@ -128,7 +128,7 @@ async fn remove_branches(repo: &Path, slug: &str) -> Result<Vec<String>> {
     }
     let mut kept = Vec::new();
     for (branch, has_work) in own {
-        // A branch checked out where agk can't take it stays too.
+        // A branch checked out where Snout can't take it stays too.
         if has_work || git::git(repo, &["branch", "-D", &branch]).await.is_err() {
             kept.push(branch);
         }

@@ -7,7 +7,7 @@ use agk_anthropic::{AnthropicModelSource, DEFAULT_ANTHROPIC_VERSION};
 use agk_oai::GeminiModelSource;
 use agk_primitives::SecretString;
 
-use super::{ProviderArg, ProviderEnvFile, ProviderOptions};
+use super::{ProviderArg, ProviderEnvFile, ProviderOptions, names};
 
 pub(super) const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
@@ -146,12 +146,12 @@ pub(super) fn build(
 
 /// Models.dev fills in what a provider's own model list leaves out, such as
 /// Qwen's context sizes and reasoning levels. It is on unless the host turns
-/// it off with `--no-models-dev` or `AGK_MODELS_DEV=0`.
+/// it off with `--no-models-dev` or `SNOUT_MODELS_DEV=0`.
 fn models_dev(options: &ProviderOptions) -> bool {
     !options.no_models_dev
         && !matches!(
-            std::env::var("AGK_MODELS_DEV").as_deref(),
-            Ok("0" | "false" | "off" | "no")
+            setting("MODELS_DEV").as_deref(),
+            Some("0" | "false" | "off" | "no")
         )
 }
 
@@ -159,22 +159,26 @@ fn models_dev(options: &ProviderOptions) -> bool {
 /// every 15 minutes and served unchanged (`infra/models-mirror`).
 const MIRROR_URL: &str = "https://models.agenkitty.com/api.json";
 
-/// The model catalogue: `--models-url`, else `AGK_MODELS_URL`, else
+/// The model catalogue: `--models-url`, else `SNOUT_MODELS_URL`, else
 /// Agenkitty's mirror of Models.dev.
 fn catalogue_url(options: &ProviderOptions) -> String {
     options
         .models_url
         .clone()
-        .or_else(|| std::env::var("AGK_MODELS_URL").ok())
+        .or_else(|| setting("MODELS_URL"))
         .filter(|url| !url.trim().is_empty())
         .unwrap_or_else(|| MIRROR_URL.to_owned())
+}
+
+fn setting(name: &str) -> Option<String> {
+    names::variable(name)?.into_string().ok()
 }
 
 fn provider_limits(options: &ProviderOptions) -> bool {
     options.provider_limits
         || matches!(
-            std::env::var("AGK_PROVIDER_LIMITS").as_deref(),
-            Ok("1" | "true" | "on" | "yes")
+            setting("PROVIDER_LIMITS").as_deref(),
+            Some("1" | "true" | "on" | "yes")
         )
 }
 
@@ -182,11 +186,7 @@ fn price_path(options: &ProviderOptions) -> Option<PathBuf> {
     options
         .model_prices
         .clone()
-        .or_else(|| {
-            std::env::var_os("AGK_MODEL_PRICES")
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from)
-        })
+        .or_else(|| names::variable("MODEL_PRICES").map(PathBuf::from))
         .or_else(|| {
             let config = super::preferences::config_directory()?;
             ["prices.toml", "prices.json"]
@@ -213,21 +213,17 @@ fn safe_endpoint(base: &str, key: Option<&SecretString>) -> bool {
 
 fn cache_directory() -> Option<PathBuf> {
     use std::env::var_os;
-    if let Some(path) = var_os("AGK_CACHE_DIR").filter(|path| !path.is_empty()) {
+    if let Some(path) = names::variable("CACHE_DIR") {
         return Some(path.into());
     }
     if cfg!(windows) {
-        return Some(
-            PathBuf::from(var_os("LOCALAPPDATA")?)
-                .join("agk")
-                .join("cache"),
-        );
+        return Some(names::folder(Path::new(&var_os("LOCALAPPDATA")?)).join("cache"));
     }
     var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
-        .map(|root| root.join("agk"))
+        .map(|root| names::folder(&root))
 }
 
 fn cache_path(provider: ProviderArg, base: &str) -> Option<PathBuf> {

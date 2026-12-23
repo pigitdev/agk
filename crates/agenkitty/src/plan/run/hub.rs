@@ -1,4 +1,4 @@
-//! The plan runs going in this agk. They run apart from any connection:
+//! The plan runs going in this Snout. They run apart from any connection:
 //! each connection hears how all of them go, and any can pause or stop one,
 //! answer its cards, or delete a plan that isn't running.
 
@@ -21,7 +21,7 @@ pub(crate) struct PlanRuns(Arc<Mutex<Hub>>);
 #[derive(Default)]
 struct Hub {
     running: HashMap<PathBuf, RunControl>,
-    /// Locks of runs that ended here, kept so carrying one on in this agk
+    /// Locks of runs that ended here, kept so carrying one on in this Snout
     /// never races a child process that still holds the file for a moment.
     held: HashMap<PathBuf, RunLock>,
     statuses: HashMap<PathBuf, PlanRunStatus>,
@@ -56,7 +56,7 @@ impl PlanRuns {
         self.hub().running.contains_key(&key(workspace, slug))
     }
 
-    /// The last state this agk knows of the run.
+    /// The last state this Snout knows of the run.
     pub(crate) fn status(&self, workspace: &Path, slug: &str) -> Option<PlanRunStatus> {
         self.hub().statuses.get(&key(workspace, slug)).cloned()
     }

@@ -1,4 +1,4 @@
-//! The ACP v1 stdio agent backed by the native AGK session runner.
+//! The ACP v1 stdio agent backed by the native Snout session runner.
 
 mod agent;
 mod approvals;

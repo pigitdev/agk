@@ -47,7 +47,7 @@ impl ProjectContext {
 
     pub fn system_prompt(&self) -> Result<String> {
         let mut parts = Vec::new();
-        parts.push("You are Agenkitty, a local agent framework running on AGK.".to_string());
+        parts.push("You are Snout, PiGit's coding agent.".to_string());
         if let Some(path) = &self.agents_md {
             parts.push(read_instruction_file(path)?);
         }

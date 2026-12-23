@@ -88,38 +88,48 @@ deps:
     if offenders:
         sys.exit("Unexpected Pocopine dependencies: " + ", ".join(offenders))
 
-# Run the agk CLI from source: `just run models --provider qwen`.
+# Run the snout CLI from source: `just run models --provider qwen`.
 run *args:
-    cargo run --locked -p agenkitty --bin agk -- "$@"
+    cargo run --locked -p agenkitty --bin snout -- "$@"
 
 # Open the TUI from source in a workspace (default: this one).
 tui path=".":
-    cargo run --locked -p agenkitty --bin agk -- tui --path {{quote(path)}}
+    cargo run --locked -p agenkitty --bin snout -- tui --path {{quote(path)}}
 
-# Install agk from this checkout into ~/.cargo/bin, or $CARGO_INSTALL_ROOT/bin. `just install dist` builds it the way releases are built.
+# Install snout from this checkout into ~/.cargo/bin, or $CARGO_INSTALL_ROOT/bin, with `agk`, its old name, as a link to it. `just install dist` builds it the way releases are built.
 install profile="release":
-    cargo install --locked --force --path crates/agenkitty --bin agk --profile {{profile}}
-    @echo "Installed $(command -v agk || echo agk): $(agk --version 2>/dev/null || echo 'add the install folder to PATH')"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo install --locked --force --path crates/agenkitty --bin snout --profile {{profile}}
+    bin="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin"
+    ln -sfn snout "$bin/agk"
+    echo "Installed $("$bin/snout" --version) in $bin"
+    command -v snout > /dev/null || echo "Add $bin to PATH to run it"
 
-# Remove the agk that `just install` put in place.
+# Remove the snout that `just install` put in place, and its `agk` link.
 uninstall:
-    cargo uninstall agenkitty --bin agk
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo uninstall agenkitty --bin snout
+    old="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/agk"
+    if [[ "$(readlink "$old" || true)" == snout ]]; then rm "$old"; fi
 
 # Print the workspace version that a release tag must match.
 version:
     @sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\(.*\)"/\1/p;}' Cargo.toml
 
-# Build agk for a target with the dist profile and pack it in dist/.
+# Build snout for a target with the dist profile and pack it in dist/.
 package target=host:
     #!/usr/bin/env bash
     set -euo pipefail
     version="$(just version)"
-    cargo build --locked --profile dist -p agenkitty --bin agk --target {{target}}
-    name="agk-v${version}-{{target}}"
+    cargo build --locked --profile dist -p agenkitty --bin snout --target {{target}}
+    name="snout-v${version}-{{target}}"
     stage="target/package/${name}"
     rm -rf "$stage"
     mkdir -p "$stage" dist
-    cp "target/{{target}}/dist/agk" README.md LICENSE-MIT LICENSE-APACHE "$stage/"
+    cp "target/{{target}}/dist/snout" README.md LICENSE-MIT LICENSE-APACHE "$stage/"
+    ln -s snout "$stage/agk"
     tar -C target/package -czf "dist/${name}.tar.gz" "$name"
     (cd dist && shasum -a 256 "${name}.tar.gz" > "${name}.tar.gz.sha256")
     echo "dist/${name}.tar.gz"

@@ -124,13 +124,13 @@ impl Client {
                     "initialize",
                     json!({
                         "protocolVersion": 1,
-                        "clientInfo": {"name": "agk-tui"},
+                        "clientInfo": {"name": "snout-tui"},
                         "clientCapabilities": {"_meta": {(USAGE_CAPABILITY): true, (STEER_CAPABILITY): true, (SESSION_TITLE_META): true, (agk_core::stream::TURN_REPLAY_META): true}}
                     }),
                 )
                 .await?;
             let init = client.result(initialize, |_| {}).await?;
-            ensure!(init["protocolVersion"] == 1, "AGK ACP v1 is required");
+            ensure!(init["protocolVersion"] == 1, "Snout ACP v1 is required");
             client.supports_steering = init["agentCapabilities"]["_meta"][STEER_CAPABILITY] == true;
 
             let workspace = workspace
@@ -148,7 +148,7 @@ impl Client {
             let result = client.result(open, &mut replay).await?;
             client.session = thread
                 .or_else(|| result["sessionId"].as_str())
-                .context("AGK did not return a session ID")?
+                .context("Snout did not return a session ID")?
                 .to_owned();
             client.update_config(&result);
             if thread.is_none() {
@@ -164,7 +164,7 @@ impl Client {
             Ok(client)
         })
         .await
-        .context("AGK session setup timed out")?
+        .context("Snout session setup timed out")?
     }
 
     pub async fn catalog(&mut self, kind: &str) -> Result<u64> {
@@ -292,7 +292,7 @@ impl Client {
     pub async fn receive(&mut self) -> Result<Value> {
         // No size cap: a replayed session can hold large images.
         let count = self.reader.read_until(b'\n', &mut self.frame).await?;
-        ensure!(count > 0, "AGK session disconnected");
+        ensure!(count > 0, "Snout session disconnected");
         ensure!(self.frame.ends_with(b"\n"), "Invalid ACP frame");
         let frame = serde_json::from_slice(&self.frame).context("Invalid ACP response");
         self.frame.clear();
@@ -336,7 +336,7 @@ impl Client {
             self.result(id, |_| {}).await
         })
         .await
-        .context("AGK session command timed out")?
+        .context("Snout session command timed out")?
     }
 
     pub fn update_title(&mut self, frame: &Value) {
@@ -486,7 +486,7 @@ fn read_usage(frame: &Value) -> Option<SessionUsage> {
     }
 }
 
-/// A goal check from agk, as the transcript update it shows as.
+/// A goal check from Snout, as the transcript update it shows as.
 /// The plan that carries the goal, from a result's `_meta`.
 pub(crate) fn goal_plan(meta: &Value) -> Option<String> {
     meta[SESSION_GOAL_OWNER_META]["plan"]

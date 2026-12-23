@@ -1629,7 +1629,7 @@ fn file_rows(files: &mut [FileDiff], width: usize) -> Vec<Line<'static>> {
 fn user_rows(text: &str, width: usize, content_width: usize) -> (Vec<Line<'static>>, Vec<RowCopy>) {
     let style = surface::prompt_style(true);
     // Codex's history_cell/messages.rs wraps the prompt body before adding
-    // the gutter and background padding. AGK user turns are ACP text blocks.
+    // the gutter and background padding. Snout user turns are ACP text blocks.
     let wrap_options =
         RtOptions::new(content_width).wrap_algorithm(textwrap::WrapAlgorithm::FirstFit);
     let draft = text

@@ -122,7 +122,7 @@ impl PlanPane {
             ));
         }
         // The file is read again and edited as text, so changes made outside
-        // agk and the person's own layout stay.
+        // Snout and the person's own layout stay.
         let path = entry.path.clone();
         let message = match answer_question(&path, question, choice, "You") {
             Ok(()) => "Answer recorded in the plan file".to_owned(),

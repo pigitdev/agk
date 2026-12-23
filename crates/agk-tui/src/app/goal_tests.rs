@@ -1,4 +1,4 @@
-//! `/goal` in the TUI: the command, agk's answer, and each check in the
+//! `/goal` in the TUI: the command, Snout's answer, and each check in the
 //! transcript and the status line.
 
 use agk_core::stream::{SESSION_GOAL_EVENT, SESSION_GOAL_META};
@@ -189,7 +189,7 @@ async fn a_goal_on_a_plan_shows_how_the_plan_goes_and_leaves_with_it() {
         "{rows:#?}"
     );
 
-    // Another goal waits until this one is cleared; nothing goes to agk.
+    // Another goal waits until this one is cleared; nothing goes to Snout.
     app.goal_command("tests pass").await.unwrap();
     assert_eq!(app.goal_request, None);
     let (rows, _) = render_text(&mut app, 120, 24);

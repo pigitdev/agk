@@ -53,13 +53,13 @@ pub(super) fn permission(client: &Client) -> Option<(&'static str, Tone)> {
     }
 }
 
-/// What the permission mode lets AGK do, in one plain line.
+/// What the permission mode lets Snout do, in one plain line.
 pub(super) fn permission_meaning(client: &Client) -> &'static str {
     match client.selected("tools").and_then(|value| value.as_str()) {
         Some("auto") => "edits in this workspace run without asking",
-        Some("configured" | "manual") => "AGK asks before edits and commands",
-        Some("read-only") => "AGK reads files and never edits them",
-        Some("none") => "AGK answers without using tools",
+        Some("configured" | "manual") => "Snout asks before edits and commands",
+        Some("read-only") => "Snout reads files and never edits them",
+        Some("none") => "Snout answers without using tools",
         _ => "",
     }
 }

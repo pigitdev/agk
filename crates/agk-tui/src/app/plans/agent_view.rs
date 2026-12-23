@@ -1,6 +1,6 @@
 //! One of a plan's agents, read from the Run view: `⏎` opens the agent the
 //! run is most about, a click on a task opens its agent, and Esc goes back.
-//! agk sends the agent's thread as the frames loading it would replay; it
+//! Snout sends the agent's thread as the frames loading it would replay; it
 //! is read again whenever the run changes, so a working agent stays current.
 
 use std::path::Path;
@@ -31,7 +31,7 @@ pub(crate) struct AgentView {
     pub transcript: Transcript,
     /// Rows up from the end; 0 follows the end.
     pub back: usize,
-    /// The request for its thread, until agk answers.
+    /// The request for its thread, until Snout answers.
     pub request: Option<u64>,
     /// The run changed while a request was out, so read it again after.
     pub stale: bool,
@@ -178,7 +178,7 @@ impl PlanPane {
         }
     }
 
-    /// agk's answer with the agent's thread. True when `frame` was it.
+    /// Snout's answer with the agent's thread. True when `frame` was it.
     pub(crate) fn agent_answered(&mut self, frame: &Value, workspace: &Path, theme: Theme) -> bool {
         let Some(agent) = self.agent.as_mut() else {
             return false;

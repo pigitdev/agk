@@ -15,7 +15,7 @@ const SERVICE: &str = "io.github.pigitdev.agk.provider";
 const MAX_KEY_BYTES: usize = 4096;
 const UNAVAILABLE: &str = "System keyring is unavailable. Unlock it or use the provider's environment variable or --env-file.";
 
-/// Where AGK saves keys on this computer: the system keyring, or its own
+/// Where Snout saves keys on this computer: the system keyring, or its own
 /// key file when the computer has no keyring, such as a server over SSH.
 pub(super) enum KeyPlace {
     Keyring,
@@ -42,7 +42,7 @@ impl KeyPlace {
     }
 }
 
-/// AGK credentials belong to a provider and the endpoint that receives them.
+/// Snout credentials belong to a provider and the endpoint that receives them.
 pub(super) struct Scope(String);
 
 impl Scope {
@@ -104,7 +104,7 @@ impl Scope {
         if let Some(key) = &key {
             ensure!(
                 valid_key(key.expose()),
-                "The saved API key is invalid. Replace it in /accounts or with agk auth set."
+                "The saved API key is invalid. Replace it in /accounts or with snout auth set."
             );
         }
         Ok(key)
@@ -231,7 +231,7 @@ fn read_key() -> Result<SecretString> {
     let input = io::stdin();
     ensure!(
         !input.is_terminal(),
-        "Use /accounts for masked entry, or pipe the API key to agk auth set."
+        "Use /accounts for masked entry, or pipe the API key to snout auth set."
     );
     let mut raw = Zeroizing::new(String::with_capacity(MAX_KEY_BYTES + 3));
     input

@@ -30,7 +30,7 @@ impl Mode {
             print_help()?;
             return Ok(None);
         }
-        Ok(Cli::try_parse_from(["agk", self.name()])?.command)
+        Ok(Cli::try_parse_from(["snout", self.name()])?.command)
     }
 }
 
@@ -43,7 +43,7 @@ pub(super) fn interactive() -> bool {
 pub(super) fn choose(force: bool) -> Result<Option<Command>> {
     ensure!(
         interactive(),
-        "agk launcher requires an interactive terminal"
+        "snout launcher requires an interactive terminal"
     );
     let config = preferences::config_directory();
     let preference = config.as_ref().map(|root| root.join("launch-mode"));
@@ -85,7 +85,7 @@ pub(super) fn choose(force: bool) -> Result<Option<Command>> {
     let mode = MODES[selected];
     if remember && let Some(path) = preference {
         preferences::save(&path, format!("{}\n", mode.name()).as_bytes())
-            .context("Save AGK launcher preference")?;
+            .context("Save Snout launcher preference")?;
     }
 
     mode.command()
@@ -95,6 +95,6 @@ fn load(path: &Path) -> Result<Option<Mode>> {
     match fs::read_to_string(path) {
         Ok(value) => Ok(MODES.into_iter().find(|mode| mode.name() == value.trim())),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).context("Read AGK launcher preference"),
+        Err(error) => Err(error).context("Read Snout launcher preference"),
     }
 }

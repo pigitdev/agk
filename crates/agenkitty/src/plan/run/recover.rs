@@ -337,7 +337,7 @@ fn recovery_prompt(plan: &Plan, failing: &Failing, limits: &Limits) -> String {
          Decide one of these:\n\
          - retry: run it again from a fresh thread, with a brief that fixes what went wrong, \
          on one of those models, at an effort within the limit. End the brief with a \
-         sentence that starts \"Done when\". Its \"Eval:\" lines, the commands agk runs on \
+         sentence that starts \"Done when\". Its \"Eval:\" lines, the commands Snout runs on \
          its commit, stay as they are: leave them out.\n\
          - replan: the task can't work as the plan has it, and the plan's other tasks need \
          to change too.\n\

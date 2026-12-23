@@ -1,4 +1,4 @@
-//! `/goal`: what the session works toward until it holds. agk checks it
+//! `/goal`: what the session works toward until it holds. Snout checks it
 //! with a model each time the agent is about to stop, and carries the turn
 //! on with what is missing; each check shows in the transcript.
 //!
@@ -44,7 +44,7 @@ impl App<'_> {
             return Ok(());
         }
         if CLEAR.contains(&goal.to_ascii_lowercase().as_str()) {
-            // agk stops the plan that carries it.
+            // Snout stops the plan that carries it.
             let id = client.configure("goal", json!("")).await?;
             self.goal_request = Some(id);
             return Ok(());
@@ -55,7 +55,7 @@ impl App<'_> {
         }
         let id = client.configure("goal", json!(goal)).await?;
         self.goal_request = Some(id);
-        // agk reads requests in order, so the turn starts with the goal set.
+        // Snout reads requests in order, so the turn starts with the goal set.
         let draft = PromptDraft {
             text: format!("Work until this holds: {goal}"),
             tray: std::mem::take(&mut self.tray),
@@ -67,7 +67,7 @@ impl App<'_> {
         Ok(())
     }
 
-    /// agk's answer to setting or clearing the goal. True when `frame` was it.
+    /// Snout's answer to setting or clearing the goal. True when `frame` was it.
     pub(super) fn goal_answered(&mut self, frame: &Value) -> bool {
         if self.goal_request.is_none() || frame["id"].as_u64() != self.goal_request {
             return false;
@@ -101,7 +101,7 @@ impl App<'_> {
         true
     }
 
-    /// A goal check from agk, as it happened, or the end of the plan that
+    /// A goal check from Snout, as it happened, or the end of the plan that
     /// carried the goal.
     pub(super) fn goal_checked(&mut self, params: &Value) {
         let Some(client) = self.client.as_mut() else {

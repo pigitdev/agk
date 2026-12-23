@@ -317,7 +317,7 @@ pub(super) struct Setup {
 
 impl TaskProgress {
     /// How many tries its agent has had: a retry after a failure is a new
-    /// try, but carrying on after agk stopped is not.
+    /// try, but carrying on after Snout stopped is not.
     pub(super) fn tries(&self) -> u32 {
         self.runs.min(self.failures + 1)
     }
@@ -855,7 +855,7 @@ mod tests {
         let one = &progress.tasks[&1];
         assert_eq!((one.failures, one.failed), (1, false));
         assert_eq!(one.tries(), 2, "the retry after its failure");
-        // Carried on after agk stopped: still its first try.
+        // Carried on after Snout stopped: still its first try.
         let carried = TaskProgress {
             runs: 2,
             ..TaskProgress::default()

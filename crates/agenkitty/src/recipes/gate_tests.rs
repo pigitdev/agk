@@ -9,7 +9,7 @@ const FILE: &str = "[test]\ndefault = [\"just test\"]\n";
 
 fn repository(text: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("a folder");
-    std::fs::create_dir(dir.path().join(".agenkitty")).expect("agk's folder");
+    std::fs::create_dir(dir.path().join(".agenkitty")).expect("Snout's folder");
     std::fs::write(dir.path().join(RECIPES_FILE), text).expect("the recipes");
     dir
 }

@@ -1,5 +1,5 @@
 //! `plan.write`: the one change a planning session can make (RFC-123). It
-//! writes the session's plan draft, after agk checks that the plan reads and
+//! writes the session's plan draft, after Snout checks that the plan reads and
 //! its script runs as written. It is offered only on planning turns.
 
 use std::path::PathBuf;
@@ -55,7 +55,7 @@ impl AiTool for PlanWriteTool {
         ToolDescriptor::new(
             PLAN_WRITE_TOOL,
             "Write the plan draft: the whole plan document and the whole script. Each call \
-             replaces the session's draft. agk checks both first and says what is wrong. \
+             replaces the session's draft. Snout checks both first and says what is wrong. \
              Nothing runs until the person starts the plan.",
         )
         .side_effecting()

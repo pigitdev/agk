@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::preferences;
 
-const HEADER: &str = "# Accounts added in AGK's /accounts. Keys are kept in the system keyring, \
+const HEADER: &str = "# Accounts added in Snout's /accounts. Keys are kept in the system keyring, \
 or in keys.toml on a computer without one, under each account's id, not in this file.\n\n";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,7 +30,7 @@ struct AccountsFile {
     accounts: Vec<SavedAccount>,
 }
 
-/// The saved accounts. A missing file has none; a file AGK cannot read is an
+/// The saved accounts. A missing file has none; a file Snout cannot read is an
 /// error, so it is never overwritten by mistake.
 pub(super) fn load(path: &Path) -> Result<Vec<SavedAccount>> {
     let text = match fs::read_to_string(path) {
@@ -45,7 +45,7 @@ pub(super) fn load(path: &Path) -> Result<Vec<SavedAccount>> {
     Ok(file.accounts)
 }
 
-/// Change the saved accounts under a lock, so two AGK windows do not lose
+/// Change the saved accounts under a lock, so two Snout windows do not lose
 /// each other's changes.
 pub(super) fn update<T>(
     path: &Path,
@@ -53,7 +53,7 @@ pub(super) fn update<T>(
 ) -> Result<T> {
     let parent = path
         .parent()
-        .context("AGK accounts directory is required")?;
+        .context("Snout accounts directory is required")?;
     fs::create_dir_all(parent)?;
     let lock = fs::OpenOptions::new()
         .write(true)
@@ -100,7 +100,7 @@ mod tests {
         })?;
         assert!(id.starts_with("acc_") && id.len() == 10);
         let text = fs::read_to_string(&path)?;
-        assert!(text.starts_with("# Accounts added in AGK"));
+        assert!(text.starts_with("# Accounts added in Snout"));
         assert!(text.contains("[[account]]"));
         assert!(!text.to_ascii_lowercase().contains("key ="));
         let accounts = load(&path)?;

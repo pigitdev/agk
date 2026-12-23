@@ -1,4 +1,4 @@
-//! Plan runs as the pane keeps them: agk sends a run's whole state on every
+//! Plan runs as the pane keeps them: Snout sends a run's whole state on every
 //! change, and the pane keeps the last one of each plan of this workspace.
 
 use std::path::Path;
@@ -33,7 +33,7 @@ pub(super) fn same_workspace(sent: &str, workspace: &Path) -> bool {
 }
 
 impl PlanPane {
-    /// Take in a run's state from agk.
+    /// Take in a run's state from Snout.
     pub(crate) fn run_status(&mut self, workspace: &Path, status: PlanRunStatus) -> RunNews {
         if !same_workspace(&status.workspace, workspace) {
             return RunNews::None;

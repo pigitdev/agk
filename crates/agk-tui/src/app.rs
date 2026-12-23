@@ -85,10 +85,10 @@ pub struct Options {
     pub thread: Option<String>,
     pub accounts: Vec<Account>,
     pub initial_account: usize,
-    /// Where AGK saves keys when this computer has no system keyring, such
+    /// Where Snout saves keys when this computer has no system keyring, such
     /// as a server reached over SSH. `None` when keys go to the keyring.
     pub key_file: Option<PathBuf>,
-    /// Asks a provider whether it accepts a key before AGK saves it.
+    /// Asks a provider whether it accepts a key before Snout saves it.
     pub check_key: Option<Box<KeyChecker>>,
     /// The APIs `/accounts` can add accounts for. Empty hides adding.
     pub providers: Vec<ProviderKind>,
@@ -130,9 +130,9 @@ pub struct AppearancePreferences<'a> {
     pub save_side_pane_share: Option<&'a dyn Fn(f64) -> Result<()>>,
     /// Leave terminal mouse events to the terminal emulator.
     pub no_mouse: bool,
-    /// Ring the terminal bell when AGK needs attention while unfocused.
+    /// Ring the terminal bell when Snout needs attention while unfocused.
     pub notify_when_unfocused: bool,
-    /// AGK runs over SSH, where the system clipboard is the remote
+    /// Snout runs over SSH, where the system clipboard is the remote
     /// machine's, so copies ask the terminal to copy instead.
     pub remote_clipboard: bool,
     pub prompt_history: PromptHistory<'a>,
@@ -773,9 +773,9 @@ struct App<'a> {
     panel: Panel,
     permissions: VecDeque<Permission>,
     request: Option<(u64, RequestKind)>,
-    /// Setting or clearing the goal, until agk answers.
+    /// Setting or clearing the goal, until Snout answers.
     goal_request: Option<u64>,
-    /// Planning on or off, or starting the draft, until agk answers.
+    /// Planning on or off, or starting the draft, until Snout answers.
     planning_request: Option<(u64, planning::PlanningAsk)>,
     welcome_request: Option<u64>,
     welcome_sessions: Sessions,
@@ -1092,7 +1092,7 @@ impl<'a> App<'a> {
             title.push(status::title_spinner(elapsed));
             title.push(' ');
         }
-        title.push_str("AGK");
+        title.push_str("Snout");
         if let Some(client) = &self.client {
             let name = client.title.as_deref().unwrap_or(&client.session);
             title.push_str(" · ");
@@ -1804,7 +1804,7 @@ impl<'a> App<'a> {
         Ok(())
     }
 
-    /// Start with `account` the next time AGK starts.
+    /// Start with `account` the next time Snout starts.
     fn remember_account(&mut self, account: usize) {
         if let Some(store) = self.account_store
             && let Err(error) = store.select(account)
@@ -2249,14 +2249,14 @@ mod tests {
     #[test]
     fn the_tab_title_leads_with_a_turning_glyph_during_a_turn() {
         let mut app = test_app();
-        assert_eq!(app.terminal_title(), "AGK");
+        assert_eq!(app.terminal_title(), "Snout");
         app.request = Some((17, RequestKind::Prompt));
         app.turn_started_at = Some(Instant::now());
-        assert_eq!(app.terminal_title(), "◐ AGK");
+        assert_eq!(app.terminal_title(), "◐ Snout");
         app.turn_started_at = Instant::now().checked_sub(status::TITLE_FRAME * 2);
-        assert_eq!(app.terminal_title(), "◑ AGK");
+        assert_eq!(app.terminal_title(), "◑ Snout");
         app.request = None;
-        assert_eq!(app.terminal_title(), "AGK");
+        assert_eq!(app.terminal_title(), "Snout");
     }
 
     #[tokio::test]

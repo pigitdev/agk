@@ -1,6 +1,6 @@
 // Copyright 2025 OpenAI
 // SPDX-License-Identifier: Apache-2.0
-// Adapted for AGK. See THIRD_PARTY.md in this crate.
+// Adapted for Snout. See THIRD_PARTY.md in this crate.
 
 use ratatui::text::{Line, Span};
 

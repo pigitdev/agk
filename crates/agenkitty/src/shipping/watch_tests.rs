@@ -280,7 +280,7 @@ async fn a_paused_ship_carries_on_in_the_next_agk() -> Result<()> {
     let mut heard = next.listen();
     let still = next.resume(&repo.workspace, host);
     assert_eq!(still.len(), 1, "a paused ship waits for the person");
-    // The first agk lets go of it in a moment.
+    // The first Snout lets go of it in a moment.
     while next.pause(&repo.workspace, &status.id, host).is_err() {
         tokio::task::yield_now().await;
     }

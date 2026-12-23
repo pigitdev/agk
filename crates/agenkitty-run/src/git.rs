@@ -1,9 +1,9 @@
 //! The Git behind [`GitWorktrees`](crate::GitWorktrees): a run's branch, a
 //! worktree per task, the commits that take a task's work and a group's, and
-//! a snapshot of a session's work. agk pushes nothing, and never touches the
+//! a snapshot of a session's work. Snout pushes nothing, and never touches the
 //! user's own working tree.
 //!
-//! The few commands agk also needs outside a run, to find a repository and
+//! The few commands Snout also needs outside a run, to find a repository and
 //! clear up after a deleted plan, are public.
 
 use std::io::{Seek as _, Write as _};
@@ -12,13 +12,13 @@ use std::process::Stdio;
 
 use anyhow::{Context as _, Result, bail};
 
-/// Files of agk's own, never part of a plan's commits. A worktree gets a
+/// Files of Snout's own, never part of a plan's commits. A worktree gets a
 /// copy of the project's settings here, which isn't the plan's work.
 const OWN: &str = ":(top,exclude).agenkitty";
 
 /// Run git in `dir` and return what it printed, trimmed.
 ///
-/// Hooks are off: a worker could write a hook into its worktree, and agk's
+/// Hooks are off: a worker could write a hook into its worktree, and Snout's
 /// commit would run it outside the sandbox. Variables that would point git
 /// at another repository are removed, and git never asks for a password.
 pub async fn git(dir: &Path, args: &[&str]) -> Result<String> {
@@ -53,7 +53,7 @@ async fn output(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
 pub async fn work_base(workspace: &Path) -> Result<(String, bool)> {
     let (root, prefix) = locate(workspace).await?;
     let head = head(&root).await?;
-    // agk's own files, at the top and in the workspace.
+    // Snout's own files, at the top and in the workspace.
     let own_here = format!(":(top,exclude){}", prefix.join(".agenkitty").display());
     let index = git(&root, &["rev-parse", "--git-path", "agk-snapshot-index"]).await?;
     let index = root.join(index);
@@ -103,7 +103,7 @@ pub async fn work_base(workspace: &Path) -> Result<(String, bool)> {
 
 /// The files in the worktree at `dir` as they stand, as a commit with no
 /// parent: its tree, what git tracks and what it doesn't ignore, and no
-/// history. agk's own files and `leave_out`, folders from the worktree's
+/// history. Snout's own files and `leave_out`, folders from the worktree's
 /// top, stay out. The worktree and its index stay as they are.
 pub async fn snapshot(dir: &Path, leave_out: &[PathBuf]) -> Result<String> {
     // A copy of the worktree's own index knows which files are unchanged,
@@ -158,7 +158,7 @@ pub async fn snapshot(dir: &Path, leave_out: &[PathBuf]) -> Result<String> {
 }
 
 /// Make the change from commit `from` to commit `to` in the worktree at
-/// `dir`, but nothing in agk's own files or `leave_out`. All of it applies
+/// `dir`, but nothing in Snout's own files or `leave_out`. All of it applies
 /// or none does. Its index stays as it is.
 pub async fn apply_change(dir: &Path, from: &str, to: &str, leave_out: &[PathBuf]) -> Result<()> {
     let mut args = vec![
@@ -289,14 +289,14 @@ pub async fn locate(workspace: &Path) -> Result<(PathBuf, PathBuf)> {
 }
 
 /// The files of `workspace` that differ from the last commit, new ones
-/// included, from the workspace's own folder. agk's own files don't count.
+/// included, from the workspace's own folder. Snout's own files don't count.
 pub async fn uncommitted(workspace: &Path) -> Result<Vec<String>> {
     let mut files = uncommitted_with_own(workspace).await?;
     files.retain(|file| !Path::new(file).starts_with(".agenkitty"));
     Ok(files)
 }
 
-/// [`uncommitted`], with agk's own files.
+/// [`uncommitted`], with Snout's own files.
 pub async fn uncommitted_with_own(workspace: &Path) -> Result<Vec<String>> {
     let (_, prefix) = locate(workspace).await?;
     let status = output(
@@ -352,7 +352,7 @@ pub async fn branch_exists(dir: &Path, branch: &str) -> Result<bool> {
 }
 
 /// Make `branch` at `start`. A branch already there is an error: it may hold
-/// work that isn't agk's.
+/// work that isn't Snout's.
 pub(crate) async fn create_branch(dir: &Path, branch: &str, start: &str) -> Result<()> {
     if branch_exists(dir, branch).await? {
         bail!("The branch {branch} already exists; delete or rename it to start this plan");
@@ -470,7 +470,7 @@ pub async fn free_worktree(dir: &Path, at: &str) -> Result<()> {
     Ok(())
 }
 
-/// Commit everything changed in the worktree at `dir` but agk's own files.
+/// Commit everything changed in the worktree at `dir` but Snout's own files.
 /// Returns the commit, or `None` when nothing changed.
 pub async fn commit_all(dir: &Path, message: &str) -> Result<Option<String>> {
     stage(|args: &[&str]| command(dir, args), &[".", OWN]).await?;
@@ -480,7 +480,7 @@ pub async fn commit_all(dir: &Path, message: &str) -> Result<Option<String>> {
 /// Stage every change in `paths`, new files too, with commands from `git`.
 ///
 /// The files are listed first: `git add` with a pathspec that leaves out a
-/// folder git ignores, as many repositories ignore agk's, fails.
+/// folder git ignores, as many repositories ignore Snout's, fails.
 async fn stage(git: impl Fn(&[&str]) -> tokio::process::Command, paths: &[&str]) -> Result<()> {
     let mut list = vec![
         "ls-files",

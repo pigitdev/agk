@@ -2,7 +2,7 @@
 //! marks on its task lines, and its progress notes.
 //!
 //! As with answering a question, the file belongs to the person too: every
-//! line agk doesn't change stays as they wrote it, comments included. Each
+//! line Snout doesn't change stays as they wrote it, comments included. Each
 //! edit is parsed again before it is returned, so a file is never written in
 //! a shape that wouldn't read back.
 

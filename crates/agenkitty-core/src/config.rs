@@ -50,13 +50,13 @@ pub struct AgentConfigSection {
     pub tools: Vec<String>,
     #[serde(default = "default_max_steps")]
     pub max_steps_per_turn: u32,
-    /// When agk's client goes away, how long it waits for a session's turns
+    /// When Snout's client goes away, how long it waits for a session's turns
     /// to stop and its tools to close. Unset, it waits until they have.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shutdown_wait_seconds: Option<u64>,
     /// How long a model request may get nothing back from the provider
     /// before it fails, so a request the provider never answers doesn't hold
-    /// its turn. Unset, agk waits as long as the model takes. A model that
+    /// its turn. Unset, Snout waits as long as the model takes. A model that
     /// thinks without streaming sends nothing while it thinks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_silence_seconds: Option<u64>,
@@ -165,7 +165,7 @@ pub struct GoalsConfigSection {
 /// Limits for plans that start on their own (RFC-123): a goal that
 /// outgrows its session becomes a plan, and the plan starts without asking
 /// when every field here is set and its draft asks the person nothing.
-/// While any is unset, the draft waits for Start. agk sets none of its own.
+/// While any is unset, the draft waits for Start. Snout sets none of its own.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PlanConfigSection {

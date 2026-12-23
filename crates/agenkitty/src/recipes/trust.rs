@@ -5,7 +5,7 @@ use anyhow::Result;
 use super::gate::recipes_hash;
 use crate::trust_file::{TrustFile, workspace_key};
 
-/// The recipes this user lets agk run, by repository: ones they allowed an
+/// The recipes this user lets Snout run, by repository: ones they allowed an
 /// agent to write, saved in their own editor, or allowed when asked. A file
 /// that changed some other way asks again.
 #[derive(Clone, Debug)]

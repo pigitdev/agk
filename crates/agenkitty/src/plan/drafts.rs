@@ -1,8 +1,8 @@
 //! Plan drafts that run apart from the session that asked for them.
 //!
 //! A draft is saved before it starts, and its record goes once the plan is
-//! written. A draft cut off by agk closing or crashing therefore carries on
-//! the next time agk opens a session in the workspace, on the same thread,
+//! written. A draft cut off by Snout closing or crashing therefore carries on
+//! the next time Snout opens a session in the workspace, on the same thread,
 //! so what the coordinator read before is kept. A failed draft keeps its
 //! record until it runs again or is let go.
 //!
@@ -115,7 +115,7 @@ pub(crate) fn valid_id(id: &str) -> bool {
 #[derive(Clone, Debug)]
 pub(crate) struct DraftStore {
     dir: PathBuf,
-    /// Where a finished draft is trusted, being agk's own.
+    /// Where a finished draft is trusted, being Snout's own.
     trust: Option<super::PlanTrust>,
 }
 
@@ -189,7 +189,7 @@ impl DraftStore {
     }
 
     /// Hold the draft for as long as the file lives, or `None` when another
-    /// agk holds it. The operating system lets go when agk ends, however it
+    /// Snout holds it. The operating system lets go when Snout ends, however it
     /// ends.
     fn lock(&self, id: &str) -> Result<Option<File>> {
         fs::create_dir_all(&self.dir)?;
@@ -206,7 +206,7 @@ impl DraftStore {
     }
 }
 
-/// The drafts running in this agk, shared by all its connections.
+/// The drafts running in this Snout, shared by all its connections.
 #[derive(Clone, Default)]
 pub(crate) struct PlanDrafts {
     hub: Arc<Mutex<Hub>>,
@@ -215,7 +215,7 @@ pub(crate) struct PlanDrafts {
 #[derive(Default)]
 struct Hub {
     running: HashSet<String>,
-    /// The locks of drafts this agk took and that wait, failed, for a
+    /// The locks of drafts this Snout took and that wait, failed, for a
     /// retry. They are kept rather than taken again: a child process forked
     /// at that moment would hold a dropped lock until it starts its program.
     held: HashMap<String, File>,
@@ -249,8 +249,8 @@ impl PlanDrafts {
         self.hub.lock().is_ok_and(|hub| hub.running.contains(id))
     }
 
-    /// The draft's lock: the one this agk keeps, or a new one unless
-    /// another agk holds it.
+    /// The draft's lock: the one this Snout keeps, or a new one unless
+    /// another Snout holds it.
     fn take_lock(&self, store: &DraftStore, id: &str) -> Option<File> {
         if let Some(lock) = self.hub.lock().ok()?.held.remove(id) {
             return Some(lock);
@@ -265,7 +265,7 @@ impl PlanDrafts {
     }
 
     /// Let go of the draft `id` for good, unless it runs, here or in
-    /// another agk. Returns whether it went.
+    /// another Snout. Returns whether it went.
     pub(crate) fn dismiss(&self, store: &DraftStore, id: &str) -> Result<bool> {
         if self.is_running(id) {
             return Ok(false);
@@ -279,7 +279,7 @@ impl PlanDrafts {
     }
 
     /// Run the saved draft `id` on a task of its own, unless it runs
-    /// already, here or in another agk. A failed draft runs only when
+    /// already, here or in another Snout. A failed draft runs only when
     /// `retry` says to. Returns the draft as it starts, or `None` when it
     /// doesn't. How it goes reaches every listener, and its end is written to
     /// the log of the session that asked for it.
@@ -294,7 +294,7 @@ impl PlanDrafts {
             return None;
         }
         let lock = self.take_lock(&store, id)?;
-        // Read it again under the lock: another agk may have finished it.
+        // Read it again under the lock: another Snout may have finished it.
         let Ok(Some(mut record)) = store.load(id) else {
             return None;
         };

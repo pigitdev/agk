@@ -1,4 +1,4 @@
-//! Selection of operator-configured MCP servers for native AGK sessions.
+//! Selection of operator-configured MCP servers for native Snout sessions.
 
 use std::io::Read;
 use std::path::Path;

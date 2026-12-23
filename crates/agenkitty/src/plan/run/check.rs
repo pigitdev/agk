@@ -1,4 +1,4 @@
-//! agk's [`Checker`]: one command of the script, run in the plan's worktree
+//! Snout's [`Checker`]: one command of the script, run in the plan's worktree
 //! inside the sandbox the session's own commands get, for as long as it
 //! takes. Its whole output goes to a log file beside the run's worktrees.
 
@@ -100,7 +100,7 @@ async fn run(job: CheckJob<'_>) -> Result<CheckRun> {
 
 #[cfg(not(unix))]
 async fn run(_job: CheckJob<'_>) -> Result<CheckRun> {
-    anyhow::bail!("Checks run in agk's command sandbox, which this system doesn't have")
+    anyhow::bail!("Checks run in Snout's command sandbox, which this system doesn't have")
 }
 
 /// Ends the check's whole process group when the check is dropped, such as

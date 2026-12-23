@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 pub const LOCAL_MACHINE_NAME: &str = "here";
 
 /// Default remote folder pre-filled in `+ Add machine`.
-pub const DEFAULT_MACHINE_FOLDER: &str = "~/agk-work";
+pub const DEFAULT_MACHINE_FOLDER: &str = "~/snout-work";
 
 /// What kind of work a machine may take.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -200,7 +200,7 @@ impl MachineRuleIssue {
             Self::Offline { .. } => vec![format!("{name} is offline and did not answer.")],
             Self::UnknownHostKey { .. } => vec![
                 format!("{name}'s host key is not in known_hosts."),
-                "AGK never accepts a new host key for you.".to_owned(),
+                "Snout never accepts a new host key for you.".to_owned(),
             ],
             Self::ParseError { detail } => vec![
                 format!("{name}'s check output could not be read."),

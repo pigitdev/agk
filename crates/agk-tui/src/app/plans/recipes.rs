@@ -232,7 +232,7 @@ pub(super) fn render_recipes(
             head.push(Line::from(vec![
                 Span::raw("  "),
                 Span::styled("⏎", surface::foreground()),
-                Span::styled(" ask agk to write them", surface::quiet()),
+                Span::styled(" ask Snout to write them", surface::quiet()),
             ]));
             frame.render_widget(Paragraph::new(head), area);
             return;

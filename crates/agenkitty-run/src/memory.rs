@@ -718,7 +718,7 @@ fn next_id(state: &mut State) -> String {
     format!("change-{}", state.last)
 }
 
-/// The change that takes `from` to `to`, leaving out agk's own files.
+/// The change that takes `from` to `to`, leaving out Snout's own files.
 fn diff(from: &Files, to: &Files) -> Change {
     let mut change = Change::new();
     for (path, contents) in to {

@@ -88,7 +88,7 @@ pub(super) async fn write_replay(
                         .map(redact_text)
                         .unwrap_or_default();
                     write_frame(output, &goal_frame(session_id, verdict, &reason)).await?;
-                    // The turn went on with a message agk wrote, not the
+                    // The turn went on with a message Snout wrote, not the
                     // person: it shows as the check, not as a prompt.
                     if verdict == GoalVerdict::NotYet
                         && messages

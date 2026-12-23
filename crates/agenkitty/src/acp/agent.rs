@@ -124,7 +124,7 @@ impl OpenSession {
                 } else {
                     (
                         -32603,
-                        "AGK workspace, provider, or MCP configuration failed",
+                        "Snout workspace, provider, or MCP configuration failed",
                     )
                 }
             })
@@ -959,7 +959,7 @@ impl Agent {
             id,
             json!({
                 "protocolVersion": 1,
-                "agentInfo": {"name": "agk", "title": "AGK", "version": env!("CARGO_PKG_VERSION")},
+                "agentInfo": {"name": "snout", "title": "Snout", "version": env!("CARGO_PKG_VERSION")},
                 "agentCapabilities": {
                     "loadSession": true,
                     "promptCapabilities": {"embeddedContext":true, "image":self.options.accepts_image_prompts()},
@@ -1056,7 +1056,7 @@ impl Agent {
             session_id
         } else {
             let Ok(session_id) = runner.create_session(&options).await else {
-                return Ok(error(id, -32603, "AGK could not create the session"));
+                return Ok(error(id, -32603, "Snout could not create the session"));
             };
             session_id
         };
@@ -1121,7 +1121,7 @@ impl Agent {
             let owner = runner.session_goal_owner(&session_id).await.ok().flatten();
             result["_meta"][SESSION_GOAL_OWNER_META] = goal_owner(owner.as_deref());
         }
-        // Drafts cut off when agk last closed carry on now. The answer goes
+        // Drafts cut off when Snout last closed carry on now. The answer goes
         // first, so the client knows the session before it hears of them.
         let mut drafts = plan_drafts::resume(&self.options, &runner, &session_id);
         drafts.extend(plan_runs::resume(&self.options, &runner, &session_id));
@@ -1427,10 +1427,10 @@ impl Agent {
                 let project = (!params.all_workspaces).then(|| cwd.to_string_lossy().into_owned());
                 match usage::summary(&hosts, project, params.since_ms, now_ms).await {
                     Ok(summary) => success(id, summary),
-                    Err(_) => error(id, -32603, "AGK could not read session usage"),
+                    Err(_) => error(id, -32603, "Snout could not read session usage"),
                 }
             }
-            Err(_) => error(id, -32603, "AGK could not open session metadata"),
+            Err(_) => error(id, -32603, "Snout could not open session metadata"),
         }
     }
 
@@ -1457,11 +1457,11 @@ impl Agent {
                     .with_attached();
                 match host.list_identities(filter).await {
                     Ok(sessions) => sessions,
-                    Err(_) => return error(id, -32603, "AGK could not list sessions"),
+                    Err(_) => return error(id, -32603, "Snout could not list sessions"),
                 }
             }
             Ok(None) => Vec::new(),
-            Err(_) => return error(id, -32603, "AGK could not open session metadata"),
+            Err(_) => return error(id, -32603, "Snout could not open session metadata"),
         };
         // A plan draft's thread is part of the session that asked for it, so
         // it is not listed. That session counts as used even when the draft
@@ -1474,7 +1474,7 @@ impl Agent {
             .collect();
         let recent = params.meta[RECENT] == true;
         // The recent list leaves out a session where nothing was asked, so
-        // opening AGK and closing it again leaves no row behind. A plain list
+        // opening Snout and closing it again leaves no row behind. A plain list
         // keeps it: a client may show a session it has just created.
         let mut prompts = HashMap::new();
         let mut sessions = if recent {
@@ -1641,7 +1641,7 @@ fn goal_owner(plan: Option<&str>) -> Value {
 }
 
 /// How long a session's turns and tools get to close, from its workspace's
-/// settings. A config agk couldn't read already kept the session from opening.
+/// settings. A config Snout couldn't read already kept the session from opening.
 fn shutdown_wait(runner: &FrameworkRunner) -> Option<Duration> {
     let workspace = runner.session_workspace()?;
     let config = crate::project::load_project_config(workspace).ok()?;

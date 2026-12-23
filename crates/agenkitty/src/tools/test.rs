@@ -46,7 +46,7 @@ pub struct TestInput {
     /// commas between.
     #[serde(default)]
     pub scope: Option<String>,
-    /// The recipes agk let this call run, by hash. agk sets it.
+    /// The recipes Snout let this call run, by hash. Snout sets it.
     #[serde(default)]
     #[schemars(skip)]
     recipes: Option<String>,

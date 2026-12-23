@@ -354,7 +354,7 @@ pub(super) async fn run(args: TuiArgs) -> Result<()> {
                 ),
             };
             scope
-                .context("AGK cannot save a key for this provider endpoint")?
+                .context("Snout cannot save a key for this provider endpoint")?
                 .save(key)
                 .map(drop)
         },
@@ -704,7 +704,7 @@ mod tests {
         std::fs::write(env.path(), "OPENAI_MODEL=gpt-5-mini\n").unwrap();
         let options = |extra: &[&str]| {
             let mut args = vec![
-                "agk",
+                "snout",
                 "tui",
                 "--provider",
                 "openai",

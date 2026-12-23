@@ -217,7 +217,7 @@ impl Analytics {
         } else {
             match serde_json::from_value::<Summary>(frame["result"].clone()) {
                 Ok(summary) => Load::Ready(summary),
-                Err(_) => Load::Failed("AGK sent usage it could not read".to_owned()),
+                Err(_) => Load::Failed("Snout sent usage it could not read".to_owned()),
             }
         };
         self.selected = 0;

@@ -1,5 +1,5 @@
 //! `.agenkitty/recipes.toml`: how a repository tests and ships itself
-//! (RFC-130). People and agents write the file; agk only reads it.
+//! (RFC-130). People and agents write the file; Snout only reads it.
 
 mod choose;
 mod file;

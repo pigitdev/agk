@@ -12,7 +12,7 @@ use anyhow::{Context as _, Result, bail};
 use super::keys::{holds_key, is_key_file};
 use crate::recipes::Place;
 
-/// agk's own files that are the project's, not one person's.
+/// Snout's own files that are the project's, not one person's.
 const PROJECT_FILES: [&str; 3] = [
     RECIPES_FILE,
     ".agenkitty/config.toml",

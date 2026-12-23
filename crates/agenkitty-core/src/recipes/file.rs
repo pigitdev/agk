@@ -94,7 +94,7 @@ impl std::error::Error for RecipeError {}
 ///
 /// # Errors
 ///
-/// It isn't TOML, has a key agk doesn't know, or a scope can't work.
+/// It isn't TOML, has a key Snout doesn't know, or a scope can't work.
 pub fn parse(text: &str) -> Result<Recipes, RecipeError> {
     let mut recipes: Recipes = toml::from_str(text).map_err(|error| RecipeError {
         line: error
@@ -157,7 +157,7 @@ impl TestScope {
         }
         if ["changed", "all", "failed"].contains(&name) {
             return Err(format!(
-                "a scope can't be named \"{name}\": agk uses that word"
+                "a scope can't be named \"{name}\": Snout uses that word"
             ));
         }
         if !names.insert(name.to_owned()) {

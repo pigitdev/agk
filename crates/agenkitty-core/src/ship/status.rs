@@ -21,7 +21,7 @@ pub enum ShipState {
 }
 
 impl ShipState {
-    /// Whether agk works on it, now or once a session here opens.
+    /// Whether Snout works on it, now or once a session here opens.
     pub fn is_live(self) -> bool {
         matches!(self, Self::Reviewing | Self::Watching)
     }
@@ -115,7 +115,7 @@ pub struct ShipLog {
     pub text: String,
 }
 
-/// A pushed branch as agk takes it to its merge.
+/// A pushed branch as Snout takes it to its merge.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShipStatus {

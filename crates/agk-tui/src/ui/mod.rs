@@ -1,4 +1,4 @@
-//! Composable terminal components for AGK's panels.
+//! Composable terminal components for Snout's panels.
 //!
 //! Each component turns plain data into ratatui spans or lines in the active
 //! palette, so screens are assembled from them instead of formatting text.

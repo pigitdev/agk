@@ -262,7 +262,7 @@ impl App<'_> {
                 .plan_run(RECIPES_TRUST_REQUEST, json!({"text": text}))
                 .await
         {
-            self.flash(format!("Saved, but agk didn't hear of it: {error}"));
+            self.flash(format!("Saved, but Snout didn't hear of it: {error}"));
         }
     }
 }

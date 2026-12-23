@@ -73,7 +73,7 @@ impl Workspaces for GitWorktrees {
             let root = self
                 .root
                 .clone()
-                .context("agk has no folder for plan worktrees; set AGK_DATA_DIR")?;
+                .context("Snout has no folder for plan worktrees; set SNOUT_DATA_DIR")?;
             let (repo, _) = git::locate(&start.workspace).await?;
             let base = match &start.base {
                 Some(base) => git::git(
@@ -111,7 +111,7 @@ impl Workspaces for GitWorktrees {
             let root = self
                 .root
                 .clone()
-                .context("agk has no folder for run worktrees; set AGK_DATA_DIR")?;
+                .context("Snout has no folder for run worktrees; set SNOUT_DATA_DIR")?;
             let (repo, _) = git::locate(&start.workspace).await?;
             if !git::branch_exists(&repo, &start.name).await? {
                 bail!(

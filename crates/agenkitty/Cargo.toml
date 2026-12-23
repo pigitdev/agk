@@ -1,14 +1,14 @@
 [package]
 name = "agenkitty"
-default-run = "agk"
+default-run = "snout"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Agenkitty framework: reusable agent specs, policy, events, and local AgentSession wiring on top of AGK."
+description = "Snout, PiGit's coding agent for the terminal, and the Agenkitty framework it is built on."
 
 [[bin]]
-name = "agk"
+name = "snout"
 path = "src/main.rs"
 
 # Test-only fixture: a minimal stdio JSON-RPC MCP server driven by the

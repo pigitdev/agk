@@ -142,7 +142,7 @@ impl PlanPane {
         });
     }
 
-    /// agk took the words of request `id`, or refused them and they come
+    /// Snout took the words of request `id`, or refused them and they come
     /// back to the line.
     pub(crate) fn add_answered(&mut self, id: u64, refused: bool) {
         if let Some((_, line)) = self.add_sent.take_if(|(sent, _)| *sent == id)

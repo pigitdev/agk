@@ -1,5 +1,5 @@
 //! The checks every answer to [`Workspaces`] must pass. A host runs
-//! [`every_check`] against its own answer, as agk runs it against
+//! [`every_check`] against its own answer, as Snout runs it against
 //! [`GitWorktrees`](crate::GitWorktrees) and
 //! [`MemoryWorkspaces`](crate::MemoryWorkspaces).
 
@@ -533,7 +533,7 @@ async fn agks_own_files_never_land<B: Bench>(bench: &B) -> Result<()> {
     );
     ensure!(
         read(&place.root, ".agenkitty/notes.md").is_none(),
-        "agk's own files landed"
+        "Snout's own files landed"
     );
     Ok(())
 }

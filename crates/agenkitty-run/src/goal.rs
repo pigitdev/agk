@@ -3,9 +3,9 @@
 //! whether the goal holds yet; while it doesn't, the agent carries on with
 //! what is missing.
 //!
-//! agk's own agent loop calls [`check`] before each stop. A host whose agent
-//! runs outside agk calls it when that agent's turn ends, with the turn's
-//! conversation as agk messages.
+//! Snout's own agent loop calls [`check`] before each stop. A host whose agent
+//! runs outside Snout calls it when that agent's turn ends, with the turn's
+//! conversation as Snout messages.
 
 use std::fmt::Write as _;
 

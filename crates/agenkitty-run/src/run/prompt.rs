@@ -15,7 +15,7 @@ const TAIL: usize = 200;
 
 pub(crate) const RULES: &str = "\
 You are an agent on a run. You do one task at a time, in a git worktree of \
-your own, on a branch of your own. When your turn ends, agk keeps your work, \
+your own, on a branch of your own. When your turn ends, Snout keeps your work, \
 runs the task's eval on the candidate and returns any failure to you. \
 Work that times out can land unchecked. Your conversation carries on from one task to the next.
 
@@ -23,7 +23,7 @@ Work that times out can land unchecked. Your conversation carries on from one ta
 and give a reason with todo_drop for work you were given. Ask the host with \
 ask. Use changes_others and changes_show to see what others have changed.
 - Do the task you are given and only that. Leave files it doesn't need alone.
-- Don't commit or change git's state: agk commits your work.
+- Don't commit or change git's state: Snout commits your work.
 - When you're done, reply with a short summary of what you changed.
 - If something outside your task stops you, such as a tool that doesn't \
 work, a file or command the task needs that isn't there, or access you \

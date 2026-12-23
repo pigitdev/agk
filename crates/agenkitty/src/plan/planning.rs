@@ -256,7 +256,7 @@ pub(crate) fn planning_system(
         out,
         "The session is planning. You read the repository and change nothing: \
          `plan.write` is the only change you can make, and it writes only the draft.\n\
-         - Call `plan.write` with the whole plan document and the whole script. agk \
+         - Call `plan.write` with the whole plan document and the whole script. Snout \
            checks both and answers with what is wrong, if anything; fix it and call again.\n\
          - Every message from the person revises the draft. Read it, then call \
            `plan.write` again with the whole revised plan, keeping its name.\n\

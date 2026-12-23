@@ -1,10 +1,10 @@
-//! Drafting tabs: one for each plan draft agk runs in the background, until
+//! Drafting tabs: one for each plan draft Snout runs in the background, until
 //! the plan is written or the draft is let go of.
 //!
 //! `/plan` now plans in the session (RFC-123); a background draft comes from
-//! another host or an earlier agk. agk runs it apart from the session that
+//! another host or an earlier Snout. Snout runs it apart from the session that
 //! asked for it, so it carries on across interrupts, session switches and
-//! restarts, and its tab is keyed by the draft agk names.
+//! restarts, and its tab is keyed by the draft Snout names.
 
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -49,7 +49,7 @@ impl PlanPane {
         self.open = true;
     }
 
-    /// Take in a draft's state from agk. A draft of the session on screen
+    /// Take in a draft's state from Snout. A draft of the session on screen
     /// gets a tab when it has none, such as one that carried on after a
     /// restart; another session's draft is only followed if it has a tab.
     pub(crate) fn draft_status(
@@ -161,7 +161,7 @@ impl PlanPane {
         }
     }
 
-    /// agk went away: no draft here will be heard from again on this
+    /// Snout went away: no draft here will be heard from again on this
     /// connection. A saved draft carries on when its session opens again.
     pub(crate) fn connection_lost(&mut self, message: &str) {
         for tab in &mut self.tabs {
@@ -176,7 +176,7 @@ impl PlanPane {
     }
 }
 
-/// When a draft started, from agk's clock, as this process counts time.
+/// When a draft started, from Snout's clock, as this process counts time.
 fn started_at(started_ms: Option<u64>) -> Instant {
     let now = Instant::now();
     let Some(started_ms) = started_ms else {

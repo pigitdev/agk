@@ -40,7 +40,7 @@ Plan document rules:
   indented lines beneath it, ending with a sentence that starts with
   `Done when`: the worker keeps going until it holds.
 - After that sentence, a task that changes something a command can judge gets
-  its eval: one `Eval: <command>` line for each command, in order. agk runs
+  its eval: one `Eval: <command>` line for each command, in order. Snout runs
   them on the task's own commit, in a checkout of its own in the command
   sandbox: the other tasks' work and files git ignores, such as installed
   packages, aren't there. A failure goes back to the task's worker. Use the
@@ -67,7 +67,7 @@ Script rules:
 pub(crate) const COORDINATOR: &str = "plan-coordinator";
 
 /// What the coordinator is told when a draft carries on after it was cut off,
-/// such as by agk closing. Its thread holds what it read before.
+/// such as by Snout closing. Its thread holds what it read before.
 const CARRY_ON: &str = "Drafting was interrupted. Carry on from where you stopped, \
 then reply with the plan document inside a ```markdown fence and the script \
 inside a ```js fence.";

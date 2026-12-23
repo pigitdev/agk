@@ -91,7 +91,7 @@ fn draw(
     ])
     .areas(area);
     frame.render_widget(
-        Paragraph::new(Line::styled(" Open AGK", surface::accent())),
+        Paragraph::new(Line::styled(" Open Snout", surface::accent())),
         title,
     );
     let rows: Vec<_> = interfaces

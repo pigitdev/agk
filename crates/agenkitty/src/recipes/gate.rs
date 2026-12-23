@@ -69,7 +69,7 @@ pub(crate) fn gate(
     let reason = if trusted {
         "this project asks before it runs commands".to_owned()
     } else {
-        format!("{RECIPES_FILE} is new here or changed outside agk")
+        format!("{RECIPES_FILE} is new here or changed outside Snout")
     };
     let commands: Vec<&str> = test_commands(&recipes).collect();
     Gate::Ask {

@@ -3,11 +3,11 @@ use std::io::{self, Write};
 use agk_core::{AgentWireEvent, SessionUsage};
 use serde_json::Value;
 
-/// Plain output for `agk run`, written while the turn runs. The answer goes
+/// Plain output for `snout run`, written while the turn runs. The answer goes
 /// to `answer` as the model writes it; what the agent does goes to
 /// `activity`: one line per tool call saying what it was asked to do, the
 /// files it changed, why a call failed, and the turn's usage at the end. With
-/// stdout as `answer` and stderr as `activity`, `agk run … > answer.txt`
+/// stdout as `answer` and stderr as `activity`, `snout run … > answer.txt`
 /// keeps only the answer.
 #[derive(Default)]
 pub struct HumanStream {

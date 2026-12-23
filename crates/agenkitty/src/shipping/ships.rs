@@ -1,4 +1,4 @@
-//! The ships of this agk. They go on apart from any connection: each
+//! The ships of this Snout. They go on apart from any connection: each
 //! connection hears how all of them go.
 
 use std::collections::HashMap;
@@ -77,7 +77,7 @@ impl Ships {
         self.hub()
             .store
             .clone()
-            .context("agk has no folder of its own to keep ships in")
+            .context("Snout has no folder of its own to keep ships in")
     }
 
     fn running(&self, workspace: &Path, id: &str) -> Option<Arc<Ship>> {
@@ -192,7 +192,7 @@ impl Ships {
             started_at: now(),
             ended_at: None,
             merged_by: None,
-            error: Some(format!("It is pushed, and agk can't watch it: {error:#}")),
+            error: Some(format!("It is pushed, and Snout can't watch it: {error:#}")),
             note: None,
         };
         self.tell(&status);
@@ -213,7 +213,7 @@ impl Ships {
         Ok(())
     }
 
-    /// Carry on the workspace's ships that were at work when agk last
+    /// Carry on the workspace's ships that were at work when Snout last
     /// stopped, and return the state of the others.
     pub(crate) fn resume(
         &self,

@@ -1,6 +1,6 @@
 # Project configuration
 
-AGK reads `.agenkitty/config.toml` in the project root. The file is optional: without it, every setting has its default. AGK rejects an unknown or misspelled key with an error that names the file, so a typo never runs under the defaults. `agk doctor` reports whether the file is valid.
+Snout reads `.agenkitty/config.toml` in the project root. The file is optional: without it, every setting has its default. Snout rejects an unknown or misspelled key with an error that names the file, so a typo never runs under the defaults. `snout doctor` reports whether the file is valid.
 
 Each section can be partial. A key that is left out keeps its default.
 
@@ -70,7 +70,7 @@ These settings apply to the provider web tools: `web.search`, `research.start`, 
 | `max_output_tokens` | no limit | Output tokens for one search answer. If unset, the field is left out of the request. Anthropic requires the field, so its requests use the model's output limit from the model list. |
 | `max_searches` | no limit | Searches the provider may run for one `web.search` call. Only Anthropic supports this setting. |
 
-When `search_model` is unset, `web.search` starts with the session's model. With Anthropic, OpenAI, and Qwen, a reply shows whether the model searched. If the model answers without searching, or the endpoint refuses it, `web.search` asks the other chat models in the provider's own model list, which is what the account's plan offers. It asks models seen searching first, then models listed with tool use, newest first. The answer names the model that searched and says that it replaced the session's model. AGK remembers which models searched at each endpoint, in `web-search-<hash>.json` in the model cache, so later searches go straight to a model that searches. Gemini and OpenRouter search with every model, so they ask only the session's model. A `search_model` you set is the only model asked.
+When `search_model` is unset, `web.search` starts with the session's model. With Anthropic, OpenAI, and Qwen, a reply shows whether the model searched. If the model answers without searching, or the endpoint refuses it, `web.search` asks the other chat models in the provider's own model list, which is what the account's plan offers. It asks models seen searching first, then models listed with tool use, newest first. The answer names the model that searched and says that it replaced the session's model. Snout remembers which models searched at each endpoint, in `web-search-<hash>.json` in the model cache, so later searches go straight to a model that searches. Gemini and OpenRouter search with every model, so they ask only the session's model. A `search_model` you set is the only model asked.
 
 ## `[titles]`
 
@@ -86,7 +86,7 @@ When `search_model` is unset, `web.search` starts with the session's model. With
 
 ## `[plan]`
 
-A session that holds a goal can hand it to a plan when the goal needs more than one agent. The session drafts the plan in the same prompt. The plan starts on its own only if its draft has no open questions and every key below is set. If a key is unset, the draft waits until you start it with `/start`. AGK adds no limits of its own.
+A session that holds a goal can hand it to a plan when the goal needs more than one agent. The session drafts the plan in the same prompt. The plan starts on its own only if its draft has no open questions and every key below is set. If a key is unset, the draft waits until you start it with `/start`. Snout adds no limits of its own.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -99,7 +99,7 @@ A session that holds a goal can hand it to a plan when the goal needs more than 
 
 ## `[evals]`
 
-A task in a plan can name commands that must pass on its own commit before it counts as finished: `Eval: <command>` lines in its brief. AGK runs them in a separate checkout, a slot, in the same sandbox as a plan's checks. A failure goes back to the task's agent.
+A task in a plan can name commands that must pass on its own commit before it counts as finished: `Eval: <command>` lines in its brief. Snout runs them in a separate checkout, a slot, in the same sandbox as a plan's checks. A failure goes back to the task's agent.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -119,17 +119,17 @@ A task in a plan can name commands that must pass on its own commit before it co
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `shutdown_wait_seconds` | no limit | When AGK's client goes away, such as when the TUI quits, how long AGK waits for a session's cancelled turns to stop and its MCP servers to close. If unset, AGK waits until they have. |
-| `model_silence_seconds` | no limit | How long a model request can go without any output from the provider before AGK fails it. This covers the time before a streamed reply starts and each gap between its parts. A reply that doesn't stream sends nothing until it's complete, and some models send nothing while they think, so leave room for both. If unset, AGK waits as long as the model takes. A failed request fails the turn; in a plan, the task then goes to the coordinator like any other failure. |
+| `shutdown_wait_seconds` | no limit | When Snout's client goes away, such as when the TUI quits, how long Snout waits for a session's cancelled turns to stop and its MCP servers to close. If unset, Snout waits until they have. |
+| `model_silence_seconds` | no limit | How long a model request can go without any output from the provider before Snout fails it. This covers the time before a streamed reply starts and each gap between its parts. A reply that doesn't stream sends nothing until it's complete, and some models send nothing while they think, so leave room for both. If unset, Snout waits as long as the model takes. A failed request fails the turn; in a plan, the task then goes to the coordinator like any other failure. |
 
-This release also reads the `id`, `model`, `instructions`, `tools`, and `max_steps_per_turn` keys but does not use them. Choose the model with `--model` or in the TUI. AGK reads instructions from `AGENTS.md` and `.agenkitty/instructions.md`.
+This release also reads the `id`, `model`, `instructions`, `tools`, and `max_steps_per_turn` keys but does not use them. Choose the model with `--model` or in the TUI. Snout reads instructions from `AGENTS.md` and `.agenkitty/instructions.md`.
 
 ## Settings outside this file
 
 The command line and environment variables control model discovery:
 
-- `--models-url` or `AGK_MODELS_URL` sets the model catalogue address.
-- `--no-models-dev` or `AGK_MODELS_DEV=0` turns the catalogue off.
-- `--provider-limits` or `AGK_PROVIDER_LIMITS=1` uses the provider's own limits when the catalogue has none.
+- `--models-url` or `SNOUT_MODELS_URL` sets the model catalogue address.
+- `--no-models-dev` or `SNOUT_MODELS_DEV=0` turns the catalogue off.
+- `--provider-limits` or `SNOUT_PROVIDER_LIMITS=1` uses the provider's own limits when the catalogue has none.
 
 See the [model registry guide](model-registry.md) for details.

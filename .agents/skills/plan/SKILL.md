@@ -114,7 +114,7 @@ Rules:
 - **Group headings:** a letter, then when the group starts.
 - **No owners:** a task line never names a model or an agent; the script does that.
 - **Decisions:** one line per answer, with the time and who answered.
-- **Progress:** leave it empty. agk adds a note as the plan starts, as each
+- **Progress:** leave it empty. Snout adds a note as the plan starts, as each
   group is taken, and when it is done or fails.
 
 ## The script
@@ -153,7 +153,7 @@ Script rules:
 
 - **Use only allowed models:** those listed for this session, written exactly
   as listed, and in `workers.models`, at no more than `workers.effort`. A
-  name that isn't on the list can't run, so agk sends the draft back.
+  name that isn't on the list can't run, so Snout sends the draft back.
 - **Reading, searching, copying a pattern:** a fast, cheap model at low effort.
 - **Edits with an exact brief:** a mid model at medium effort.
 - **Judgement:** layout, API shape and naming need a strong model at high effort.
@@ -163,10 +163,10 @@ Script rules:
 
 ## While a plan runs
 
-Your part ends with the draft: agk runs the script. Plan for what it does.
+Your part ends with the draft: Snout runs the script. Plan for what it does.
 
-- Each task runs in a worktree of its own. When its agent finishes, agk
-  commits its work; when every task in a group is done, agk merges them and
+- Each task runs in a worktree of its own. When its agent finishes, Snout
+  commits its work; when every task in a group is done, Snout merges them and
   runs the checks after the group.
 - A task that fails runs once more with its error, one effort level higher
   within the plan's limit.
@@ -187,7 +187,7 @@ Your part ends with the draft: agk runs the script. Plan for what it does.
 - A failed check goes to an agent, on the coordinator's model, with all of
   its output; the check runs again after the fix. If it fails again, or the
   fix can't be made, the user decides on a card.
-- When a task's work conflicts with the rest of its group, agk takes the
+- When a task's work conflicts with the rest of its group, Snout takes the
   rest, keeps the task's first try on a branch, and runs the task again on
   top. A second conflict waits on a card.
 - Dropping a task while groups after it are left has the coordinator

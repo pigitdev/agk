@@ -1,4 +1,4 @@
-//! Ships in the side pane: each pushed branch as agk takes it to its merge,
+//! Ships in the side pane: each pushed branch as Snout takes it to its merge,
 //! and the list of them (RFC-131, board 16).
 
 use std::collections::HashMap;
@@ -92,7 +92,7 @@ pub(crate) enum ShipNews {
     Failed(String),
 }
 
-/// The ships of this workspace as agk last sent them.
+/// The ships of this workspace as Snout last sent them.
 #[derive(Default)]
 pub(crate) struct ShipBook {
     pub all: HashMap<String, ShipStatus>,
@@ -182,7 +182,7 @@ impl PlanPane {
         }
     }
 
-    /// Take in a ship's state from agk.
+    /// Take in a ship's state from Snout.
     pub(crate) fn ship_status(&mut self, workspace: &Path, status: ShipStatus) -> ShipNews {
         if !same_workspace(&status.workspace, workspace) {
             return ShipNews::None;
@@ -347,7 +347,7 @@ impl PlanPane {
             .and_then(|tab| self.ships.all.get(&tab.id))
             .cloned()
         else {
-            // agk hasn't said how it stands.
+            // Snout hasn't said how it stands.
             if key.code == KeyCode::Char('x') {
                 self.close_active_tab();
             }
@@ -583,7 +583,7 @@ pub(super) fn render_ship(
 ) {
     let Some(ship) = book.all.get(&tab.id) else {
         frame.render_widget(
-            Paragraph::new(Line::styled(" Waiting for agk…", surface::quiet())),
+            Paragraph::new(Line::styled(" Waiting for Snout…", surface::quiet())),
             area,
         );
         return;

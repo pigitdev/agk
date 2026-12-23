@@ -1,12 +1,12 @@
 //! The session stores this user's sessions are kept in. Each workspace has a
 //! store of its own, so usage across workspaces is added up from this list,
-//! kept in the user's AGK config directory.
+//! kept in the user's Snout config directory.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-/// The list's file name in the AGK config directory.
+/// The list's file name in the Snout config directory.
 pub(crate) const FILE: &str = "session-stores";
 
 /// Adds a store's metadata directory to the list, unless it is there. One

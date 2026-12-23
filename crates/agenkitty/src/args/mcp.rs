@@ -69,7 +69,7 @@ impl Server {
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("agk", env!("CARGO_PKG_VERSION")))
+            .with_server_info(Implementation::new("snout", env!("CARGO_PKG_VERSION")))
     }
 
     async fn list_tools(
@@ -86,9 +86,12 @@ impl ServerHandler for Server {
                 .with_annotations(ToolAnnotations::new().read_only(true).open_world(false))
         };
         Ok(ListToolsResult::with_all_items(vec![
-            tool("agk_models", "List models configured for this AGK server"),
             tool(
-                "agk_sessions",
+                "snout_models",
+                "List models configured for this Snout server",
+            ),
+            tool(
+                "snout_sessions",
                 "List durable session IDs in the host workspace",
             ),
         ]))
@@ -109,15 +112,18 @@ impl ServerHandler for Server {
                 None,
             ));
         }
+        // A client set up before the rename may still ask for the old names.
         let result = match request.name.as_ref() {
-            "agk_models" => CallToolResult::structured(json!({"models": self.models})),
-            "agk_sessions" => match self.sessions().await {
+            "snout_models" | "agk_models" => {
+                CallToolResult::structured(json!({"models": self.models}))
+            }
+            "snout_sessions" | "agk_sessions" => match self.sessions().await {
                 Ok(value) => CallToolResult::structured(value),
                 Err(_) => {
-                    CallToolResult::error(vec![ContentBlock::text("AGK could not list sessions")])
+                    CallToolResult::error(vec![ContentBlock::text("Snout could not list sessions")])
                 }
             },
-            _ => return Err(ErrorData::invalid_params("Unknown AGK tool", None)),
+            _ => return Err(ErrorData::invalid_params("Unknown Snout tool", None)),
         };
         Ok(result.into())
     }

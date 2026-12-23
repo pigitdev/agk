@@ -65,6 +65,7 @@ const SMALL_TALK: &[&str] = &[
     "ahead",
     "proceed",
     "again",
+    "snout",
     "agk",
     "claude",
     "test",

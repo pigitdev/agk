@@ -148,7 +148,7 @@ pub(super) fn dismiss(
         .dismiss(&options.plan_draft_store(workspace), draft)
     {
         Ok(true) => success(id, json!({"draftId":draft})),
-        Ok(false) => error(id, -32010, "The plan is being drafted in another agk"),
+        Ok(false) => error(id, -32010, "The plan is being drafted in another Snout"),
         Err(_) => error(id, -32010, "Could not remove the plan draft"),
     }
 }

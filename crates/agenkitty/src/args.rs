@@ -34,6 +34,7 @@ mod launcher;
 mod mcp;
 mod model_catalogue;
 mod models;
+mod names;
 mod preferences;
 mod tui;
 mod web_tools;
@@ -41,10 +42,10 @@ mod web_tools;
 /// The hidden command that runs one Code Mode cell.
 const CODE_CELL_COMMAND: &str = "__code-cell";
 
-/// AGK command-line interface.
+/// Snout command-line interface.
 #[derive(Debug, Parser)]
-#[command(name = "agk", version)]
-#[command(about = "Open agent framework on top of AGK")]
+#[command(name = "snout", version)]
+#[command(about = "PiGit's coding agent for the terminal")]
 pub struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -64,7 +65,7 @@ enum Command {
     Run(RunArgs),
     /// Evaluate typed decision questions from a JSON request.
     Decide(DecisionArgs),
-    /// Serve native AGK sessions over ACP v1 on stdin and stdout.
+    /// Serve native Snout sessions over ACP v1 on stdin and stdout.
     Acp(SessionOptions),
     /// Manage provider API keys in the operating system credential store.
     Auth(auth::AuthArgs),
@@ -183,7 +184,7 @@ pub(crate) struct SessionOptions {
     /// Agent id persisted on the thread.
     #[arg(long, default_value = "agenkitty")]
     agent_id: String,
-    /// Durable session root for transcript and Agenkitty metadata. Relative
+    /// Durable session root for transcript and session metadata. Relative
     /// paths are resolved against the project root.
     #[arg(long, value_name = "PATH")]
     session_root: Option<PathBuf>,
@@ -200,10 +201,10 @@ pub(crate) struct SessionOptions {
     /// and usage across workspaces reads every store on it.
     #[arg(skip)]
     session_stores: Option<PathBuf>,
-    /// The plan drafts running in this agk, shared by every connection.
+    /// The plan drafts running in this Snout, shared by every connection.
     #[arg(skip)]
     plan_drafts: crate::plan::PlanDrafts,
-    /// The plan runs going in this agk, shared by every connection.
+    /// The plan runs going in this Snout, shared by every connection.
     #[arg(skip)]
     plan_runs: crate::plan::PlanRuns,
     /// Where plan runs make their worktrees, outside every repository.
@@ -270,19 +271,19 @@ struct ProviderOptions {
     registry: Option<Arc<agk::server::ModelRegistry>>,
     /// Leave out Models.dev, the community catalogue that fills in context
     /// sizes and reasoning levels a provider's model list does not report
-    /// (also AGK_MODELS_DEV=0).
+    /// (also SNOUT_MODELS_DEV=0).
     #[arg(long)]
     no_models_dev: bool,
-    /// Fetch the model catalogue from this URL instead of Agenkitty's mirror
+    /// Fetch the model catalogue from this URL instead of Snout's mirror
     /// of Models.dev, such as https://models.dev/api.json. It must serve the
-    /// Models.dev format (also AGK_MODELS_URL).
+    /// Models.dev format (also SNOUT_MODELS_URL).
     #[arg(long, value_name = "URL")]
     models_url: Option<String>,
     /// Use the context and output limits a provider's own model list reports
-    /// when the catalogue has none for a model (also AGK_PROVIDER_LIMITS=1).
+    /// when the catalogue has none for a model (also SNOUT_PROVIDER_LIMITS=1).
     #[arg(long)]
     provider_limits: bool,
-    /// Token prices. Overrides AGK_MODEL_PRICES and config prices.toml or prices.json.
+    /// Token prices. Overrides SNOUT_MODEL_PRICES and config prices.toml or prices.json.
     #[arg(long, value_name = "PATH")]
     model_prices: Option<PathBuf>,
 }
@@ -291,7 +292,7 @@ struct ProviderOptions {
 struct ToolOptions {
     /// Comma-separated tool IDs to expose to the agent. Use `none` to disable
     /// tools. Without this option, native sessions include workspace read tools,
-    /// skill tools, and Code Mode; `agk run` and the TUI add the edit tools and
+    /// skill tools, and Code Mode; `snout run` and the TUI add the edit tools and
     /// `process.run`.
     #[arg(long, value_delimiter = ',')]
     tools: Vec<String>,
@@ -758,7 +759,7 @@ fn session_host(root: &Path, session_root: Option<&Path>) -> Result<Option<Sessi
 async fn doctor(args: DoctorArgs) -> Result<()> {
     let project = ProjectContext::discover(&args.path)
         .with_context(|| format!("discover project at `{}`", args.path.display()))?;
-    println!("agk doctor");
+    println!("snout doctor");
     println!("  root: {}", project.root.display());
     println!("  AGENTS.md: {}", yes_no(project.agents_md.is_some()));
     println!(
@@ -787,7 +788,7 @@ async fn doctor(args: DoctorArgs) -> Result<()> {
 
 impl SessionOptions {
     /// Keeps this user's list of session stores, for the TUI, ACP and
-    /// `agk run`. Tests build options without it, so they never touch the
+    /// `snout run`. Tests build options without it, so they never touch the
     /// user's config.
     fn with_user_directories(mut self) -> Self {
         self.session_stores = preferences::config_directory()
@@ -896,17 +897,17 @@ impl SessionOptions {
         self.machines.as_ref()
     }
 
-    /// Where agk keeps plans' worktrees, when it has a folder of its own.
+    /// Where Snout keeps plans' worktrees, when it has a folder of its own.
     pub(crate) fn plan_worktrees(&self) -> Option<&Path> {
         self.plan_worktrees.as_deref()
     }
 
-    /// The plans this user trusts, when agk has a folder of its own for it.
+    /// The plans this user trusts, when Snout has a folder of its own for it.
     pub(crate) fn plan_trust(&self) -> Option<crate::plan::PlanTrust> {
         self.plan_trust.clone().map(crate::plan::PlanTrust::new)
     }
 
-    /// The recipes this user trusts, when agk has a folder of its own for it.
+    /// The recipes this user trusts, when Snout has a folder of its own for it.
     pub(crate) fn recipe_trust(&self) -> Option<crate::recipes::RecipeTrust> {
         self.recipe_trust
             .clone()
@@ -926,7 +927,7 @@ impl SessionOptions {
         &self.plan_runs
     }
 
-    /// agk's own agents for work beside a session of `workspace`.
+    /// Snout's own agents for work beside a session of `workspace`.
     fn agents(&self, workspace: &Path) -> Arc<dyn agenkitty_run::AgentHarness> {
         let mut options = self.clone();
         options.session_root = Some(resolve_session_root(
@@ -939,9 +940,9 @@ impl SessionOptions {
         ))))
     }
 
-    /// What a plan run in `workspace` runs with: agk's own agents, with the
+    /// What a plan run in `workspace` runs with: Snout's own agents, with the
     /// session's provider and tools rooted at each worktree and threads
-    /// saved with the workspace's sessions, and agk's command sandbox.
+    /// saved with the workspace's sessions, and Snout's command sandbox.
     pub(crate) fn plan_host(
         &self,
         workspace: &Path,
@@ -963,7 +964,7 @@ impl SessionOptions {
         &self.ships
     }
 
-    /// What a ship of `workspace` works with: agk's own agents, as a plan's.
+    /// What a ship of `workspace` works with: Snout's own agents, as a plan's.
     pub(crate) fn ship_host(&self, workspace: &Path) -> Result<crate::shipping::ShipHost> {
         let config = load_project_config(workspace)?.ship;
         Ok(crate::shipping::ShipHost {
@@ -1042,7 +1043,7 @@ impl SessionOptions {
             builder
         } else {
             // Each cell runs in a process of this same binary.
-            let program = std::env::current_exe().context("find the agk binary for Code Mode")?;
+            let program = std::env::current_exe().context("find the Snout binary for Code Mode")?;
             builder.tool(agk::server::CodeModeTool::new(
                 agk::server::CodeCellHost::new(program, [CODE_CELL_COMMAND]),
             ))
@@ -1239,7 +1240,7 @@ async fn run_prompt(args: RunArgs) -> Result<()> {
     Ok(())
 }
 
-/// How `agk run` writes a turn while it runs.
+/// How `snout run` writes a turn while it runs.
 enum Live {
     /// Each event as one JSON line on stdout.
     Jsonl,

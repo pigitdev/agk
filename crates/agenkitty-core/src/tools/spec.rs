@@ -196,7 +196,7 @@ mod tests {
         let selection = ToolSelection {
             tool_id: "fs.search".to_string(),
             reason: "Need to inspect existing tool APIs".to_string(),
-            evidence: vec!["agk has ToolRegistry".to_string()],
+            evidence: vec!["Snout has ToolRegistry".to_string()],
             confidence: Some(0.9),
         };
         let request = ToolUseRequest::new(call, selection, &spec);

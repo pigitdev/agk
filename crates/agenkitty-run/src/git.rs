@@ -100,6 +100,127 @@ pub async fn work_base(workspace: &Path) -> Result<(String, bool)> {
     result
 }
 
+/// The files in the worktree at `dir` as they stand, as a commit with no
+/// parent: its tree, what git tracks and what it doesn't ignore, and no
+/// history. agk's own files and `leave_out`, folders from the worktree's
+/// top, stay out. The worktree and its index stay as they are.
+pub async fn snapshot(dir: &Path, leave_out: &[PathBuf]) -> Result<String> {
+    // A copy of the worktree's own index knows which files are unchanged,
+    // so only the others are read again.
+    let index = dir.join(git(dir, &["rev-parse", "--git-path", "index"]).await?);
+    let folder = index.parent().context("The worktree has no git folder")?;
+    let copy = tempfile::Builder::new()
+        .prefix("agk-index")
+        .tempfile_in(folder)
+        .context("Could not make an index to send the files from")?
+        .into_temp_path();
+    if index.is_file() {
+        std::fs::copy(&index, &copy).context("Could not copy the worktree's index")?;
+    } else {
+        std::fs::remove_file(&copy)?;
+    }
+    let in_index = |args: &[&str]| {
+        let mut command = command(dir, args);
+        command.env("GIT_INDEX_FILE", &copy);
+        command
+    };
+    let mut paths = vec![":(top)".to_owned(), OWN.to_owned()];
+    paths.extend(
+        leave_out
+            .iter()
+            .map(|path| format!(":(top,exclude,literal){}", path.display())),
+    );
+    let mut add = vec!["add", "--all", "--"];
+    add.extend(paths.iter().map(String::as_str));
+    run(in_index(&add)).await?;
+    // Own files that are tracked are in the index already.
+    let mut own = vec!["rm", "-r", "--cached", "--quiet", "--ignore-unmatch", "--"];
+    let own_paths: Vec<String> = std::iter::once(":(top).agenkitty".to_owned())
+        .chain(
+            leave_out
+                .iter()
+                .map(|path| format!(":(top,literal){}", path.display())),
+        )
+        .collect();
+    own.extend(own_paths.iter().map(String::as_str));
+    run(in_index(&own)).await?;
+    let tree = run(in_index(&["write-tree"])).await?;
+    let mut commit = command(
+        dir,
+        &["commit-tree", &tree, "-m", "agk: files for a machine"],
+    );
+    // Who made the commit isn't the machine's business.
+    for role in ["AUTHOR", "COMMITTER"] {
+        commit.env(format!("GIT_{role}_NAME"), "agk");
+        commit.env(format!("GIT_{role}_EMAIL"), "agk@localhost");
+    }
+    run(commit).await
+}
+
+/// Make the change from commit `from` to commit `to` in the worktree at
+/// `dir`, but nothing in agk's own files or `leave_out`. All of it applies
+/// or none does. Its index stays as it is.
+pub async fn apply_change(dir: &Path, from: &str, to: &str, leave_out: &[PathBuf]) -> Result<()> {
+    let mut args = vec![
+        "diff".to_owned(),
+        "--binary".to_owned(),
+        "--full-index".to_owned(),
+        "--no-ext-diff".to_owned(),
+        "--no-textconv".to_owned(),
+        "--no-renames".to_owned(),
+        "--no-color".to_owned(),
+        "--src-prefix=a/".to_owned(),
+        "--dst-prefix=b/".to_owned(),
+        from.to_owned(),
+        to.to_owned(),
+        "--".to_owned(),
+        ":(top)".to_owned(),
+        OWN.to_owned(),
+    ];
+    args.extend(
+        leave_out
+            .iter()
+            .map(|path| format!(":(top,exclude,literal){}", path.display())),
+    );
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let change = output(dir, &args).await?;
+    if change.is_empty() {
+        return Ok(());
+    }
+    let mut patch = tempfile::NamedTempFile::new().context("Could not keep the change")?;
+    std::io::Write::write_all(&mut patch, &change)?;
+    // From the top: `git apply` in a folder leaves out what is outside it.
+    let top = git(dir, &["rev-parse", "--show-toplevel"]).await?;
+    git(
+        Path::new(&top),
+        &[
+            "apply",
+            "--whitespace=nowarn",
+            &patch.path().to_string_lossy(),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Run git in `dir` with `ssh`, a shell command, as the way to a remote.
+pub async fn git_over_ssh(
+    dir: &Path,
+    ssh: &str,
+    env: &[(String, std::ffi::OsString)],
+    args: &[&str],
+) -> Result<String> {
+    // A newer protocol has git ask ssh to send an environment variable.
+    let mut with_protocol = vec!["-c", "protocol.version=0"];
+    with_protocol.extend(args);
+    let mut command = command(dir, &with_protocol);
+    command
+        .envs(env.iter().map(|(key, value)| (key, value)))
+        .env("GIT_SSH_COMMAND", ssh)
+        .env("GIT_SSH_VARIANT", "ssh");
+    run(command).await
+}
+
 /// Run a git command made by [`command`] and return what it printed.
 async fn run(mut command: tokio::process::Command) -> Result<String> {
     let output = command.output().await.context("Could not run git")?;

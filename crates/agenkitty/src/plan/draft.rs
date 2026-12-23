@@ -552,6 +552,7 @@ fn build_coordinator_system(
             let _ = writeln!(system, "  - `{model}`{ctx}{price}");
         }
     }
+    system.push_str(&super::planning::machine_lines(runner.machines_file()));
     if !existing_slugs.is_empty() {
         let mut slugs: Vec<_> = existing_slugs.iter().map(String::as_str).collect();
         slugs.sort_unstable();

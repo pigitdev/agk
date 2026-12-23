@@ -67,6 +67,10 @@ pub const PLAN_TRUST_REQUEST: &str = "_agk/plan/trust";
 /// they are, and the plan can carry on later.
 pub const PLAN_RUN_STOP_REQUEST: &str = "_agk/plan/run_stop";
 
+/// ACP extension method to have a moved task wait for the machine its
+/// script names, or a waiting one run where it can: `sessionId`, `slug` and `task`.
+pub const PLAN_RUN_SEND_BACK_REQUEST: &str = "_agk/plan/run_send_back";
+
 /// ACP extension method to delete a plan that isn't running: its files and
 /// worktrees go, and its branches stay where they hold work.
 pub const PLAN_DELETE_REQUEST: &str = "_agk/plan/delete";

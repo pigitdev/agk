@@ -20,7 +20,7 @@ use futures::future::BoxFuture;
 use serde_json::Value;
 
 /// One agent turn a plan asks for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct AgentTurn {
     /// The person's own checkout the work is for. Its project settings and
     /// instructions apply.
@@ -53,6 +53,35 @@ pub struct AgentTurn {
     /// can't without the person. A harness with no goal check of its own
     /// can put it in the prompt.
     pub goal: Option<String>,
+    /// The machine the turn's builds and tests run on, when that isn't this
+    /// computer. A harness that can't offer it runs them here.
+    pub machine: Option<Arc<dyn MachineFolder>>,
+}
+
+/// The copy of a turn's folder on another machine. The folder here stays
+/// the original: a command runs on its files as they stand, and what the
+/// command changes comes back.
+pub trait MachineFolder: Send + Sync + std::fmt::Debug {
+    /// The machine's name, as the person gave it.
+    fn machine(&self) -> &str;
+
+    /// Run `command` with the machine's shell in `cwd`, a folder inside the
+    /// turn's root, or the root itself. All of its output goes to `log`.
+    /// Dropping the future ends the command there too.
+    fn run<'a>(
+        &'a self,
+        command: &'a str,
+        cwd: Option<&'a Path>,
+        log: &'a Path,
+    ) -> BoxFuture<'a, Result<MachineRun>>;
+}
+
+/// How a command on a machine ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachineRun {
+    pub exit_code: i32,
+    /// It changed files, and the changes are in the turn's folder now.
+    pub changed: bool,
 }
 
 /// How a turn's goal stood when it ended.

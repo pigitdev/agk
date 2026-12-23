@@ -21,11 +21,11 @@ futures = "0.3"
 schemars = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = "3"
 tokio = { version = "1", features = ["process","time"] }
 tracing = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "test-util"] }
 
 [lints]

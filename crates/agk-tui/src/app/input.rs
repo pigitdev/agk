@@ -252,6 +252,9 @@ impl App<'_> {
             PlanKeyAction::StartRun(slug) => self.start_plan_run(&slug).await?,
             PlanKeyAction::StartTrusted(slug) => self.start_trusted_plan_run(&slug).await?,
             PlanKeyAction::PauseRun(slug) => self.pause_plan_run(&slug).await?,
+            PlanKeyAction::WaitForMachine { slug, task } => {
+                self.plan_task_waits(&slug, task).await?;
+            }
             PlanKeyAction::StopRun(slug) => self.stop_plan_run(&slug).await?,
             PlanKeyAction::DeletePlan(slug) => self.delete_plan(&slug).await?,
             PlanKeyAction::AnswerCard { slug, card, choice } => {

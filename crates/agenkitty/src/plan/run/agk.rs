@@ -15,10 +15,12 @@ use crate::policy::ToolApprover;
 use crate::settings::ConfigChange;
 use crate::supervisor::{AgentRunOptions, AgentRunReport, FrameworkRunner, ToolHooks};
 use crate::tools::default_fs_read_only_tool_ids;
+use crate::tools::process::MACHINE_RUN_TOOL_ID;
 use crate::tools::session::redact_text;
 
 use agenkitty_run::{
-    AgentHarness, AgentReply, AgentTurn, GoalOutcome, Question, ThreadCost, TurnEvents, Unstarted,
+    AgentHarness, AgentReply, AgentTurn, GoalOutcome, MachineFolder, Question, ThreadCost,
+    TurnEvents, Unstarted,
 };
 
 /// Files of the project's own settings that a worktree gets a copy of, so an
@@ -26,11 +28,13 @@ use agenkitty_run::{
 const SETTINGS: [&str; 2] = ["config.toml", "instructions.md"];
 
 /// Gives agk's harness a runner rooted at a folder: the session's provider,
-/// tools and settings, with that folder as the workspace.
+/// tools and settings, with that folder as the workspace, and `machine.run`
+/// for the machine its turn has.
 pub(crate) trait Runners: Send + Sync {
     fn runner<'a>(
         &'a self,
         root: &'a Path,
+        machine: Option<Arc<dyn MachineFolder>>,
     ) -> BoxFuture<'a, Result<(FrameworkRunner, AgentRunOptions)>>;
 }
 
@@ -54,7 +58,10 @@ impl AgentHarness for AgkHarness {
             if turn.root != turn.workspace {
                 copy_settings(&turn.workspace, &turn.root)?;
             }
-            let (runner, base) = self.runners.runner(&turn.root).await?;
+            let (runner, base) = self
+                .runners
+                .runner(&turn.root, turn.machine.clone())
+                .await?;
             let offered = runner.session_models();
             if !offered.is_empty() && !offered.contains(&turn.model) {
                 return Err(Unstarted(format!(
@@ -73,7 +80,10 @@ impl AgentHarness for AgkHarness {
                     planning: None,
                 })
                 .with_turn_goal(turn.goal.clone())
-                .with_approver(Arc::new(AskingApprover(events.clone())))
+                .with_approver(Arc::new(AskingApprover {
+                    events: events.clone(),
+                    machine: turn.machine.as_ref().map(|m| m.machine().to_owned()),
+                }))
                 .with_tool_hooks(Arc::new(EventHooks(events.clone())));
             let tool_ids = if turn.profile == ToolProfile::ReadOnly {
                 default_fs_read_only_tool_ids()
@@ -145,7 +155,7 @@ impl AgentHarness for AgkHarness {
 
     fn models<'a>(&'a self, workspace: &'a Path) -> BoxFuture<'a, Vec<String>> {
         Box::pin(async move {
-            match self.runners.runner(workspace).await {
+            match self.runners.runner(workspace, None).await {
                 Ok((runner, _)) => runner.session_models().to_vec(),
                 Err(error) => {
                     tracing::warn!(%error, "could not list the models for a plan");
@@ -253,7 +263,11 @@ fn copy_settings(workspace: &Path, root: &Path) -> Result<()> {
 }
 
 /// Sends each approval the session's profile asks for as a question.
-struct AskingApprover(Arc<dyn TurnEvents>);
+struct AskingApprover {
+    events: Arc<dyn TurnEvents>,
+    /// The machine `machine.run` reaches.
+    machine: Option<String>,
+}
 
 impl ToolApprover for AskingApprover {
     fn approve<'a>(&'a self, request: ApprovalRequest) -> BoxFuture<'a, ApprovalDecision> {
@@ -264,11 +278,16 @@ impl ToolApprover for AskingApprover {
                 detail.push_str(&redact_text(&value.to_string()));
             }
             let question = Question {
-                title: format!("Asks to use {}", redact_text(&request.tool_id)),
+                title: match &self.machine {
+                    Some(machine) if request.tool_id == MACHINE_RUN_TOOL_ID => {
+                        format!("Asks to run a command on {machine}")
+                    }
+                    _ => format!("Asks to use {}", redact_text(&request.tool_id)),
+                },
                 detail: Some(detail),
                 choices: vec!["Allow".to_owned(), "Deny".to_owned()],
             };
-            match self.0.ask(question).await {
+            match self.events.ask(question).await {
                 Some(0) => ApprovalDecision::Approved,
                 Some(_) => ApprovalDecision::denied("The person denied it"),
                 None => ApprovalDecision::denied("It couldn't be answered before the plan stopped"),

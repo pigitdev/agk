@@ -190,6 +190,34 @@ pub(super) fn stop(
     }
 }
 
+/// Send a moved task of a running plan back to its machine.
+pub(super) async fn send_back(
+    options: &SessionOptions,
+    runner: &FrameworkRunner,
+    id: Value,
+    params: &Value,
+) -> Value {
+    let Some(slug) = slug_of(params) else {
+        return error(id, -32602, "A plan name is required");
+    };
+    let Some(task) = params["task"]
+        .as_u64()
+        .and_then(|task| u32::try_from(task).ok())
+    else {
+        return error(id, -32602, "A task is required");
+    };
+    let Some(workspace) = runner.session_workspace() else {
+        return error(id, -32602, "Running a plan needs an open workspace");
+    };
+    let Some(control) = options.plan_runs().control(workspace, slug) else {
+        return error(id, -32010, "That plan isn't running");
+    };
+    match control.send_back(task).await {
+        Ok(()) => success(id, json!({"slug":slug,"task":task})),
+        Err(err) => error(id, -32010, &redact_text(&format!("{err:#}"))),
+    }
+}
+
 /// Delete a plan that isn't running: its files, its worktrees, and the
 /// branches with no work of their own. Answers with the branches kept.
 pub(super) async fn delete(
@@ -205,7 +233,11 @@ pub(super) async fn delete(
     let Some(workspace) = runner.session_workspace() else {
         return error(id, -32602, "Deleting a plan needs an open workspace");
     };
-    match options.plan_runs().delete(workspace, slug).await {
+    match options
+        .plan_runs()
+        .delete(workspace, slug, options.plan_machines())
+        .await
+    {
         Ok(deleted) => {
             // The goal it carried leaves the session with it.
             if let Err(err) = runner.release_plan_goal(session, slug).await {

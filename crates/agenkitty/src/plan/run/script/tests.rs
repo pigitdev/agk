@@ -73,7 +73,8 @@ fn a_script_reads_into_its_groups_and_checks_in_order() {
     assert_eq!(
         steps[1],
         Step::Check {
-            command: "cargo test -p agk-tui".to_owned()
+            command: "cargo test -p agk-tui".to_owned(),
+            on: None,
         }
     );
     assert!(matches!(&steps[3], Step::Group { name, .. } if name == "C"));
@@ -122,7 +123,12 @@ fn models_efforts_and_machines_stay_inside_the_plan() {
     assert!(refused(&unknown_effort).contains("\"huge\", which isn't an effort"));
 
     let listed = SCRIPT.replace(r#"{ on: "here" }"#, r#"{ on: "build-box" }"#);
-    assert!(refused(&listed).contains("isn't built yet"));
+    let steps = steps(&listed).expect("a listed machine");
+    assert!(steps.iter().any(|step| matches!(
+        step,
+        Step::Group { tasks, .. }
+            if tasks.iter().any(|task| task.on.as_deref() == Some("build-box"))
+    )));
 
     let unlisted = SCRIPT.replace("cargo test -p agk-tui\")", "cargo test\", { on: \"gpu\" })");
     assert!(refused(&unlisted).contains("gpu isn't one of the plan's machines"));

@@ -46,6 +46,8 @@ pub(crate) struct ScriptTask {
     pub number: u32,
     pub model: String,
     pub effort: PlanEffort,
+    /// The machine its builds and tests run on, when not this computer.
+    pub on: Option<String>,
 }
 
 /// One step of the script, in the order the script takes them.
@@ -57,6 +59,8 @@ pub(crate) enum Step {
     },
     Check {
         command: String,
+        /// The machine it runs on, when not this computer.
+        on: Option<String>,
     },
 }
 
@@ -153,7 +157,7 @@ fn validate(plan: &Plan, raw: Vec<RawStep>) -> Result<Vec<Step>> {
                         placed.insert(number),
                         "The script runs task {number} more than once"
                     );
-                    machine(task.on.as_deref(), plan).with_context(|| {
+                    let on = machine(task.on.as_deref(), plan).with_context(|| {
                         format!("Task {number} can't run where the script says")
                     })?;
                     ensure!(
@@ -181,6 +185,7 @@ fn validate(plan: &Plan, raw: Vec<RawStep>) -> Result<Vec<Step>> {
                         number,
                         model: task.model,
                         effort,
+                        on,
                     });
                 }
                 steps.push(Step::Group {
@@ -193,10 +198,10 @@ fn validate(plan: &Plan, raw: Vec<RawStep>) -> Result<Vec<Step>> {
                     !command.trim().is_empty(),
                     "A check in the script has no command"
                 );
-                machine(on.as_deref(), plan).with_context(|| {
+                let on = machine(on.as_deref(), plan).with_context(|| {
                     format!("The check \"{command}\" can't run where the script says")
                 })?;
-                steps.push(Step::Check { command });
+                steps.push(Step::Check { command, on });
             }
         }
     }
@@ -223,22 +228,18 @@ fn single_letter(name: &str) -> Option<char> {
     (chars.next().is_none() && letter.is_ascii_uppercase()).then_some(letter)
 }
 
-/// Whether work may go to `on`. Only this computer runs work so far.
-fn machine(on: Option<&str>, plan: &Plan) -> Result<()> {
+/// The machine `on` sends work to, `None` for this computer, or why work
+/// may not go there. Whether the machine can take it is asked when it runs.
+fn machine(on: Option<&str>, plan: &Plan) -> Result<Option<String>> {
     match on {
-        None | Some(HERE) => Ok(()),
-        Some(name)
-            if plan
-                .front_matter
-                .machines
-                .iter()
-                .any(|listed| listed == name) =>
-        {
-            bail!(
-                "Running work on {name} isn't built yet; leave out `on` to run it on this computer"
-            )
-        }
-        Some(name) => bail!("{name} isn't one of the plan's machines"),
+        None | Some(HERE) => Ok(None),
+        Some(name) => plan
+            .front_matter
+            .machines
+            .iter()
+            .find(|listed| listed.eq_ignore_ascii_case(name))
+            .map(|listed| Some(listed.clone()))
+            .with_context(|| format!("{name} isn't one of the plan's machines")),
     }
 }
 

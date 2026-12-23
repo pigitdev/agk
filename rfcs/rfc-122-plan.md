@@ -1,6 +1,6 @@
 # RFC-122: plans — `/plan`, the coordinator, and `/machines`
 
-**Status:** Built, except running work on other machines (P4) and a coordinator moving a task between them
+**Status:** Built, except long-lived work on a machine (`use = "run"`)
 **Amended by:** RFC-123 (one goal per session, carried by a plan when it is big; `/plan` drafts in the session; a plan is done when its goal is met)
 **Crates:** `agk-tui` (side pane, `/plan`, `/machines`), `agenkitty` (plan runner, the coordinator's turns, machine checks), `agk` (child threads, a script runtime), `agenkitty-core` (plan and machine config types)
 **Design:** Paper file "Agk Cli", boards 14 Plans and 15 Machines
@@ -90,7 +90,7 @@ Keys:
 | `1`–`9` | answer the open question | answer the card | — |
 | `⏎` | — | open the agent's transcript | — |
 | `e` | edit the plan in `$EDITOR` | — | edit the script |
-| `w` | — | send a moved task back to its machine | — |
+| `w` | — | have a moved task wait for its machine, or a waiting one run where it can | — |
 
 ### The plan list
 
@@ -289,7 +289,7 @@ Inputs:
 - a summary of the conversation;
 - read-only repository tools (`fs.read`, search);
 - the model catalogue, with prices and limits from Models.dev;
-- the latest check of each allowed machine.
+- the person's machines that take builds, with each one's `when`.
 
 Outputs: the plan file, the script, and an estimate of the cost.
 
@@ -312,18 +312,18 @@ It may ask open questions in the plan, but only ones the repository cannot answe
 A task or check goes to another machine only when all of these hold:
 
 1. The machine is in `machines`, and its `use` allows the work.
-2. Its `when` rule holds at the time of the latest check.
+2. Its `when` rule holds when the work starts, checked over SSH then.
 3. Every tool the work needs was found on it.
 4. The work does not need anything that stays on this computer:
    - Git credentials, so no pushing or fetching private remotes;
    - tools found only here;
    - the user's display.
 
-Among the machines that pass:
-
-- builds and tests go to the one with the most free cores;
-- reading and judgement stay here, because copying files costs more than it saves;
-- `run on` machines take long-lived work, such as previews or GPU jobs, and nothing else.
+The coordinator names the machine in the script, where the work asks for one:
+builds and tests go there, while reading and judgement stay here, because
+copying files costs more than it saves. When the named machine can't take the
+work, agk looks at the others in the order `machines` lists them, this computer
+first when it is among them.
 
 The reason goes in the script comment.
 
@@ -427,8 +427,8 @@ when = "idle"               # always | idle | on-battery
 
 - **This computer:** always present as `here`. It cannot be removed, and plans,
   merges and commits always happen on it.
-- **`idle`:** no other agk plan is using the machine, and its one-minute load
-  average is below its core count. Both numbers come from the machine; agk
+- **`idle`:** no other agk plan has a command running on the machine, and its
+  one-minute load average is below its core count. Both numbers come from the machine; agk
   picks no threshold.
 - **`on-battery`:** this computer is running on battery. Linux reads it from
   `/sys/class/power_supply`, macOS from `pmset`.
@@ -440,12 +440,14 @@ when = "idle"               # always | idle | on-battery
 - **Host:** the field completes from `~/.ssh/config`.
 - **The check:** one read-only SSH connection runs a fixed script that reports:
   - `uname -sr`, `nproc`, memory, free disk under `folder`, and the load average;
-  - `command -v` for each tool the plan's checks name, plus `git`, `rsync` and `sh`;
+  - `command -v` for the tools agk knows, plus `git`, `rsync` and `sh`;
   - whether `git ls-remote` reaches the plan's remote, read-only.
 
   It changes nothing on the machine.
-- **When it runs:** on add, on `t`, before each plan starts, and before each task
-  that is sent to the machine.
+- **When it runs:** on add, on `t`, and before each task or check that is sent to
+  the machine. That last one asks only what decides whether the machine takes
+  the work: its load, other plans, its disk, `git`, and the program a check
+  starts with.
 - **Offline:** a machine that does not answer is shown as offline and gets no new
   work.
 
@@ -465,14 +467,26 @@ when = "idle"               # always | idle | on-battery
 
 ### Building on a machine
 
-- **Sending:** agk copies the task's files with
-  `rsync -a --delete --files-from=<(git ls-files -co --exclude-standard)` into
-  `<folder>/<slug>/task-<n>`.
-- **Build cache:** a cache directory under `<folder>/<slug>/` stays between the
-  plan's tasks.
-- **Bringing it back:** when the task is done, agk marks new files with
-  `git add -N`, streams `git diff --binary` back, and applies it with
-  `git apply --index` in the local worktree.
+- **What runs there:** a task's worker stays here, and reads and edits its
+  worktree here. It gets one more tool, `machine.run`, for a command on the
+  machine. A check on a machine is one such command.
+- **Sending:** before each command agk commits the worktree as it stands, with
+  no history, and pushes that commit over SSH into
+  `<folder>/<slug>-<session hash>/`, where the command's own copy checks it out.
+  Git finds what changed, deletions among it, which `rsync --files-from` would
+  miss. Files Git ignores, such as `.env`, stay here, and so do agk's own files.
+- **Build cache:** what a build leaves in an ignored folder stays for the task's
+  next command. `$PLAN_CACHE` is a folder every task of the plan shares.
+- **Bringing it back:** agk commits what the command left, fetches that commit,
+  and applies the difference to the worktree here. The change goes in whole or
+  not at all, and never writes agk's own files or outside the worktree. What a
+  check changes stays there.
+- **No Git credentials:** both transfers run over agk's own SSH connection, so
+  the machine reaches no remote.
+- **Stopping:** each command has a process group of its own. When the
+  connection closes, the group ends, whatever it left running.
+- **Cleaning up:** when the plan is done or deleted, its folder goes from each
+  machine it used. agk removes only a folder it marked as its own.
 - **Commits:** they happen here, like every other task's.
 - **Running on a machine** (`use = "run"`): long-lived work starts there and
   keeps running. Examples are a preview server or a GPU job. The plan records
@@ -484,14 +498,19 @@ when = "idle"               # always | idle | on-battery
   `process.run`, and the approval names the machine.
 - **No local sandbox:** the bubblewrap sandbox does not apply on another machine.
   Remote commands are therefore Ask by default.
-- **Exceptions:** two kinds run without asking under the Auto profile:
+- **Exceptions:** two kinds run without asking:
   - checks written in a script the user started;
-  - worker commands that match the profile's allow rules.
+  - worker commands, when the project's `[policy]` sets `command_mode = "allow"`.
 - **Machine failures:** a task on a machine that stops answering fails, and its
-  one retry goes to another allowed machine.
-- **Moves:** when a machine's rule no longer holds before a task starts, the
-  coordinator moves the task with `plan.move`. A card says why, and `w` sends the
-  task back to its machine.
+  one retry goes to another allowed machine, at the same effort. The next
+  failure goes the way of any other. A lost machine gets no more of that task.
+- **Moves:** when a machine can't take a task as it starts, agk moves the task
+  itself. The Run view says why, and so does the plan's progress. `w` has the
+  task wait for its machine instead: it takes none of the plan's `at_once`
+  while it waits, and starts there once the machine's rule holds. `w` again
+  ends the wait.
+- **Nowhere to go:** when no allowed machine can take the work, the task or
+  check fails with each machine's reason.
 
 ## Limits
 

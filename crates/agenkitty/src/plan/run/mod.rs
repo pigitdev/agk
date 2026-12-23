@@ -13,6 +13,7 @@ mod engine;
 mod goal_check;
 mod hub;
 mod log;
+mod machines;
 mod questions;
 mod recover;
 mod script;
@@ -28,6 +29,7 @@ pub(crate) use check::SandboxChecker;
 pub use delete::Deleted;
 pub use engine::{PlanRun, RunControl, RunHost, RunLock, RunRequest, idle_status};
 pub(crate) use hub::PlanRuns;
+pub use machines::PlanMachines;
 pub(crate) use recover::check_runnable;
 pub use task::WORKER;
 

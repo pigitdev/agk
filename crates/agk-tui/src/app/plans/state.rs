@@ -75,6 +75,12 @@ pub(crate) enum PlanKeyAction {
     /// Start a plan from elsewhere, which the person held `s` to trust.
     StartTrusted(String),
     PauseRun(String),
+    /// Have a moved task wait for its machine, or a waiting one run where
+    /// it can.
+    WaitForMachine {
+        slug: String,
+        task: u32,
+    },
     /// Stop the run now: its agents stop where they are.
     StopRun(String),
     /// Delete the plan, its worktrees and its branches with no work.
@@ -624,6 +630,16 @@ impl PlanPane {
                     {
                         Some(agent) => self.open_agent(&slug, agent),
                         None => PlanKeyAction::Flash("No agent has started yet".to_owned()),
+                    }
+                }
+                KeyCode::Char('w') if plain && *view == PlanViewTab::Run => {
+                    let slug = slug.clone();
+                    match self.runs.get(&slug).and_then(PlanRunStatus::moved_task) {
+                        Some(task) => PlanKeyAction::WaitForMachine {
+                            task: task.number,
+                            slug,
+                        },
+                        None => PlanKeyAction::Flash("No task has moved".to_owned()),
                     }
                 }
                 KeyCode::Char('p') if plain && *view == PlanViewTab::Run => {

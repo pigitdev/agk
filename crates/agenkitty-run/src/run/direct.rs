@@ -509,6 +509,7 @@ impl Events {
             .get(&a.harness)
             .context("No harness")?;
         let turn = AgentTurn {
+            machine: None,
             tools: Vec::new(),
             workspace: line.workspace.clone(),
             root: place.root,

@@ -24,9 +24,9 @@ pub const PROCESS_RUN_TOOL_ID: &str = "process.run";
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
-const DEFAULT_MAX_STDOUT_BYTES: usize = 64_000;
+pub(super) const DEFAULT_MAX_STDOUT_BYTES: usize = 64_000;
 const DEFAULT_MAX_STDERR_BYTES: usize = 32_000;
-const DEFAULT_MAX_LINES: usize = 400;
+pub(super) const DEFAULT_MAX_LINES: usize = 400;
 const CAPTURE_HARD_CAP_BYTES: usize = 1_048_576;
 const FAILURE_TAIL_BYTES: usize = 8192;
 const KILL_GRACE: Duration = Duration::from_secs(2);

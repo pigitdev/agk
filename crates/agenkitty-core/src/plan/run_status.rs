@@ -97,6 +97,32 @@ pub struct RunTask {
     /// Each change of state, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub timeline: Vec<TaskMark>,
+    /// The machine its builds and tests run on, when not this computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// Why it isn't on the machine its script names, when it isn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved: Option<Moved>,
+    /// The machine it waits for, when the person has it wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<String>,
+}
+
+/// One of the person's machines, as the run last found it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunMachine {
+    pub name: String,
+    /// Why it couldn't take work, in a word or two, such as `offline`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// Work that runs elsewhere than its script says.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Moved {
+    /// The machine the script names.
+    pub from: String,
+    pub why: String,
 }
 
 /// One step of the script, in order.
@@ -118,6 +144,12 @@ pub enum RunStep {
         /// The thread of the agent that fixed it, for its transcript.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fixer: Option<String>,
+        /// The machine it runs on, when not this computer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+        /// Why it isn't on the machine its script names, when it isn't.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        moved: Option<Moved>,
     },
 }
 
@@ -185,6 +217,9 @@ pub struct PlanRunStatus {
     /// What the plan may spend, in millionths of a US dollar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_micros: Option<u64>,
+    /// The machines the run has looked at.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machines: Vec<RunMachine>,
 }
 
 impl PlanRunStatus {
@@ -213,6 +248,21 @@ impl PlanRunStatus {
             }
         }
         tally
+    }
+
+    /// The task `w` is about while the plan runs: the last that moved off
+    /// its machine, or waits for it, and isn't over.
+    pub fn moved_task(&self) -> Option<&RunTask> {
+        if self.state != RunState::Running {
+            return None;
+        }
+        self.tasks.iter().rev().find(|task| {
+            (task.moved.is_some() || task.waits_for.is_some())
+                && !matches!(
+                    task.state,
+                    TaskRunState::Finished | TaskRunState::Taken | TaskRunState::Dropped
+                )
+        })
     }
 
     /// How many agents are at work.

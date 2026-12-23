@@ -589,6 +589,7 @@ async fn turn(inner: &Arc<Inner>, agent: AgentId, task: TaskId) -> Result<()> {
     let carried = events.pending();
     let prompt = super::steers::prepend(&carried, prompt);
     let turn = AgentTurn {
+        machine: None,
         tools: super::tools::tools(),
         workspace: line.workspace.clone(),
         root: place.root,

@@ -17,6 +17,7 @@ mod common;
 mod egress_shim;
 mod git_writes;
 mod handle;
+mod machine;
 mod registry;
 mod run;
 mod sandbox;
@@ -35,6 +36,7 @@ pub use handle::{
     ProcessReadTool, ProcessSpawnInput, ProcessSpawnOutput, ProcessSpawnTool, ProcessTable,
     ProcessWriteInput, ProcessWriteOutput, ProcessWriteTool,
 };
+pub use machine::{MACHINE_RUN_TOOL_ID, MachineRunInput, MachineRunOutput, MachineRunTool};
 pub(crate) use registry::register_process_tools_in;
 pub use registry::{
     ProcessToolConfig, default_process_tool_ids, known_process_tool_ids, register_process_tools,

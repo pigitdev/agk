@@ -48,7 +48,7 @@ pub use git_worktrees::GitWorktrees;
 #[cfg(not(target_arch = "wasm32"))]
 pub use harness::{
     AgentHarness, AgentReply, AgentTurn, CheckJob, CheckRun, Checker, GoalOutcome, LiveTurn,
-    Question, RunWatcher, ThreadCost, TurnEvents, Unstarted,
+    MachineFolder, MachineRun, Question, RunWatcher, ThreadCost, TurnEvents, Unstarted,
 };
 #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
 pub use memory::{Call, MemoryWorkspaces};

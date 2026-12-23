@@ -153,6 +153,7 @@ fn progress() -> Progress {
                 blocked: false,
                 unstarted: false,
                 model: None,
+                lost: None,
             },
         ),
     ])

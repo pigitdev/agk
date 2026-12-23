@@ -71,6 +71,7 @@ impl Coordinator {
         rules: &str,
     ) -> Result<AgentReply> {
         let turn = AgentTurn {
+            machine: None,
             tools: Vec::new(),
             workspace: self.workspace.clone(),
             root: root.to_path_buf(),

@@ -238,8 +238,8 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
 #[cfg(unix)]
 fn process_tool_specs() -> Vec<ToolSpec> {
     use super::process::{
-        PROCESS_KILL_TOOL_ID, PROCESS_READ_TOOL_ID, PROCESS_RUN_TOOL_ID, PROCESS_SPAWN_TOOL_ID,
-        PROCESS_WRITE_TOOL_ID,
+        MACHINE_RUN_TOOL_ID, PROCESS_KILL_TOOL_ID, PROCESS_READ_TOOL_ID, PROCESS_RUN_TOOL_ID,
+        PROCESS_SPAWN_TOOL_ID, PROCESS_WRITE_TOOL_ID,
     };
     fn command(id: &str, description: &str, mode: ToolMode) -> ToolSpec {
         ToolSpec::built_in(id, description)
@@ -272,6 +272,12 @@ fn process_tool_specs() -> Vec<ToolSpec> {
             PROCESS_KILL_TOOL_ID,
             "Kill an owned process handle",
             ToolMode::Allow,
+        ),
+        // No sandbox confines a command on another machine.
+        command(
+            MACHINE_RUN_TOOL_ID,
+            "Run a command on a plan's machine",
+            ToolMode::Ask,
         ),
     ]
 }
@@ -469,6 +475,7 @@ mod tests {
             assert!(
                 is_known_tool_id(id)
                     || id == agk::server::CODE_MODE_TOOL_ID
+                    || id == "machine.run"
                     || id == NET_FETCH_TOOL_ID
                     || id == NET_RESOLVE_TOOL_ID
                     || id == NET_DOWNLOAD_TOOL_ID

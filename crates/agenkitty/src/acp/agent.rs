@@ -7,8 +7,9 @@ use std::time::Duration;
 use agenkitty_core::plan::{
     PLAN_DELETE_REQUEST, PLAN_DRAFT_DISMISS_REQUEST, PLAN_DRAFT_REQUEST, PLAN_DRAFT_RETRY_REQUEST,
     PLAN_PLANNING_META, PLAN_PLANNING_REQUEST, PLAN_RUN_ANSWER_REQUEST, PLAN_RUN_PAUSE_REQUEST,
-    PLAN_RUN_REQUEST, PLAN_RUN_STOP_REQUEST, PLAN_RUN_TRANSCRIPT_REQUEST, PLAN_START_REQUEST,
-    PLAN_STARTED_EVENT, PLAN_TRUST_REQUEST, PlanRunStatus, RunState,
+    PLAN_RUN_REQUEST, PLAN_RUN_SEND_BACK_REQUEST, PLAN_RUN_STOP_REQUEST,
+    PLAN_RUN_TRANSCRIPT_REQUEST, PLAN_START_REQUEST, PLAN_STARTED_EVENT, PLAN_TRUST_REQUEST,
+    PlanRunStatus, RunState,
 };
 use agk_core::ThinkingLevel;
 use agk_core::stream::{
@@ -716,6 +717,7 @@ impl Agent {
                 plan_runs::pause(options, runner, &session.options, session_id, id, params).await
             }
             PLAN_RUN_STOP_REQUEST => plan_runs::stop(options, runner, id, params),
+            PLAN_RUN_SEND_BACK_REQUEST => plan_runs::send_back(options, runner, id, params).await,
             PLAN_DELETE_REQUEST => plan_runs::delete(options, runner, session_id, id, params).await,
             _ => plan_runs::answer(options, runner, id, params).await,
         }
@@ -817,6 +819,7 @@ impl Agent {
             PLAN_RUN_REQUEST
             | PLAN_RUN_PAUSE_REQUEST
             | PLAN_RUN_STOP_REQUEST
+            | PLAN_RUN_SEND_BACK_REQUEST
             | PLAN_RUN_ANSWER_REQUEST
             | PLAN_DELETE_REQUEST => self.plan_run_action(&request.method, id, &params).await,
             PLAN_DRAFT_DISMISS_REQUEST => self.plan_draft_action(id, &params, false),

@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 
 use super::delete::{self, Deleted};
 use super::engine::{PlanRun, RunControl, RunHost, RunLock, RunRequest};
+use super::machines::PlanMachines;
 use agenkitty_run::RunWatcher;
 
 #[derive(Clone, Default)]
@@ -97,8 +98,14 @@ impl PlanRuns {
         Ok(())
     }
 
-    /// Delete the plan `slug` of `workspace`, unless a run has it.
-    pub(crate) async fn delete(&self, workspace: &Path, slug: &str) -> Result<Deleted> {
+    /// Delete the plan `slug` of `workspace`, unless a run has it, with the
+    /// folder it left on each of `machines`.
+    pub(crate) async fn delete(
+        &self,
+        workspace: &Path,
+        slug: &str,
+        machines: Option<&PlanMachines>,
+    ) -> Result<Deleted> {
         let key = key(workspace, slug);
         let lock = {
             let mut hub = self.hub();
@@ -110,7 +117,7 @@ impl PlanRuns {
                 None => RunLock::take(workspace, slug)?,
             }
         };
-        let deleted = delete::delete(workspace, slug, lock).await?;
+        let deleted = delete::delete(workspace, slug, machines, lock).await?;
         self.hub().statuses.remove(&key);
         Ok(deleted)
     }

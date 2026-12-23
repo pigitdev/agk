@@ -62,6 +62,26 @@ pub(super) enum RunEvent {
         /// is sent to that model again.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// The machine that stopped answering while the task was on it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lost: Option<String>,
+    },
+    /// A task the script sends to a machine found its place.
+    TaskPlaced {
+        task: u32,
+        #[serde(flatten)]
+        place: Place,
+    },
+    /// The person had a moved task wait for its machine, or stop waiting.
+    TaskWaits {
+        task: u32,
+        wait: bool,
+    },
+    /// A check the script sends to a machine found its place.
+    CheckPlaced {
+        step: usize,
+        #[serde(flatten)]
+        place: Place,
     },
     /// The plan's coordinator looked at a task that kept failing, and it
     /// runs again from a fresh thread with this brief, model and effort.
@@ -170,6 +190,20 @@ pub(super) enum RunEvent {
         kind: String,
         body: serde_json::Value,
     },
+}
+
+/// Where a task or check that the script sends to a machine runs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Place {
+    /// The machine, or `None` for this computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// The machine it was to run on, when it moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Why it moved.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub why: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -329,6 +363,14 @@ pub(super) struct TaskProgress {
     pub question: Option<TaskQuestion>,
     /// Its question and the answer, until its worker carries on with them.
     pub answered: Option<(String, String)>,
+    /// Where it runs, when the script sends it to a machine.
+    pub place: Option<Place>,
+    /// The person has it wait for its machine rather than go elsewhere.
+    pub wait: bool,
+    /// Machines that stopped answering while it was on them.
+    pub lost: BTreeSet<String>,
+    /// Its last failure was such a machine's, not its own.
+    pub lost_last: bool,
     /// How many times it was set aside, which a reset keeps.
     pub set_aside_count: u32,
     pub started_at_ms: Option<u64>,
@@ -381,6 +423,10 @@ pub(super) struct Progress {
     pub unavailable: BTreeSet<String>,
     /// What each thread of the run has cost.
     pub costs: BTreeMap<String, ThreadCost>,
+    /// The machines the run sent work to, which hold a folder of the plan's.
+    pub machines: BTreeSet<String>,
+    /// Where each check that the script sends to a machine ran, by step.
+    pub check_places: HashMap<usize, Place>,
     /// The records the workspaces answer wrote, in order.
     pub host: Vec<HostRecord>,
 }
@@ -472,6 +518,7 @@ impl Progress {
                 blocked,
                 unstarted,
                 model,
+                lost,
             } => {
                 if unstarted && let Some(model) = model {
                     self.unavailable.insert(model);
@@ -481,9 +528,30 @@ impl Progress {
                 task.failed = true;
                 task.blocked = blocked;
                 task.unstarted = unstarted;
+                task.lost_last = lost.is_some();
+                if let Some(lost) = lost {
+                    task.lost.insert(lost);
+                    task.wait = false;
+                }
                 task.errors.push(error.clone());
                 task.last_error = Some(error);
                 task.mark(at_ms, TaskRunState::Failed);
+            }
+            RunEvent::TaskPlaced { task, place } => {
+                self.machines.extend(place.machine.clone());
+                self.tasks.entry(task).or_default().place = Some(place);
+            }
+            RunEvent::TaskWaits { task, wait } => {
+                let task = self.tasks.entry(task).or_default();
+                if let Some(machine) = task.place.take().and_then(|place| place.from) {
+                    task.lost.remove(&machine);
+                }
+                task.wait = wait;
+                task.mark(at_ms, TaskRunState::Waiting);
+            }
+            RunEvent::CheckPlaced { step, place } => {
+                self.machines.extend(place.machine.clone());
+                self.check_places.insert(step, place);
             }
             RunEvent::Recovered {
                 task,
@@ -522,6 +590,7 @@ impl Progress {
                         progress.mark(at_ms, TaskRunState::Waiting);
                     }
                 }
+                self.check_places.clear();
                 self.replans.push(after);
                 if waits {
                     let after = match (kind, task) {
@@ -665,6 +734,7 @@ mod tests {
                 blocked: false,
                 unstarted: false,
                 model: None,
+                lost: None,
             },
             RunEvent::TaskStarted {
                 task: 1,
@@ -730,6 +800,7 @@ mod tests {
             blocked: false,
             unstarted: task == 2,
             model: None,
+            lost: None,
         };
         let mut progress = Progress::from_events(vec![
             (1, failed(1, "locked")),
@@ -823,6 +894,7 @@ mod tests {
                 blocked: false,
                 unstarted: true,
                 model: Some("local/gone".to_owned()),
+                lost: None,
             },
         );
         // A failure after the agent started says nothing about its model.
@@ -834,6 +906,7 @@ mod tests {
                 blocked: false,
                 unstarted: false,
                 model: Some("local/default".to_owned()),
+                lost: None,
             },
         );
         assert_eq!(

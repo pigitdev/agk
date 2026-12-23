@@ -2,8 +2,8 @@
 //! what the conversation hears.
 
 use agenkitty_core::plan::{
-    CheckRunState, PLAN_RUN_STATUS_EVENT, PlanRunStatus, RunCard, RunState, RunStep, RunTask,
-    TaskRunState,
+    CheckRunState, Moved, PLAN_RUN_STATUS_EVENT, PlanRunStatus, RunCard, RunMachine, RunState,
+    RunStep, RunTask, TaskRunState,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::json;
@@ -40,6 +40,9 @@ fn task(number: u32, state: TaskRunState) -> RunTask {
         thread: None,
         note: None,
         timeline: Vec::new(),
+        machine: None,
+        moved: None,
+        waits_for: None,
     }
 }
 
@@ -61,6 +64,8 @@ fn run(workspace: &std::path::Path, state: RunState, cards: Vec<RunCard>) -> Pla
                 state: CheckRunState::Waiting,
                 log: None,
                 fixer: None,
+                machine: None,
+                moved: None,
             },
         ],
         tasks: vec![task(1, TaskRunState::Working)],
@@ -69,6 +74,7 @@ fn run(workspace: &std::path::Path, state: RunState, cards: Vec<RunCard>) -> Pla
         note: None,
         cost: Default::default(),
         budget_micros: None,
+        machines: Vec::new(),
     }
 }
 
@@ -608,4 +614,70 @@ fn the_run_view_says_how_far_it_is_and_what_it_cost() {
     status.cost.unpriced = true;
     status.budget_micros = None;
     assert_eq!(status.tally(), "1 of 2 · $3.10+");
+}
+
+#[test]
+fn a_task_that_moved_says_why_and_w_has_it_wait_for_its_machine() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    write_plan_file(dir.path(), "docs-for-plan.md", PLAIN_PLAN_MD);
+    let mut app = app_in(dir.path());
+    app.plans.open_plan(dir.path(), "docs-for-plan");
+    press(&mut app.plans, KeyCode::Tab, dir.path());
+    let mut status = run(dir.path(), RunState::Running, Vec::new());
+    status.machines = vec![RunMachine {
+        name: "build-box".to_owned(),
+        problem: Some("busy · load 15 of 16".to_owned()),
+    }];
+    status.tasks[0].moved = Some(Moved {
+        from: "build-box".to_owned(),
+        why: "build-box is busy, load 15 of 16, and its rule is when idle.".to_owned(),
+    });
+    let show = |app: &mut crate::app::App, status: &PlanRunStatus| {
+        app.receive(&json!({
+            "jsonrpc": "2.0",
+            "method": PLAN_RUN_STATUS_EVENT,
+            "params": status,
+        }));
+        render_text(app, 120, 36).0.join("\n")
+    };
+    let screen = show(&mut app, &status);
+    for wanted in [
+        "MACHINES",
+        "busy · load 15 of 16",
+        "this computer  1 task",
+        "↩ here",
+        "Task 1 moved here",
+        "build-box is busy",
+        "w wait for build-box instead",
+        "w wait instead",
+    ] {
+        assert!(screen.contains(wanted), "{wanted:?} in\n{screen}");
+    }
+    assert_eq!(
+        press(&mut app.plans, KeyCode::Char('w'), dir.path()),
+        PlanKeyAction::WaitForMachine {
+            slug: "docs-for-plan".to_owned(),
+            task: 1,
+        }
+    );
+
+    status.tasks[0].moved = None;
+    status.tasks[0].state = TaskRunState::Waiting;
+    status.tasks[0].waits_for = Some("build-box".to_owned());
+    let screen = show(&mut app, &status);
+    for wanted in [
+        "waits for build-box",
+        "w run it where it can",
+        "w don't wait",
+    ] {
+        assert!(screen.contains(wanted), "{wanted:?} in\n{screen}");
+    }
+
+    // A plan that uses no machine says nothing of them.
+    let screen = show(&mut app, &run(dir.path(), RunState::Running, Vec::new()));
+    assert!(!screen.contains("MACHINES"), "{screen}");
+    assert_eq!(
+        press(&mut app.plans, KeyCode::Char('w'), dir.path()),
+        PlanKeyAction::Flash("No task has moved".to_owned())
+    );
 }

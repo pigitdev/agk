@@ -12,10 +12,12 @@ use futures::future::BoxFuture;
 use tokio::sync::{mpsc, oneshot};
 
 use super::engine::Control;
+use super::machines::{self, NotReady, PlanMachines, Wanted};
 use super::questions::TaskQuestion;
+use crate::machines::work::{MachineLost, RemoteCopy};
 use agenkitty_run::{
-    AgentHarness, AgentTurn, Attempt, Completed, GoalOutcome, Line, Question, ThreadCost,
-    TurnEvents, Workspaces,
+    AgentHarness, AgentTurn, Attempt, Completed, GoalOutcome, Line, MachineFolder, Question,
+    ThreadCost, TurnEvents, Workspace, Workspaces,
 };
 
 /// What worker threads are saved as.
@@ -54,6 +56,30 @@ impl std::fmt::Display for Blocked {
 
 impl std::error::Error for Blocked {}
 
+/// What a worker hears when its builds and tests run on another machine.
+fn machine_rules(machine: &str) -> String {
+    format!(
+        "\n- Your task runs on {machine}: run builds, tests and anything heavy with \
+         machine.run, which runs a command there. Your worktree is still here: read and edit \
+         it with your other tools. Each machine.run sends your files as they stand and brings \
+         back what the command changed. Files git ignores, such as .env, don't go along, and \
+         what a build leaves in an ignored folder stays there for the next command. \
+         $PLAN_CACHE there is a folder every task of the plan shares, for a build cache."
+    )
+}
+
+/// The person sent the task back to its machine while it ran elsewhere.
+#[derive(Debug)]
+pub(super) struct SentBack;
+
+impl std::fmt::Display for SentBack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("It was sent back to its machine")
+    }
+}
+
+impl std::error::Error for SentBack {}
+
 /// What every task of a run shares.
 pub(super) struct Crew {
     pub harness: Arc<dyn AgentHarness>,
@@ -70,6 +96,12 @@ pub(super) struct Crew {
     pub plan_title: String,
     pub goal: String,
     pub decisions: Vec<String>,
+    /// The person's machines, when agk knows where they are listed.
+    pub machines: Option<PlanMachines>,
+    /// The machines the plan may use.
+    pub allowed: Vec<String>,
+    /// The plan's folder on each machine.
+    pub plan_folder: String,
 }
 
 /// Why a worker runs.
@@ -78,6 +110,10 @@ pub(super) enum Why {
     Fresh,
     /// Its last run failed with this.
     Retry(String),
+    /// The machine it was on stopped answering.
+    Lost(String),
+    /// The person sent it back to its machine.
+    SentBack,
     /// The run stopped while it worked.
     CarryOn,
     /// Its question was answered.
@@ -110,6 +146,10 @@ pub(super) struct Job {
     /// Its first attempt conflicted with the rest of its group, which is on
     /// the branch now: the branch that keeps that attempt, and the files.
     pub set_aside: Option<(Option<String>, Vec<String>)>,
+    /// Where the script and the run so far want it.
+    pub wanted: Wanted,
+    /// Ends the turn so the task can go back to its machine.
+    pub back: oneshot::Receiver<()>,
 }
 
 /// A task its worker finished.
@@ -120,19 +160,118 @@ pub(super) struct Finished {
     pub report: String,
 }
 
-/// Do `job` and keep its work.
-pub(super) async fn work(crew: Arc<Crew>, job: Job) -> Result<Finished> {
+/// Do `job` and keep its work, on the machine that can take it now.
+pub(super) async fn work(crew: Arc<Crew>, mut job: Job) -> Result<Finished> {
+    let mut back = std::mem::replace(&mut job.back, oneshot::channel().1);
+    let seen = seen_by(&crew);
+    let placing = async {
+        machines::place(
+            crew.machines.as_ref(),
+            &crew.allowed,
+            &crew.plan_folder,
+            &job.wanted,
+            &seen,
+        )
+        .await
+        .map_err(|why| match job.wanted.wait {
+            // Its machine was free a moment ago: it waits again.
+            true => anyhow::Error::from(SentBack),
+            false => Blocked(why).into(),
+        })
+    };
+    let placed = tokio::select! {
+        biased;
+        Ok(()) = &mut back => return Err(SentBack.into()),
+        placed = placing => placed?,
+    };
+    if job.wanted.on.is_some() {
+        let _ = crew.control.send(Control::TaskPlaced {
+            task: job.number,
+            placed: placed.clone(),
+        });
+    }
     let place = crew.workspaces.open(&crew.line, job.attempt).await?;
+    let copy = match (&placed.spec, &crew.machines) {
+        (Some(spec), Some(machines)) => Some(machines.copy(
+            spec,
+            &crew.plan_folder,
+            &format!("task-{}", job.number),
+            &place.folder,
+            &place.root,
+            true,
+        )?),
+        _ => None,
+    };
+    let lost = async {
+        match &copy {
+            Some(copy) => copy.lost().await,
+            None => std::future::pending::<MachineLost>().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        Ok(()) = &mut back => Err(SentBack.into()),
+        lost = lost => Err(lost.into()),
+        done = work_in(&crew, &job, place, copy.clone()) => done,
+    }
+}
+
+/// Tells the run what each look at a machine found.
+pub(super) fn seen_by(crew: &Crew) -> impl Fn(&str, Option<&NotReady>) + Send + Sync + use<> {
+    let control = crew.control.clone();
+    move |machine: &str, not_ready: Option<&NotReady>| {
+        let _ = control.send(Control::MachineSeen {
+            machine: machine.to_owned(),
+            problem: not_ready.map(|not| not.status.clone()),
+        });
+    }
+}
+
+/// Wait until the machine that task `number` waits for can take it, or
+/// until the person has it wait no longer.
+pub(super) async fn wait_for(
+    crew: Arc<Crew>,
+    number: u32,
+    wanted: Wanted,
+    why: Why,
+    back: oneshot::Receiver<()>,
+) -> (u32, Why) {
+    let seen = seen_by(&crew);
+    let ready = async {
+        match &crew.machines {
+            Some(machines) => machines.wait_for(&wanted, &crew.plan_folder, &seen).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        Ok(()) = back => {}
+        () = ready => {}
+    }
+    (number, why)
+}
+
+/// Do `job` in `place`, with its builds and tests on `copy`'s machine when
+/// it has one.
+async fn work_in(
+    crew: &Crew,
+    job: &Job,
+    place: Workspace,
+    copy: Option<RemoteCopy>,
+) -> Result<Finished> {
     // What the answer has to say goes at the head of the prompt.
     let prompt = match crew
         .workspaces
         .turn_context(&crew.line, job.attempt)
         .await?
     {
-        Some(context) => format!("{}\n\n{}", context.trim_end(), prompt(&crew, &job)),
-        None => prompt(&crew, &job),
+        Some(context) => format!("{}\n\n{}", context.trim_end(), prompt(crew, job)),
+        None => prompt(crew, job),
     };
     let turn = AgentTurn {
+        machine: copy
+            .clone()
+            .map(|copy| Arc::new(copy) as Arc<dyn MachineFolder>),
         tools: Vec::new(),
         workspace: crew.workspace.clone(),
         root: place.root,
@@ -143,7 +282,10 @@ pub(super) async fn work(crew: Arc<Crew>, job: Job) -> Result<Finished> {
         model: job.model.clone(),
         effort: thinking(job.effort),
         profile: crew.profile,
-        instructions: RULES.to_owned(),
+        instructions: match &copy {
+            Some(copy) => format!("{RULES}{}", machine_rules(copy.machine())),
+            None => RULES.to_owned(),
+        },
         prompt,
         goal: job.goal.clone(),
     };
@@ -209,7 +351,8 @@ fn prompt(crew: &Crew, job: &Job) -> String {
     match (&job.why, &job.thread) {
         // An attempt whose agent never started left no thread to go back
         // to, so the task starts afresh, told why.
-        (Why::Fresh, _) | (Why::Retry(_) | Why::Answered { .. }, None) => {
+        (Why::Fresh, _)
+        | (Why::Retry(_) | Why::Lost(_) | Why::SentBack | Why::Answered { .. }, None) => {
             let mut prompt = format!("Plan: {}\n\nGoal:\n{}\n", crew.plan_title, crew.goal.trim());
             if !crew.decisions.is_empty() || !job.decided.is_empty() {
                 prompt.push_str("\nDecided already:\n");
@@ -274,6 +417,18 @@ fn prompt(crew: &Crew, job: &Job) -> String {
         (Why::Retry(error), Some(_)) => format!(
             "Your last attempt at task {} failed:\n{error}\n\nYour worktree still has the \
              changes you made. Do the task again: {}",
+            job.number, job.title
+        ),
+        (Why::Lost(machine), Some(_)) => format!(
+            "{machine} stopped answering while you worked on task {}, so the task runs \
+             elsewhere now. Your worktree still has the changes you made. Carry on with the \
+             task and finish it: {}",
+            job.number, job.title
+        ),
+        (Why::SentBack, Some(_)) => format!(
+            "The person sent task {} back to its machine, so its builds and tests run there \
+             from now on. Your worktree still has the changes you made. Carry on with the \
+             task and finish it: {}",
             job.number, job.title
         ),
         (Why::CarryOn, _) => format!(

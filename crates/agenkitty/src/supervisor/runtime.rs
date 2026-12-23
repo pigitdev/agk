@@ -628,6 +628,13 @@ impl FrameworkRunner {
             .map_or(&[], |settings| settings.models.as_slice())
     }
 
+    /// The person's list of machines, when the host set one.
+    pub(crate) fn machines_file(&self) -> Option<&Path> {
+        self.settings
+            .as_ref()
+            .and_then(|settings| settings.machines.as_deref())
+    }
+
     pub(crate) fn model_registry(&self) -> &Arc<agk::server::ModelRegistry> {
         self.agenkit.model_registry()
     }
@@ -764,6 +771,7 @@ impl FrameworkRunner {
                         workspace,
                         id,
                         &settings.models,
+                        settings.machines.as_deref(),
                         &options.system,
                     );
                 }
@@ -2321,6 +2329,7 @@ mod tests {
         .unwrap()
         .with_approver(Arc::new(crate::policy::StaticApprover(true)))
         .with_session_settings(SessionSettings {
+            machines: None,
             registry: Default::default(),
             workspace: root.clone(),
             models: vec!["local/default".into()],
@@ -2444,6 +2453,7 @@ mod tests {
         )
         .unwrap()
         .with_session_settings(SessionSettings {
+            machines: None,
             registry: Default::default(),
             workspace: root.to_path_buf(),
             models: vec![default_model.into(), chosen_model.into()],

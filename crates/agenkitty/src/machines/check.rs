@@ -30,6 +30,9 @@ pub struct CheckRequest {
     pub tools: Vec<String>,
     /// Optional `(display_label, remote_url)` to probe read-only with `git ls-remote`.
     pub remote: Option<(String, String)>,
+    /// The folder of the plan that asks, whose own commands don't make the
+    /// machine busy.
+    pub own_plan: Option<String>,
 }
 
 impl CheckRequest {
@@ -44,6 +47,7 @@ impl CheckRequest {
                 "github.com".to_owned(),
                 "https://github.com/git/git.git".to_owned(),
             )),
+            own_plan: None,
         }
     }
 
@@ -64,6 +68,15 @@ impl CheckRequest {
 
     pub fn with_remote(mut self, label: impl Into<String>, url: impl Into<String>) -> Self {
         self.remote = Some((label.into(), url.into()));
+        self
+    }
+
+    /// Ask only what decides whether the machine takes work now, for the
+    /// plan whose folder there is `folder`: a plan asks before each task.
+    pub fn for_plan(mut self, folder: impl Into<String>, tools: &[String]) -> Self {
+        self.own_plan = Some(folder.into());
+        self.tools = tools.to_vec();
+        self.remote = None;
         self
     }
 
@@ -152,23 +165,40 @@ pub fn build_check_script(request: &CheckRequest) -> String {
          printf 'LOAD_1M=%s\\n' \"$LOAD_1M\"\n",
     );
     // Optional GPU
+    let describe = if request.own_plan.is_some() {
+        "false"
+    } else {
+        "true"
+    };
+    script.push_str(&format!("DESCRIBE={describe}\n"));
     script.push_str(
         "GPU=''\n\
-         if command -v nvidia-smi >/dev/null 2>&1; then\n\
+         if $DESCRIBE && command -v nvidia-smi >/dev/null 2>&1; then\n\
            GPU=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 1)\n\
          fi\n\
          printf 'GPU=%s\\n' \"$GPU\"\n",
     );
-    // Active agk plans under TARGET (read-only)
-    script.push_str(
+    // Plans with a command running under TARGET (read-only). Each command
+    // leaves a file named by its process, so one left by a crash counts for
+    // nothing once that process is gone.
+    let own_plan = shell_quote(request.own_plan.as_deref().unwrap_or_default());
+    script.push_str(&format!(
         "ACTIVE_PLANS=0\n\
+         OWN_PLAN={own_plan}\n\
          if [ -d \"$TARGET\" ]; then\n\
-           for f in \"$TARGET\"/*/.agk-plan-active; do\n\
-             [ -e \"$f\" ] && ACTIVE_PLANS=$((ACTIVE_PLANS + 1))\n\
+           for d in \"$TARGET\"/*/; do\n\
+             d=${{d%/}}\n\
+             [ \"${{d##*/}}\" != \"$OWN_PLAN\" ] || continue\n\
+             for f in \"$d\"/.agk-plan-active.*; do\n\
+               if [ -e \"$f\" ] && kill -0 \"${{f##*.}}\" 2>/dev/null; then\n\
+                 ACTIVE_PLANS=$((ACTIVE_PLANS + 1))\n\
+                 break\n\
+               fi\n\
+             done\n\
            done\n\
          fi\n\
-         printf 'ACTIVE_PLANS=%s\\n' \"$ACTIVE_PLANS\"\n",
-    );
+         printf 'ACTIVE_PLANS=%s\\n' \"$ACTIVE_PLANS\"\n"
+    ));
     // Tools via command -v
     for tool in &tools {
         if !is_safe_tool_name(tool) {
@@ -178,7 +208,8 @@ pub fn build_check_script(request: &CheckRequest) -> String {
         // Only tools AGK knows are asked for a version. A tool a plan names is
         // looked up with `command -v` and never run.
         let known = DEFAULT_PROBE_TOOLS.contains(&tool.as_str());
-        let version_cmd = if !known || tool == "sh" || tool == "rsync" {
+        let version_cmd = if request.own_plan.is_some() || !known || tool == "sh" || tool == "rsync"
+        {
             String::new()
         } else {
             format!("V=$({quoted} --version 2>&1 | head -n 1 | tr '\\r\\n|' '   '); ")
@@ -208,7 +239,7 @@ pub fn build_check_script(request: &CheckRequest) -> String {
     }
     // Non-interactive read-only sudo check
     script.push_str(
-        "if command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then\n\
+        "if $DESCRIBE && command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then\n\
            printf 'SUDO=ok\\n'\n\
          else\n\
            printf 'SUDO=no\\n'\n\
@@ -468,7 +499,7 @@ pub fn parse_check_output(stdout: &str, elapsed: Duration) -> Result<MachineChec
     })
 }
 
-fn is_safe_tool_name(name: &str) -> bool {
+pub(crate) fn is_safe_tool_name(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('-')
         && name

@@ -7,6 +7,7 @@ pub mod planner;
 pub mod registry;
 pub mod ssh;
 pub mod ssh_config;
+pub mod work;
 
 pub use check::{
     CheckRequest, DEFAULT_PROBE_TOOLS, build_check_script, check_machine, parse_check_output,

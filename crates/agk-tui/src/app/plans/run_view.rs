@@ -150,9 +150,20 @@ pub(super) fn build_run_lines(
                         thread: None,
                         note: None,
                         timeline: Vec::new(),
+                        machine: None,
+                        moved: None,
+                        waits_for: None,
                     })
                     .collect();
-                group_lines(&mut lines, None, &group.letter.to_string(), &tasks, None, w);
+                group_lines(
+                    &mut lines,
+                    None,
+                    &group.letter.to_string(),
+                    &tasks,
+                    None,
+                    false,
+                    w,
+                );
             }
         }
         return finish(lines, targets);
@@ -169,6 +180,7 @@ pub(super) fn build_run_lines(
     }
     let before = lines.len();
     super::timeline::agent_lines(&mut lines, run, w, now_ms());
+    machine_lines(&mut lines, run, w);
     lines.push(Line::default());
     if lines.len() > before + 1 {
         lines.push(Line::styled("TASKS", surface::quiet()));
@@ -191,6 +203,7 @@ pub(super) fn build_run_lines(
                     name,
                     &tasks,
                     commit.as_deref(),
+                    !run.machines.is_empty(),
                     w,
                 );
             }
@@ -199,6 +212,8 @@ pub(super) fn build_run_lines(
                 state,
                 log,
                 fixer,
+                machine,
+                moved,
             } => {
                 if fixer.is_some() {
                     targets.push(DocTarget {
@@ -208,7 +223,12 @@ pub(super) fn build_run_lines(
                         click: PaneClick::Fixer(index),
                     });
                 }
-                check_lines(&mut lines, command, *state, current, w);
+                let place = place_text(
+                    machine.as_deref(),
+                    moved.is_some(),
+                    !run.machines.is_empty(),
+                );
+                check_lines(&mut lines, command, *state, current, &place, w);
                 if *state == CheckRunState::Failed
                     && let Some(log) = log
                 {
@@ -233,6 +253,7 @@ pub(super) fn build_run_lines(
             lines.push(Line::styled(wrapped, surface::foreground()));
         }
     }
+    moved_lines(&mut lines, run, w);
     if !run.cards.is_empty() {
         lines.push(Line::default());
         lines.push(Line::styled("NEEDS YOU", surface::accent_plain()));
@@ -244,6 +265,121 @@ pub(super) fn build_run_lines(
         log_lines(&mut lines, &mut targets, at, &log, height, w);
     }
     finish(lines, targets)
+}
+
+/// Where work runs, as its line names it: `build-box`, `here`, or `↩ here`
+/// when it moved. Empty in a plan that uses no machine.
+fn place_text(machine: Option<&str>, moved: bool, machines: bool) -> String {
+    let name = match machine {
+        Some(machine) => safe_text(machine),
+        None if moved || machines => "here".to_owned(),
+        None => return String::new(),
+    };
+    if moved { format!("↩ {name}") } else { name }
+}
+
+/// The machines the run has looked at: how many of its tasks each has, and
+/// why it takes no work, when it doesn't.
+fn machine_lines(lines: &mut Vec<Line<'static>>, run: &PlanRunStatus, w: usize) {
+    if run.machines.is_empty() || run.state.is_over() {
+        return;
+    }
+    lines.push(Line::default());
+    lines.push(Line::styled("MACHINES", surface::quiet()));
+    let here = (None, "this computer".to_owned(), None);
+    let machines = run.machines.iter().map(|machine| {
+        (
+            Some(machine.name.as_str()),
+            safe_text(&machine.name),
+            machine.problem.as_deref(),
+        )
+    });
+    let rows: Vec<_> = machines.chain(std::iter::once(here)).collect();
+    let widest = rows
+        .iter()
+        .map(|(_, name, _)| display_width(name))
+        .max()
+        .unwrap_or_default();
+    for (machine, name, problem) in rows {
+        let tasks = run
+            .tasks
+            .iter()
+            .filter(|task| {
+                matches!(task.state, TaskRunState::Working | TaskRunState::NeedsYou)
+                    && task.machine.as_deref() == machine
+            })
+            .count();
+        let count = match tasks {
+            0 => String::new(),
+            1 => "1 task".to_owned(),
+            tasks => format!("{tasks} tasks"),
+        };
+        let gap = " ".repeat(widest - display_width(&name) + 2);
+        let mut row = vec![
+            Span::styled(name, surface::foreground()),
+            Span::styled(format!("{gap}{count}"), surface::quiet()),
+        ];
+        let style = if problem == Some("offline") {
+            surface::fault()
+        } else {
+            surface::accent_plain()
+        };
+        let problem = problem.map(safe_text).unwrap_or_default();
+        pad_between(
+            &mut row,
+            vec![Span::styled(problem, style)],
+            u16::try_from(w).unwrap_or(u16::MAX),
+        );
+        lines.push(Line::from(row));
+    }
+}
+
+/// The task that moved last and why, with the key that has it wait for its
+/// machine instead.
+fn moved_lines(lines: &mut Vec<Line<'static>>, run: &PlanRunStatus, w: usize) {
+    let Some(task) = run.moved_task() else {
+        return;
+    };
+    let mark = || Span::styled("↩ ", surface::accent_plain());
+    lines.push(Line::default());
+    if let Some(machine) = &task.waits_for {
+        lines.push(Line::from(vec![
+            mark(),
+            Span::styled(
+                format!("Task {} waits for {}", task.number, safe_text(machine)),
+                surface::foreground(),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("  w", surface::foreground()),
+            Span::styled(" run it where it can", surface::quiet()),
+        ]));
+        return;
+    }
+    let Some(moved) = &task.moved else {
+        return;
+    };
+    let place = match &task.machine {
+        Some(machine) => format!("to {}", safe_text(machine)),
+        None => "here".to_owned(),
+    };
+    lines.push(Line::from(vec![
+        mark(),
+        Span::styled(
+            format!("Task {} moved {place}", task.number),
+            surface::foreground(),
+        ),
+    ]));
+    for wrapped in wrap_text(&safe_text(&moved.why), w.saturating_sub(2).max(1)) {
+        lines.push(Line::styled(format!("  {wrapped}"), surface::quiet()));
+    }
+    lines.push(Line::from(vec![
+        Span::styled("  w", surface::foreground()),
+        Span::styled(
+            format!(" wait for {} instead", safe_text(&moved.from)),
+            surface::quiet(),
+        ),
+    ]));
 }
 
 /// A failed check's log under its line: its path, then as much of its end
@@ -293,6 +429,7 @@ fn group_lines(
     name: &str,
     tasks: &[RunTask],
     commit: Option<&str>,
+    machines: bool,
     w: usize,
 ) {
     let group = letter(name);
@@ -333,6 +470,19 @@ fn group_lines(
             format!("{status} · try {}", task.attempt)
         } else {
             status
+        };
+        // Where it runs, before its state, once the plan uses machines.
+        let place = match (&task.waits_for, task.state) {
+            (Some(machine), _) => format!("waits for {}", safe_text(machine)),
+            (None, TaskRunState::Working | TaskRunState::NeedsYou) => {
+                place_text(task.machine.as_deref(), task.moved.is_some(), machines)
+            }
+            _ => String::new(),
+        };
+        let status = match (place.is_empty(), status.is_empty()) {
+            (true, _) => status,
+            (false, true) => place,
+            (false, false) => format!("{place} {status}"),
         };
         let status_width = display_width(&status);
         let prefix = 4 + number.len() + 1;
@@ -387,6 +537,7 @@ fn check_lines(
     command: &str,
     state: CheckRunState,
     current: bool,
+    place: &str,
     w: usize,
 ) {
     let (mark, style) = match state {
@@ -403,6 +554,11 @@ fn check_lines(
     } else {
         "check "
     };
+    let place = if place.is_empty() {
+        String::new()
+    } else {
+        format!("  {place}")
+    };
     lines.push(Line::from(vec![
         Span::styled(mark, style),
         Span::raw(" "),
@@ -410,10 +566,12 @@ fn check_lines(
         Span::styled(
             surface::fit(
                 &safe_text(command),
-                w.saturating_sub(2 + label.len()).max(1),
+                w.saturating_sub(2 + label.len() + display_width(&place))
+                    .max(1),
             ),
             surface::foreground(),
         ),
+        Span::styled(place, surface::quiet()),
     ]));
 }
 

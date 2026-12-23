@@ -169,7 +169,7 @@ pub(super) fn with_tool_result(mut update: Value, tool: &str, output: &Value) ->
         };
         return with_tool_text(update, &format!("{count} {unit}{tail}"));
     }
-    if tool == "process.run" {
+    if tool == "process.run" || tool == "machine.run" {
         update["_meta"][agk_core::stream::PROCESS_RESULT_META] = json!({
             "exitCode": output["exit_code"],
             "durationMs": output["duration_ms"],
@@ -180,9 +180,13 @@ pub(super) fn with_tool_result(mut update: Value, tool: &str, output: &Value) ->
         } else if let Some(signal) = output["signal"].as_i64() {
             Some((format!("Terminated by signal {signal}"), true))
         } else {
-            output["exit_code"]
-                .as_i64()
-                .map(|code| (format!("Exit status {code}"), code != 0))
+            output["exit_code"].as_i64().map(|code| {
+                let on = output["machine"]
+                    .as_str()
+                    .map(|machine| format!(" on {machine}"))
+                    .unwrap_or_default();
+                (format!("Exit status {code}{on}"), code != 0)
+            })
         };
         if let Some((mut text, failed)) = status {
             if failed {

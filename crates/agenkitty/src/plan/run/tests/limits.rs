@@ -54,6 +54,7 @@ impl AgentHarness for Meter {
                 "Done."
             };
             turns.push(AgentTurn {
+                machine: None,
                 thread: Some(thread.clone()),
                 ..turn
             });

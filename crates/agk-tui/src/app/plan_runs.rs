@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 
 use agenkitty_core::plan::{
     PLAN_DELETE_REQUEST, PLAN_RUN_ANSWER_REQUEST, PLAN_RUN_PAUSE_REQUEST, PLAN_RUN_REQUEST,
-    PLAN_RUN_STOP_REQUEST, PLAN_RUN_TRANSCRIPT_REQUEST, PLAN_TRUST_REQUEST, PlanRunStatus,
+    PLAN_RUN_SEND_BACK_REQUEST, PLAN_RUN_STOP_REQUEST, PLAN_RUN_TRANSCRIPT_REQUEST,
+    PLAN_TRUST_REQUEST, PlanRunStatus,
 };
 
 use super::App;
@@ -136,6 +137,11 @@ impl App<'_> {
 
     pub(super) async fn pause_plan_run(&mut self, slug: &str) -> Result<()> {
         self.plan_run_request(PLAN_RUN_PAUSE_REQUEST, slug, Value::Null)
+            .await
+    }
+
+    pub(super) async fn plan_task_waits(&mut self, slug: &str, task: u32) -> Result<()> {
+        self.plan_run_request(PLAN_RUN_SEND_BACK_REQUEST, slug, json!({"task": task}))
             .await
     }
 

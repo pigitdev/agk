@@ -13,6 +13,8 @@ use anyhow::{Context, Result, ensure};
 use super::engine::{RunLock, plan_files};
 use super::log::Progress;
 use super::log::RunLog;
+use super::machines::PlanMachines;
+use crate::machines::work::plan_folder;
 use agenkitty_run::git;
 
 /// What deleting a plan kept.
@@ -24,7 +26,15 @@ pub struct Deleted {
 }
 
 /// Delete the plan `slug` of `workspace`. `lock` shows no run holds it.
-pub(super) async fn delete(workspace: &Path, slug: &str, lock: RunLock) -> Result<Deleted> {
+///
+/// On a machine, only a folder agk marked as this plan's goes, whatever the
+/// log says.
+pub(super) async fn delete(
+    workspace: &Path,
+    slug: &str,
+    machines: Option<&PlanMachines>,
+    lock: RunLock,
+) -> Result<Deleted> {
     ensure!(is_valid_slug(slug), "That isn't a plan's name");
     let (markdown, script, log) = plan_files(workspace, slug)?;
     ensure!(markdown.is_file(), "There is no plan by that name");
@@ -38,6 +48,12 @@ pub(super) async fn delete(workspace: &Path, slug: &str, lock: RunLock) -> Resul
         && setup.worktrees.file_name() == Some(slug.as_ref())
     {
         let _ = std::fs::remove_dir(&setup.worktrees);
+    }
+    if let (Some(machines), Some(setup)) = (machines, &progress.setup)
+        && !progress.machines.is_empty()
+    {
+        let folder = plan_folder(slug, &setup.session);
+        machines.clear(&progress.machines, &folder).await;
     }
     let lock_file = log.with_file_name(format!("{slug}.run.lock"));
     for path in [&script, &log, &lock_file, &markdown] {

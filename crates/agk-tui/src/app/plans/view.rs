@@ -280,6 +280,14 @@ pub(crate) fn render(
                     view,
                     answers,
                     run: run_key(view, run.as_ref().map(|run| run.state)),
+                    wait: run
+                        .as_ref()
+                        .filter(|_| view == PlanViewTab::Run)
+                        .and_then(|run| run.moved_task())
+                        .map(|task| match task.waits_for {
+                            Some(_) => "don't wait",
+                            None => "wait instead",
+                        }),
                     agents: run
                         .as_ref()
                         .is_some_and(|run| run.tasks.iter().any(|task| task.thread.is_some())),
@@ -1146,6 +1154,8 @@ enum FooterMode {
         answers: bool,
         /// What `s` or `p` does here, if anything.
         run: Option<(&'static str, &'static str)>,
+        /// What `w` does here, if anything.
+        wait: Option<&'static str>,
         /// Whether an agent has started, for `⏎` in Run.
         agents: bool,
         /// Whether `S` stops the run here.
@@ -1245,6 +1255,7 @@ fn render_footer(
             view,
             answers,
             run,
+            wait,
             agents,
             stops,
             from_elsewhere,
@@ -1270,6 +1281,7 @@ fn render_footer(
             if answers {
                 keys.push(("1-9", "answer"));
             }
+            keys.extend(wait.map(|label| ("w", label)));
             keys.extend(run.map(|(key, label)| match key {
                 "s" if from_elsewhere => ("hold s", label),
                 _ => (key, label),

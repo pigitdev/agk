@@ -212,6 +212,17 @@ pub(crate) struct SessionOptions {
     /// The plans this user trusts, outside every repository.
     #[arg(skip)]
     plan_trust: Option<PathBuf>,
+    /// The user's list of machines, for planning to choose from.
+    #[arg(skip)]
+    machines_file: Option<PathBuf>,
+    /// The machines this user added, for plans that send work to them.
+    #[cfg(unix)]
+    #[arg(skip)]
+    machines: Option<crate::plan::run::PlanMachines>,
+    /// The machine a plan's worker has, for its `machine.run`.
+    #[cfg(unix)]
+    #[arg(skip)]
+    machine: Option<Arc<dyn agenkitty_run::MachineFolder>>,
 }
 
 #[derive(Debug)]
@@ -779,6 +790,21 @@ impl SessionOptions {
             preferences::data_directory().map(|directory| directory.join("worktrees"));
         self.plan_trust =
             preferences::data_directory().map(|directory| directory.join("plan-trust.json"));
+        self.machines_file =
+            preferences::config_directory().map(|directory| directory.join("machines.toml"));
+        // The edge of the program: `ssh` gets these variables and no others.
+        #[cfg(unix)]
+        {
+            use crate::machines::{LOCAL_SSH_ENV, SystemSshRunner};
+            let env = LOCAL_SSH_ENV
+                .iter()
+                .filter_map(|name| std::env::var_os(name).map(|value| ((*name).to_owned(), value)));
+            let ssh = SystemSshRunner::new("ssh", env);
+            self.machines = self
+                .machines_file
+                .clone()
+                .map(|registry| crate::plan::run::PlanMachines::new(registry, ssh));
+        }
         self
     }
 
@@ -854,6 +880,11 @@ impl SessionOptions {
         &self.plan_drafts
     }
 
+    /// The machines this user added, for plans.
+    pub(crate) fn plan_machines(&self) -> Option<&crate::plan::run::PlanMachines> {
+        self.machines.as_ref()
+    }
+
     /// The plans this user trusts, when agk has a folder of its own for it.
     pub(crate) fn plan_trust(&self) -> Option<crate::plan::PlanTrust> {
         self.plan_trust.clone().map(crate::plan::PlanTrust::new)
@@ -896,6 +927,7 @@ impl SessionOptions {
                 self.plan_worktrees.clone(),
             )),
             trust: self.plan_trust(),
+            machines: self.machines.clone(),
         }
     }
 
@@ -970,6 +1002,13 @@ impl SessionOptions {
                 agk::server::CodeCellHost::new(program, [CODE_CELL_COMMAND]),
             ))
         };
+        #[cfg(unix)]
+        let builder = match &self.machine {
+            Some(machine) => {
+                builder.tool(crate::tools::process::MachineRunTool::new(machine.clone()))
+            }
+            None => builder,
+        };
         let build_local = |builder| {
             FrameworkRunner::from_builder_with_repo_tools_and_session_root(
                 builder,
@@ -1024,7 +1063,12 @@ impl SessionOptions {
             #[cfg(unix)]
             tool_ids.push(crate::tools::PROCESS_RUN_TOOL_ID.to_owned());
         }
+        #[cfg(unix)]
+        if self.machine.is_some() {
+            tool_ids.push(crate::tools::process::MACHINE_RUN_TOOL_ID.to_owned());
+        }
         let runner = runner.with_session_settings(SessionSettings {
+            machines: self.machines_file.clone(),
             workspace: project.root,
             models,
             registry,
@@ -1056,8 +1100,13 @@ impl crate::plan::run::Runners for PlanRunners {
     fn runner<'a>(
         &'a self,
         root: &'a Path,
+        machine: Option<Arc<dyn agenkitty_run::MachineFolder>>,
     ) -> futures::future::BoxFuture<'a, Result<(FrameworkRunner, AgentRunOptions)>> {
-        Box::pin(self.0.prepare(root, &[]))
+        Box::pin(async move {
+            let mut options = self.0.clone();
+            options.machine = machine;
+            options.prepare(root, &[]).await
+        })
     }
 }
 

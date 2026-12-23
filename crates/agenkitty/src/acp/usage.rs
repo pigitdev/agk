@@ -55,8 +55,10 @@ pub(super) async fn summary(
 ) -> agk_core::AgenkitResult<Value> {
     let mut identities = Vec::new();
     for host in hosts {
+        // Every workspace's: a thread that worked for a session may have
+        // done so in a folder of its own, such as a plan's worktree.
         for identity in host
-            .list_identities(SessionListFilter::local(project.clone()).with_attached())
+            .list_identities(SessionListFilter::local(None).with_attached())
             .await?
         {
             if identity.last_active_at_ms >= since_ms {
@@ -64,37 +66,46 @@ pub(super) async fn summary(
             }
         }
     }
+    let in_scope = |identity: &SessionIdentity| {
+        project.is_none() || identity.project_id.as_deref() == project.as_deref()
+    };
     identities.sort_by_key(|(_, identity)| std::cmp::Reverse(identity.last_active_at_ms));
-    // A thread that worked for a session, such as a plan draft, counts in
-    // that session's row rather than one of its own.
+    // Such a thread counts in its session's row rather than one of its own,
+    // and in that session's workspace.
     let mut rows: Vec<(SessionIdentity, SessionDays)> = Vec::new();
     let mut attached = Vec::new();
     for (host, identity) in identities {
-        let days = usage_days(host, &identity.thread_id, since_ms).await?;
         match identity.parent_thread_id.clone() {
-            Some(parent) => attached.push((host, parent, days)),
-            None => rows.push((identity, days)),
+            Some(parent) => attached.push((host, parent, identity.thread_id)),
+            None if in_scope(&identity) => {
+                let days = usage_days(host, &identity.thread_id, since_ms).await?;
+                rows.push((identity, days));
+            }
+            None => {}
         }
     }
-    for (host, parent, days) in attached {
+    for (host, parent, thread) in attached {
         let index = match rows
             .iter()
             .position(|(identity, _)| identity.thread_id == parent)
         {
             Some(index) => index,
             None => {
-                // The session itself was quiet in the range.
+                // The session was quiet in the range, or is another
+                // workspace's.
                 let Some(identity) = host.store().identity(&parent).await? else {
                     continue;
                 };
-                if identity.deleted_at_ms.is_some() {
+                if identity.deleted_at_ms.is_some() || !in_scope(&identity) {
                     continue;
                 }
                 rows.push((identity, SessionDays::default()));
                 rows.len() - 1
             }
         };
-        rows[index].1.add(days);
+        rows[index]
+            .1
+            .add(usage_days(host, &thread, since_ms).await?);
     }
     let sessions: Vec<_> = rows
         .into_iter()
@@ -346,7 +357,8 @@ mod tests {
             .append_event("asked", event(1, 50, 5, Some(0.05)))
             .await
             .unwrap();
-        let mut draft = identity("draft", "/work/agk");
+        // A plan's agents work in a folder of their own.
+        let mut draft = identity("draft", "/data/worktrees/agk/plan/t1");
         draft.parent_thread_id = Some("asked".to_owned());
         store.upsert_identity(draft).await.unwrap();
         store
@@ -364,6 +376,11 @@ mod tests {
         let day = &sessions[0]["days"][0];
         assert_eq!(day["usage"]["input_tokens"], 100);
         assert_eq!(day["cost"], 0.1);
+        // Another workspace's summary has none of it.
+        let other = super::summary(&host, Some("/work/site".to_owned()), since, since + 1)
+            .await
+            .unwrap();
+        assert_eq!(other["sessions"].as_array().map(Vec::len), Some(0));
     }
 
     fn event(timestamp_ms: u64, input: u64, output: u64, cost: Option<f64>) -> SessionEvent {

@@ -300,6 +300,9 @@ mod tests {
                 .iter()
                 .map(|&(at_ms, state)| TaskMark { at_ms, state })
                 .collect(),
+            machine: None,
+            moved: None,
+            waits_for: None,
         }
     }
 

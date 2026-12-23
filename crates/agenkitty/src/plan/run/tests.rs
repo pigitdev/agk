@@ -2,6 +2,7 @@
 //! harness over the mock provider.
 
 mod limits;
+mod machines;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -77,6 +78,8 @@ struct Fixture {
     worktrees: PathBuf,
     /// Where agk keeps the plans it trusts.
     trust: PathBuf,
+    /// The person's machines, when a test has any.
+    machines: Option<super::PlanMachines>,
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -116,6 +119,7 @@ fn fixture() -> Fixture {
         _dir: dir,
         worktrees: root.join("data/worktrees"),
         trust: root.join("data/plan-trust.json"),
+        machines: None,
         repo,
     }
 }
@@ -156,17 +160,27 @@ impl Runners for MockRunners {
     fn runner<'a>(
         &'a self,
         root: &'a Path,
+        machine: Option<Arc<dyn agenkitty_run::MachineFolder>>,
     ) -> BoxFuture<'a, Result<(FrameworkRunner, AgentRunOptions)>> {
         Box::pin(async move {
             let builder = Agenkit::builder()
                 .provider(self.provider.clone())
                 .default_model(ModelRef::new("local/default"));
+            let mut tool_ids = vec!["fs.read".to_owned(), "fs.write".to_owned()];
+            let builder = match machine {
+                Some(machine) => {
+                    tool_ids.push("machine.run".to_owned());
+                    builder.tool(crate::tools::process::MachineRunTool::new(machine))
+                }
+                None => builder,
+            };
             let runner = FrameworkRunner::from_builder_with_repo_tools_and_session_root(
                 builder,
                 root,
                 &self.sessions,
             )?
             .with_session_settings(SessionSettings {
+                machines: None,
                 registry: Default::default(),
                 workspace: root.to_path_buf(),
                 models: vec!["local/default".into()],
@@ -182,7 +196,7 @@ impl Runners for MockRunners {
                 prompt: String::new(),
                 thread_id: None,
                 max_steps_per_turn: 0,
-                tool_ids: vec!["fs.read".to_owned(), "fs.write".to_owned()],
+                tool_ids,
             };
             Ok((runner, options))
         })
@@ -266,6 +280,7 @@ async fn run_on(
         watcher: Arc::new(Statuses(sender)),
         workspaces,
         trust: Some(crate::plan::PlanTrust::new(fixture.trust.clone())),
+        machines: fixture.machines.clone(),
     };
     let (run, control): (PlanRun, RunControl) =
         PlanRun::new(request, host, lock).expect("the run is set up");
@@ -679,7 +694,7 @@ async fn a_workers_thread_reads_back_from_the_session_that_ran_the_plan() {
         provider: provider(false),
         sessions: fixture.repo.join(".agenkitty/sessions"),
     };
-    let (runner, mut options) = runners.runner(&fixture.repo).await.expect("a runner");
+    let (runner, mut options) = runners.runner(&fixture.repo, None).await.expect("a runner");
     options.prompt = "plan it".to_owned();
     let session = runner.create_session(&options).await.expect("the session");
     let mut request = request(&fixture, ToolProfile::Auto);
@@ -952,6 +967,7 @@ async fn stopped_run(fixture: &Fixture) -> (PlanRunStatus, RunLock) {
         watcher: Arc::new(Statuses(sender)),
         workspaces: Arc::new(GitWorktrees::new(Some(fixture.worktrees.clone()))),
         trust: None,
+        machines: None,
     };
     let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");
     let (run, control) =
@@ -996,7 +1012,7 @@ async fn deleting_a_plan_takes_its_files_worktrees_and_branches_without_work() {
     let fixture = fixture();
     let (_, lock) = stopped_run(&fixture).await;
     assert!(branches(&fixture).contains("plan/three.t1"));
-    let deleted = super::delete::delete(&fixture.repo, "three", lock)
+    let deleted = super::delete::delete(&fixture.repo, "three", None, lock)
         .await
         .expect("the plan is deleted");
     assert!(deleted.kept.is_empty(), "{deleted:?}");
@@ -1029,7 +1045,7 @@ async fn deleting_a_plan_keeps_a_branch_with_its_work() {
     )
     .await;
     assert_eq!(status.state, RunState::Done, "{status:#?}");
-    let deleted = super::delete::delete(&fixture.repo, "three", lock)
+    let deleted = super::delete::delete(&fixture.repo, "three", None, lock)
         .await
         .expect("the plan is deleted");
     assert_eq!(deleted.kept, ["plan/three"]);
@@ -1067,6 +1083,7 @@ async fn a_pause_lets_go_of_a_coordinator_that_never_answers() {
         watcher: Arc::new(Statuses(sender)),
         workspaces: Arc::new(GitWorktrees::new(Some(fixture.worktrees.clone()))),
         trust: None,
+        machines: None,
     };
     let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");
     let (run, control) =

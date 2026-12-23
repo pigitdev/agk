@@ -199,12 +199,47 @@ pub(crate) fn planning_tools(session_tools: &[String], policy: &PolicyEvaluator)
     ids
 }
 
+/// The person's machines a plan may use, for whoever writes the plan.
+pub(super) fn machine_lines(registry: Option<&Path>) -> String {
+    let machines = registry.map(crate::machines::load_registry);
+    let machines = match machines {
+        Some(Ok(machines)) => machines,
+        Some(Err(error)) => {
+            tracing::warn!(%error, "could not read the machines for planning");
+            return String::new();
+        }
+        None => return String::new(),
+    };
+    let mut lines = String::new();
+    for machine in machines
+        .iter()
+        .filter(|machine| machine.use_for.allows(agenkitty_core::WorkKind::Build))
+    {
+        let _ = writeln!(
+            lines,
+            "  - `{}`, takes work: {}",
+            machine.name,
+            machine.when.label()
+        );
+    }
+    if lines.is_empty() {
+        return lines;
+    }
+    format!(
+        "- The person's machines. A task or check with `{{ on: \"<name>\" }}` runs its builds \
+         and tests there, for heavy ones or ones this computer can't run; the rest stays \
+         here. A plan that uses one lists it in `machines`, with `here` beside it so work \
+         can come back when the machine is busy or gone:\n{lines}"
+    )
+}
+
 /// What a planning turn is told, ahead of the session's own instructions.
 pub(crate) fn planning_system(
     runner: &FrameworkRunner,
     workspace: &Path,
     session: &str,
     models: &[String],
+    machines: Option<&Path>,
     system: &str,
 ) -> String {
     let skill = runner
@@ -267,6 +302,7 @@ pub(crate) fn planning_system(
             let _ = writeln!(out, "  - `{model}`{window}");
         }
     }
+    out.push_str(&machine_lines(machines));
     if !system.trim().is_empty() {
         let _ = writeln!(out);
         let _ = writeln!(out, "{system}");

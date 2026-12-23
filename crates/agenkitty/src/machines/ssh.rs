@@ -73,27 +73,61 @@ impl SystemSshRunner {
         }
     }
 
-    /// Build the exact `ssh` argument list. The remote command is always
-    /// [`REMOTE_COMMAND`]; the script goes to its stdin.
-    pub fn build_args(target: &ParsedHostTarget) -> Vec<String> {
-        let mut args = vec![
-            "-o".to_owned(),
-            "BatchMode=yes".to_owned(),
-            "-o".to_owned(),
-            "StrictHostKeyChecking=yes".to_owned(),
-            "-o".to_owned(),
-            "ForwardAgent=no".to_owned(),
-            "-o".to_owned(),
-            "ClearAllForwardings=yes".to_owned(),
-        ];
+    pub(super) fn program(&self) -> &str {
+        &self.program
+    }
+
+    pub(super) fn env(&self) -> &[(String, OsString)] {
+        &self.env
+    }
+
+    /// The options every connection has, before its host.
+    pub(super) fn options(target: &ParsedHostTarget) -> Vec<String> {
+        let mut args: Vec<String> = [
+            "BatchMode=yes",
+            "StrictHostKeyChecking=yes",
+            "ForwardAgent=no",
+            "ClearAllForwardings=yes",
+        ]
+        .iter()
+        .flat_map(|option| ["-o".to_owned(), (*option).to_owned()])
+        .collect();
         if let Some(port) = target.port {
             args.push("-p".to_owned());
             args.push(port.to_string());
         }
+        args
+    }
+
+    /// Build the exact `ssh` argument list. The remote command is always
+    /// [`REMOTE_COMMAND`]; the script goes to its stdin.
+    pub fn build_args(target: &ParsedHostTarget) -> Vec<String> {
+        let mut args = Self::options(target);
         args.push("--".to_owned());
         args.push(target.destination.clone());
         args.push(REMOTE_COMMAND.to_owned());
         args
+    }
+
+    /// `ssh` ready to run a script from its stdin on `target`, with stdin,
+    /// stdout and stderr piped.
+    pub(super) fn command(&self, target: &ParsedHostTarget) -> Command {
+        let mut command = Command::new(&self.program);
+        command.args(Self::build_args(target));
+        command.env_clear();
+        command.envs(self.env.iter().map(|(key, value)| (key, value)));
+        // A ProxyJump hop runs a second ssh that doesn't get BatchMode, and
+        // it may ask for a password on the terminal the TUI is drawing on.
+        // Send any prompt to an askpass that always fails instead.
+        command.env("SSH_ASKPASS", "false");
+        command.env("SSH_ASKPASS_REQUIRE", "force");
+        command.stdin(Stdio::piped());
+        command.stdout(Stdio::piped());
+        command.stderr(Stdio::piped());
+        // Closing the check (Esc, a new check, quitting) drops the future
+        // that waits on it; the connection goes with it.
+        command.kill_on_drop(true);
+        command
     }
 
     /// Validate `raw_host` and parse it into an [`ParsedHostTarget`].
@@ -121,24 +155,8 @@ impl SshRunner for SystemSshRunner {
         remote_script: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<SshCommandOutput>> + Send + 'a>> {
         let program = self.program.clone();
-        let args = Self::build_args(target);
         Box::pin(async move {
-            let mut command = Command::new(&program);
-            command.args(&args);
-            command.env_clear();
-            command.envs(self.env.iter().map(|(key, value)| (key, value)));
-            // A ProxyJump hop runs a second ssh that doesn't get BatchMode, and
-            // it may ask for a password on the terminal the TUI is drawing on.
-            // Send any prompt to an askpass that always fails instead.
-            command.env("SSH_ASKPASS", "false");
-            command.env("SSH_ASKPASS_REQUIRE", "force");
-            command.stdin(Stdio::piped());
-            command.stdout(Stdio::piped());
-            command.stderr(Stdio::piped());
-            // Closing the check (Esc, a new check, quitting) drops this future;
-            // the connection goes with it.
-            command.kill_on_drop(true);
-
+            let mut command = self.command(target);
             let started = Instant::now();
             let mut child = command
                 .spawn()

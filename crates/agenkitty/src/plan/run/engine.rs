@@ -4,6 +4,7 @@
 //! person. Everything it does goes in its log, so it carries on from there.
 
 mod budget;
+mod places;
 mod questions;
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -14,9 +15,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use agenkitty_core::ToolProfile;
 use agenkitty_core::plan::{
-    AnswersPolicy, CheckRunState, NOTE_META, Plan, PlanRunStatus, PlanTask, ProgressKind, RunCard,
-    RunCost, RunState, RunStep, RunTask, TaskMark, TaskRunState, TaskStatus, add_progress_in_text,
-    parse, set_field_in_text, set_task_mark_in_text,
+    AnswersPolicy, CheckRunState, Moved, NOTE_META, Plan, PlanRunStatus, PlanTask, ProgressKind,
+    RunCard, RunCost, RunState, RunStep, RunTask, TaskMark, TaskRunState, TaskStatus,
+    add_progress_in_text, parse, set_field_in_text, set_task_mark_in_text,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use futures::StreamExt as _;
@@ -28,11 +29,13 @@ use crate::plan::draft::plans_dir_inside;
 use crate::tools::session::redact_text;
 
 use super::goal_check::{self, GoalCheck, GoalVerdict};
-use super::log::{Ended, Progress, ReplanKind, RunEvent, RunLog, Setup};
+use super::log::{Ended, Place, Progress, ReplanKind, RunEvent, RunLog, Setup};
+use super::machines::{self, Placed, PlanMachines, Wanted};
 use super::questions::{Ruling, TaskQuestion};
 use super::recover::{self, Coordinator, Failing, Limits, Recovery, Replan, ReplanCause};
 use super::script::{ScriptTask, Step, plan_steps};
 use super::task::{self, Crew, Finished, Job, Why};
+use crate::machines::work::{MachineLost, plan_folder};
 use agenkitty_run::{
     AgentHarness, Attempt, CheckJob, Checker, HostLog, Keep, Landed, Line, LineStart, Question,
     RunWatcher, ThreadCost, Unstarted, Workspace, Workspaces,
@@ -65,6 +68,22 @@ pub(super) enum Control {
         thread: String,
         cost: ThreadCost,
     },
+    /// A task found the place it runs.
+    TaskPlaced {
+        task: u32,
+        placed: Placed,
+    },
+    /// A look at a machine found why it can't take work, or that it can.
+    MachineSeen {
+        machine: String,
+        problem: Option<String>,
+    },
+    /// The person has a moved task wait for its machine, or a waiting one
+    /// wait no longer.
+    SendBack {
+        task: u32,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
 }
 
 /// The plan to run, and who it runs for.
@@ -92,6 +111,8 @@ pub struct RunHost {
     /// Where agk keeps the plans it trusts. A plan its coordinator rewrote
     /// stays trusted.
     pub trust: Option<crate::plan::PlanTrust>,
+    /// The person's machines, for a plan whose script sends work to them.
+    pub machines: Option<PlanMachines>,
 }
 
 /// Holds a plan for one run at a time, across processes.
@@ -138,6 +159,19 @@ impl RunControl {
     pub fn stop(&self) {
         self.stop_reading.store(true, Ordering::Release);
         let _ = self.control.send(Control::Stop);
+    }
+
+    /// Have task `task`, which moved, wait for the machine its script names,
+    /// or, when it waits, run where it can.
+    pub async fn send_back(&self, task: u32) -> Result<()> {
+        let (reply, answered) = oneshot::channel();
+        self.control
+            .send(Control::SendBack { task, reply })
+            .map_err(|_| anyhow!("The plan isn't running"))?;
+        answered
+            .await
+            .map_err(|_| anyhow!("The plan stopped first"))?
+            .map_err(anyhow::Error::msg)
     }
 
     /// Answer card `card` with the choice at `choice`, counted from 0.
@@ -253,6 +287,8 @@ pub struct PlanRun {
     dropped_lately: Vec<u32>,
     /// The workspaces answer heard its records of earlier starts.
     recovered: bool,
+    /// What ends each running task's turn, to send it back to its machine.
+    backs: HashMap<u32, oneshot::Sender<()>>,
 }
 
 /// Where a plan's files are.
@@ -284,6 +320,7 @@ impl PlanRun {
             note: None,
             cost: RunCost::default(),
             budget_micros: None,
+            machines: Vec::new(),
         };
         let handle = RunControl {
             control: control_tx.clone(),
@@ -314,6 +351,7 @@ impl PlanRun {
             decided: Vec::new(),
             dropped_lately: Vec::new(),
             recovered: false,
+            backs: HashMap::new(),
         };
         Ok((run, handle))
     }
@@ -375,6 +413,12 @@ impl PlanRun {
             let line = line_of(&self.request.workspace, setup, self.host_log());
             if let Err(error) = self.host.workspaces.end(&line).await {
                 tracing::warn!(%error, "could not remove the plan's worktree");
+            }
+            if let Some(machines) = &self.host.machines
+                && !self.progress.machines.is_empty()
+            {
+                let folder = plan_folder(&self.request.slug, &setup.session);
+                machines.clear(&self.progress.machines, &folder).await;
             }
         }
         self.cards.clear();
@@ -470,6 +514,9 @@ impl PlanRun {
                 .iter()
                 .map(|decision| decision.text.clone())
                 .collect(),
+            machines: self.host.machines.clone(),
+            allowed: plan.front_matter.machines.clone(),
+            plan_folder: plan_folder(&self.request.slug, &setup.session),
         });
 
         for (index, step) in steps.iter().enumerate() {
@@ -511,8 +558,9 @@ impl PlanRun {
                         flow
                     }
                 }
-                Step::Check { command } if !self.progress.check_done(index, command) => {
-                    self.run_check(index, command, &setup, &plan_tree).await?
+                Step::Check { command, on } if !self.progress.check_done(index, command) => {
+                    self.run_check(index, command, on.as_deref(), &crew, &setup, &plan_tree)
+                        .await?
                 }
                 _ => Flow::Continue,
             };
@@ -773,6 +821,9 @@ impl PlanRun {
             }
         }
         let mut running = Running::new();
+        // Tasks that wait for their machine take none of the plan's places.
+        let mut in_line = FuturesUnordered::new();
+        let mut ready = BTreeSet::new();
         loop {
             let within = !self.over_budget();
             while within
@@ -794,7 +845,16 @@ impl PlanRun {
                 let Some(script) = at.tasks.iter().find(|task| task.number == number) else {
                     continue;
                 };
-                let job = self.job(at.plan, script, why);
+                let (back, going_back) = oneshot::channel();
+                self.backs.insert(number, back);
+                let wanted = self.wanted(script);
+                if wanted.wait && !ready.remove(&number) {
+                    self.waits_for_machine(number, wanted.on.clone());
+                    let crew = at.crew.clone();
+                    in_line.push(task::wait_for(crew, number, wanted, why, going_back));
+                    continue;
+                }
+                let job = self.job(at.plan, script, why, going_back);
                 let effort = job.effort.as_str();
                 let model = job.model.clone();
                 self.set_task(number, |task| {
@@ -836,13 +896,19 @@ impl PlanRun {
                 let cards = self.cards.iter().any(|(_, action)| {
                     matches!(action, CardAction::TaskFailed(_) | CardAction::Question(..))
                 });
-                if waiting.is_empty() && !cards {
+                if waiting.is_empty() && in_line.is_empty() && !cards {
                     break;
                 }
             }
             tokio::select! {
                 Some((number, outcome)) = running.next(), if !running.is_empty() => {
                     self.task_ended(number, outcome, &mut waiting)?;
+                }
+                Some((number, why)) = in_line.next(), if !in_line.is_empty() => {
+                    self.backs.remove(&number);
+                    self.set_task(number, |task| task.waits_for = None);
+                    ready.insert(number);
+                    waiting.push_front((number, why));
                 }
                 Some((number, outcome)) = recovering.next(), if !recovering.is_empty() => {
                     match outcome {
@@ -858,7 +924,7 @@ impl PlanRun {
         Ok(None)
     }
 
-    fn job(&self, plan: &Plan, script: &ScriptTask, why: Why) -> Job {
+    fn job(&self, plan: &Plan, script: &ScriptTask, why: Why, back: oneshot::Receiver<()>) -> Job {
         let task = plan
             .groups
             .iter()
@@ -878,7 +944,7 @@ impl PlanRun {
         // plan's limit.
         let effort = match why {
             Why::Retry(_) => base.raised(plan.front_matter.workers.effort),
-            Why::Fresh | Why::CarryOn | Why::Answered { .. } => base,
+            Why::Fresh | Why::CarryOn | Why::Answered { .. } | Why::Lost(_) | Why::SentBack => base,
         };
         let goal = PlanTask {
             number: script.number,
@@ -924,6 +990,8 @@ impl PlanRun {
             earlier: self.earlier_reports(plan, script.number),
             decided: self.decided.clone(),
             set_aside,
+            wanted: self.wanted(script),
+            back,
         }
     }
 
@@ -960,6 +1028,7 @@ impl PlanRun {
         while let Ok(control) = self.control.try_recv() {
             self.handle(control, waiting)?;
         }
+        self.backs.remove(&number);
         match outcome {
             Ok(Finished { commit, report }) => {
                 self.record(RunEvent::TaskFinished {
@@ -983,6 +1052,7 @@ impl PlanRun {
                     });
                 }
             }
+            Err(error) if error.is::<task::SentBack>() => self.start_again(number, waiting),
             Err(error) => {
                 let blocked = error.downcast_ref::<task::Blocked>().is_some();
                 let unstarted = error.downcast_ref::<Unstarted>().is_some();
@@ -1000,6 +1070,9 @@ impl PlanRun {
                     blocked,
                     unstarted,
                     model,
+                    lost: error
+                        .downcast_ref::<MachineLost>()
+                        .map(|lost| lost.machine.clone()),
                 })?;
                 self.after_failure(number, waiting)?;
             }
@@ -1035,7 +1108,15 @@ impl PlanRun {
             });
             return Ok(());
         }
-        waiting.push_back((number, Why::Retry(error.clone())));
+        let lost = progress
+            .place
+            .filter(|_| progress.lost_last)
+            .and_then(|place| place.machine);
+        let why = match lost {
+            Some(machine) => Why::Lost(machine),
+            None => Why::Retry(error.clone()),
+        };
+        waiting.push_back((number, why));
         self.set_task(number, |task| {
             task.state = TaskRunState::Waiting;
             task.note = Some(format!("Failed once, so it runs again: {error}"));
@@ -1075,7 +1156,7 @@ impl PlanRun {
         let Some(script) = at.tasks.iter().find(|task| task.number == number) else {
             return;
         };
-        let job = self.job(at.plan, script, Why::Fresh);
+        let job = self.job(at.plan, script, Why::Fresh, oneshot::channel().1);
         let attempt = job.attempt;
         let mut failing = Failing {
             number,
@@ -1635,12 +1716,19 @@ impl PlanRun {
         &mut self,
         index: usize,
         command: &str,
+        on: Option<&str>,
+        crew: &Crew,
         setup: &Setup,
         plan_tree: &Workspace,
     ) -> Result<Flow> {
         let workspace = self.request.workspace.clone();
         let log = setup.worktrees.join(format!("check-{}.log", index + 1));
         let checker = self.host.checker.clone();
+        let mut wanted = Wanted {
+            on: on.map(str::to_owned),
+            tools: machines::tool_of(command),
+            ..Wanted::default()
+        };
         // A plan-wide check has no owning task. Only the person can
         // decide what to do with a failure here.
         loop {
@@ -1653,19 +1741,37 @@ impl PlanRun {
                 cwd: &plan_tree.root,
                 log: &log,
             };
-            let check = checker.check(job);
-            tokio::pin!(check);
-            let outcome = loop {
-                tokio::select! {
-                    outcome = &mut check => break outcome,
-                    Some(control) = self.control.recv() => {
-                        self.handle(control, &mut VecDeque::new())?;
-                        if self.stopping {
-                            return Ok(Flow::Stopped);
-                        }
+            let seen = task::seen_by(crew);
+            let place = machines::place(
+                crew.machines.as_ref(),
+                &crew.allowed,
+                &crew.plan_folder,
+                &wanted,
+                &seen,
+            );
+            let Some(placed) = self.while_controlled(place).await? else {
+                return Ok(Flow::Stopped);
+            };
+            let placed = placed.map_err(anyhow::Error::msg);
+            if let Ok(placed) = &placed {
+                self.check_placed(index, command, placed)?;
+            }
+            let check = async {
+                match (placed?.spec, &crew.machines) {
+                    (Some(spec), Some(machines)) => {
+                        places::check_there(machines, &spec, &crew.plan_folder, job).await
                     }
+                    _ => checker.check(job).await,
                 }
             };
+            let Some(outcome) = self.while_controlled(check).await? else {
+                return Ok(Flow::Stopped);
+            };
+            if let Err(error) = &outcome
+                && let Some(lost) = error.downcast_ref::<MachineLost>()
+            {
+                wanted.lost.insert(lost.machine.clone());
+            }
             let (passed, ending) = match outcome {
                 Ok(run) => (run.passed, run.ending),
                 Err(error) => (false, format!("{error:#}")),
@@ -1770,6 +1876,11 @@ impl PlanRun {
                 self.sync_task(task);
             }
             Control::Spent { thread, cost } => self.thread_spent(thread, cost)?,
+            Control::TaskPlaced { task, placed } => self.task_placed(task, placed)?,
+            Control::MachineSeen { machine, problem } => self.machine_seen(&machine, problem),
+            Control::SendBack { task, reply } => {
+                let _ = reply.send(self.send_back(task)?);
+            }
             Control::Ask {
                 task,
                 question,
@@ -2093,7 +2204,7 @@ fn status_of(
         .flat_map(|group| &group.tasks)
         .map(|task| (task.number, task.title.clone()))
         .collect();
-    let task = |group: &str, number: u32, model: &str, effort: &str| {
+    let task = |group: &str, number: u32, model: &str, effort: &str, on: Option<&String>| {
         let own = progress.tasks.get(&number).cloned().unwrap_or_default();
         let state = if own.dropped {
             TaskRunState::Dropped
@@ -2119,6 +2230,12 @@ fn status_of(
             thread: own.thread,
             note: own.failed.then_some(own.last_error).flatten(),
             timeline: own.marks,
+            machine: match &own.place {
+                Some(place) => place.machine.clone(),
+                None => on.cloned(),
+            },
+            moved: own.place.as_ref().and_then(moved),
+            waits_for: None,
         }
     };
     let mut tasks = Vec::new();
@@ -2128,7 +2245,7 @@ fn status_of(
         for group in &plan.groups {
             let name = group.letter.to_string();
             for planned in &group.tasks {
-                tasks.push(task(&name, planned.number, "", ""));
+                tasks.push(task(&name, planned.number, "", "", None));
             }
         }
         step = 0;
@@ -2146,11 +2263,13 @@ fn status_of(
                         planned.number,
                         &planned.model,
                         planned.effort.as_str(),
+                        planned.on.as_ref(),
                     ));
                 }
                 progress.taken.contains_key(name)
             }
-            Step::Check { command } => {
+            Step::Check { command, on } => {
+                let place = progress.check_places.get(&index);
                 let state = if progress.check_done(index, command) {
                     CheckRunState::Passed
                 } else if progress
@@ -2167,6 +2286,8 @@ fn status_of(
                     state,
                     log: None,
                     fixer: progress.fixers.get(&index).cloned(),
+                    machine: place.map_or_else(|| on.clone(), |place| place.machine.clone()),
+                    moved: place.and_then(moved),
                 });
                 state == CheckRunState::Passed
             }
@@ -2197,7 +2318,16 @@ fn status_of(
         note: progress.note.clone(),
         cost: progress.cost(),
         budget_micros: plan.front_matter.budget.map(budget::micros),
+        machines: Vec::new(),
     }
+}
+
+/// The move that `place` was, for a client to show.
+fn moved(place: &Place) -> Option<Moved> {
+    place.from.clone().map(|from| Moved {
+        from,
+        why: place.why.clone(),
+    })
 }
 
 /// The run's line, as its log's first line keeps it.

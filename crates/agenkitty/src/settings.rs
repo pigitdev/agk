@@ -27,6 +27,8 @@ pub(crate) struct ConfigChange {
 #[derive(Clone, Debug)]
 pub(crate) struct SessionSettings {
     pub workspace: PathBuf,
+    /// The person's `machines.toml`, for a planning turn to choose from.
+    pub machines: Option<PathBuf>,
     pub models: Vec<String>,
     pub registry: Arc<agk::server::ModelRegistry>,
     pub default_effort: Option<ThinkingLevel>,

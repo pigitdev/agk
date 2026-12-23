@@ -16,7 +16,7 @@ use super::layout::Header;
 use super::status::{activity_dot, fmt_elapsed_compact, summary_shimmer};
 use super::status_line::permission_meaning;
 use super::{App, MenuClick};
-use crate::kitty;
+use crate::mark;
 use crate::surface;
 use crate::text::{safe_text, width::display_width};
 use crate::ui::{keys::Keys, number::compact, section::pad_between, table};
@@ -113,11 +113,11 @@ pub(super) fn pinned_prompt(prompt: &str, width: u16) -> Line<'static> {
     Line::from(spans).style(surface::prompt_style(true))
 }
 
-/// Agenkitty's head beside the version, the workspace, and what the
+/// The mark beside the version, the workspace, and what the
 /// permission mode means.
 fn welcome_head(frame: &mut Frame<'_>, app: &App<'_>, area: Rect) {
     let indent = 2;
-    let text_x = usize::from(indent + kitty::WIDTH + 3);
+    let text_x = usize::from(indent + mark::WIDTH + 3);
     let room = usize::from(area.width).saturating_sub(text_x + 1);
     let version = env!("CARGO_PKG_VERSION");
     let meaning = app
@@ -142,7 +142,7 @@ fn welcome_head(frame: &mut Frame<'_>, app: &App<'_>, area: Rect) {
         })
         .unwrap_or_default();
     // Three lines beside the middle of the mark's five rows.
-    let details: [Vec<Span<'static>>; kitty::HEIGHT as usize] = [
+    let details: [Vec<Span<'static>>; mark::HEIGHT as usize] = [
         Vec::new(),
         vec![
             Span::styled("AGK", surface::foreground().add_modifier(Modifier::BOLD)),
@@ -153,7 +153,7 @@ fn welcome_head(frame: &mut Frame<'_>, app: &App<'_>, area: Rect) {
         Vec::new(),
     ];
     let mut lines = vec![Line::default()];
-    for (row, detail) in kitty::head().into_iter().zip(details) {
+    for (row, detail) in mark::rows().into_iter().zip(details) {
         let mut spans = vec![Span::raw(" ".repeat(usize::from(indent)))];
         spans.extend(row);
         spans.push(Span::raw("   "));

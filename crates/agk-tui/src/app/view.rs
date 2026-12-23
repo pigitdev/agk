@@ -11,7 +11,7 @@ use ratatui::{
 use super::footer_hint::first_fitting_line;
 use super::layout::{
     ChatLayout, Header, editor_width, max_dock_rows, max_editor_rows, render_composer,
-    show_welcome_kitty,
+    show_welcome_mark,
 };
 use super::picker::{ListRows, list};
 use super::plans::{self, PaneLayout};
@@ -104,7 +104,7 @@ fn draw_themed(frame: &mut Frame<'_>, app: &mut App<'_>, links: &mut Links) {
     let working = app.turn_started_at.filter(|_| app.is_turn());
     let image_row = u16::from(app.has_attachments());
     let tray_focused = app.tray_focus.is_some();
-    let header_style = if show_welcome_kitty(main_area, app.transcript.is_empty()) {
+    let header_style = if show_welcome_mark(main_area, app.transcript.is_empty()) {
         Header::Welcome
     } else {
         Header::Bare

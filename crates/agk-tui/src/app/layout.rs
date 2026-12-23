@@ -10,7 +10,7 @@ use ratatui::{
     widgets::{Block, Paragraph},
 };
 
-use crate::kitty;
+use crate::mark;
 
 pub(crate) const LIVE_PREFIX_COLS: u16 = 2;
 
@@ -39,13 +39,13 @@ pub(crate) fn max_editor_rows(screen: Rect, header: Header) -> usize {
     )
 }
 
-pub(crate) fn show_welcome_kitty(screen: Rect, empty_transcript: bool) -> bool {
-    empty_transcript && screen.width >= kitty::WIDTH + 32 && screen.height >= kitty::HEIGHT + 14
+pub(crate) fn show_welcome_mark(screen: Rect, empty_transcript: bool) -> bool {
+    empty_transcript && screen.width >= mark::WIDTH + 32 && screen.height >= mark::HEIGHT + 14
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Header {
-    /// Agenkitty's head over an empty transcript.
+    /// The mark over an empty transcript.
     Welcome,
     /// Nothing above the transcript.
     Bare,
@@ -54,7 +54,7 @@ pub(crate) enum Header {
 impl Header {
     fn height(self, _screen: Rect) -> u16 {
         match self {
-            Self::Welcome => kitty::HEIGHT + 2,
+            Self::Welcome => mark::HEIGHT + 2,
             Self::Bare => 0,
         }
     }
@@ -156,7 +156,7 @@ mod tests {
             for height in [5, 10, 15, 28, 44] {
                 for empty in [false, true] {
                     let screen = Rect::new(0, 0, width, height);
-                    let welcome = if show_welcome_kitty(screen, empty) {
+                    let welcome = if show_welcome_mark(screen, empty) {
                         Header::Welcome
                     } else {
                         Header::Bare
@@ -169,7 +169,7 @@ mod tests {
                     assert_eq!(layout.command_popup(6).width, width);
                     assert_eq!(layout.footer.bottom(), height);
                     if welcome == Header::Welcome {
-                        assert_eq!(layout.header.height, kitty::HEIGHT + 2);
+                        assert_eq!(layout.header.height, mark::HEIGHT + 2);
                     }
                 }
             }

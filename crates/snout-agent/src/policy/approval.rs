@@ -12,7 +12,7 @@ pub struct ApprovalRequest {
     /// Why approval is required — shown to the operator verbatim.
     pub reason: String,
     /// The per-invocation call id when the gate sits at agent-loop dispatch;
-    /// subsystem gates (secrets, MCP admission) have no agenkit call id.
+    /// subsystem gates (secrets, MCP admission) have no snout call id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_id: Option<String>,
     /// Gate-specific payload the operator needs to judge the request: the

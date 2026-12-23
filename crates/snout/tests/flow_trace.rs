@@ -1,17 +1,17 @@
 #![cfg(not(target_arch = "wasm32"))]
 //! Phase 2.5 exit gate: a registered flow runs `ctx.retrieve` + `ctx.step` +
-//! `ctx.ai()` and emits a correlated trace tree through `agk.trace`.
+//! `ctx.ai()` and emits a correlated trace tree through `snout.trace`.
 
 mod common;
 
 use common::{block_on, capture};
 use serde::{Deserialize, Serialize};
 use snout::server::{
-    Agenkit, AiFlowContext, AiRetriever, BoxFuture, Flow, MockProvider, RetrievalContext,
+    AiFlowContext, AiRetriever, BoxFuture, Flow, MockProvider, RetrievalContext, Snout,
 };
 use snout_core::{
-    AgenkitError, AgenkitResult, Content, ModelRef, RetrievalHit, RetrievalSet,
-    RetrieverDescriptor, SourceRef,
+    Content, ModelRef, RetrievalHit, RetrievalSet, RetrieverDescriptor, SnoutError, SnoutResult,
+    SourceRef,
 };
 
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
@@ -44,7 +44,7 @@ impl AiRetriever for ProjectDocs {
         &self,
         query: DocsQuery,
         _ctx: RetrievalContext,
-    ) -> BoxFuture<'_, AgenkitResult<RetrievalSet>> {
+    ) -> BoxFuture<'_, SnoutResult<RetrievalSet>> {
         Box::pin(async move {
             Ok(RetrievalSet::new(vec![RetrievalHit {
                 source: SourceRef::new("doc", "uploads.md"),
@@ -56,7 +56,7 @@ impl AiRetriever for ProjectDocs {
     }
 }
 
-async fn answer_question(input: QuestionInput, ctx: AiFlowContext) -> AgenkitResult<Answer> {
+async fn answer_question(input: QuestionInput, ctx: AiFlowContext) -> SnoutResult<Answer> {
     let docs = ctx
         .retrieve::<ProjectDocs>()
         .query(DocsQuery {
@@ -68,7 +68,7 @@ async fn answer_question(input: QuestionInput, ctx: AiFlowContext) -> AgenkitRes
 
     let context = ctx
         .step("assemble_context", async move {
-            Ok::<_, AgenkitError>(
+            Ok::<_, SnoutError>(
                 docs.hits
                     .iter()
                     .map(|hit| hit.content.as_text())
@@ -86,8 +86,8 @@ async fn answer_question(input: QuestionInput, ctx: AiFlowContext) -> AgenkitRes
         .await
 }
 
-fn runtime() -> Agenkit {
-    Agenkit::builder()
+fn runtime() -> Snout {
+    Snout::builder()
         .provider(
             MockProvider::new("local")
                 .default_structured(serde_json::json!({"text": "uploads use presigned URLs"})),
@@ -143,7 +143,7 @@ fn flow_runs_and_emits_correlated_trace_tree() {
 
 #[test]
 fn undeclared_retriever_emits_advisory_context_gap() {
-    let agenkit = Agenkit::builder()
+    let snout = Snout::builder()
         .provider(MockProvider::new("local").default_structured(serde_json::json!({"text": "x"})))
         .default_model(ModelRef::new("local/default"))
         .retriever(ProjectDocs)
@@ -154,7 +154,7 @@ fn undeclared_retriever_emits_advisory_context_gap() {
 
     let trace = capture(|| {
         let _: Answer = block_on(
-            agenkit
+            snout
                 .flow("answer_question")
                 .input(QuestionInput {
                     question: "q".to_string(),

@@ -44,7 +44,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 
 use crate::policy::ToolMode;
 
@@ -127,15 +127,15 @@ pub struct McpServerEntry {
 
 impl McpServersFile {
     /// Parse the `mcpServers` JSON document.
-    pub fn from_json_str(json: &str) -> AgenkitResult<Self> {
+    pub fn from_json_str(json: &str) -> SnoutResult<Self> {
         serde_json::from_str(json)
-            .map_err(|err| AgenkitError::config(format!("invalid .agenkitty/mcp.json: {err}")))
+            .map_err(|err| SnoutError::config(format!("invalid .agenkitty/mcp.json: {err}")))
     }
 
     /// Convert the parsed file into the internal [`McpServerConfig`] set,
     /// validating each entry. The map key becomes the server `name` (sorted, so
     /// the resulting order is deterministic).
-    pub fn into_configs(self) -> AgenkitResult<Vec<McpServerConfig>> {
+    pub fn into_configs(self) -> SnoutResult<Vec<McpServerConfig>> {
         let mut configs = Vec::with_capacity(self.mcp_servers.len());
         for (name, entry) in self.mcp_servers {
             configs.push(entry.into_config(name)?);
@@ -145,7 +145,7 @@ impl McpServersFile {
 }
 
 impl McpServerEntry {
-    fn into_config(self, name: String) -> AgenkitResult<McpServerConfig> {
+    fn into_config(self, name: String) -> SnoutResult<McpServerConfig> {
         let transport = self.resolve_transport(&name)?;
         Ok(McpServerConfig {
             name,
@@ -164,7 +164,7 @@ impl McpServerEntry {
 
     /// Decide stdio vs http from the explicit `type` (if any) and the fields
     /// present, then validate the chosen transport.
-    fn resolve_transport(&self, name: &str) -> AgenkitResult<McpTransportConfig> {
+    fn resolve_transport(&self, name: &str) -> SnoutResult<McpTransportConfig> {
         let kind = match self.transport_type.as_deref() {
             Some("stdio") => TransportKind::Stdio,
             // SSE is the legacy streaming flavour of the same HTTP endpoint; both
@@ -173,7 +173,7 @@ impl McpServerEntry {
                 TransportKind::Http
             }
             Some(other) => {
-                return Err(AgenkitError::config(format!(
+                return Err(SnoutError::config(format!(
                     "mcp server `{name}`: unknown transport type `{other}` \
                      (expected `stdio`, `http`, or `sse`)"
                 )));
@@ -182,13 +182,13 @@ impl McpServerEntry {
                 (true, false) => TransportKind::Stdio,
                 (false, true) => TransportKind::Http,
                 (true, true) => {
-                    return Err(AgenkitError::config(format!(
+                    return Err(SnoutError::config(format!(
                         "mcp server `{name}`: declares both `command` (stdio) and `url` (http); \
                          pick one"
                     )));
                 }
                 (false, false) => {
-                    return Err(AgenkitError::config(format!(
+                    return Err(SnoutError::config(format!(
                         "mcp server `{name}`: must declare either `command` (stdio) or `url` (http)"
                     )));
                 }
@@ -198,7 +198,7 @@ impl McpServerEntry {
         match kind {
             TransportKind::Stdio => {
                 let command = self.command.clone().ok_or_else(|| {
-                    AgenkitError::config(format!(
+                    SnoutError::config(format!(
                         "mcp server `{name}`: transport type `stdio` requires a `command`"
                     ))
                 })?;
@@ -215,7 +215,7 @@ impl McpServerEntry {
             }
             TransportKind::Http => {
                 let url = self.url.clone().ok_or_else(|| {
-                    AgenkitError::config(format!(
+                    SnoutError::config(format!(
                         "mcp server `{name}`: transport type `http` requires a `url`"
                     ))
                 })?;
@@ -237,14 +237,14 @@ enum TransportKind {
 /// non-empty, single-line, control-char-free string. The actual binary
 /// resolution + sandboxing happens in the stdio transport; this rejects obvious
 /// injection / malformed input at config-load time.
-fn validate_spawn_command(name: &str, command: &str) -> AgenkitResult<()> {
+fn validate_spawn_command(name: &str, command: &str) -> SnoutResult<()> {
     if command.trim().is_empty() {
-        return Err(AgenkitError::config(format!(
+        return Err(SnoutError::config(format!(
             "mcp server `{name}`: `command` must not be empty"
         )));
     }
     if command.chars().any(|ch| ch.is_control()) {
-        return Err(AgenkitError::config(format!(
+        return Err(SnoutError::config(format!(
             "mcp server `{name}`: `command` must not contain control characters"
         )));
     }
@@ -254,13 +254,13 @@ fn validate_spawn_command(name: &str, command: &str) -> AgenkitResult<()> {
 /// Load + parse `.agenkitty/mcp.json` under `dir`, returning the configured
 /// servers. A **missing** file is not an error — it yields an empty set (MCP is
 /// opt-in). A present-but-malformed file is a `config` error.
-pub fn load_mcp_config(dir: &Path) -> AgenkitResult<Vec<McpServerConfig>> {
+pub fn load_mcp_config(dir: &Path) -> SnoutResult<Vec<McpServerConfig>> {
     let path = dir.join(MCP_CONFIG_PATH);
     if !path.exists() {
         return Ok(Vec::new());
     }
     let raw = std::fs::read_to_string(&path)
-        .map_err(|err| AgenkitError::config(format!("reading {}: {err}", path.display())))?;
+        .map_err(|err| SnoutError::config(format!("reading {}: {err}", path.display())))?;
     McpServersFile::from_json_str(&raw)?.into_configs()
 }
 
@@ -407,7 +407,7 @@ mod tests {
     }
 
     /// Test helper: parse + convert in one step.
-    fn load_mcp_config_from_str(json: &str) -> AgenkitResult<Vec<McpServerConfig>> {
+    fn load_mcp_config_from_str(json: &str) -> SnoutResult<Vec<McpServerConfig>> {
         McpServersFile::from_json_str(json)?.into_configs()
     }
 }

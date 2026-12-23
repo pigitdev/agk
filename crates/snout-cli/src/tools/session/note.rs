@@ -6,7 +6,7 @@ use snout::server::{AiTool, AiToolContext, BoxFuture};
 use snout_agent::{
     SessionEvent, SessionEventKind, SessionEventPolicy, SessionNote, SessionSourceRef,
 };
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 
 use super::common::{SessionRuntime, current_time_ms, redact_text};
 use super::source_ref::{SessionSourceRefSpec, validate_source_refs};
@@ -23,7 +23,7 @@ impl SessionNoteTool {
         Self { runtime }
     }
 
-    pub async fn run(&self, input: SessionNoteInput) -> AgenkitResult<SessionNoteOutput> {
+    pub async fn run(&self, input: SessionNoteInput) -> SnoutResult<SessionNoteOutput> {
         let context = self
             .runtime
             .take_context(input.context_token.as_deref().unwrap_or(""))?;
@@ -104,7 +104,7 @@ impl AiTool for SessionNoteTool {
         &self,
         input: Self::Input,
         _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { self.run(input).await })
     }
 }
@@ -137,15 +137,15 @@ pub struct SessionNoteOutput {
     pub created_at_ms: u64,
 }
 
-fn required_text(field: &str, value: String) -> AgenkitResult<String> {
+fn required_text(field: &str, value: String) -> SnoutResult<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
-        return Err(AgenkitError::validation(format!("{field} is required")));
+        return Err(SnoutError::validation(format!("{field} is required")));
     }
     Ok(redact_text(trimmed))
 }
 
-fn normalize_tags(tags: Vec<String>) -> AgenkitResult<Vec<String>> {
+fn normalize_tags(tags: Vec<String>) -> SnoutResult<Vec<String>> {
     let mut normalized = Vec::new();
     for tag in tags {
         let tag = tag.trim();

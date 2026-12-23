@@ -24,7 +24,7 @@
 use serde_json::Value;
 use url::Url;
 
-use snout_core::AgenkitError;
+use snout_core::SnoutError;
 use snout_primitives::base64url_decode;
 
 /// The reason an OAuth credential was refused.
@@ -66,10 +66,10 @@ impl std::fmt::Display for OAuthError {
 
 impl std::error::Error for OAuthError {}
 
-impl From<OAuthError> for AgenkitError {
+impl From<OAuthError> for SnoutError {
     fn from(err: OAuthError) -> Self {
         // An audience/passthrough failure is a policy denial, not a config error.
-        AgenkitError::tool_policy(err.to_string())
+        SnoutError::tool_policy(err.to_string())
     }
 }
 

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use snout::server::{AiTool, AiToolContext, BoxFuture};
-use snout_core::{AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutResult, ToolDescriptor};
 
 use super::operation::{PatchInput, PatchOutput, apply_prepared, output_for, prepare_patch};
 use crate::tools::fs::changes::FileSnapshots;
@@ -15,17 +15,17 @@ pub struct PatchApplyTool {
 }
 
 impl PatchApplyTool {
-    pub fn new(root: impl AsRef<Path>) -> AgenkitResult<Self> {
+    pub fn new(root: impl AsRef<Path>) -> SnoutResult<Self> {
         Ok(Self {
             root: canonical_root(root.as_ref())?,
         })
     }
 
-    pub fn run(&self, input: PatchInput) -> AgenkitResult<PatchOutput> {
+    pub fn run(&self, input: PatchInput) -> SnoutResult<PatchOutput> {
         self.apply(input, None)
     }
 
-    fn apply(&self, input: PatchInput, ctx: Option<&AiToolContext>) -> AgenkitResult<PatchOutput> {
+    fn apply(&self, input: PatchInput, ctx: Option<&AiToolContext>) -> SnoutResult<PatchOutput> {
         let changes = prepare_patch(&self.root, &input.patch, PATCH_APPLY_TOOL_ID)?;
         let snapshots = ctx.map(|ctx| {
             FileSnapshots::capture(
@@ -60,7 +60,7 @@ impl AiTool for PatchApplyTool {
         &self,
         input: Self::Input,
         ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { self.apply(input, Some(&ctx)) })
     }
 }

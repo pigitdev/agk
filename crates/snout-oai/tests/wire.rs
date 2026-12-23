@@ -8,11 +8,10 @@ use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
 use snout::server::{
-    Agenkit, AiFlowContext, Flow, GenerateRequest, Provider, ProviderContext, StreamChunk,
+    AiFlowContext, Flow, GenerateRequest, Provider, ProviderContext, Snout, StreamChunk,
 };
 use snout_core::{
-    AgenkitResult, FlowStreamEvent, Message, ModelRef, ProviderFailure, ThinkingLevel,
-    ToolDescriptor,
+    FlowStreamEvent, Message, ModelRef, ProviderFailure, SnoutResult, ThinkingLevel, ToolDescriptor,
 };
 use snout_oai::{MaxTokensParam, OpenAiProvider};
 use wiremock::matchers::{header, method, path};
@@ -549,7 +548,7 @@ async fn http_error_maps_to_provider_error_without_leaking_message() {
 }
 
 #[tokio::test]
-async fn integrates_as_an_agenkit_provider() {
+async fn integrates_as_a_snout_provider() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
@@ -559,13 +558,13 @@ async fn integrates_as_an_agenkit_provider() {
         .mount(&server)
         .await;
 
-    let agenkit = Agenkit::builder()
+    let snout = Snout::builder()
         .provider(provider(&server))
         .default_model("openai/gpt-4o-mini")
         .build()
         .unwrap();
 
-    let answer = agenkit.ai().prompt("hi").generate_text().await.unwrap();
+    let answer = snout.ai().prompt("hi").generate_text().await.unwrap();
     assert_eq!(answer, "hello from gpt");
 }
 
@@ -645,7 +644,7 @@ async fn streams_structured_object_deltas_across_sse_chunks() {
         .mount(&server)
         .await;
 
-    async fn summarize(_input: (), ctx: AiFlowContext) -> AgenkitResult<Summary> {
+    async fn summarize(_input: (), ctx: AiFlowContext) -> SnoutResult<Summary> {
         ctx.ai()
             .prompt("summarize")
             .schema::<Summary>()
@@ -653,7 +652,7 @@ async fn streams_structured_object_deltas_across_sse_chunks() {
             .await
     }
 
-    let agenkit = Agenkit::builder()
+    let snout = Snout::builder()
         .provider(provider(&server))
         .default_model("openai/gpt-4o-mini")
         .flow(Flow::new("summarize", summarize).public())
@@ -661,7 +660,7 @@ async fn streams_structured_object_deltas_across_sse_chunks() {
         .unwrap();
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let value = agenkit
+    let value = snout
         .flow("summarize")
         .input(serde_json::Value::Null)
         .stream_into(tx)

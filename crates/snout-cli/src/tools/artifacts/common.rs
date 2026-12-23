@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use snout::server::session::ThreadId;
 use snout_agent::SessionSourceRef;
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 
 use crate::policy::{ApprovalDecision, ApprovalRequest, ToolApprover, no_approver_reason};
 
@@ -27,7 +27,7 @@ pub use crate::tools::memory::current_time_ms;
 
 /// Host async shape used by every `ArtifactStore` method, mirroring
 /// `MemoryFuture` so the tool families share one future pattern.
-pub type ArtifactFuture<'a, T> = Pin<Box<dyn Future<Output = AgenkitResult<T>> + Send + 'a>>;
+pub type ArtifactFuture<'a, T> = Pin<Box<dyn Future<Output = SnoutResult<T>> + Send + 'a>>;
 
 /// Maximum artifact name size in bytes.
 pub const MAX_NAME_BYTES: usize = 128;
@@ -291,18 +291,18 @@ impl ArtifactRuntime {
         tool_id: &str,
         scope: ArtifactScope,
         detail: Value,
-    ) -> AgenkitResult<()> {
+    ) -> SnoutResult<()> {
         if scope == ArtifactScope::Session {
             return Ok(());
         }
         let reason = format!("{tool_id} to project scope requires approval");
         let Some(approver) = self.approver() else {
-            return Err(AgenkitError::tool_policy(no_approver_reason(&reason)));
+            return Err(SnoutError::tool_policy(no_approver_reason(&reason)));
         };
         let request = ApprovalRequest::new(tool_id, reason).with_detail(detail);
         match approver.approve(request).await {
             ApprovalDecision::Approved => Ok(()),
-            ApprovalDecision::Denied { reason } => Err(AgenkitError::tool_policy(format!(
+            ApprovalDecision::Denied { reason } => Err(SnoutError::tool_policy(format!(
                 "{tool_id} denied: {reason}"
             ))),
         }
@@ -326,10 +326,10 @@ impl ArtifactRuntime {
     }
 
     /// Consume the context behind a token. A token is single-use.
-    pub fn take_context(&self, token: &str) -> AgenkitResult<CurrentArtifactContext> {
+    pub fn take_context(&self, token: &str) -> SnoutResult<CurrentArtifactContext> {
         let mut contexts = self.contexts.lock().map_err(lock_err)?;
         contexts.remove(token).ok_or_else(|| {
-            AgenkitError::validation("artifact tool called without an active artifact context")
+            SnoutError::validation("artifact tool called without an active artifact context")
         })
     }
 
@@ -343,32 +343,32 @@ impl ArtifactRuntime {
     }
 }
 
-fn lock_err<T>(_err: std::sync::PoisonError<T>) -> AgenkitError {
-    AgenkitError::internal("artifact runtime lock poisoned")
+fn lock_err<T>(_err: std::sync::PoisonError<T>) -> SnoutError {
+    SnoutError::internal("artifact runtime lock poisoned")
 }
 
 /// Validate an artifact name: non-empty, bounded, a single path component
 /// (no separators, no traversal), no control characters.
-pub fn validate_artifact_name(name: &str) -> AgenkitResult<String> {
+pub fn validate_artifact_name(name: &str) -> SnoutResult<String> {
     let name = name.trim();
     if name.is_empty() {
-        return Err(AgenkitError::validation("artifact name is required"));
+        return Err(SnoutError::validation("artifact name is required"));
     }
     if name.len() > MAX_NAME_BYTES {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "artifact name exceeds {MAX_NAME_BYTES} bytes"
         )));
     }
     if name == "." || name == ".." {
-        return Err(AgenkitError::validation("artifact name traverses paths"));
+        return Err(SnoutError::validation("artifact name traverses paths"));
     }
     if name.contains('/') || name.contains('\\') || name.contains('\0') {
-        return Err(AgenkitError::validation(
+        return Err(SnoutError::validation(
             "artifact name must be a single path component",
         ));
     }
     if name.chars().any(char::is_control) {
-        return Err(AgenkitError::validation(
+        return Err(SnoutError::validation(
             "artifact name contains control characters",
         ));
     }
@@ -376,7 +376,7 @@ pub fn validate_artifact_name(name: &str) -> AgenkitResult<String> {
 }
 
 /// Validate a declared media type: bounded, `type/subtype` shaped, printable.
-pub fn validate_media_type(media_type: Option<String>) -> AgenkitResult<String> {
+pub fn validate_media_type(media_type: Option<String>) -> SnoutResult<String> {
     let media_type = media_type.unwrap_or_else(|| "text/plain".to_string());
     let media_type = media_type.trim().to_ascii_lowercase();
     if media_type.len() > MAX_MEDIA_TYPE_BYTES
@@ -388,7 +388,7 @@ pub fn validate_media_type(media_type: Option<String>) -> AgenkitResult<String> 
                     .all(|c| c.is_ascii_graphic() && c != '\\')
         })
     {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "invalid media type `{}`",
             crate::tools::memory::bound_text(&media_type, 64)
         )));
@@ -400,9 +400,9 @@ pub fn validate_media_type(media_type: Option<String>) -> AgenkitResult<String> 
 /// durable and citable; secrets belong to the secrets tool. Uses the shared
 /// [`snout_agent::body_looks_like_secret`] classifier (F3) — true binary
 /// (non-UTF-8) is never flagged.
-pub fn reject_secret_like_content(contents: &[u8]) -> AgenkitResult<()> {
+pub fn reject_secret_like_content(contents: &[u8]) -> SnoutResult<()> {
     if snout_agent::body_looks_like_secret(contents) {
-        return Err(AgenkitError::tool_policy(
+        return Err(SnoutError::tool_policy(
             "artifact content looks like credential material; store secrets through the \
              secrets tool, never as artifacts",
         ));

@@ -7,7 +7,7 @@ use snout_agent::{
     SessionEvent, SessionEventKind, SessionEventPolicy, SessionEventRange, SessionSourceRef,
     SessionSummary,
 };
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 
 use super::common::{SessionRuntime, current_time_ms, redact_text};
 use super::source_ref::{
@@ -26,7 +26,7 @@ impl SessionSummaryTool {
         Self { runtime }
     }
 
-    pub async fn run(&self, input: SessionSummaryInput) -> AgenkitResult<SessionSummaryOutput> {
+    pub async fn run(&self, input: SessionSummaryInput) -> SnoutResult<SessionSummaryOutput> {
         let context = self
             .runtime
             .take_context(input.context_token.as_deref().unwrap_or(""))?;
@@ -41,7 +41,7 @@ impl SessionSummaryTool {
             .map(|range| validate_event_range(SESSION_SUMMARY_TOOL_ID, "covered_records", range))
             .transpose()?;
         if covered_events.is_none() && covered_records.is_none() {
-            return Err(AgenkitError::validation(
+            return Err(SnoutError::validation(
                 "session.summary requires covered_events or covered_records",
             ));
         }
@@ -138,7 +138,7 @@ impl AiTool for SessionSummaryTool {
         &self,
         input: Self::Input,
         _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { self.run(input).await })
     }
 }
@@ -180,10 +180,10 @@ pub struct SessionSummaryOutput {
     pub event_seq: u64,
 }
 
-fn required_text(field: &str, value: String) -> AgenkitResult<String> {
+fn required_text(field: &str, value: String) -> SnoutResult<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
-        return Err(AgenkitError::validation(format!("{field} is required")));
+        return Err(SnoutError::validation(format!("{field} is required")));
     }
     Ok(redact_text(trimmed))
 }

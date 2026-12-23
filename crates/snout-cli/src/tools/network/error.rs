@@ -1,11 +1,11 @@
 //! Structured error taxonomy for the network tools.
 //!
-//! The framework's [`AgenkitError`] kinds are coarse; the network tools carry a
+//! The framework's [`SnoutError`] kinds are coarse; the network tools carry a
 //! finer-grained code (mirroring Claude WebFetch's taxonomy) so traces and tests
 //! can assert the precise reason a request was refused. [`NetError`] maps to an
-//! [`AgenkitError`] at the tool boundary.
+//! [`SnoutError`] at the tool boundary.
 
-use snout_core::AgenkitError;
+use snout_core::SnoutError;
 
 /// Convenient `Result` alias for the network tools' internal plumbing.
 pub type NetResult<T> = Result<T, NetError>;
@@ -101,24 +101,22 @@ impl std::error::Error for NetError {}
 /// the tool boundary. The original code stays legible in the message (the model
 /// is the primary consumer); the framework error type intentionally is not
 /// widened with a structured `code` field for one tool family.
-impl From<NetError> for AgenkitError {
+impl From<NetError> for SnoutError {
     fn from(err: NetError) -> Self {
         let message = err.to_string();
         match err.code {
-            NetErrorCode::InvalidUrl | NetErrorCode::UrlTooLong => {
-                AgenkitError::validation(message)
-            }
+            NetErrorCode::InvalidUrl | NetErrorCode::UrlTooLong => SnoutError::validation(message),
             NetErrorCode::UrlNotAllowed
             | NetErrorCode::UrlNotInContext
-            | NetErrorCode::UnsupportedContentType => AgenkitError::tool_policy(message),
+            | NetErrorCode::UnsupportedContentType => SnoutError::tool_policy(message),
             NetErrorCode::TooManyRequests | NetErrorCode::MaxUsesExceeded => {
-                AgenkitError::budget_exhausted(message)
+                SnoutError::budget_exhausted(message)
             }
             // A transient upstream failure (DNS / connect / HTTP). `Provider` is
             // the framework's network-call-failed bucket: it is retryable and
             // avoids `NotFound`, which the server boundary rewrites to the
             // misleading "unknown AI flow".
-            NetErrorCode::UrlNotAccessible => AgenkitError::provider(message),
+            NetErrorCode::UrlNotAccessible => SnoutError::provider(message),
         }
     }
 }
@@ -130,19 +128,19 @@ mod tests {
     #[test]
     fn code_maps_to_framework_kind() {
         assert_eq!(
-            AgenkitError::from(NetError::invalid_url("x")).kind(),
+            SnoutError::from(NetError::invalid_url("x")).kind(),
             "validation"
         );
         assert_eq!(
-            AgenkitError::from(NetError::not_allowed("x")).kind(),
+            SnoutError::from(NetError::not_allowed("x")).kind(),
             "tool_policy"
         );
         assert_eq!(
-            AgenkitError::from(NetError::too_many_requests("x")).kind(),
+            SnoutError::from(NetError::too_many_requests("x")).kind(),
             "budget_exhausted"
         );
         assert_eq!(
-            AgenkitError::from(NetError::not_accessible("x")).kind(),
+            SnoutError::from(NetError::not_accessible("x")).kind(),
             "provider"
         );
     }

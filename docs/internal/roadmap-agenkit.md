@@ -36,7 +36,7 @@ gated. The redaction boundary does not move: everything below adds richness
 
 ### W1 — Live model registry
 
-The host configures the [live registry](../guides/agenkit/model-registry.md) with provider and price sources. A generation request carries the resolved model metadata. Model capability checks work alongside the provider's transport capabilities. An unknown alias has no local limits or price.
+The host configures the [live registry](../guides/snout/model-registry.md) with provider and price sources. A generation request carries the resolved model metadata. Model capability checks work alongside the provider's transport capabilities. An unknown alias has no local limits or price.
 
 ### W2 — Usage · cost · cache metering
 

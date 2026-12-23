@@ -17,8 +17,8 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use snout_core::{
-    AgenkitError, AgenkitResult, ContextGapDiagnostic, ContextManifest, FlowDescriptor,
-    ResourceKind, RetrievalSet, RunId, StepId, StepKind, StepStatus, StreamMode, TraceId, events,
+    ContextGapDiagnostic, ContextManifest, FlowDescriptor, ResourceKind, RetrievalSet, RunId,
+    SnoutError, SnoutResult, StepId, StepKind, StepStatus, StreamMode, TraceId, events,
 };
 
 use super::agent::{AgentRun, AiAgent};
@@ -44,16 +44,16 @@ pub trait FlowHandler: Send + Sync + 'static {
         &'a self,
         input: serde_json::Value,
         ctx: AiFlowContext,
-    ) -> BoxFuture<'a, AgenkitResult<serde_json::Value>>;
+    ) -> BoxFuture<'a, SnoutResult<serde_json::Value>>;
 }
 
 /// The compile-time identity of a flow: its registered id and typed
 /// input/output. `#[ai_flow]` generates a marker (e.g. `Summarize`) that
-/// implements this, enabling the type-checked `agenkit.flow(Summarize)`
+/// implements this, enabling the type-checked `snout.flow(Summarize)`
 /// invocation — the id can't be mistyped, `.input(..)` is checked against
 /// [`FlowDef::Input`], `.run()` infers [`FlowDef::Output`], and the input
 /// schema is derivable from `Input` (no stringly-typed call site). The bare
-/// `agenkit.flow("id")` path stays as the dynamic escape hatch.
+/// `snout.flow("id")` path stays as the dynamic escape hatch.
 ///
 /// `Input`/`Output` require *both* directions (a flow's input is serialized at
 /// the typed call site and deserialized in the handler; its output the reverse),
@@ -79,7 +79,7 @@ where
     I: DeserializeOwned + JsonSchema + Send + 'static,
     O: Serialize + JsonSchema + Send + 'static,
     F: Fn(I, AiFlowContext) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = AgenkitResult<O>> + Send + 'static,
+    Fut: Future<Output = SnoutResult<O>> + Send + 'static,
 {
     /// Register a flow body under `id`. The input/output JSON schemas are
     /// derived from `I`/`O` via `schemars`, so the public server contract and
@@ -155,7 +155,7 @@ where
     I: DeserializeOwned + Send + 'static,
     O: Serialize + Send + 'static,
     F: Fn(I, AiFlowContext) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = AgenkitResult<O>> + Send + 'static,
+    Fut: Future<Output = SnoutResult<O>> + Send + 'static,
 {
     fn id(&self) -> &str {
         &self.descriptor.id
@@ -169,14 +169,14 @@ where
         &'a self,
         input: serde_json::Value,
         ctx: AiFlowContext,
-    ) -> BoxFuture<'a, AgenkitResult<serde_json::Value>> {
+    ) -> BoxFuture<'a, SnoutResult<serde_json::Value>> {
         Box::pin(async move {
             let input: I = serde_json::from_value(input).map_err(|err| {
-                AgenkitError::validation(format!("flow `{}` input: {err}", self.descriptor.id))
+                SnoutError::validation(format!("flow `{}` input: {err}", self.descriptor.id))
             })?;
             let output = (self.handler)(input, ctx).await?;
             serde_json::to_value(output).map_err(|err| {
-                AgenkitError::validation(format!("flow `{}` output: {err}", self.descriptor.id))
+                SnoutError::validation(format!("flow `{}` output: {err}", self.descriptor.id))
             })
         })
     }
@@ -273,7 +273,7 @@ impl AiFlowContext {
     pub fn state<T: std::any::Any + Send + Sync>(
         &self,
         key: &str,
-    ) -> snout_core::AgenkitResult<Arc<T>> {
+    ) -> snout_core::SnoutResult<Arc<T>> {
         self.record_access(ResourceKind::State, key);
         self.exec_context().state(key)
     }
@@ -310,9 +310,9 @@ impl AiFlowContext {
     }
 
     /// Wrap custom app work in a traced step under this flow's trace tree.
-    pub async fn step<T, Fut>(&self, name: &str, work: Fut) -> AgenkitResult<T>
+    pub async fn step<T, Fut>(&self, name: &str, work: Fut) -> SnoutResult<T>
     where
-        Fut: Future<Output = AgenkitResult<T>>,
+        Fut: Future<Output = SnoutResult<T>>,
     {
         let step_id = self.run.next_step_id();
         let span = super::spans::step_span("custom", &step_id, name);
@@ -393,18 +393,17 @@ where
     }
 
     /// Execute the retrieval, emitting `ai_retrieval_*` trace events.
-    pub async fn run(self) -> AgenkitResult<RetrievalSet> {
+    pub async fn run(self) -> SnoutResult<RetrievalSet> {
         let retriever = self.ctx.run.inner.retrievers.get(R::ID).ok_or_else(|| {
-            AgenkitError::not_found(format!("retriever `{}` is not registered", R::ID))
+            SnoutError::not_found(format!("retriever `{}` is not registered", R::ID))
         })?;
         self.ctx.record_access(ResourceKind::Retriever, R::ID);
 
-        let query = self.query.ok_or_else(|| {
-            AgenkitError::config(format!("retriever `{}` requires a query", R::ID))
-        })?;
-        let mut value = serde_json::to_value(query).map_err(|err| {
-            AgenkitError::validation(format!("retriever `{}` query: {err}", R::ID))
-        })?;
+        let query = self
+            .query
+            .ok_or_else(|| SnoutError::config(format!("retriever `{}` requires a query", R::ID)))?;
+        let mut value = serde_json::to_value(query)
+            .map_err(|err| SnoutError::validation(format!("retriever `{}` query: {err}", R::ID)))?;
         if let (Some(k), Some(object)) = (self.top_k, value.as_object_mut()) {
             object
                 .entry("top_k")

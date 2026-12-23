@@ -5,17 +5,17 @@
 mod common;
 
 use common::block_on;
-use snout::server::{Agenkit, AiFlowContext, Flow, MockProvider};
-use snout_core::{AgenkitResult, FlowStreamEvent, ModelRef};
+use snout::server::{AiFlowContext, Flow, MockProvider, Snout};
+use snout_core::{FlowStreamEvent, ModelRef, SnoutResult};
 
 const ANSWER: &str = "uploads use presigned URLs for direct browser upload";
 
-async fn chat(_input: (), ctx: AiFlowContext) -> AgenkitResult<String> {
+async fn chat(_input: (), ctx: AiFlowContext) -> SnoutResult<String> {
     ctx.ai().prompt("how do uploads work?").stream_text().await
 }
 
-fn runtime() -> Agenkit {
-    Agenkit::builder()
+fn runtime() -> Snout {
+    Snout::builder()
         .provider(MockProvider::new("local").on_prompt_text("uploads", ANSWER))
         .default_model(ModelRef::new("local/default"))
         .flow(Flow::new("chat", chat).public())
@@ -25,10 +25,10 @@ fn runtime() -> Agenkit {
 
 #[test]
 fn flow_streams_incremental_output_deltas() {
-    let agenkit = runtime();
+    let snout = runtime();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let result: String = block_on(async {
-        let value = agenkit
+        let value = snout
             .flow("chat")
             .input(serde_json::Value::Null)
             .stream_into(tx)
@@ -65,7 +65,7 @@ struct Summary {
     words: u32,
 }
 
-async fn summarize(_input: (), ctx: AiFlowContext) -> AgenkitResult<Summary> {
+async fn summarize(_input: (), ctx: AiFlowContext) -> SnoutResult<Summary> {
     ctx.ai()
         .prompt("summarize the uploads doc")
         .schema::<Summary>()
@@ -77,7 +77,7 @@ async fn summarize(_input: (), ctx: AiFlowContext) -> AgenkitResult<Summary> {
 fn structured_flow_streams_partial_objects() {
     // The mock streams the serialized JSON word-by-word, so the client sees the
     // object completing field-by-field (Genkit-style partial objects).
-    let agenkit = Agenkit::builder()
+    let snout = Snout::builder()
         .provider(MockProvider::new("local").default_structured(
             serde_json::json!({"title": "Object storage uploads", "words": 12}),
         ))
@@ -88,7 +88,7 @@ fn structured_flow_streams_partial_objects() {
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let result: Summary = block_on(async {
-        let value = agenkit
+        let value = snout
             .flow("summarize")
             .input(serde_json::Value::Null)
             .stream_into(tx)
@@ -146,11 +146,11 @@ fn structured_flow_streams_partial_objects() {
 
 #[test]
 fn non_streaming_flow_still_emits_the_result_once() {
-    async fn computed(_input: (), _ctx: AiFlowContext) -> AgenkitResult<String> {
+    async fn computed(_input: (), _ctx: AiFlowContext) -> SnoutResult<String> {
         // Returns a value without streaming it.
         Ok("computed".to_string())
     }
-    let agenkit = Agenkit::builder()
+    let snout = Snout::builder()
         .provider(MockProvider::new("local"))
         .default_model(ModelRef::new("local/default"))
         .flow(Flow::new("computed", computed).public())
@@ -159,7 +159,7 @@ fn non_streaming_flow_still_emits_the_result_once() {
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let _: String = block_on(async {
-        let value = agenkit
+        let value = snout
             .flow("computed")
             .input(serde_json::Value::Null)
             .stream_into(tx)

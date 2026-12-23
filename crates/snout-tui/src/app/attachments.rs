@@ -22,8 +22,8 @@ use super::{
 use crate::surface;
 use crate::text::{safe_text, width::display_width};
 
-pub(crate) const NAME_META: &str = "io.github.pigitdev.agk/attachmentName";
-pub(crate) const VISION_META: &str = "io.github.pigitdev.agk/imageInput";
+pub(crate) const NAME_META: &str = "io.github.pigitdev.snout/attachmentName";
+pub(crate) const VISION_META: &str = "io.github.pigitdev.snout/imageInput";
 
 /// How a draft refers to an image in the tray: `[image N]`, where N is the
 /// attachment's number in the tray.

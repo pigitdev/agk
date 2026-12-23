@@ -318,24 +318,27 @@ mod tests {
     #[test]
     fn a_branch_stays_whole_while_the_path_gives_up_its_start() {
         let text = |width| {
-            place_spans("~/RustProjects/agk", Some("main"), width)
+            place_spans("~/RustProjects/snout", Some("main"), width)
                 .iter()
                 .map(|span| span.content.as_ref())
                 .collect::<String>()
         };
-        assert_eq!(text(40), "~/RustProjects/agk · main");
-        assert_eq!(text(14), "…ts/agk · main");
+        assert_eq!(text(40), "~/RustProjects/snout · main");
+        assert_eq!(text(14), "…/snout · main");
     }
 
     #[test]
     fn paths_under_home_start_with_a_tilde() {
         let home = Path::new("/home/someone");
         assert_eq!(
-            home_relative(Path::new("/home/someone/RustProjects/agk"), Some(home)),
-            "~/RustProjects/agk"
+            home_relative(Path::new("/home/someone/RustProjects/snout"), Some(home)),
+            "~/RustProjects/snout"
         );
         assert_eq!(home_relative(home, Some(home)), "~");
-        assert_eq!(home_relative(Path::new("/srv/agk"), Some(home)), "/srv/agk");
-        assert_eq!(home_relative(Path::new("/srv/agk"), None), "/srv/agk");
+        assert_eq!(
+            home_relative(Path::new("/srv/snout"), Some(home)),
+            "/srv/snout"
+        );
+        assert_eq!(home_relative(Path::new("/srv/snout"), None), "/srv/snout");
     }
 }

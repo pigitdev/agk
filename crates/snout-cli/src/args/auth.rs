@@ -11,7 +11,9 @@ use zeroize::Zeroizing;
 
 use super::{ProviderArg, ProviderEnvFile, key_file, read_provider_env_file};
 
-const SERVICE: &str = "io.github.pigitdev.agk.provider";
+const SERVICE: &str = "io.github.pigitdev.snout.provider";
+/// Where keys are that were saved while Snout was called AGK.
+const SERVICE_BEFORE: &str = "io.github.pigitdev.agk.provider";
 const MAX_KEY_BYTES: usize = 4096;
 const UNAVAILABLE: &str = "System keyring is unavailable. Unlock it or use the provider's environment variable or --env-file.";
 
@@ -88,17 +90,17 @@ impl Scope {
             .then(|| Self(format!("account:{id}")))
     }
 
-    fn entry(&self) -> Result<Entry> {
-        Entry::new(SERVICE, &self.0).map_err(|_| anyhow::anyhow!(UNAVAILABLE))
+    fn entry(&self, service: &str) -> Result<Entry> {
+        Entry::new(service, &self.0).map_err(|_| anyhow::anyhow!(UNAVAILABLE))
     }
 
     pub(super) fn load(&self) -> Result<Option<SecretString>> {
         let key = match KeyPlace::here()? {
-            KeyPlace::Keyring => match self.entry()?.get_password() {
-                Ok(value) => Some(SecretString::new(value)),
-                Err(Error::NoEntry) => None,
-                Err(_) => bail!(UNAVAILABLE),
-            },
+            KeyPlace::Keyring => match found(self.entry(SERVICE)?.get_password())? {
+                Some(key) => Some(key),
+                None => found(self.entry(SERVICE_BEFORE)?.get_password())?,
+            }
+            .map(SecretString::new),
             KeyPlace::File(path) => key_file::load(&path, &self.0)?,
         };
         if let Some(key) = &key {
@@ -118,10 +120,14 @@ impl Scope {
         );
         let place = KeyPlace::here()?;
         match &place {
-            KeyPlace::Keyring => self
-                .entry()?
-                .set_password(key.expose())
-                .map_err(|_| anyhow::anyhow!(UNAVAILABLE))?,
+            KeyPlace::Keyring => {
+                self.entry(SERVICE)?
+                    .set_password(key.expose())
+                    .map_err(|_| anyhow::anyhow!(UNAVAILABLE))?;
+                // The key this one replaces. One that stays is never read again,
+                // and goes when this one is removed.
+                let _ = self.entry(SERVICE_BEFORE)?.delete_credential();
+            }
             KeyPlace::File(path) => key_file::save(path, &self.0, key)?,
         }
         Ok(place)
@@ -129,13 +135,22 @@ impl Scope {
 
     pub(super) fn remove(&self) -> Result<bool> {
         match KeyPlace::here()? {
-            KeyPlace::Keyring => match self.entry()?.delete_credential() {
-                Ok(()) => Ok(true),
-                Err(Error::NoEntry) => Ok(false),
-                Err(_) => bail!(UNAVAILABLE),
-            },
+            KeyPlace::Keyring => {
+                let before = found(self.entry(SERVICE_BEFORE)?.delete_credential())?;
+                let now = found(self.entry(SERVICE)?.delete_credential())?;
+                Ok(before.or(now).is_some())
+            }
             KeyPlace::File(path) => key_file::remove(&path, &self.0),
         }
+    }
+}
+
+/// What the keyring answered, or `None` when it has no such entry.
+fn found<T>(answer: std::result::Result<T, Error>) -> Result<Option<T>> {
+    match answer {
+        Ok(value) => Ok(Some(value)),
+        Err(Error::NoEntry) => Ok(None),
+        Err(_) => bail!(UNAVAILABLE),
     }
 }
 

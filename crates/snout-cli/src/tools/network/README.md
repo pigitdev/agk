@@ -53,7 +53,7 @@ use snout_cli::tools::{register_network_tools, NetPolicy};
 
 // Opt in a set of public documentation domains (https/443 by default).
 let policy = NetPolicy::allow(["docs.rs", "developer.mozilla.org"]);
-let agenkit = register_network_tools(Agenkit::builder().provider(p), policy)?
+let snout = register_network_tools(Snout::builder().provider(p), policy)?
     .build()?;
 ```
 
@@ -126,7 +126,7 @@ advisories exploited. Internal hostnames (`localhost`, `*.internal`, `*.lan`,
 | Content type | `text/*`, `text/html`, `application/json` only; HTML → markdown; binary rejected (`unsupported_content_type`). |
 | Budgets | connect 5 s / total 30 s timeouts; optional per-registration request budget (`max_requests`). |
 | Secrets | credential headers (`Authorization`, …) carried as `SecretString`, sent **only to the origin host**, dropped on cross-host redirect, never echoed to output/traces/logs. |
-| Observability | one `tracing` event per call (`target: "agk.log"`, RFC-069) with host + status + truncation only — never the URL, headers, or body. |
+| Observability | one `tracing` event per call (`target: "snout.log"`, RFC-069) with host + status + truncation only — never the URL, headers, or body. |
 
 **Secure by default:** `NetPolicy::default()` denies every host; a host opts in
 specific domains.
@@ -213,14 +213,14 @@ and `net.fetch` share one policy + one guard.
 | `policy.rs` | `NetPolicy` — allow/block-list, scheme/port, size/request budgets |
 | `fetch.rs` | `net.fetch` — `authorize` (policy + guard), pinned client, redirect loop, stream-and-cap, HTML→markdown, pagination, credential headers, tracing; the production `HickoryResolver` |
 | `proxy.rs` | `EgressProxy` — host-side CONNECT proxy giving subprocesses allowlisted egress through the same policy + guard |
-| `error.rs` | `NetError`/`NetErrorCode` taxonomy → `AgenkitError` at the boundary |
+| `error.rs` | `NetError`/`NetErrorCode` taxonomy → `SnoutError` at the boundary |
 | `registry.rs` | `register_network_tools(builder, NetPolicy)` + tool-id helpers |
 
 ---
 
 ## Errors
 
-Fine-grained `NetErrorCode` (mapped to `AgenkitError` kinds; the code stays in the
+Fine-grained `NetErrorCode` (mapped to `SnoutError` kinds; the code stays in the
 message for the model): `invalid_url`, `url_too_long`, `url_not_allowed`
 (allowlist / private target / scheme / port), `url_not_accessible` (DNS / connect
 / HTTP / timeout), `unsupported_content_type`, `too_many_requests`.

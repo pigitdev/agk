@@ -186,7 +186,7 @@ async fn work_goes_to_its_machine_comes_back_and_leaves_nothing_there() -> Resul
     assert_eq!(on.as_deref(), Some("build-box"));
     assert_eq!(*state, CheckRunState::Passed);
     assert!(plan_text(&fixture).contains("task 3 on build-box"));
-    let left: Vec<_> = std::fs::read_dir(machine.home.join("agk work"))?.collect();
+    let left: Vec<_> = std::fs::read_dir(machine.home.join("snout work"))?.collect();
     assert!(left.is_empty(), "{left:?}");
     Ok(())
 }

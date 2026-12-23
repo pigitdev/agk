@@ -1,5 +1,5 @@
 ---
-name: agenkit-flows
+name: snout-flows
 description: >-
   Use when authoring or touching Snout flow work — flows, the
   #[ai_flow] / #[ai_tool] macros, AiAgent / AiRetriever, ctx.ai / ctx.step /
@@ -10,11 +10,11 @@ description: >-
   secrets in trace/stream fields).
 ---
 
-# Authoring Agenkit flows
+# Authoring Snout flows
 
-Agenkit's guarantees — one correlated trace tree, principal-scoped access,
+Snout's guarantees — one correlated trace tree, principal-scoped access,
 client-safe streams — hold only when work goes **through `ctx`** and resources
-are **declared**. Full guide: `docs/guides/agenkit/`.
+are **declared**. Full guide: `docs/guides/snout/`.
 
 ## Do this, not that
 
@@ -23,8 +23,8 @@ are **declared**. Full guide: `docs/guides/agenkit/`.
 | Read a DB / file / your own API inside a flow | register it as state, `uses_state("db")`, fetch via `ctx.state::<T>("db")`, do the read in `ctx.step(name, …)` | `sqlx::query` / `std::fs` / a global client in the flow body (untraced, not principal-scoped, undeclared) |
 | Look something up for the model | a registered `AiRetriever` — `ctx.retrieve::<R>()` (flow decides) or `retriever_as_tool::<R>()` in an agent's `.tools([…])` (model decides) | an ad-hoc vector/search call in the body |
 | Define a tool / flow | `#[ai_tool]` / `#[ai_flow]` (or `impl AiTool` / `Flow::new`) | a `.poco` template or a bespoke trait — flows are plain Rust |
-| Call a flow | `agenkit.flow(Marker).input(x).run()` (typed); `flow("id")` only for dynamic/runner use | a stringly-typed call when the flow is statically known |
-| Expose a flow to clients | a host handler that runs `flow(M).input(i).run()` and maps errors through `PublicFlowError::from(&error)` | returning the raw `AgenkitError` |
+| Call a flow | `snout.flow(Marker).input(x).run()` (typed); `flow("id")` only for dynamic/runner use | a stringly-typed call when the flow is statically known |
+| Expose a flow to clients | a host handler that runs `flow(M).input(i).run()` and maps errors through `PublicFlowError::from(&error)` | returning the raw `SnoutError` |
 | Thread the caller identity | map the authenticated caller to a Snout `Principal` and use `.principal(...)` or `with_principal` | accepting identity from the flow input |
 | Stream progress | declare `stream = "progress"` and forward the output of `flow(M).input(i).stream()` through the host | bypassing the declared `StreamMode` with `stream_into` |
 | Combine parallel results | `ctx.reduce(name, c).fold(…)` (deterministic) or `.schema::<O>()` (model judge) | a hand-rolled join that drops failures or leaves branches uncancelled |
@@ -34,7 +34,7 @@ are **declared**. Full guide: `docs/guides/agenkit/`.
 - **Declare resources.** `#[ai_flow(tools(..), agents(..), retrievers(..), state(..))]`
   (or `.uses_tool/.uses_retriever/.uses_agent/.uses_state`). An `ai_context_gap`
   trace event means an accessed resource wasn't declared — add the declaration
-  or remove the access. See `docs/guides/agenkit/traceable-flows.md`.
+  or remove the access. See `docs/guides/snout/traceable-flows.md`.
 - **The host owns the request boundary.** `.public()` permits the public
   stream. The host decides when and how to expose it.
 - **`FlowStreamEvent` is client-safe by construction** — ids/kinds/counts/output
@@ -59,8 +59,8 @@ are **declared**. Full guide: `docs/guides/agenkit/`.
   (`{PROVIDER}_API_KEY`). For per-user keys (BYOK) implement `ProviderCredentials`
   keyed on the `Principal`; for OAuth use `OAuthCredentials` + an `OAuthTokenStore`
   (Snout refreshes, the app stores). Wire either via
-  `Agenkit::builder().credentials(..)`. Keep `SecretString` and credentials on the host (§D10). Guide:
-  `docs/guides/agenkit/credentials.md`.
+  `Snout::builder().credentials(..)`. Keep `SecretString` and credentials on the host (§D10). Guide:
+  `docs/guides/snout/credentials.md`.
 - **`#[ai_flow]` marker = PascalCase of the fn name** — it must not collide with
   the flow's input/output type names (rename the fn or set `id = "…"`).
 

@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 
 /// How the policy is enforced.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -132,14 +132,14 @@ impl SandboxPolicy {
 /// The trusted absolute path to `bwrap`. We never resolve `bwrap` via `PATH`,
 /// since the (untrusted) request environment could otherwise redirect the
 /// *unsandboxed* wrapper to an attacker-planted binary.
-pub(crate) fn trusted_bwrap_path() -> AgenkitResult<std::path::PathBuf> {
+pub(crate) fn trusted_bwrap_path() -> SnoutResult<std::path::PathBuf> {
     for candidate in ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"] {
         let path = std::path::Path::new(candidate);
         if path.exists() {
             return Ok(path.to_path_buf());
         }
     }
-    Err(AgenkitError::config(
+    Err(SnoutError::config(
         "bubblewrap (bwrap) not found in /usr/bin, /bin, or /usr/local/bin",
     ))
 }
@@ -397,7 +397,7 @@ mod linux {
         BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
         SeccompRule, TargetArch,
     };
-    use snout_core::{AgenkitError, AgenkitResult};
+    use snout_core::{SnoutError, SnoutResult};
 
     use super::SandboxPolicy;
 
@@ -427,7 +427,7 @@ mod linux {
 
     impl SandboxInstaller {
         /// Build the ruleset + filter in the parent (allocation happens here).
-        pub fn build(policy: &SandboxPolicy) -> AgenkitResult<Self> {
+        pub fn build(policy: &SandboxPolicy) -> SnoutResult<Self> {
             let landlock = if policy.confine_filesystem {
                 build_landlock(&policy.writable_roots)?
             } else {
@@ -454,7 +454,7 @@ mod linux {
         /// ptrace/io_uring (and INET-when-off) denial. The filter is applied to
         /// the `bwrap` wrapper and inherited across its exec into the child; none
         /// of the denied syscalls are used by bwrap's namespace setup.
-        pub fn seccomp_only(policy: &SandboxPolicy) -> AgenkitResult<Self> {
+        pub fn seccomp_only(policy: &SandboxPolicy) -> SnoutResult<Self> {
             Ok(Self {
                 landlock: None,
                 seccomp: build_seccomp(policy.deny_inet(), false)?,
@@ -462,7 +462,7 @@ mod linux {
             })
         }
 
-        pub(crate) fn read_only(executable: &Path, read_roots: &[PathBuf]) -> AgenkitResult<Self> {
+        pub(crate) fn read_only(executable: &Path, read_roots: &[PathBuf]) -> SnoutResult<Self> {
             let mut ruleset = Ruleset::default()
                 .set_compatibility(CompatLevel::HardRequirement)
                 .handle_access(AccessFs::from_all(LANDLOCK_ABI))
@@ -470,7 +470,7 @@ mod linux {
                 .create()
                 .map_err(map_landlock)?
                 .add_rule(PathBeneath::new(
-                    PathFd::new(executable).map_err(|err| AgenkitError::config(err.to_string()))?,
+                    PathFd::new(executable).map_err(|err| SnoutError::config(err.to_string()))?,
                     AccessFs::Execute | AccessFs::ReadFile,
                 ))
                 .map_err(map_landlock)?;
@@ -504,7 +504,7 @@ mod linux {
             {
                 if let Ok(fd) = PathFd::new(path) {
                     let stat = rustix::fs::fstat(&fd)
-                        .map_err(|err| AgenkitError::config(err.to_string()))?;
+                        .map_err(|err| SnoutError::config(err.to_string()))?;
                     let read = match rustix::fs::FileType::from_raw_mode(stat.st_mode) {
                         rustix::fs::FileType::Directory => AccessFs::ReadDir | AccessFs::ReadFile,
                         rustix::fs::FileType::RegularFile => AccessFs::ReadFile.into(),
@@ -546,12 +546,12 @@ mod linux {
         }
     }
 
-    fn build_landlock(writable: &[PathBuf]) -> AgenkitResult<Option<RulesetCreated>> {
+    fn build_landlock(writable: &[PathBuf]) -> SnoutResult<Option<RulesetCreated>> {
         let read_only = AccessFs::from_read(LANDLOCK_ABI);
         let read_write = AccessFs::from_read(LANDLOCK_ABI) | AccessFs::from_write(LANDLOCK_ABI);
 
         let root_fd = PathFd::new("/")
-            .map_err(|err| AgenkitError::config(format!("landlock open `/`: {err}")))?;
+            .map_err(|err| SnoutError::config(format!("landlock open `/`: {err}")))?;
         let mut ruleset = Ruleset::default()
             .set_compatibility(CompatLevel::BestEffort)
             .handle_access(read_write)
@@ -574,13 +574,13 @@ mod linux {
         Ok(Some(allow_null_device(ruleset)?))
     }
 
-    fn allow_null_device(ruleset: RulesetCreated) -> AgenkitResult<RulesetCreated> {
+    fn allow_null_device(ruleset: RulesetCreated) -> SnoutResult<RulesetCreated> {
         // Git opens /dev/null read-write. Check the opened inode before
         // granting write access to the null device only.
         let Ok(fd) = PathFd::new("/dev/null") else {
             return Ok(ruleset);
         };
-        let stat = rustix::fs::fstat(&fd).map_err(|err| AgenkitError::config(err.to_string()))?;
+        let stat = rustix::fs::fstat(&fd).map_err(|err| SnoutError::config(err.to_string()))?;
         if rustix::fs::FileType::from_raw_mode(stat.st_mode)
             != rustix::fs::FileType::CharacterDevice
             || rustix::fs::major(stat.st_rdev) != 1
@@ -596,10 +596,10 @@ mod linux {
             .map_err(map_landlock)
     }
 
-    fn build_seccomp(deny_inet: bool, read_only: bool) -> AgenkitResult<Option<BpfProgram>> {
+    fn build_seccomp(deny_inet: bool, read_only: bool) -> SnoutResult<Option<BpfProgram>> {
         let Some(arch) = target_arch() else {
             if read_only {
-                return Err(AgenkitError::config("read-only commands require seccomp"));
+                return Err(SnoutError::config("read-only commands require seccomp"));
             }
             return Ok(None);
         };
@@ -669,7 +669,7 @@ mod linux {
     }
 
     /// A condition matching `socket()`'s first argument (the address family).
-    fn domain_is(value: u64) -> AgenkitResult<SeccompCondition> {
+    fn domain_is(value: u64) -> SnoutResult<SeccompCondition> {
         SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, value)
             .map_err(map_seccomp)
     }
@@ -697,18 +697,18 @@ mod linux {
         }
     }
 
-    fn map_landlock(err: impl std::fmt::Display) -> AgenkitError {
-        AgenkitError::config(format!("landlock ruleset: {err}"))
+    fn map_landlock(err: impl std::fmt::Display) -> SnoutError {
+        SnoutError::config(format!("landlock ruleset: {err}"))
     }
 
-    fn map_seccomp(err: impl std::fmt::Display) -> AgenkitError {
-        AgenkitError::config(format!("seccomp filter: {err}"))
+    fn map_seccomp(err: impl std::fmt::Display) -> SnoutError {
+        SnoutError::config(format!("seccomp filter: {err}"))
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 mod other {
-    use snout_core::AgenkitResult;
+    use snout_core::SnoutResult;
 
     use super::SandboxPolicy;
 
@@ -716,11 +716,11 @@ mod other {
     pub struct SandboxInstaller;
 
     impl SandboxInstaller {
-        pub fn build(_policy: &SandboxPolicy) -> AgenkitResult<Self> {
+        pub fn build(_policy: &SandboxPolicy) -> SnoutResult<Self> {
             Ok(Self)
         }
 
-        pub fn seccomp_only(_policy: &SandboxPolicy) -> AgenkitResult<Self> {
+        pub fn seccomp_only(_policy: &SandboxPolicy) -> SnoutResult<Self> {
             Ok(Self)
         }
 

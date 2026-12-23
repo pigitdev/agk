@@ -69,8 +69,7 @@ pub(super) fn build(
     if let Some(base) = base.filter(|base| safe_endpoint(base, key.as_ref()))
         && let Some(key) = key
     {
-        let source: snout_core::AgenkitResult<Arc<dyn snout::server::ModelSource>> = match provider
-        {
+        let source: snout_core::SnoutResult<Arc<dyn snout::server::ModelSource>> = match provider {
             ProviderArg::Anthropic => AnthropicModelSource::with_endpoint(
                 "anthropic",
                 &base,

@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use common::block_on;
 use serde::{Deserialize, Serialize};
-use snout::server::{Agenkit, AiAgent, AiAgentBuilder, AiFlowContext, Flow, MockProvider};
-use snout_core::{AgenkitResult, FlowStreamEvent, ModelRef, ParallelJoin};
+use snout::server::{AiAgent, AiAgentBuilder, AiFlowContext, Flow, MockProvider, Snout};
+use snout_core::{FlowStreamEvent, ModelRef, ParallelJoin, SnoutResult};
 
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
 struct Question {
@@ -40,7 +40,7 @@ impl AiAgent for Researcher {
     }
 }
 
-async fn answer_with_review(input: Question, ctx: AiFlowContext) -> AgenkitResult<FinalAnswer> {
+async fn answer_with_review(input: Question, ctx: AiFlowContext) -> SnoutResult<FinalAnswer> {
     let candidates = ctx
         .parallel::<CandidateAnswer>("candidate_answers")
         .join(ParallelJoin::AllSettled)
@@ -76,7 +76,7 @@ async fn answer_with_review(input: Question, ctx: AiFlowContext) -> AgenkitResul
         .await
 }
 
-async fn race(_input: (), ctx: AiFlowContext) -> AgenkitResult<i32> {
+async fn race(_input: (), ctx: AiFlowContext) -> SnoutResult<i32> {
     let loser_done = ctx.state::<AtomicBool>("loser_done")?;
     let winners = ctx
         .parallel::<i32>("race")
@@ -97,7 +97,7 @@ async fn race(_input: (), ctx: AiFlowContext) -> AgenkitResult<i32> {
     Ok(winners[0])
 }
 
-async fn strict_with_panic(_input: (), ctx: AiFlowContext) -> AgenkitResult<Vec<i32>> {
+async fn strict_with_panic(_input: (), ctx: AiFlowContext) -> SnoutResult<Vec<i32>> {
     ctx.parallel::<i32>("strict")
         .join(ParallelJoin::All)
         .branch(async { Ok(1) })
@@ -107,7 +107,7 @@ async fn strict_with_panic(_input: (), ctx: AiFlowContext) -> AgenkitResult<Vec<
         .await
 }
 
-async fn settled_with_panic(_input: (), ctx: AiFlowContext) -> AgenkitResult<Vec<i32>> {
+async fn settled_with_panic(_input: (), ctx: AiFlowContext) -> SnoutResult<Vec<i32>> {
     ctx.parallel::<i32>("settled")
         .join(ParallelJoin::AllSettled)
         .branch(async { Ok(1) })
@@ -117,9 +117,9 @@ async fn settled_with_panic(_input: (), ctx: AiFlowContext) -> AgenkitResult<Vec
         .await
 }
 
-fn runtime() -> (Agenkit, Arc<AtomicBool>) {
+fn runtime() -> (Snout, Arc<AtomicBool>) {
     let loser_done = Arc::new(AtomicBool::new(false));
-    let agenkit = Agenkit::builder()
+    let snout = Snout::builder()
         .provider(
             MockProvider::new("local")
                 .on_prompt_structured("Candidate answers", serde_json::json!({"answer": "merged"}))
@@ -133,14 +133,14 @@ fn runtime() -> (Agenkit, Arc<AtomicBool>) {
         .flow(Flow::new("settled_with_panic", settled_with_panic))
         .build()
         .unwrap();
-    (agenkit, loser_done)
+    (snout, loser_done)
 }
 
 #[test]
 fn answer_with_review_fans_out_then_reduces() {
-    let (agenkit, _) = runtime();
+    let (snout, _) = runtime();
     let answer: FinalAnswer = block_on(
-        agenkit
+        snout
             .flow("answer_with_review")
             .input(Question {
                 q: "how do uploads work?".to_string(),
@@ -159,8 +159,8 @@ fn answer_with_review_fans_out_then_reduces() {
 
 #[test]
 fn first_success_aborts_losing_branch_in_flight() {
-    let (agenkit, loser_done) = runtime();
-    let winner: i32 = block_on(agenkit.flow("race").run()).unwrap();
+    let (snout, loser_done) = runtime();
+    let winner: i32 = block_on(snout.flow("race").run()).unwrap();
     assert_eq!(winner, 1);
     // The slow branch was aborted mid-sleep, so it never reached the store.
     assert!(
@@ -173,16 +173,16 @@ fn first_success_aborts_losing_branch_in_flight() {
 fn all_join_fails_when_a_branch_panics() {
     // A panicked branch is a branch failure, not a silent skip: `All` must
     // refuse to return a partial result set.
-    let (agenkit, _) = runtime();
-    let result: Result<Vec<i32>, _> = block_on(agenkit.flow("strict_with_panic").run());
+    let (snout, _) = runtime();
+    let result: Result<Vec<i32>, _> = block_on(snout.flow("strict_with_panic").run());
     let error = result.expect_err("All join must fail on a panicked branch");
     assert_eq!(error.kind(), "internal", "error: {error}");
 }
 
 #[test]
 fn all_settled_join_records_a_panicked_branch_but_keeps_survivors() {
-    let (agenkit, _) = runtime();
-    let mut survivors: Vec<i32> = block_on(agenkit.flow("settled_with_panic").run()).unwrap();
+    let (snout, _) = runtime();
+    let mut survivors: Vec<i32> = block_on(snout.flow("settled_with_panic").run()).unwrap();
     // Settled results arrive in completion order; only membership matters.
     survivors.sort_unstable();
     assert_eq!(survivors, vec![1, 3]);
@@ -193,10 +193,10 @@ fn first_success_emits_cancelled_terminal_for_aborted_loser() {
     // The losing branch is aborted in flight by `FirstSuccess`. It emitted a
     // `BranchStarted`, so the stream must close it with a terminal
     // `BranchCancelled` — never leave it forever-open under the completed group.
-    let (agenkit, _) = runtime();
+    let (snout, _) = runtime();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let winner: i32 = block_on(async {
-        let value = agenkit
+        let value = snout
             .flow("race")
             .input(serde_json::json!(null))
             .stream_into(tx)
@@ -245,10 +245,10 @@ fn first_success_emits_cancelled_terminal_for_aborted_loser() {
 
 #[test]
 fn streaming_emits_public_flow_events() {
-    let (agenkit, _) = runtime();
+    let (snout, _) = runtime();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let answer: FinalAnswer = block_on(async {
-        let value = agenkit
+        let value = snout
             .flow("answer_with_review")
             .input(serde_json::json!({"q": "how do uploads work?"}))
             .stream_into(tx)

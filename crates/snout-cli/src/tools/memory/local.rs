@@ -12,7 +12,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 
 use super::common::{
     MemoryCompactionReport, MemoryCompactionRequest, MemoryEntry, MemoryFuture, MemoryPatch,
@@ -32,7 +32,7 @@ pub struct LocalJsonlMemoryStore {
 impl LocalJsonlMemoryStore {
     /// Open (creating if needed) a memory log under `root`. Replays the existing
     /// log into the in-process index.
-    pub fn open(root: impl AsRef<Path>) -> AgenkitResult<Self> {
+    pub fn open(root: impl AsRef<Path>) -> SnoutResult<Self> {
         let root = root.as_ref();
         // Reject a symlinked root before following it: `create_dir_all` and
         // `canonicalize` both resolve the link, so a check after canonicalizing
@@ -42,7 +42,7 @@ impl LocalJsonlMemoryStore {
         if let Ok(metadata) = fs::symlink_metadata(root)
             && metadata.file_type().is_symlink()
         {
-            return Err(AgenkitError::tool_policy(format!(
+            return Err(SnoutError::tool_policy(format!(
                 "memory store root `{}` is a symlink",
                 root.display()
             )));
@@ -66,10 +66,10 @@ impl LocalJsonlMemoryStore {
     }
 
     /// Append records to the log, refusing to follow a symlinked log file.
-    fn persist(&self, records: &[MemoryRecord]) -> AgenkitResult<()> {
+    fn persist(&self, records: &[MemoryRecord]) -> SnoutResult<()> {
         match fs::symlink_metadata(&self.log_path) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(AgenkitError::tool_policy(format!(
+                return Err(SnoutError::tool_policy(format!(
                     "memory log `{}` is a symlink",
                     self.log_path.display()
                 )));
@@ -173,10 +173,10 @@ impl MemoryStore for LocalJsonlMemoryStore {
     }
 }
 
-fn replay_into(path: &Path, state: &mut MemoryState) -> AgenkitResult<()> {
+fn replay_into(path: &Path, state: &mut MemoryState) -> SnoutResult<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(AgenkitError::tool_policy(format!(
+            return Err(SnoutError::tool_policy(format!(
                 "memory log `{}` is a symlink",
                 path.display()
             )));
@@ -199,7 +199,7 @@ fn replay_into(path: &Path, state: &mut MemoryState) -> AgenkitResult<()> {
             // tolerated; corruption anywhere else is a hard error.
             Err(_) if !ended_with_newline && index + 1 == lines.len() => break,
             Err(err) => {
-                return Err(AgenkitError::Json {
+                return Err(SnoutError::Json {
                     message: format!(
                         "memory log `{}` line {} is corrupt: {err}",
                         path.display(),
@@ -213,10 +213,10 @@ fn replay_into(path: &Path, state: &mut MemoryState) -> AgenkitResult<()> {
     Ok(())
 }
 
-fn ensure_under_root(root: &Path, path: &Path) -> AgenkitResult<()> {
+fn ensure_under_root(root: &Path, path: &Path) -> SnoutResult<()> {
     let parent = path
         .parent()
-        .ok_or_else(|| AgenkitError::validation("memory log path has no parent"))?;
+        .ok_or_else(|| SnoutError::validation("memory log path has no parent"))?;
     let parent = if parent.exists() {
         fs::canonicalize(parent).map_err(io_err)?
     } else {
@@ -225,7 +225,7 @@ fn ensure_under_root(root: &Path, path: &Path) -> AgenkitResult<()> {
     if parent == root {
         Ok(())
     } else {
-        Err(AgenkitError::tool_policy(format!(
+        Err(SnoutError::tool_policy(format!(
             "memory log path `{}` escapes `{}`",
             path.display(),
             root.display()
@@ -233,12 +233,12 @@ fn ensure_under_root(root: &Path, path: &Path) -> AgenkitResult<()> {
     }
 }
 
-fn io_err(err: std::io::Error) -> AgenkitError {
-    AgenkitError::internal(err.to_string())
+fn io_err(err: std::io::Error) -> SnoutError {
+    SnoutError::internal(err.to_string())
 }
 
-fn json_err(err: serde_json::Error) -> AgenkitError {
-    AgenkitError::Json {
+fn json_err(err: serde_json::Error) -> SnoutError {
+    SnoutError::Json {
         message: err.to_string(),
     }
 }

@@ -12,9 +12,9 @@ use snout_agent::{
     SessionClosure, SessionConfiguration, SessionEvent, SessionEventKind, SessionEventPolicy,
     SessionIdentity, SessionNote, SessionSourceRef, SessionStoreKind, SessionSummary,
 };
-use snout_core::{AgenkitError, AgenkitResult, Redactor};
+use snout_core::{Redactor, SnoutError, SnoutResult};
 
-pub type SessionMetadataFuture<'a, T> = Pin<Box<dyn Future<Output = AgenkitResult<T>> + Send + 'a>>;
+pub type SessionMetadataFuture<'a, T> = Pin<Box<dyn Future<Output = SnoutResult<T>> + Send + 'a>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionMetadataCloseResult {
@@ -106,7 +106,7 @@ pub trait SessionMetadataStore: Send + Sync + 'static {
     ) -> SessionMetadataFuture<'_, SessionIdentity> {
         let _ = (identity, configuration);
         Box::pin(async {
-            Err(AgenkitError::config(
+            Err(SnoutError::config(
                 "session store does not support configuration",
             ))
         })
@@ -379,7 +379,7 @@ impl SessionMetadataStore for InMemorySessionMetadataStore {
                 note.id = format!("note-{}", entry.next_note_seq);
             }
             if entry.notes.iter().any(|existing| existing.id == note.id) {
-                return Err(AgenkitError::validation(format!(
+                return Err(SnoutError::validation(format!(
                     "session note `{}` already exists",
                     note.id
                 )));
@@ -670,10 +670,10 @@ impl SessionRuntime {
             .unwrap_or_default()
     }
 
-    pub fn take_context(&self, token: &str) -> AgenkitResult<CurrentSessionContext> {
+    pub fn take_context(&self, token: &str) -> SnoutResult<CurrentSessionContext> {
         let mut contexts = self.contexts.lock().map_err(lock_err)?;
         contexts.remove(token).ok_or_else(|| {
-            AgenkitError::validation("session tool called without an active session context")
+            SnoutError::validation("session tool called without an active session context")
         })
     }
 
@@ -882,8 +882,8 @@ pub(crate) fn redact_source_refs(source_refs: Vec<SessionSourceRef>) -> Vec<Sess
         .collect()
 }
 
-fn lock_err<T>(_: std::sync::PoisonError<T>) -> AgenkitError {
-    AgenkitError::internal("session metadata store lock poisoned")
+fn lock_err<T>(_: std::sync::PoisonError<T>) -> SnoutError {
+    SnoutError::internal("session metadata store lock poisoned")
 }
 
 fn ensure_thread_ref(thread_id: &str, refs: &mut Vec<SessionSourceRef>) {

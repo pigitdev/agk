@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use futures::{Stream, StreamExt};
 use snout_core::{
-    AgenkitError, AgenkitResult, Content, ContentPart, Message, ModelRef, Role, ThinkingLevel,
+    Content, ContentPart, Message, ModelRef, Role, SnoutError, SnoutResult, ThinkingLevel,
     ToolCall, ToolDescriptor, Usage,
 };
 
@@ -198,7 +198,7 @@ impl GenerateRequest {
     /// part — the persisted ref of a captured artifact — is legal, because
     /// [`normalize_media_for_wire`](Self::normalize_media_for_wire) maps it to
     /// a deterministic text placeholder before any wire sees it.
-    pub fn ensure_media_support(&self) -> AgenkitResult<()> {
+    pub fn ensure_media_support(&self) -> SnoutResult<()> {
         let mut has_images = false;
         let mut has_pdfs = false;
         for message in &self.messages {
@@ -211,7 +211,7 @@ impl GenerateRequest {
                         && media.data_base64.is_none()
                         && media.url.is_some();
                     if !ref_form {
-                        return Err(AgenkitError::config(format!(
+                        return Err(SnoutError::config(format!(
                             "media parts are only supported in user messages \
                              (found inline `{}` in a {:?} message; assistant \
                              media must be a url-form artifact ref)",
@@ -225,13 +225,13 @@ impl GenerateRequest {
                 }
                 let is_pdf = media.media_type == "application/pdf";
                 if !is_pdf && !media.media_type.starts_with("image/") {
-                    return Err(AgenkitError::config(format!(
+                    return Err(SnoutError::config(format!(
                         "media type `{}` is not supported by this provider wire (images and PDFs only)",
                         media.media_type
                     )));
                 }
                 if media.url.is_none() && media.data_base64.is_none() {
-                    return Err(AgenkitError::config(
+                    return Err(SnoutError::config(
                         "media part carries neither a url nor inline data_base64",
                     ));
                 }
@@ -240,7 +240,7 @@ impl GenerateRequest {
             }
         }
         if has_images && self.model_info.as_ref().and_then(|model| model.vision) == Some(false) {
-            return Err(AgenkitError::config(format!(
+            return Err(SnoutError::config(format!(
                 "model `{}` does not accept image input (registry: vision = false)",
                 self.model
             )));
@@ -251,7 +251,7 @@ impl GenerateRequest {
                 .as_ref()
                 .is_some_and(|model| model.pdf_input == Some(false))
         {
-            return Err(AgenkitError::config(format!(
+            return Err(SnoutError::config(format!(
                 "model `{}` does not accept PDF input (registry: pdf_input = false)",
                 self.model
             )));
@@ -266,7 +266,7 @@ impl GenerateRequest {
     /// answers without ever calling a tool. An alias the registry doesn't index
     /// passes — the provider decides — mirroring
     /// [`GenerateRequest::ensure_media_support`].
-    pub fn ensure_tool_support(&self) -> AgenkitResult<()> {
+    pub fn ensure_tool_support(&self) -> SnoutResult<()> {
         if self.tools.is_empty() {
             return Ok(());
         }
@@ -275,7 +275,7 @@ impl GenerateRequest {
             .as_ref()
             .is_some_and(|model| model.tools == Some(false))
         {
-            return Err(AgenkitError::config(format!(
+            return Err(SnoutError::config(format!(
                 "model `{}` does not support tool calling (registry: tools = false)",
                 self.model
             )));
@@ -321,15 +321,15 @@ pub(crate) fn ensure_image_output_capturable(
     model: &ModelRef,
     metadata: Option<&super::Model>,
     sink_configured: bool,
-) -> AgenkitResult<()> {
+) -> SnoutResult<()> {
     if sink_configured {
         return Ok(());
     }
     if metadata.is_some_and(|entry| entry.image_output == Some(true)) {
-        return Err(AgenkitError::config(format!(
+        return Err(SnoutError::config(format!(
             "model `{}` produces images (registry: image_output = true) but no \
              artifact sink is configured; wire one with \
-             Agenkit::builder().artifact_sink(...)",
+             Snout::builder().artifact_sink(...)",
             model.as_str()
         )));
     }
@@ -425,15 +425,15 @@ pub trait Provider: Send + Sync + 'static {
         &'a self,
         request: GenerateRequest,
         cx: &'a ProviderContext,
-    ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>>;
+    ) -> BoxFuture<'a, SnoutResult<GenerateResponse>>;
 
     /// Evaluate closed-set questions if the configured endpoint supports decisions.
     fn decide<'a>(
         &'a self,
         _request: &'a snout_core::DecisionRequest,
         _cx: &'a ProviderContext,
-    ) -> BoxFuture<'a, AgenkitResult<snout_core::DecisionResponse>> {
-        Box::pin(async { Err(AgenkitError::config("provider does not support decisions")) })
+    ) -> BoxFuture<'a, SnoutResult<snout_core::DecisionResponse>> {
+        Box::pin(async { Err(SnoutError::config("provider does not support decisions")) })
     }
 
     /// Stream a generation as incremental [`StreamChunk`]s.
@@ -446,7 +446,7 @@ pub trait Provider: Send + Sync + 'static {
         &'a self,
         request: GenerateRequest,
         cx: &'a ProviderContext,
-    ) -> BoxStream<'a, AgenkitResult<StreamChunk>> {
+    ) -> BoxStream<'a, SnoutResult<StreamChunk>> {
         default_stream(self.generate(request, cx))
     }
 }
@@ -461,14 +461,14 @@ pub(crate) fn fallback_stream<'a>(
     provider: &'a dyn Provider,
     request: GenerateRequest,
     cx: &'a ProviderContext,
-) -> BoxStream<'a, AgenkitResult<StreamChunk>> {
+) -> BoxStream<'a, SnoutResult<StreamChunk>> {
     default_stream(provider.generate(request, cx))
 }
 
 /// Turn a one-shot generation future into a [`StreamChunk`] stream.
 fn default_stream<'a>(
-    future: BoxFuture<'a, AgenkitResult<GenerateResponse>>,
-) -> BoxStream<'a, AgenkitResult<StreamChunk>> {
+    future: BoxFuture<'a, SnoutResult<GenerateResponse>>,
+) -> BoxStream<'a, SnoutResult<StreamChunk>> {
     Box::pin(futures::stream::once(future).flat_map(|result| {
         let chunks = match result {
             Ok(response) => response_to_chunks(response),
@@ -479,7 +479,7 @@ fn default_stream<'a>(
 }
 
 /// Decompose a finished response into the chunks a streaming consumer expects.
-pub(crate) fn response_to_chunks(response: GenerateResponse) -> Vec<AgenkitResult<StreamChunk>> {
+pub(crate) fn response_to_chunks(response: GenerateResponse) -> Vec<SnoutResult<StreamChunk>> {
     let mut chunks = Vec::new();
     // Reasoning blocks precede the answer, so emit them first (server-side only).
     for part in &response.content.parts {
@@ -529,10 +529,10 @@ impl ProviderRegistry {
 
     /// Resolve the provider for a model alias (`"provider/model"`). Falls back
     /// to the single registered provider when the alias is not namespaced.
-    pub fn resolve(&self, model: &ModelRef) -> AgenkitResult<Arc<dyn Provider>> {
+    pub fn resolve(&self, model: &ModelRef) -> SnoutResult<Arc<dyn Provider>> {
         if let Some(provider_alias) = model.provider() {
             return self.providers.get(provider_alias).cloned().ok_or_else(|| {
-                AgenkitError::config(format!(
+                SnoutError::config(format!(
                     "no provider registered for alias `{provider_alias}`"
                 ))
             });
@@ -540,7 +540,7 @@ impl ProviderRegistry {
         if self.providers.len() == 1 {
             return Ok(self.providers.values().next().cloned().expect("len == 1"));
         }
-        Err(AgenkitError::config(format!(
+        Err(SnoutError::config(format!(
             "model alias `{}` has no provider namespace and there is not exactly one provider",
             model.as_str()
         )))
@@ -672,7 +672,7 @@ impl MockProvider {
         self
     }
 
-    fn respond(&self, request: &GenerateRequest) -> AgenkitResult<GenerateResponse> {
+    fn respond(&self, request: &GenerateRequest) -> SnoutResult<GenerateResponse> {
         let mut response = self.respond_inner(request)?;
         // Reasoning precedes the answer (server-side content + a leading
         // `StreamChunk::Thinking` when streamed).
@@ -685,7 +685,7 @@ impl MockProvider {
         Ok(response)
     }
 
-    fn respond_inner(&self, request: &GenerateRequest) -> AgenkitResult<GenerateResponse> {
+    fn respond_inner(&self, request: &GenerateRequest) -> SnoutResult<GenerateResponse> {
         let prompt = request.prompt_text();
         let latest = request.last_message_text();
         let usage = self
@@ -715,7 +715,7 @@ impl MockProvider {
             let value = self
                 .default_structured
                 .clone()
-                .ok_or_else(|| AgenkitError::provider("mock: no structured response configured"))?;
+                .ok_or_else(|| SnoutError::provider("mock: no structured response configured"))?;
             return Ok(GenerateResponse::structured(value).with_usage(usage));
         }
 
@@ -746,7 +746,7 @@ impl Provider for MockProvider {
         &'a self,
         request: GenerateRequest,
         _cx: &'a ProviderContext,
-    ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>> {
+    ) -> BoxFuture<'a, SnoutResult<GenerateResponse>> {
         Box::pin(async move {
             if self.delay_ms > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
@@ -759,7 +759,7 @@ impl Provider for MockProvider {
         &'a self,
         request: GenerateRequest,
         _cx: &'a ProviderContext,
-    ) -> BoxStream<'a, AgenkitResult<StreamChunk>> {
+    ) -> BoxStream<'a, SnoutResult<StreamChunk>> {
         // Simulate incremental streaming by splitting the displayable response
         // (text, or the serialized JSON of a structured value) into word-sized
         // deltas — so partial-object streaming has prefixes to parse. Tool calls
@@ -774,7 +774,7 @@ impl Provider for MockProvider {
                     // Reasoning blocks first (server-side only), then word-sized
                     // text deltas, then tool calls + usage — parity with
                     // `response_to_chunks`.
-                    let mut chunks: Vec<AgenkitResult<StreamChunk>> = Vec::new();
+                    let mut chunks: Vec<SnoutResult<StreamChunk>> = Vec::new();
                     for part in &response.content.parts {
                         if let Some((thinking, signature)) = part.as_thinking() {
                             chunks.push(Ok(StreamChunk::Thinking {
@@ -1156,7 +1156,7 @@ mod tests {
                 &'a self,
                 _request: GenerateRequest,
                 _cx: &'a ProviderContext,
-            ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>> {
+            ) -> BoxFuture<'a, SnoutResult<GenerateResponse>> {
                 Box::pin(async { Ok(GenerateResponse::text("ok")) })
             }
         }

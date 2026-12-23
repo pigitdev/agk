@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use snout::server::{AiTool, AiToolContext, BoxFuture};
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 
 use super::common::{
     FsPathKind, canonical_existing_path, canonical_root, clamp_limit, reject_secret_path,
@@ -22,17 +22,17 @@ pub struct FsListTool {
 }
 
 impl FsListTool {
-    pub fn new(root: impl AsRef<Path>) -> AgenkitResult<Self> {
+    pub fn new(root: impl AsRef<Path>) -> SnoutResult<Self> {
         Ok(Self {
             root: canonical_root(root.as_ref())?,
         })
     }
 
-    pub fn run(&self, input: FsListInput) -> AgenkitResult<FsListOutput> {
+    pub fn run(&self, input: FsListInput) -> SnoutResult<FsListOutput> {
         let requested_path = input.path.as_deref().unwrap_or(".");
         let canonical = canonical_existing_path(&self.root, requested_path, FS_LIST_TOOL_ID)?;
         if !canonical.is_dir() {
-            return Err(AgenkitError::validation(format!(
+            return Err(SnoutError::validation(format!(
                 "fs.list path `{requested_path}` is not a directory"
             )));
         }
@@ -42,10 +42,10 @@ impl FsListTool {
         let mut entries = Vec::new();
 
         for entry in fs::read_dir(&canonical)
-            .map_err(|err| AgenkitError::internal(format!("list `{requested_path}`: {err}")))?
+            .map_err(|err| SnoutError::internal(format!("list `{requested_path}`: {err}")))?
         {
             let entry = entry.map_err(|err| {
-                AgenkitError::internal(format!("read entry in `{requested_path}`: {err}"))
+                SnoutError::internal(format!("read entry in `{requested_path}`: {err}"))
             })?;
             let name = entry.file_name().to_string_lossy().into_owned();
             if !include_hidden && name.starts_with('.') {
@@ -57,7 +57,7 @@ impl FsListTool {
                 continue;
             }
             let metadata = fs::symlink_metadata(&path).map_err(|err| {
-                AgenkitError::internal(format!("read metadata `{}`: {err}", path.display()))
+                SnoutError::internal(format!("read metadata `{}`: {err}", path.display()))
             })?;
             entries.push(FsListEntry {
                 name,
@@ -99,7 +99,7 @@ impl AiTool for FsListTool {
         &self,
         input: Self::Input,
         _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { self.run(input) })
     }
 }

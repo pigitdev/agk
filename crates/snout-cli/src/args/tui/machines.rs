@@ -425,7 +425,7 @@ mod tests {
     }
 
     #[test]
-    fn a_broken_machines_file_opens_agk_and_is_never_saved_over() -> Result<()> {
+    fn a_broken_machines_file_opens_snout_and_is_never_saved_over() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("machines.toml");
         fs::write(&file, "[[machine]]\nname = \"box\"\npassword = \"x\"\n")?;

@@ -102,7 +102,7 @@ pub async fn every_check<B: Bench>(bench: &B) -> Result<()> {
     a_kept_fix_is_on_the_line(bench)
         .await
         .context("A fix kept in the line's folder is on the line")?;
-    agks_own_files_never_land(bench)
+    snouts_own_files_never_land(bench)
         .await
         .context("Files under .agenkitty never land")?;
     the_persons_checkout_is_untouched(bench)
@@ -516,7 +516,7 @@ async fn a_kept_fix_is_on_the_line<B: Bench>(bench: &B) -> Result<()> {
     Ok(())
 }
 
-async fn agks_own_files_never_land<B: Bench>(bench: &B) -> Result<()> {
+async fn snouts_own_files_never_land<B: Bench>(bench: &B) -> Result<()> {
     let (subject, line) = begun(bench).await?;
     let place = subject.answer.checkout(&line).await?;
     tried(

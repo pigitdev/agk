@@ -3,17 +3,17 @@ use std::future::Future;
 use std::pin::Pin;
 
 use snout::server::{Principal, SecretString};
-use snout_core::AgenkitResult;
+use snout_core::SnoutResult;
 
 use super::types::SecretMetadata;
 
 /// Object-safe async return shape for [`AgentSecretResolver`] metadata reads.
 pub type SecretListFuture<'a> =
-    Pin<Box<dyn Future<Output = AgenkitResult<Vec<SecretMetadata>>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = SnoutResult<Vec<SecretMetadata>>> + Send + 'a>>;
 
 /// Object-safe async return shape for late-bound secret resolution.
 pub type SecretResolveFuture<'a> =
-    Pin<Box<dyn Future<Output = AgenkitResult<Option<SecretString>>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = SnoutResult<Option<SecretString>>> + Send + 'a>>;
 
 /// Host-only resolver. Implementations may read env vars, a local keychain, a
 /// database, or a private product vault. The trait stays out of `snout-agent`

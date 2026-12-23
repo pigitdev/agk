@@ -15,7 +15,7 @@ use crate::supervisor::{AgentRunOptions, FrameworkRunner};
 async fn parent(runner: &FrameworkRunner) -> String {
     runner
         .create_session(&AgentRunOptions {
-            agent_id: "agenkitty".to_owned(),
+            agent_id: "snout".to_owned(),
             model: "local/default".to_owned(),
             system: String::new(),
             prompt: String::new(),

@@ -11,10 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::block_on;
 use snout::server::{
-    Agenkit, AiFlowContext, BoxFuture, Flow, GenerateRequest, GenerateResponse, Provider,
-    ProviderContext, PublicFlowError,
+    AiFlowContext, BoxFuture, Flow, GenerateRequest, GenerateResponse, Provider, ProviderContext,
+    PublicFlowError, Snout,
 };
-use snout_core::{AgenkitError, AgenkitResult, FlowStreamEvent, ModelRef};
+use snout_core::{FlowStreamEvent, ModelRef, SnoutError, SnoutResult};
 
 /// A value that must never appear on a client-facing surface.
 const PLANTED_SECRET: &str = "sk-live-PLANTED-SECRET-do-not-leak";
@@ -31,9 +31,9 @@ impl Provider for SecretLeakProvider {
         &'a self,
         _request: GenerateRequest,
         _cx: &'a ProviderContext,
-    ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>> {
+    ) -> BoxFuture<'a, SnoutResult<GenerateResponse>> {
         Box::pin(async {
-            Err(AgenkitError::provider(format!(
+            Err(SnoutError::provider(format!(
                 "401 from api.provider.test using {PLANTED_SECRET}"
             )))
         })
@@ -54,17 +54,17 @@ impl Provider for RecordingProvider {
         &'a self,
         _request: GenerateRequest,
         _cx: &'a ProviderContext,
-    ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>> {
+    ) -> BoxFuture<'a, SnoutResult<GenerateResponse>> {
         self.called.store(true, Ordering::SeqCst);
         Box::pin(async { Ok(GenerateResponse::text("ok")) })
     }
 }
 
-async fn ask(_input: (), ctx: AiFlowContext) -> AgenkitResult<String> {
+async fn ask(_input: (), ctx: AiFlowContext) -> SnoutResult<String> {
     ctx.ai().prompt("hello").generate_text().await
 }
 
-async fn ask_denied_model(_input: (), ctx: AiFlowContext) -> AgenkitResult<String> {
+async fn ask_denied_model(_input: (), ctx: AiFlowContext) -> SnoutResult<String> {
     ctx.ai()
         .model("local/denied")
         .prompt("hello")
@@ -74,7 +74,7 @@ async fn ask_denied_model(_input: (), ctx: AiFlowContext) -> AgenkitResult<Strin
 
 #[test]
 fn provider_error_does_not_leak_through_server_error() {
-    let agenkit = Agenkit::builder()
+    let snout = Snout::builder()
         .provider(SecretLeakProvider)
         .default_model(ModelRef::new("local/default"))
         .flow(Flow::new("ask", ask).public())
@@ -82,8 +82,8 @@ fn provider_error_does_not_leak_through_server_error() {
         .unwrap();
 
     // The public boundary maps the flow error to a client-safe error.
-    let agenkit_err = block_on(agenkit.flow("ask").run::<String>()).unwrap_err();
-    let error = PublicFlowError::from(&agenkit_err);
+    let snout_err = block_on(snout.flow("ask").run::<String>()).unwrap_err();
+    let error = PublicFlowError::from(&snout_err);
     let rendered = error.to_string();
     assert!(
         !rendered.contains(PLANTED_SECRET),
@@ -102,7 +102,7 @@ fn provider_error_does_not_leak_through_server_error() {
 
 #[test]
 fn provider_error_does_not_leak_through_the_stream() {
-    let agenkit = Agenkit::builder()
+    let snout = Snout::builder()
         .provider(SecretLeakProvider)
         .default_model(ModelRef::new("local/default"))
         .flow(Flow::new("ask", ask).public())
@@ -111,7 +111,7 @@ fn provider_error_does_not_leak_through_the_stream() {
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let _ = block_on(
-        agenkit
+        snout
             .flow("ask")
             .input(serde_json::Value::Null)
             .stream_into(tx),
@@ -139,7 +139,7 @@ fn provider_error_does_not_leak_through_the_stream() {
 #[test]
 fn non_allowlisted_alias_is_rejected_before_any_provider_call() {
     let called = Arc::new(AtomicBool::new(false));
-    let agenkit = Agenkit::builder()
+    let snout = Snout::builder()
         .provider(RecordingProvider {
             called: called.clone(),
         })
@@ -148,13 +148,13 @@ fn non_allowlisted_alias_is_rejected_before_any_provider_call() {
         .build()
         .unwrap();
 
-    let agenkit_err = block_on(agenkit.flow("ask_denied_model").run::<String>()).unwrap_err();
+    let snout_err = block_on(snout.flow("ask_denied_model").run::<String>()).unwrap_err();
     assert!(
         !called.load(Ordering::SeqCst),
         "the provider was called despite a non-allowlisted model alias"
     );
     // The boundary returns a generic error, not provider internals.
-    let error = PublicFlowError::from(&agenkit_err);
+    let error = PublicFlowError::from(&snout_err);
     assert!(
         error.to_string().starts_with("server error"),
         "unexpected: {error}"
@@ -164,7 +164,7 @@ fn non_allowlisted_alias_is_rejected_before_any_provider_call() {
 #[test]
 fn non_public_flows_are_not_client_reachable() {
     let called = Arc::new(AtomicBool::new(false));
-    let agenkit = Agenkit::builder()
+    let snout = Snout::builder()
         .provider(RecordingProvider {
             called: called.clone(),
         })
@@ -178,7 +178,7 @@ fn non_public_flows_are_not_client_reachable() {
     // `.public()` is gated out of the only client-facing surface — the stream
     // route (`stream_route` checks `flow_is_public`) — so it is indistinguishable
     // from an unknown flow to a client, and nothing has touched the provider.
-    assert!(!agenkit.flow_is_public("ask"));
+    assert!(!snout.flow_is_public("ask"));
     assert!(
         !called.load(Ordering::SeqCst),
         "probing a non-public flow must not invoke the provider"

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use snout::server::{AiTool, AiToolContext, BoxFuture};
 use snout_agent::{SessionEvent, SessionEventKind, SessionEventPolicy};
-use snout_core::{AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutResult, ToolDescriptor};
 
 use super::common::{SessionEventFilter, SessionRuntime};
 
@@ -25,7 +25,7 @@ impl SessionEventsTool {
         Self { runtime }
     }
 
-    pub async fn run(&self, input: SessionEventsInput) -> AgenkitResult<SessionEventsOutput> {
+    pub async fn run(&self, input: SessionEventsInput) -> SnoutResult<SessionEventsOutput> {
         let context = self
             .runtime
             .take_context(input.context_token.as_deref().unwrap_or(""))?;
@@ -79,7 +79,7 @@ impl AiTool for SessionEventsTool {
         &self,
         input: Self::Input,
         _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { self.run(input).await })
     }
 }

@@ -74,7 +74,7 @@ fn each_check_shows_in_the_transcript_and_a_goal_met_is_done_with() {
 }
 
 #[test]
-fn a_goal_agk_refuses_says_why_and_keeps_the_last_one() {
+fn a_goal_snout_refuses_says_why_and_keeps_the_last_one() {
     let dir = tempfile::tempdir().expect("a temporary folder");
     let mut app = app_in(dir.path());
     if let Some(client) = app.client.as_mut() {

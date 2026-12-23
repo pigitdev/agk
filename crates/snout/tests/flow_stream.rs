@@ -5,22 +5,22 @@ mod common;
 
 use common::block_on;
 use futures::StreamExt;
-use snout::server::{Agenkit, AiFlowContext, Flow, MockProvider};
-use snout_core::{AgenkitResult, FlowStreamEvent, ModelRef, StreamMode};
+use snout::server::{AiFlowContext, Flow, MockProvider, Snout};
+use snout_core::{FlowStreamEvent, ModelRef, SnoutResult, StreamMode};
 
 const ANSWER: &str = "uploads use presigned URLs";
 const THOUGHT: &str = "first, recall how presigned URLs work";
 
-async fn chat(_input: (), ctx: AiFlowContext) -> AgenkitResult<String> {
+async fn chat(_input: (), ctx: AiFlowContext) -> SnoutResult<String> {
     ctx.ai().prompt("how do uploads work?").stream_text().await
 }
 
-async fn secret(_input: (), _ctx: AiFlowContext) -> AgenkitResult<String> {
+async fn secret(_input: (), _ctx: AiFlowContext) -> SnoutResult<String> {
     Ok("internal".to_string())
 }
 
-fn runtime() -> Agenkit {
-    Agenkit::builder()
+fn runtime() -> Snout {
+    Snout::builder()
         .provider(MockProvider::new("local").on_prompt_text("uploads", ANSWER))
         .default_model(ModelRef::new("local/default"))
         .flow(Flow::new("chat", chat).public())
@@ -31,9 +31,9 @@ fn runtime() -> Agenkit {
 
 #[test]
 fn public_flow_streams_redacted_events_to_client() {
-    let agenkit = runtime();
+    let snout = runtime();
     let events: Vec<FlowStreamEvent> = block_on(async {
-        let stream = agenkit
+        let stream = snout
             .flow("chat")
             .input(serde_json::Value::Null)
             .stream()
@@ -79,12 +79,12 @@ fn public_flow_streams_redacted_events_to_client() {
 // ── Reasoning gate: text crosses the wire only when the author allowed it AND
 // the caller requested it (author ceiling × caller request). ────────────────
 
-async fn reasoned(_input: (), ctx: AiFlowContext) -> AgenkitResult<String> {
+async fn reasoned(_input: (), ctx: AiFlowContext) -> SnoutResult<String> {
     ctx.ai().prompt("reason about uploads").stream_text().await
 }
 
-fn reasoning_runtime() -> Agenkit {
-    Agenkit::builder()
+fn reasoning_runtime() -> Snout {
+    Snout::builder()
         .provider(
             MockProvider::new("local")
                 .on_prompt_text("reason", ANSWER)
@@ -110,9 +110,9 @@ fn reasoning_runtime() -> Agenkit {
 
 /// The first `ThinkingDelta`'s text on the wire: `None` = no reasoning event;
 /// `Some(None)` = count-only (text redacted); `Some(Some(t))` = text exposed.
-fn streamed_reasoning(agenkit: &Agenkit, id: &str, request: bool) -> Option<Option<String>> {
+fn streamed_reasoning(snout: &Snout, id: &str, request: bool) -> Option<Option<String>> {
     block_on(async {
-        let stream = agenkit
+        let stream = snout
             .flow(id.to_string())
             .input(serde_json::Value::Null)
             .request_reasoning(request)
@@ -133,18 +133,18 @@ fn streamed_reasoning(agenkit: &Agenkit, id: &str, request: bool) -> Option<Opti
 
 #[test]
 fn reasoning_crosses_only_when_author_allows_and_caller_requests() {
-    let agenkit = reasoning_runtime();
+    let snout = reasoning_runtime();
 
     // Ceiling open + caller asks → the full reasoning text crosses.
     assert_eq!(
-        streamed_reasoning(&agenkit, "reason_allowed", true),
+        streamed_reasoning(&snout, "reason_allowed", true),
         Some(Some(THOUGHT.to_string())),
         "author allowed + caller requested → reasoning text on the wire"
     );
 
     // Ceiling open but caller didn't ask → only the redacted count crosses.
     assert_eq!(
-        streamed_reasoning(&agenkit, "reason_allowed", false),
+        streamed_reasoning(&snout, "reason_allowed", false),
         Some(None),
         "author allowed + no request → text stripped to a count"
     );
@@ -152,7 +152,7 @@ fn reasoning_crosses_only_when_author_allows_and_caller_requests() {
     // Caller asks but the author never opened the ceiling → still stripped; a
     // caller cannot extract reasoning the author didn't permit.
     assert_eq!(
-        streamed_reasoning(&agenkit, "reason_blocked", true),
+        streamed_reasoning(&snout, "reason_blocked", true),
         Some(None),
         "author disallowed → caller request is ignored, text stripped"
     );
@@ -160,13 +160,13 @@ fn reasoning_crosses_only_when_author_allows_and_caller_requests() {
 
 #[test]
 fn stream_into_is_full_fidelity_including_reasoning() {
-    let agenkit = reasoning_runtime();
+    let snout = reasoning_runtime();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     // `reason_blocked` never opened the wire ceiling, but `stream_into` is the
     // trusted server-side sink — it applies NO redaction, so the dev observing
     // the agent still gets the raw reasoning text.
     let _out: serde_json::Value = block_on(
-        agenkit
+        snout
             .flow("reason_blocked".to_string())
             .input(serde_json::Value::Null)
             .stream_into(tx),
@@ -188,12 +188,8 @@ fn stream_into_is_full_fidelity_including_reasoning() {
 
 #[test]
 fn private_flow_is_indistinguishable_from_unknown() {
-    let agenkit = runtime();
-    match agenkit
-        .flow("secret")
-        .input(serde_json::Value::Null)
-        .stream()
-    {
+    let snout = runtime();
+    match snout.flow("secret").input(serde_json::Value::Null).stream() {
         Ok(_) => panic!("a non-public flow must not be reachable from a client"),
         Err(err) => assert!(
             err.to_string().contains("unknown AI flow"),

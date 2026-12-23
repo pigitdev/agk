@@ -87,7 +87,7 @@ impl ContextManifest {
 }
 
 /// An advisory diagnostic: a framework-mediated resource was accessed but not
-/// declared in the flow's manifest (§D6). Emitted to `agk.trace`, never
+/// declared in the flow's manifest (§D6). Emitted to `snout.trace`, never
 /// an error.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ContextGapDiagnostic {

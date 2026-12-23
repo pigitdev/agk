@@ -48,6 +48,6 @@ Input uses Snout `Content` parts. Text and JSON work across the adapters. Gemini
 
 ## Rust and flows
 
-Register the adapter with `Agenkit::builder().provider(...)`. `OpenAiProvider::gemini` selects both Google endpoints. An OpenAI-compatible decisions endpoint can be set with `with_decisions_endpoint(url, DecisionFormat::OpenAi)` and the OpenRouter endpoint with `DecisionFormat::OpenRouter`. The normal chat base URL and optional Decisions override can be configured independently.
+Register the adapter with `Snout::builder().provider(...)`. `OpenAiProvider::gemini` selects both Google endpoints. An OpenAI-compatible decisions endpoint can be set with `with_decisions_endpoint(url, DecisionFormat::OpenAi)` and the OpenRouter endpoint with `DecisionFormat::OpenRouter`. The normal chat base URL and optional Decisions override can be configured independently.
 
-Pass a `snout_core::DecisionRequest` to `agenkit.ai().decide(request).await` in host code or `ctx.ai().decide(request).await` inside a flow. The latter resolves credentials for the flow principal, checks the model allowlist, and emits model request, usage, and completion events on the flow's trace.
+Pass a `snout_core::DecisionRequest` to `snout.ai().decide(request).await` in host code or `ctx.ai().decide(request).await` inside a flow. The latter resolves credentials for the flow principal, checks the model allowlist, and emits model request, usage, and completion events on the flow's trace.

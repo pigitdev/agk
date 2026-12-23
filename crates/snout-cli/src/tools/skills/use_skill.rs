@@ -6,7 +6,7 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use snout::server::{AiTool, AiToolContext, BoxFuture};
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 
 use super::common::{SkillRuntime, map_skill_error};
 
@@ -22,14 +22,14 @@ impl SkillUseTool {
         Self { runtime }
     }
 
-    pub async fn run(&self, input: SkillUseInput) -> AgenkitResult<SkillUseOutput> {
+    pub async fn run(&self, input: SkillUseInput) -> SnoutResult<SkillUseOutput> {
         let context = self
             .runtime
             .take_context(input.context_token.as_deref().unwrap_or(""))?;
         let catalog = self.runtime.catalog();
         // Out-of-view and nonexistent names return the same shape (S7).
         let Some(skill) = self.runtime.visible_skill(&catalog, &context, &input.name) else {
-            return Err(AgenkitError::not_found(format!(
+            return Err(SnoutError::not_found(format!(
                 "skill `{}` not found",
                 input.name
             )));
@@ -37,7 +37,7 @@ impl SkillUseTool {
         // This tool IS the model-invocation path; hosts invoke through the
         // library directly, so the frontmatter rule binds here.
         if skill.ext.disable_model_invocation {
-            return Err(AgenkitError::tool_policy(format!(
+            return Err(SnoutError::tool_policy(format!(
                 "skill `{}` is marked disable-model-invocation and can only be invoked by the host",
                 input.name
             )));
@@ -51,7 +51,7 @@ impl SkillUseTool {
         // Observability per RFC-069: name/digest/outcome/sizes only — never
         // the body or the arguments.
         tracing::info!(
-            target: "agk.log",
+            target: "snout.log",
             skill = %body.name,
             digest = %digest,
             body_bytes = body.body.len(),
@@ -87,7 +87,7 @@ impl AiTool for SkillUseTool {
         &self,
         input: Self::Input,
         _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { self.run(input).await })
     }
 }

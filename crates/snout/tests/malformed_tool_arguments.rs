@@ -8,11 +8,11 @@ mod common;
 use common::block_on;
 use serde::{Deserialize, Serialize};
 use snout::server::{
-    Agenkit, AgentConfig, AgentEvent, AgentSession, AiTool, AiToolContext, BoxFuture, BoxStream,
-    GenerateRequest, GenerateResponse, Provider, ProviderCapabilities, ProviderContext,
+    AgentConfig, AgentEvent, AgentSession, AiTool, AiToolContext, BoxFuture, BoxStream,
+    GenerateRequest, GenerateResponse, Provider, ProviderCapabilities, ProviderContext, Snout,
     StreamChunk,
 };
-use snout_core::{AgenkitResult, ModelRef, ToolCall, ToolDescriptor};
+use snout_core::{ModelRef, SnoutResult, ToolCall, ToolDescriptor};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio_stream::StreamExt;
@@ -40,7 +40,7 @@ impl AiTool for ReadFile {
         ToolDescriptor::new("read", "Read a file")
     }
 
-    fn call(&self, _input: Path, _ctx: AiToolContext) -> BoxFuture<'_, AgenkitResult<Read>> {
+    fn call(&self, _input: Path, _ctx: AiToolContext) -> BoxFuture<'_, SnoutResult<Read>> {
         self.0.fetch_add(1, Ordering::Relaxed);
         Box::pin(async move {
             Ok(Read {
@@ -73,7 +73,7 @@ impl Provider for Retries {
         &'a self,
         request: GenerateRequest,
         _cx: &'a ProviderContext,
-    ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>> {
+    ) -> BoxFuture<'a, SnoutResult<GenerateResponse>> {
         let turn = {
             let mut requests = self.requests.lock().unwrap();
             requests.push(request);
@@ -106,7 +106,7 @@ impl Provider for Retries {
         &'a self,
         _request: GenerateRequest,
         _cx: &'a ProviderContext,
-    ) -> BoxStream<'a, AgenkitResult<StreamChunk>> {
+    ) -> BoxStream<'a, SnoutResult<StreamChunk>> {
         Box::pin(futures::stream::empty())
     }
 }
@@ -117,7 +117,7 @@ fn a_malformed_call_is_answered_with_an_error_and_the_turn_goes_on() {
     let provider = Arc::new(Retries {
         requests: Mutex::new(Vec::new()),
     });
-    let agenkit = Agenkit::builder()
+    let snout = Snout::builder()
         .provider_arc(provider.clone())
         .default_model(ModelRef::new("anthropic/claude-sonnet-4-6"))
         .tool(ReadFile(runs.clone()))
@@ -125,7 +125,7 @@ fn a_malformed_call_is_answered_with_an_error_and_the_turn_goes_on() {
         .unwrap();
 
     let events = block_on(async {
-        let session = AgentSession::builder(&agenkit)
+        let session = AgentSession::builder(&snout)
             .config(AgentConfig::new().tools(["read"]))
             .open(None)
             .await
@@ -190,7 +190,7 @@ impl Provider for NeverLearns {
         &'a self,
         _request: GenerateRequest,
         _cx: &'a ProviderContext,
-    ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>> {
+    ) -> BoxFuture<'a, SnoutResult<GenerateResponse>> {
         let turn = self.requests.fetch_add(1, Ordering::Relaxed);
         Box::pin(async move {
             Ok(GenerateResponse {
@@ -208,7 +208,7 @@ impl Provider for NeverLearns {
         &'a self,
         _request: GenerateRequest,
         _cx: &'a ProviderContext,
-    ) -> BoxStream<'a, AgenkitResult<StreamChunk>> {
+    ) -> BoxStream<'a, SnoutResult<StreamChunk>> {
         Box::pin(futures::stream::empty())
     }
 }
@@ -219,7 +219,7 @@ fn a_model_that_sends_the_broken_call_again_ends_the_turn() {
     let provider = Arc::new(NeverLearns {
         requests: AtomicUsize::new(0),
     });
-    let agenkit = Agenkit::builder()
+    let snout = Snout::builder()
         .provider_arc(provider.clone())
         .default_model(ModelRef::new("anthropic/claude-sonnet-4-6"))
         .tool(ReadFile(runs.clone()))
@@ -227,7 +227,7 @@ fn a_model_that_sends_the_broken_call_again_ends_the_turn() {
         .unwrap();
 
     let events = block_on(async {
-        let session = AgentSession::builder(&agenkit)
+        let session = AgentSession::builder(&snout)
             .config(AgentConfig::new().tools(["read"]).without_step_limit())
             .open(None)
             .await

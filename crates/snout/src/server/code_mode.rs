@@ -25,7 +25,7 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{AiTool, AiToolContext, BoxFuture};
@@ -128,16 +128,16 @@ impl AiTool for CodeModeTool {
         )
     }
 
-    fn call(&self, input: Self::Input, ctx: AiToolContext) -> BoxFuture<'_, AgenkitResult<Value>> {
+    fn call(&self, input: Self::Input, ctx: AiToolContext) -> BoxFuture<'_, SnoutResult<Value>> {
         Box::pin(async move {
             let broker = ctx.code_mode_broker().ok_or_else(|| {
-                AgenkitError::tool_policy("Code Mode has no permitted tools in this session")
+                SnoutError::tool_policy("Code Mode has no permitted tools in this session")
             })?;
             let cell = launch::run_cell(&self.host, input.source, &broker);
             // Dropping the cell on cancel kills its process.
             let output = tokio::select! {
                 biased;
-                () = ctx.cancelled() => return Err(AgenkitError::Cancelled),
+                () = ctx.cancelled() => return Err(SnoutError::Cancelled),
                 output = cell => output?,
             };
             fit_result(output, broker.room)
@@ -147,11 +147,11 @@ impl AiTool for CodeModeTool {
 
 /// The cell's JSON result, cut from the middle when it would not fit in the
 /// `room` (tokens) the conversation has left before it compacts.
-fn fit_result(output: String, room: Option<u64>) -> AgenkitResult<Value> {
+fn fit_result(output: String, room: Option<u64>) -> SnoutResult<Value> {
     // The compaction check's own estimate: about four bytes a token.
     let Some(room) = room.filter(|room| output.len() as u64 / 4 > *room) else {
         return serde_json::from_str(&output)
-            .map_err(|_| AgenkitError::validation("Code Mode did not return valid JSON"));
+            .map_err(|_| SnoutError::validation("Code Mode did not return valid JSON"));
     };
     let note = |cut: usize| {
         format!(

@@ -3,11 +3,11 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use snout::server::AgenkitBuilder;
-use snout_agent::config::AgenkittyConfig;
+use snout::server::SnoutBuilder;
+use snout_agent::config::SnoutConfig;
 #[cfg(unix)]
-use snout_core::AgenkitError;
-use snout_core::AgenkitResult;
+use snout_core::SnoutError;
+use snout_core::SnoutResult;
 
 use super::{
     ArtifactRuntime, InMemoryArtifactStore, MemoryRuntime, SecretRuntime, SessionRuntime,
@@ -17,20 +17,17 @@ use super::{
 #[cfg(unix)]
 use super::{ProcessTable, ProcessToolConfig, process};
 
-pub fn register_tools(
-    builder: AgenkitBuilder,
-    root: impl AsRef<Path>,
-) -> AgenkitResult<AgenkitBuilder> {
+pub fn register_tools(builder: SnoutBuilder, root: impl AsRef<Path>) -> SnoutResult<SnoutBuilder> {
     register_tools_with_session_runtime(builder, root, Arc::new(SessionRuntime::in_memory()))
 }
 
 /// Register the repo tools with a caller-owned session runtime and an internal
 /// in-memory memory runtime. Retained for callers that do not drive memory.
 pub fn register_tools_with_session_runtime(
-    builder: AgenkitBuilder,
+    builder: SnoutBuilder,
     root: impl AsRef<Path>,
     session_runtime: Arc<SessionRuntime>,
-) -> AgenkitResult<AgenkitBuilder> {
+) -> SnoutResult<SnoutBuilder> {
     register_tools_with_runtimes(
         builder,
         root,
@@ -43,10 +40,10 @@ pub fn register_tools_with_session_runtime(
 /// runner passes the same runtimes it injects per tool call so the
 /// `context_token` handshake resolves.
 pub fn register_tools_with_secret_runtime(
-    builder: AgenkitBuilder,
+    builder: SnoutBuilder,
     root: impl AsRef<Path>,
     secret_runtime: Arc<SecretRuntime>,
-) -> AgenkitResult<AgenkitBuilder> {
+) -> SnoutResult<SnoutBuilder> {
     register_tools_with_all_runtimes(
         builder,
         root,
@@ -57,11 +54,11 @@ pub fn register_tools_with_secret_runtime(
 }
 
 pub fn register_tools_with_runtimes(
-    builder: AgenkitBuilder,
+    builder: SnoutBuilder,
     root: impl AsRef<Path>,
     session_runtime: Arc<SessionRuntime>,
     memory_runtime: Arc<MemoryRuntime>,
-) -> AgenkitResult<AgenkitBuilder> {
+) -> SnoutResult<SnoutBuilder> {
     register_tools_with_all_runtimes(
         builder,
         root,
@@ -76,12 +73,12 @@ pub fn register_tools_with_runtimes(
 /// as its link workspace; pass a caller-owned one via
 /// [`register_tools_with_all_runtimes_and_artifacts`]).
 pub fn register_tools_with_all_runtimes(
-    builder: AgenkitBuilder,
+    builder: SnoutBuilder,
     root: impl AsRef<Path>,
     session_runtime: Arc<SessionRuntime>,
     memory_runtime: Arc<MemoryRuntime>,
     secret_runtime: Arc<SecretRuntime>,
-) -> AgenkitResult<AgenkitBuilder> {
+) -> SnoutResult<SnoutBuilder> {
     let artifact_runtime = Arc::new(ArtifactRuntime::new(Arc::new(
         InMemoryArtifactStore::new().with_workspace_root(root.as_ref()),
     )));
@@ -98,17 +95,17 @@ pub fn register_tools_with_all_runtimes(
 /// Register the repo tools with caller-owned session, memory, secret, and
 /// artifact runtimes.
 pub fn register_tools_with_all_runtimes_and_artifacts(
-    builder: AgenkitBuilder,
+    builder: SnoutBuilder,
     root: impl AsRef<Path>,
     session_runtime: Arc<SessionRuntime>,
     memory_runtime: Arc<MemoryRuntime>,
     secret_runtime: Arc<SecretRuntime>,
     artifact_runtime: Arc<ArtifactRuntime>,
-) -> AgenkitResult<AgenkitBuilder> {
+) -> SnoutResult<SnoutBuilder> {
     Ok(register_project_tools(
         builder,
         root,
-        &AgenkittyConfig::default(),
+        &SnoutConfig::default(),
         session_runtime,
         memory_runtime,
         secret_runtime,
@@ -118,20 +115,20 @@ pub fn register_tools_with_all_runtimes_and_artifacts(
 }
 
 pub(crate) struct RegisteredProjectTools {
-    pub builder: AgenkitBuilder,
+    pub builder: SnoutBuilder,
     #[cfg(unix)]
     pub processes: ProcessTable,
 }
 
 fn register_project_tools(
-    builder: AgenkitBuilder,
+    builder: SnoutBuilder,
     root: impl AsRef<Path>,
-    config: &AgenkittyConfig,
+    config: &SnoutConfig,
     session_runtime: Arc<SessionRuntime>,
     memory_runtime: Arc<MemoryRuntime>,
     secret_runtime: Arc<SecretRuntime>,
     artifact_runtime: Arc<ArtifactRuntime>,
-) -> AgenkitResult<RegisteredProjectTools> {
+) -> SnoutResult<RegisteredProjectTools> {
     let root = root.as_ref();
     let builder = register_secret_tools(builder, secret_runtime.clone())?;
     let builder = register_fs_tools(builder, root)?;
@@ -170,18 +167,18 @@ fn register_project_tools(
 /// tool call so the `context_token` handshake resolves.
 #[allow(clippy::too_many_arguments)]
 pub fn register_tools_with_all_runtimes_artifacts_and_skills(
-    builder: AgenkitBuilder,
+    builder: SnoutBuilder,
     root: impl AsRef<Path>,
     session_runtime: Arc<SessionRuntime>,
     memory_runtime: Arc<MemoryRuntime>,
     secret_runtime: Arc<SecretRuntime>,
     artifact_runtime: Arc<ArtifactRuntime>,
     skill_runtime: Arc<SkillRuntime>,
-) -> AgenkitResult<AgenkitBuilder> {
+) -> SnoutResult<SnoutBuilder> {
     Ok(register_project_tools_with_skills(
         builder,
         root,
-        &AgenkittyConfig::default(),
+        &SnoutConfig::default(),
         session_runtime,
         memory_runtime,
         secret_runtime,
@@ -193,15 +190,15 @@ pub fn register_tools_with_all_runtimes_artifacts_and_skills(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn register_project_tools_with_skills(
-    builder: AgenkitBuilder,
+    builder: SnoutBuilder,
     root: impl AsRef<Path>,
-    config: &AgenkittyConfig,
+    config: &SnoutConfig,
     session_runtime: Arc<SessionRuntime>,
     memory_runtime: Arc<MemoryRuntime>,
     secret_runtime: Arc<SecretRuntime>,
     artifact_runtime: Arc<ArtifactRuntime>,
     skill_runtime: Arc<SkillRuntime>,
-) -> AgenkitResult<RegisteredProjectTools> {
+) -> SnoutResult<RegisteredProjectTools> {
     let mut registration = register_project_tools(
         builder,
         root,
@@ -219,17 +216,14 @@ pub(crate) fn register_project_tools_with_skills(
 /// process tools' sandbox settings. The workspace and `/tmp` stay writable
 /// either way.
 #[cfg(unix)]
-pub(crate) fn command_sandbox(
-    root: &Path,
-    config: &AgenkittyConfig,
-) -> AgenkitResult<ProcessToolConfig> {
+pub(crate) fn command_sandbox(root: &Path, config: &SnoutConfig) -> SnoutResult<ProcessToolConfig> {
     let extra_writable_roots = config
         .workspace
         .writable_roots
         .iter()
         .map(|path| {
             if path.starts_with("~") {
-                return Err(AgenkitError::config(format!(
+                return Err(SnoutError::config(format!(
                     "workspace.writable_roots: write `{}` as a full path; `~` is not expanded",
                     path.display()
                 )));
@@ -241,7 +235,7 @@ pub(crate) fn command_sandbox(
             })
         })
         .filter(|path| path.as_deref() != Ok(root))
-        .collect::<AgenkitResult<Vec<PathBuf>>>()?;
+        .collect::<SnoutResult<Vec<PathBuf>>>()?;
     Ok(ProcessToolConfig {
         extra_writable_roots,
         allow_network: config.sandbox.network,
@@ -256,11 +250,11 @@ mod tests {
     #[test]
     fn the_project_config_sets_where_commands_write_and_whether_they_reach_the_network() {
         let root = Path::new("/work/project");
-        let defaults = command_sandbox(root, &AgenkittyConfig::default()).unwrap();
+        let defaults = command_sandbox(root, &SnoutConfig::default()).unwrap();
         assert!(defaults.extra_writable_roots.is_empty());
         assert!(!defaults.allow_network);
 
-        let config: AgenkittyConfig = toml::from_str(
+        let config: SnoutConfig = toml::from_str(
             "[workspace]\nwritable_roots = [\".\", \"build\", \"/mnt/cache\"]\n\n[sandbox]\nnetwork = true\n",
         )
         .unwrap();
@@ -274,7 +268,7 @@ mod tests {
         );
         assert!(sandbox.allow_network);
 
-        let tilde: AgenkittyConfig =
+        let tilde: SnoutConfig =
             toml::from_str("[workspace]\nwritable_roots = [\"~/cache\"]\n").unwrap();
         let error = command_sandbox(root, &tilde).unwrap_err().to_string();
         assert!(error.contains("full path"), "{error}");

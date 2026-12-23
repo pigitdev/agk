@@ -4,16 +4,16 @@
 //! `UsageUpdate` event carrying the token counts (incl. cache).
 //!
 //! Both assertions live in one test on purpose: the cost check reads emitted
-//! `agk.trace` events through a thread-local subscriber, so a second test
+//! `snout.trace` events through a thread-local subscriber, so a second test
 //! emitting traces in parallel in this binary would race it.
 
 mod common;
 
 use common::{block_on, capture};
 use snout::server::{
-    Agenkit, AiFlowContext, Flow, MockProvider, Model, ModelRegistry, PriceTier, Pricing,
+    AiFlowContext, Flow, MockProvider, Model, ModelRegistry, PriceTier, Pricing, Snout,
 };
-use snout_core::{AgenkitResult, FlowStreamEvent, ModelRef, Usage};
+use snout_core::{FlowStreamEvent, ModelRef, SnoutResult, Usage};
 
 /// A registry model so cost is resolvable.
 const MODEL: &str = "anthropic/claude-sonnet-4-6";
@@ -24,11 +24,11 @@ fn usage() -> Usage {
     Usage::new(1_000, 500).with_cache(2_000, 100)
 }
 
-async fn chat(_input: (), ctx: AiFlowContext) -> AgenkitResult<String> {
+async fn chat(_input: (), ctx: AiFlowContext) -> SnoutResult<String> {
     ctx.ai().prompt("hello").stream_text().await
 }
 
-fn runtime() -> Agenkit {
+fn runtime() -> Snout {
     let registry = std::sync::Arc::new(ModelRegistry::default());
     let mut model = Model::new(MODEL, 200_000, 32_000);
     model.pricing = Some(Pricing {
@@ -42,7 +42,7 @@ fn runtime() -> Agenkit {
         web_search_per_1k: None,
     });
     registry.register(model).unwrap();
-    Agenkit::builder()
+    Snout::builder()
         .model_registry(registry)
         .provider(
             MockProvider::new("anthropic")
@@ -63,9 +63,9 @@ fn metering_carries_cost_in_trace_and_usage_update_on_stream() {
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let cap = capture(move || {
-        let agenkit = runtime();
+        let snout = runtime();
         block_on(async {
-            agenkit
+            snout
                 .flow("chat")
                 .input(serde_json::Value::Null)
                 .stream_into(tx)

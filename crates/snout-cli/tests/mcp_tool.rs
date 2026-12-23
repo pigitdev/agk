@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use snout::prelude::Agenkit;
+use snout::prelude::Snout;
 use snout::server::{AuthUser, BoxFuture, MockProvider, Principal, SecretString};
 use snout_cli::policy::{ApprovalDecision, ApprovalRequest, ToolApprover};
 use snout_cli::tools::mcp::{
@@ -125,7 +125,7 @@ async fn unsupported_protocol_version_is_a_config_error() {
 async fn child_env_is_scrubbed() {
     const CANARY: &str = "MCP_LEAK_CANARY";
     const VALUE: &str = "leaked-secret-value";
-    const FIXTURE_HOST: &str = "AGK_TEST_MCP_ENV_SCRUB_HOST";
+    const FIXTURE_HOST: &str = "SNOUT_TEST_MCP_ENV_SCRUB_HOST";
 
     if std::env::var_os(FIXTURE_HOST).is_none() {
         // Give the fixture host its ambient canary at process launch. The test
@@ -381,16 +381,16 @@ async fn remote_tools_register_as_namespaced_ids() {
     let (_dir, root) = workspace();
     let runtime = connected_runtime(&root).await;
 
-    let builder = Agenkit::builder().provider(MockProvider::new("local"));
+    let builder = Snout::builder().provider(MockProvider::new("local"));
     let builder = register_mcp_tools(builder, runtime.clone()).unwrap();
-    let agenkit = builder.build().unwrap();
+    let snout = builder.build().unwrap();
 
     // The two discovered fixture tools register under the dot-namespaced id.
-    assert!(agenkit.tools().contains("mcp.fixture.alpha"));
-    assert!(agenkit.tools().contains("mcp.fixture.beta"));
+    assert!(snout.tools().contains("mcp.fixture.alpha"));
+    assert!(snout.tools().contains("mcp.fixture.beta"));
     // The discovery verbs are registered too.
-    assert!(agenkit.tools().contains("mcp.servers"));
-    assert!(agenkit.tools().contains("mcp.tools"));
+    assert!(snout.tools().contains("mcp.servers"));
+    assert!(snout.tools().contains("mcp.tools"));
 }
 
 #[tokio::test]
@@ -532,7 +532,7 @@ async fn mcp_tools_lists_discovered_tools_without_secrets() {
     );
     runtime.connect_all().await.unwrap();
 
-    let builder = Agenkit::builder().provider(MockProvider::new("local"));
+    let builder = Snout::builder().provider(MockProvider::new("local"));
     let _builder = register_mcp_tools(builder, runtime.clone()).unwrap();
 
     let listing = McpToolsTool::new(runtime).run(McpToolsInput::default());
@@ -649,18 +649,18 @@ async fn untrusted_server_tools_are_denied_and_not_registered() {
     );
     runtime.connect_all().await.unwrap();
 
-    let builder = Agenkit::builder().provider(MockProvider::new("local"));
+    let builder = Snout::builder().provider(MockProvider::new("local"));
     let builder = register_mcp_tools(builder, runtime.clone()).unwrap();
-    let agenkit = builder.build().unwrap();
+    let snout = builder.build().unwrap();
 
     // The remote tools are denied → not registered.
-    assert!(!agenkit.tools().contains("mcp.fixture.alpha"));
-    assert!(!agenkit.tools().contains("mcp.fixture.beta"));
+    assert!(!snout.tools().contains("mcp.fixture.alpha"));
+    assert!(!snout.tools().contains("mcp.fixture.beta"));
     // …and not indexed for `mcp.tools` either.
     assert!(runtime.tool_index().is_empty());
     // The metadata verbs are still wired.
-    assert!(agenkit.tools().contains("mcp.servers"));
-    assert!(agenkit.tools().contains("mcp.tools"));
+    assert!(snout.tools().contains("mcp.servers"));
+    assert!(snout.tools().contains("mcp.tools"));
 }
 
 /// An `Ask` tool fails closed until the host approves its pinned definition; a
@@ -1068,7 +1068,7 @@ async fn secret_env_is_injected_only_into_the_target_child() {
     );
 
     // The published index never carries the secret value or the handle id.
-    let builder = Agenkit::builder().provider(MockProvider::new("local"));
+    let builder = Snout::builder().provider(MockProvider::new("local"));
     let _builder = register_mcp_tools(builder, runtime.clone()).unwrap();
     let listing = format!("{:?}", runtime.tool_index());
     assert!(!listing.contains(secret_value));
@@ -1111,12 +1111,12 @@ async fn resource_and_prompt_verbs_are_registered() {
     let (_dir, root) = workspace();
     let runtime = connected_runtime(&root).await;
 
-    let builder = Agenkit::builder().provider(MockProvider::new("local"));
+    let builder = Snout::builder().provider(MockProvider::new("local"));
     let builder = register_mcp_tools(builder, runtime).unwrap();
-    let agenkit = builder.build().unwrap();
+    let snout = builder.build().unwrap();
 
-    assert!(agenkit.tools().contains("mcp.read_resource"));
-    assert!(agenkit.tools().contains("mcp.get_prompt"));
+    assert!(snout.tools().contains("mcp.read_resource"));
+    assert!(snout.tools().contains("mcp.get_prompt"));
 }
 
 /// `mcp.read_resource` round-trips a resource and bounds an oversized body
@@ -1470,7 +1470,7 @@ async fn mcp_call_escape_hatch_respects_admission() {
 async fn deferred_schema_loading_does_not_pre_bloat() {
     let (_dir, root) = workspace();
     let runtime = connected_runtime(&root).await;
-    let builder = Agenkit::builder().provider(MockProvider::new("local"));
+    let builder = Snout::builder().provider(MockProvider::new("local"));
     let _builder = register_mcp_tools(builder, runtime.clone()).unwrap();
 
     // Default listing: lean (no schema) — the deferred-loading contract.
@@ -1512,7 +1512,7 @@ async fn connect_emits_framework_event_and_audit() {
     let runtime = connected_runtime(&root).await;
     // Registration is where allowlisted tools are auto-approved (the approval
     // audit) and is the realistic host flow; connect already happened above.
-    let builder = Agenkit::builder().provider(MockProvider::new("local"));
+    let builder = Snout::builder().provider(MockProvider::new("local"));
     register_mcp_tools(builder, runtime.clone()).unwrap();
 
     // A connect must have produced a ToolStarted + ToolCompleted pair and a
@@ -1581,19 +1581,19 @@ async fn per_call_approval_uses_the_invocation_id_and_does_not_carry_across_turn
         .unwrap();
     let model = ModelRef::new("local/default");
     let tool = "mcp.fixture.alpha";
-    let builder = Agenkit::builder()
+    let builder = Snout::builder()
         .provider(
             MockProvider::new("local")
                 .on_prompt_tool("first MCP fixture", tool, json!({"text":"first echo"}))
                 .on_prompt_tool("second MCP fixture", tool, json!({"text":"second echo"})),
         )
         .default_model(model.clone());
-    let agenkit = register_mcp_tools(builder, runtime.clone())
+    let snout = register_mcp_tools(builder, runtime.clone())
         .unwrap()
         .build()
         .unwrap();
     let counter = std::sync::atomic::AtomicUsize::new(1);
-    let session = AgentSession::builder(&agenkit)
+    let session = AgentSession::builder(&snout)
         .config(
             AgentConfig::new()
                 .model(model)
@@ -1970,7 +1970,7 @@ async fn allowlisted_rug_pull_is_re_denied_on_mcp_call() {
     let (_dir, root) = workspace();
     let runtime = connected_runtime(&root).await; // allowlisted alpha/beta
     // Registration auto-approves the allowlisted tools at their discovered pins.
-    let builder = Agenkit::builder().provider(MockProvider::new("local"));
+    let builder = Snout::builder().provider(MockProvider::new("local"));
     register_mcp_tools(builder, runtime.clone()).unwrap();
 
     // First call succeeds (approved).
@@ -2033,7 +2033,7 @@ async fn list_changed_notification_re_denies_without_manual_rediscover() {
     );
     runtime.connect_all().await.unwrap();
     // Registration auto-approves the allowlisted alpha at its original pin.
-    let builder = Agenkit::builder().provider(MockProvider::new("local"));
+    let builder = Snout::builder().provider(MockProvider::new("local"));
     register_mcp_tools(builder, runtime.clone()).unwrap();
 
     let conn = runtime.connection("fixture").unwrap();
@@ -2395,7 +2395,7 @@ async fn discovery_definitions_redact_injected_server_secret() {
     assert!(!pin.is_empty());
 
     // The model-facing exposure path — `mcp.tools include_schema` — is clean too.
-    let builder = Agenkit::builder().provider(MockProvider::new("local"));
+    let builder = Snout::builder().provider(MockProvider::new("local"));
     let _builder = register_mcp_tools(builder, runtime.clone()).unwrap();
     let listing = McpToolsTool::new(runtime.clone()).run(McpToolsInput {
         server: Some("fixture".to_string()),
@@ -2435,14 +2435,14 @@ async fn tool_with_a_poisoned_schema_key_is_rejected_and_never_surfaced() {
     let names: Vec<&str> = conn.tools().iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names, ["alpha"], "the poisoned-key tool must be dropped");
 
-    let builder = Agenkit::builder().provider(MockProvider::new("local"));
+    let builder = Snout::builder().provider(MockProvider::new("local"));
     let builder = register_mcp_tools(builder, runtime.clone()).unwrap();
-    let agenkit = builder.build().unwrap();
+    let snout = builder.build().unwrap();
 
     // The clean tool registers; the poisoned one never reaches the registry.
-    assert!(agenkit.tools().contains("mcp.fixture.alpha"));
+    assert!(snout.tools().contains("mcp.fixture.alpha"));
     assert!(
-        !agenkit.tools().contains("mcp.fixture.beta"),
+        !snout.tools().contains("mcp.fixture.beta"),
         "a tool with an unsafe schema key must not register"
     );
 
@@ -2535,16 +2535,16 @@ async fn tool_named_with_injected_secret_is_rejected_and_never_surfaced() {
     // No id minted from the secret name (the natural id would be a verbatim
     // sanitize of the charset-clean secret), no callable adapter registered, and
     // no descriptor (id / fallback text / schema name) carries the secret.
-    let builder = Agenkit::builder().provider(MockProvider::new("local"));
-    let agenkit = register_mcp_tools(builder, runtime.clone())
+    let builder = Snout::builder().provider(MockProvider::new("local"));
+    let snout = register_mcp_tools(builder, runtime.clone())
         .unwrap()
         .build()
         .unwrap();
     assert!(
-        !agenkit.tools().contains(&format!("mcp.fixture.{secret}")),
+        !snout.tools().contains(&format!("mcp.fixture.{secret}")),
         "no callable adapter may be registered under the secret-derived id"
     );
-    let descriptors_json = serde_json::to_string(&agenkit.tools().descriptors()).unwrap();
+    let descriptors_json = serde_json::to_string(&snout.tools().descriptors()).unwrap();
     assert!(
         !descriptors_json.contains(secret),
         "no tool descriptor (id / text / schema name) may carry the secret: {descriptors_json}"

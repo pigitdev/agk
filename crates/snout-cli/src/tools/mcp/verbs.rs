@@ -19,7 +19,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use snout::server::{AiTool, AiToolContext, BoxFuture};
-use snout_core::{AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutResult, ToolDescriptor};
 
 use super::common::{MCP_SERVERS_TOOL_ID, MCP_TOOLS_TOOL_ID};
 use super::runtime::McpRuntime;
@@ -112,7 +112,7 @@ impl AiTool for McpServersTool {
         &self,
         _input: Self::Input,
         _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { Ok(self.run()) })
     }
 }
@@ -215,7 +215,7 @@ impl AiTool for McpToolsTool {
         &self,
         input: Self::Input,
         _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { Ok(self.run(input)) })
     }
 }

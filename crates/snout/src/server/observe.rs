@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde_json::Value;
 use snout_core::{StepKind, StepStatus, TraceEvent};
 
-pub(crate) const TRACE_TARGET: &str = "agk.trace";
+pub(crate) const TRACE_TARGET: &str = "snout.trace";
 
 /// Public projection of a runtime trace event.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -141,7 +141,7 @@ pub fn emit_trace_event(event: &TraceEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snout_core::{AgenkitError, ParallelGroupId, RunId, StepId, TraceId, Usage};
+    use snout_core::{ParallelGroupId, RunId, SnoutError, StepId, TraceId, Usage};
 
     fn sample_event() -> TraceEvent {
         TraceEvent::new(
@@ -155,7 +155,7 @@ mod tests {
         .with_parent(StepId::new("p"))
         .with_parallel_group(ParallelGroupId::new("candidate_answers"))
         .with_usage(Usage::new(10, 5))
-        .with_error(AgenkitError::provider("upstream 503 from secret-host"))
+        .with_error(SnoutError::provider("upstream 503 from secret-host"))
     }
 
     #[test]

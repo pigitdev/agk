@@ -10,7 +10,7 @@
 //! request may ask for, and whether a model streams, are not listed, so the
 //! provider answers those.
 
-use snout_core::{AgenkitError, AgenkitResult, ModelRef};
+use snout_core::{ModelRef, SnoutError, SnoutResult};
 
 use crate::server::ModelInfo;
 
@@ -156,9 +156,9 @@ impl ImageGenerationConfig {
     /// model the model list says makes video. `model` is the model's entry
     /// in the registry, if it has one; how many images a model makes per
     /// request and whether it streams are left to the provider.
-    pub fn validate(&self, model: Option<&ModelInfo>) -> AgenkitResult<()> {
+    pub fn validate(&self, model: Option<&ModelInfo>) -> SnoutResult<()> {
         if self.max_images == Some(0) {
-            return Err(AgenkitError::config(
+            return Err(SnoutError::config(
                 "max_images must be at least 1".to_string(),
             ));
         }
@@ -166,7 +166,7 @@ impl ImageGenerationConfig {
             && let Some(kind) = GenerationKind::of(model)
             && kind != GenerationKind::Image
         {
-            return Err(AgenkitError::config(format!(
+            return Err(SnoutError::config(format!(
                 "model `{}` generates {kind:?}, not images",
                 model.id
             )));
@@ -232,12 +232,12 @@ impl VideoGenerationConfig {
     /// Reject a video config aimed at a model the model list says makes
     /// images (see [`ImageGenerationConfig::validate`]). A model without a
     /// registry entry passes; the provider decides.
-    pub fn validate(&self, model: Option<&ModelInfo>) -> AgenkitResult<()> {
+    pub fn validate(&self, model: Option<&ModelInfo>) -> SnoutResult<()> {
         if let Some(model) = model
             && let Some(kind) = GenerationKind::of(model)
             && kind != GenerationKind::Video
         {
-            return Err(AgenkitError::config(format!(
+            return Err(SnoutError::config(format!(
                 "model `{}` generates {kind:?}, not video",
                 model.id
             )));

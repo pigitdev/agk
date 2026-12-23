@@ -12,7 +12,7 @@ use nix::unistd::Pid;
 use schemars::JsonSchema;
 use serde::Serialize;
 use snout::server::SecretString;
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 use tokio::process::Child;
 
 use super::sandbox::{
@@ -20,15 +20,14 @@ use super::sandbox::{
 };
 
 /// Canonicalize the workspace root (mirrors `fs::common::canonical_root`).
-pub(crate) fn canonical_root(root: &Path) -> AgenkitResult<PathBuf> {
-    root.canonicalize().map_err(|err| {
-        AgenkitError::config(format!("canonicalize root `{}`: {err}", root.display()))
-    })
+pub(crate) fn canonical_root(root: &Path) -> SnoutResult<PathBuf> {
+    root.canonicalize()
+        .map_err(|err| SnoutError::config(format!("canonicalize root `{}`: {err}", root.display())))
 }
 
 /// Resolve a project-relative working directory and confine it to `root`.
 /// `None`/empty resolves to the root itself.
-pub(crate) fn resolve_cwd(root: &Path, cwd: Option<&str>) -> AgenkitResult<PathBuf> {
+pub(crate) fn resolve_cwd(root: &Path, cwd: Option<&str>) -> SnoutResult<PathBuf> {
     let Some(cwd) = cwd.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(root.to_path_buf());
     };
@@ -38,21 +37,21 @@ pub(crate) fn resolve_cwd(root: &Path, cwd: Option<&str>) -> AgenkitResult<PathB
             .components()
             .any(|component| matches!(component, Component::ParentDir))
     {
-        return Err(AgenkitError::tool_policy(
+        return Err(SnoutError::tool_policy(
             "process cwd must be relative and stay inside the project root",
         ));
     }
     let canonical = root
         .join(candidate)
         .canonicalize()
-        .map_err(|err| AgenkitError::not_found(format!("process cwd `{cwd}`: {err}")))?;
+        .map_err(|err| SnoutError::not_found(format!("process cwd `{cwd}`: {err}")))?;
     if !canonical.starts_with(root) {
-        return Err(AgenkitError::tool_policy(format!(
+        return Err(SnoutError::tool_policy(format!(
             "process cwd `{cwd}` escapes the project root"
         )));
     }
     if !canonical.is_dir() {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "process cwd `{cwd}` is not a directory"
         )));
     }
@@ -130,21 +129,21 @@ pub(crate) fn prepare_command(
     sandbox: &SandboxPolicy,
     egress_proxy: Option<SocketAddr>,
     read_roots: Option<&[PathBuf]>,
-) -> AgenkitResult<(std::process::Command, PathBuf)> {
+) -> SnoutResult<(std::process::Command, PathBuf)> {
     if command.is_empty() || command[0].trim().is_empty() {
-        return Err(AgenkitError::validation(
+        return Err(SnoutError::validation(
             "process command must be a non-empty argv array",
         ));
     }
     if shell && !allow_shell {
-        return Err(AgenkitError::tool_policy(
+        return Err(SnoutError::tool_policy(
             "process shell mode is not permitted for this tool",
         ));
     }
     // Tier-2 egress lockdown relies on the bubblewrap network namespace.
     if sandbox.egress_proxy_uds.is_some() && !matches!(sandbox.backend, SandboxBackend::Bubblewrap)
     {
-        return Err(AgenkitError::config(
+        return Err(SnoutError::config(
             "egress proxy (UDS) requires the bubblewrap backend (it relies on --unshare-net)",
         ));
     }
@@ -197,7 +196,7 @@ pub(crate) fn prepare_command(
                 let shim = match &sandbox.egress_shim_path {
                     Some(path) => path.clone(),
                     None => std::env::current_exe().map_err(|err| {
-                        AgenkitError::config(format!("egress shim: current_exe failed: {err}"))
+                        SnoutError::config(format!("egress shim: current_exe failed: {err}"))
                     })?,
                 };
                 bwrap.push(shim.display().to_string());
@@ -267,7 +266,7 @@ pub(crate) fn prepare_command(
             Some(SandboxInstaller::read_only(Path::new(&command[0]), roots)?)
         }
         (_, Some(_)) => {
-            return Err(AgenkitError::config(
+            return Err(SnoutError::config(
                 "read-only command sandbox is unavailable",
             ));
         }
@@ -341,7 +340,7 @@ pub(crate) fn redact(text: &str, secrets: &BTreeMap<String, SecretString>) -> St
 pub(crate) fn check_allowed_prefixes(
     allowed: &Option<Vec<Vec<String>>>,
     command: &[String],
-) -> AgenkitResult<()> {
+) -> SnoutResult<()> {
     let Some(allowed) = allowed else {
         return Ok(());
     };
@@ -351,7 +350,7 @@ pub(crate) fn check_allowed_prefixes(
     if permitted {
         Ok(())
     } else {
-        Err(AgenkitError::tool_policy(format!(
+        Err(SnoutError::tool_policy(format!(
             "process command `{}` is not in the allowed command list",
             command.join(" ")
         )))

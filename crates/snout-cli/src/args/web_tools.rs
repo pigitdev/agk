@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use snout::server::{AgenkitBuilder, ModelRegistry};
+use snout::server::{ModelRegistry, SnoutBuilder};
 use snout_agent::config::WebConfigSection;
 use snout_core::ModelRef;
 
@@ -19,7 +19,7 @@ pub(super) struct WebTools {
 }
 
 impl WebTools {
-    pub(super) fn install(self, mut builder: AgenkitBuilder) -> (AgenkitBuilder, Vec<String>) {
+    pub(super) fn install(self, mut builder: SnoutBuilder) -> (SnoutBuilder, Vec<String>) {
         let mut ids = Vec::new();
         if let Some(client) = self.client {
             if self.search {

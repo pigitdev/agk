@@ -9,7 +9,7 @@ use crate::policy::ToolMode;
 /// under the defaults.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AgenkittyConfig {
+pub struct SnoutConfig {
     #[serde(default)]
     pub agent: AgentConfigSection,
     #[serde(default)]
@@ -420,7 +420,7 @@ mod tests {
 
     #[test]
     fn config_defaults_are_conservative() {
-        let config = AgenkittyConfig::default();
+        let config = SnoutConfig::default();
         assert_eq!(config.agent.model, "local/default");
         assert!(config.workspace.exclude.iter().any(|p| p == ".env*"));
         // No class overrides by default: each tool's spec-declared mode rules.
@@ -441,7 +441,7 @@ mod tests {
 
     #[test]
     fn evals_take_their_times_as_a_person_writes_them() {
-        let read = |text: &str| toml::from_str::<AgenkittyConfig>(text).map(|config| config.evals);
+        let read = |text: &str| toml::from_str::<SnoutConfig>(text).map(|config| config.evals);
         let defaults = read("").unwrap();
         assert_eq!(defaults.limit, None, "no limit until the person sets one");
         let set = read("[evals]\nfast_limit = \"2m\"\nlimit = \"1h\"\nkeep = []\n").unwrap();
@@ -457,9 +457,9 @@ mod tests {
     }
 
     #[test]
-    fn agk_waits_on_shutdown_until_a_wait_is_set() {
-        assert_eq!(AgenkittyConfig::default().agent.shutdown_wait_seconds, None);
-        let config: AgenkittyConfig =
+    fn snout_waits_on_shutdown_until_a_wait_is_set() {
+        assert_eq!(SnoutConfig::default().agent.shutdown_wait_seconds, None);
+        let config: SnoutConfig =
             toml::from_str("[agent]\nshutdown_wait_seconds = 30\n[tui]\nmotion = \"reduced\"")
                 .unwrap();
         assert_eq!(config.agent.shutdown_wait_seconds, Some(30));
@@ -467,20 +467,16 @@ mod tests {
     }
 
     #[test]
-    fn agk_waits_on_a_silent_model_until_a_limit_is_set() {
-        assert_eq!(AgenkittyConfig::default().agent.model_silence_seconds, None);
-        let config: AgenkittyConfig =
-            toml::from_str("[agent]\nmodel_silence_seconds = 300\n").unwrap();
+    fn snout_waits_on_a_silent_model_until_a_limit_is_set() {
+        assert_eq!(SnoutConfig::default().agent.model_silence_seconds, None);
+        let config: SnoutConfig = toml::from_str("[agent]\nmodel_silence_seconds = 300\n").unwrap();
         assert_eq!(config.agent.model_silence_seconds, Some(300));
     }
 
     #[test]
     fn plans_start_on_their_own_only_within_limits_the_person_set() {
-        assert_eq!(
-            AgenkittyConfig::default().plan,
-            PlanConfigSection::default()
-        );
-        let config: AgenkittyConfig = toml::from_str(
+        assert_eq!(SnoutConfig::default().plan, PlanConfigSection::default());
+        let config: SnoutConfig = toml::from_str(
             "[plan]\n\
              coordinator = { model = \"anthropic/claude-opus-5-5\", effort = \"high\" }\n\
              workers = { models = [\"anthropic/*\"], effort = \"medium\" }\n\
@@ -501,21 +497,21 @@ mod tests {
         assert_eq!(plan.at_once, Some(3));
         assert_eq!(plan.budget, Some(PlanBudget::Word(NoBudget::None)));
         assert_eq!(plan.machines, Some(Vec::new()));
-        let spend: AgenkittyConfig = toml::from_str("[plan]\nbudget = 5\n").unwrap();
+        let spend: SnoutConfig = toml::from_str("[plan]\nbudget = 5\n").unwrap();
         assert_eq!(spend.plan.budget, Some(PlanBudget::Amount(5.0)));
-        assert!(toml::from_str::<AgenkittyConfig>("[plan]\nbudget = \"lots\"\n").is_err());
+        assert!(toml::from_str::<SnoutConfig>("[plan]\nbudget = \"lots\"\n").is_err());
     }
 
     #[test]
     fn misspelled_config_keys_are_hard_errors() {
         // A typo must never silently fail open to the default policy.
         assert!(toml::from_str::<PolicyConfigSection>("write_mdoe = \"deny\"").is_err());
-        assert!(toml::from_str::<AgenkittyConfig>("[polciy]\nwrite_mode = \"deny\"").is_err());
+        assert!(toml::from_str::<SnoutConfig>("[polciy]\nwrite_mode = \"deny\"").is_err());
     }
 
     #[test]
     fn skills_section_defaults_and_overrides() {
-        let config = AgenkittyConfig::default();
+        let config = SnoutConfig::default();
         assert!(config.skills.enabled);
         assert_eq!(
             config.skills.roots,
@@ -525,21 +521,21 @@ mod tests {
             ]
         );
 
-        let config: AgenkittyConfig =
+        let config: SnoutConfig =
             toml::from_str("[skills]\nenabled = false\nroots = [\"vendor/skills\"]\n").unwrap();
         assert!(!config.skills.enabled);
         assert_eq!(config.skills.roots, vec![PathBuf::from("vendor/skills")]);
         assert_eq!(config.skills.index_byte_budget, 16 * 1024); // defaulted
 
         // Typos in the section are hard errors like everywhere else.
-        assert!(toml::from_str::<AgenkittyConfig>("[skills]\nenbaled = false\n").is_err());
+        assert!(toml::from_str::<SnoutConfig>("[skills]\nenbaled = false\n").is_err());
     }
 
     #[test]
     fn partial_sections_fill_the_rest_from_defaults() {
         // A partial [agent]/[workspace] table must not fail on the fields it
         // omits — they fall back to Default while unknown keys still error.
-        let config: AgenkittyConfig = toml::from_str(
+        let config: SnoutConfig = toml::from_str(
             "[agent]\nmodel = \"anthropic/claude\"\n\n[workspace]\nwritable_roots = [\"src\"]\n",
         )
         .unwrap();
@@ -549,26 +545,26 @@ mod tests {
         assert_eq!(config.workspace.root, PathBuf::from(".")); // defaulted
 
         // Unknown keys inside a partial section still hard-error.
-        assert!(toml::from_str::<AgenkittyConfig>("[agent]\nmdoel = \"x\"\n").is_err());
+        assert!(toml::from_str::<SnoutConfig>("[agent]\nmdoel = \"x\"\n").is_err());
     }
 
     #[test]
     fn commands_stay_off_the_network_unless_the_sandbox_section_says_so() {
-        assert!(!AgenkittyConfig::default().sandbox.network);
-        let config: AgenkittyConfig = toml::from_str("[sandbox]\nnetwork = true\n").unwrap();
+        assert!(!SnoutConfig::default().sandbox.network);
+        let config: SnoutConfig = toml::from_str("[sandbox]\nnetwork = true\n").unwrap();
         assert!(config.sandbox.network);
-        assert!(toml::from_str::<AgenkittyConfig>("[sandbox]\nnetwrok = true\n").is_err());
+        assert!(toml::from_str::<SnoutConfig>("[sandbox]\nnetwrok = true\n").is_err());
     }
 
     #[test]
     fn web_tools_have_no_limits_unless_the_web_section_sets_them() {
-        assert_eq!(AgenkittyConfig::default().web, WebConfigSection::default());
-        assert_eq!(AgenkittyConfig::default().web.max_reply_bytes, None);
-        let config: AgenkittyConfig =
+        assert_eq!(SnoutConfig::default().web, WebConfigSection::default());
+        assert_eq!(SnoutConfig::default().web.max_reply_bytes, None);
+        let config: SnoutConfig =
             toml::from_str("[web]\nmax_output_tokens = 4000\nmax_searches = 5\n").unwrap();
         assert_eq!(config.web.max_output_tokens, Some(4000));
         assert_eq!(config.web.max_searches, Some(5));
         assert_eq!(config.web.max_reply_bytes, None);
-        assert!(toml::from_str::<AgenkittyConfig>("[web]\nmax_serches = 5\n").is_err());
+        assert!(toml::from_str::<SnoutConfig>("[web]\nmax_serches = 5\n").is_err());
     }
 }

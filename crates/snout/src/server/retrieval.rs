@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
-use snout_core::{AgenkitError, AgenkitResult, RetrievalSet, RetrieverDescriptor};
+use snout_core::{RetrievalSet, RetrieverDescriptor, SnoutError, SnoutResult};
 
 use super::context::RetrievalContext;
 use super::provider::BoxFuture;
@@ -39,7 +39,7 @@ pub trait AiRetriever: Send + Sync + 'static {
         &self,
         query: Self::Query,
         ctx: RetrievalContext,
-    ) -> BoxFuture<'_, AgenkitResult<RetrievalSet>>;
+    ) -> BoxFuture<'_, SnoutResult<RetrievalSet>>;
 
     /// Wrap this retriever as a tool, so an agent can call it (§D5). Requires a
     /// default-constructible retriever (the common stateless case).
@@ -63,7 +63,7 @@ pub trait DynRetriever: Send + Sync + 'static {
         &'a self,
         query: serde_json::Value,
         ctx: RetrievalContext,
-    ) -> BoxFuture<'a, AgenkitResult<RetrievalSet>>;
+    ) -> BoxFuture<'a, SnoutResult<RetrievalSet>>;
 }
 
 impl<R: AiRetriever> DynRetriever for R {
@@ -86,10 +86,10 @@ impl<R: AiRetriever> DynRetriever for R {
         &'a self,
         query: serde_json::Value,
         ctx: RetrievalContext,
-    ) -> BoxFuture<'a, AgenkitResult<RetrievalSet>> {
+    ) -> BoxFuture<'a, SnoutResult<RetrievalSet>> {
         Box::pin(async move {
             let query: R::Query = serde_json::from_value(query).map_err(|err| {
-                AgenkitError::validation(format!("retriever `{}` query: {err}", R::ID))
+                SnoutError::validation(format!("retriever `{}` query: {err}", R::ID))
             })?;
             R::retrieve(self, query, ctx).await
         })
@@ -151,11 +151,11 @@ impl DynTool for RetrieverTool {
         &'a self,
         args: serde_json::Value,
         ctx: RetrievalContext,
-    ) -> BoxFuture<'a, AgenkitResult<serde_json::Value>> {
+    ) -> BoxFuture<'a, SnoutResult<serde_json::Value>> {
         let retriever = self.retriever.clone();
         Box::pin(async move {
             let set = retriever.retrieve_json(args, ctx).await?;
-            serde_json::to_value(set).map_err(AgenkitError::from)
+            serde_json::to_value(set).map_err(SnoutError::from)
         })
     }
 }
@@ -188,7 +188,7 @@ mod tests {
             &self,
             query: ProjectDocsQuery,
             _ctx: RetrievalContext,
-        ) -> BoxFuture<'_, AgenkitResult<RetrievalSet>> {
+        ) -> BoxFuture<'_, SnoutResult<RetrievalSet>> {
             Box::pin(async move {
                 Ok(RetrievalSet::new(vec![RetrievalHit {
                     source: SourceRef::new("doc", "uploads.md"),
@@ -250,14 +250,14 @@ mod tests {
     fn builder_registers_a_retriever_as_a_tool() {
         // `tool_dyn(R::as_tool())` puts the retriever in the tool registry under
         // its id, so an agent can call it (the documented §D5 "as a tool" path).
-        use crate::server::{Agenkit, MockProvider};
+        use crate::server::{MockProvider, Snout};
         use snout_core::ModelRef;
-        let agenkit = Agenkit::builder()
+        let snout = Snout::builder()
             .provider(MockProvider::new("local"))
             .default_model(ModelRef::new("local/default"))
             .tool_dyn(ProjectDocs::as_tool())
             .build()
             .unwrap();
-        assert!(agenkit.tools().get("project_docs").is_some());
+        assert!(snout.tools().get("project_docs").is_some());
     }
 }

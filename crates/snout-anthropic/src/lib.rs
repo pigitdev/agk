@@ -1,20 +1,20 @@
 //! Native Anthropic **Claude (Messages API)** provider for Snout.
 //!
-//! Implements the Agenkit `Provider` trait against `/v1/messages`, parallel to
+//! Implements the Snout `Provider` trait against `/v1/messages`, parallel to
 //! `snout-oai`. This is the recommended provider when building AI
 //! applications using Snout (default to the latest Claude models).
 //!
 //! ```no_run
-//! use snout::server::{Agenkit};
+//! use snout::server::{Snout};
 //! use snout_anthropic::AnthropicProvider;
 //!
-//! let agenkit = Agenkit::builder()
+//! let snout = Snout::builder()
 //!     // Credentials are read from ANTHROPIC_API_KEY — server-only (§D10).
 //!     .provider(AnthropicProvider::from_env("anthropic").expect("ANTHROPIC_API_KEY"))
 //!     .default_model("anthropic/claude-opus-4-8")
 //!     .build()
 //!     .unwrap();
-//! # let _ = agenkit;
+//! # let _ = snout;
 //! ```
 //!
 //! Supports text + native **SSE streaming**, function **tools** (mapped to
@@ -44,7 +44,7 @@ use snout::server::{
     ProviderCapabilities, ProviderContext, ProviderCredential, StreamChunk,
 };
 use snout_core::{
-    AgenkitError, AgenkitResult, ProviderFailure, SseFraming, ToolCall, ToolNameMap, Usage,
+    ProviderFailure, SnoutError, SnoutResult, SseFraming, ToolCall, ToolNameMap, Usage,
 };
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -158,9 +158,9 @@ impl AnthropicProvider {
 
     /// Build from the environment: `ANTHROPIC_API_KEY` (required) and optionally
     /// `ANTHROPIC_BASE_URL`. Credentials never enter app code or client bundles.
-    pub fn from_env(alias: impl Into<String>) -> AgenkitResult<Self> {
+    pub fn from_env(alias: impl Into<String>) -> SnoutResult<Self> {
         let api_key = std::env::var("ANTHROPIC_API_KEY")
-            .map_err(|_| AgenkitError::config("ANTHROPIC_API_KEY is not set"))?;
+            .map_err(|_| SnoutError::config("ANTHROPIC_API_KEY is not set"))?;
         let mut provider = Self::new(alias, api_key);
         if let Ok(base_url) = std::env::var("ANTHROPIC_BASE_URL") {
             provider.base_url = base_url;
@@ -283,11 +283,11 @@ impl AnthropicProvider {
         request: &GenerateRequest,
         stream: bool,
         timeout: Option<Duration>,
-    ) -> AgenkitResult<reqwest::Response> {
+    ) -> SnoutResult<reqwest::Response> {
         let model = request.model.as_str();
         let mut refused = self.learned.get(model);
         loop {
-            let wire = MessagesRequest::from_agenkit_with_binding(
+            let wire = MessagesRequest::from_snout_with_binding(
                 request,
                 stream,
                 self.default_max_tokens,
@@ -322,7 +322,7 @@ impl AnthropicProvider {
         &self,
         wire: &MessagesRequest,
         timeout: Option<Duration>,
-    ) -> Result<reqwest::Response, (AgenkitError, Option<String>)> {
+    ) -> Result<reqwest::Response, (SnoutError, Option<String>)> {
         let mut attempt: u32 = 0;
         loop {
             match self.post(wire, timeout).send().await {
@@ -340,7 +340,7 @@ impl AnthropicProvider {
                         .then(|| anthropic_error_detail(&body))
                         .flatten();
                     return Err((
-                        AgenkitError::classified_provider(
+                        SnoutError::classified_provider(
                             ProviderFailure::from_http_status(status),
                             anthropic_error_message(status, &body),
                         ),
@@ -361,29 +361,30 @@ impl AnthropicProvider {
                         tokio::time::sleep(delay).await;
                         continue;
                     }
-                    return Err((AgenkitError::provider_failure(failure), None));
+                    return Err((SnoutError::provider_failure(failure), None));
                 }
             }
         }
     }
 
-    async fn message(&self, request: GenerateRequest) -> AgenkitResult<GenerateResponse> {
+    async fn message(&self, request: GenerateRequest) -> SnoutResult<GenerateResponse> {
         let names = ToolNameMap::from_descriptors(&request.tools);
         let response = self
             .send_adapting(&request, false, self.request_timeout)
             .await?;
-        let body = response.text().await.map_err(|err| {
-            AgenkitError::provider(format!("reading response body failed: {err}"))
-        })?;
+        let body = response
+            .text()
+            .await
+            .map_err(|err| SnoutError::provider(format!("reading response body failed: {err}")))?;
         let parsed = serde_json::from_str::<MessagesResponse>(&body)
-            .map_err(|err| AgenkitError::provider(format!("invalid response shape: {err}")))?;
+            .map_err(|err| SnoutError::provider(format!("invalid response shape: {err}")))?;
         log_input_transformations(&parsed.input_transformations);
         if parsed.stop_reason.as_deref() == Some("refusal") {
             return Err(wire::refusal(parsed.stop_details.as_ref()));
         }
-        let response = parsed.into_agenkit(&names);
+        let response = parsed.into_snout(&names);
         if response.finish_reason == FinishReason::Length && !response.tool_calls.is_empty() {
-            return Err(AgenkitError::provider_failure(ProviderFailure::OutputLimit));
+            return Err(SnoutError::provider_failure(ProviderFailure::OutputLimit));
         }
         Ok(response)
     }
@@ -393,8 +394,8 @@ impl AnthropicProvider {
     async fn stream_into(
         &self,
         request: GenerateRequest,
-        tx: UnboundedSender<AgenkitResult<StreamChunk>>,
-    ) -> AgenkitResult<()> {
+        tx: UnboundedSender<SnoutResult<StreamChunk>>,
+    ) -> SnoutResult<()> {
         let names = ToolNameMap::from_descriptors(&request.tools);
         // No total timeout on a stream; retry only the connect/status handshake.
         let response = self.send_adapting(&request, true, None).await?;
@@ -413,7 +414,7 @@ impl AnthropicProvider {
 
         while let Some(chunk) = bytes.next().await {
             let chunk = chunk
-                .map_err(|_| AgenkitError::provider_failure(ProviderFailure::StreamInterrupted))?;
+                .map_err(|_| SnoutError::provider_failure(ProviderFailure::StreamInterrupted))?;
             for data in framing.push(&chunk) {
                 // `message_stop`: the decoder already drained tools + usage.
                 if decoder.apply_data(&data, &tx)? {
@@ -429,7 +430,7 @@ impl AnthropicProvider {
             return Ok(());
         }
         decoder.emit_usage(&tx);
-        Err(AgenkitError::provider_failure(
+        Err(SnoutError::provider_failure(
             ProviderFailure::StreamInterrupted,
         ))
     }
@@ -442,7 +443,7 @@ impl Provider for AnthropicProvider {
 
     fn capabilities(&self) -> ProviderCapabilities {
         // Anthropic streams natively, calls tools, and owns its structured-output
-        // strategy in `MessagesRequest::from_agenkit`: with no user tools it
+        // strategy in `MessagesRequest::from_snout`: with no user tools it
         // forces a schema-typed `structured_output` tool; with user tools present
         // (forcing a tool would suppress them) it injects a schema instruction
         // into the system prompt. Either way the provider handles the schema, so
@@ -459,7 +460,7 @@ impl Provider for AnthropicProvider {
         &'a self,
         request: GenerateRequest,
         cx: &'a ProviderContext,
-    ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>> {
+    ) -> BoxFuture<'a, SnoutResult<GenerateResponse>> {
         let provider = self.effective(cx);
         Box::pin(async move { provider.message(request).await })
     }
@@ -468,7 +469,7 @@ impl Provider for AnthropicProvider {
         &'a self,
         request: GenerateRequest,
         cx: &'a ProviderContext,
-    ) -> BoxStream<'a, AgenkitResult<StreamChunk>> {
+    ) -> BoxStream<'a, SnoutResult<StreamChunk>> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let provider = self.effective(cx);
         let forward = tx.clone();
@@ -537,22 +538,22 @@ impl<'a> SseDecoder<'a> {
     fn apply_data(
         &mut self,
         data: &str,
-        tx: &UnboundedSender<AgenkitResult<StreamChunk>>,
-    ) -> AgenkitResult<bool> {
+        tx: &UnboundedSender<SnoutResult<StreamChunk>>,
+    ) -> SnoutResult<bool> {
         let data = data.trim();
         if data.is_empty() || data == "ping" {
             return Ok(false);
         }
         let event = serde_json::from_str::<StreamEvent>(data)
-            .map_err(|_| AgenkitError::provider_failure(ProviderFailure::InvalidResponse))?;
+            .map_err(|_| SnoutError::provider_failure(ProviderFailure::InvalidResponse))?;
         self.apply(event, tx)
     }
 
     fn apply(
         &mut self,
         event: StreamEvent,
-        tx: &UnboundedSender<AgenkitResult<StreamChunk>>,
-    ) -> AgenkitResult<bool> {
+        tx: &UnboundedSender<SnoutResult<StreamChunk>>,
+    ) -> SnoutResult<bool> {
         match event {
             StreamEvent::MessageStart { message } => {
                 log_input_transformations(&message.input_transformations);
@@ -580,7 +581,7 @@ impl<'a> SseDecoder<'a> {
                         || self.tools.values().any(|call| call.id == id)
                         || self.completed.values().any(|call| call.id == id)
                     {
-                        return Err(AgenkitError::provider_failure(
+                        return Err(SnoutError::provider_failure(
                             ProviderFailure::InvalidResponse,
                         ));
                     }
@@ -615,7 +616,7 @@ impl<'a> SseDecoder<'a> {
                 }
                 StreamDelta::InputJsonDelta { partial_json } => {
                     let Some(acc) = self.tools.get_mut(&index) else {
-                        return Err(AgenkitError::provider_failure(
+                        return Err(SnoutError::provider_failure(
                             ProviderFailure::InvalidResponse,
                         ));
                     };
@@ -690,7 +691,7 @@ impl<'a> SseDecoder<'a> {
             }
             StreamEvent::Error { error } => {
                 self.emit_usage(tx);
-                return Err(AgenkitError::provider_failure(
+                return Err(SnoutError::provider_failure(
                     ProviderFailure::from_stream_error(&error.kind),
                 ));
             }
@@ -700,18 +701,18 @@ impl<'a> SseDecoder<'a> {
     }
 
     /// Release the tool batch only after a successful message terminal.
-    fn finish(&mut self, tx: &UnboundedSender<AgenkitResult<StreamChunk>>) -> AgenkitResult<()> {
+    fn finish(&mut self, tx: &UnboundedSender<SnoutResult<StreamChunk>>) -> SnoutResult<()> {
         if let Some(details) = self.refused.take() {
             self.emit_usage(tx);
             return Err(wire::refusal(Some(&details)));
         }
         if let Some(failure) = self.failure {
             self.emit_usage(tx);
-            return Err(AgenkitError::provider_failure(failure));
+            return Err(SnoutError::provider_failure(failure));
         }
         if !self.tools.is_empty() || !self.thinking.is_empty() {
             self.emit_usage(tx);
-            return Err(AgenkitError::provider_failure(
+            return Err(SnoutError::provider_failure(
                 ProviderFailure::StreamInterrupted,
             ));
         }
@@ -722,7 +723,7 @@ impl<'a> SseDecoder<'a> {
         Ok(())
     }
 
-    fn emit_usage(&self, tx: &UnboundedSender<AgenkitResult<StreamChunk>>) {
+    fn emit_usage(&self, tx: &UnboundedSender<SnoutResult<StreamChunk>>) {
         if self.usage.total() > 0 || self.usage.web_search_requests > 0 {
             let _ = tx.send(Ok(StreamChunk::Usage(self.usage)));
         }
@@ -733,8 +734,8 @@ impl<'a> SseDecoder<'a> {
     fn complete_tool(
         &mut self,
         index: u32,
-        tx: &UnboundedSender<AgenkitResult<StreamChunk>>,
-    ) -> AgenkitResult<()> {
+        tx: &UnboundedSender<SnoutResult<StreamChunk>>,
+    ) -> SnoutResult<()> {
         let Some(acc) = self.tools.remove(&index) else {
             return Ok(());
         };
@@ -746,7 +747,7 @@ impl<'a> SseDecoder<'a> {
                 Ok(args) => {
                     if initial.is_some_and(|value| value != serde_json::json!({}) && value != args)
                     {
-                        return Err(AgenkitError::provider_failure(
+                        return Err(SnoutError::provider_failure(
                             ProviderFailure::InvalidToolArguments,
                         ));
                     }
@@ -762,7 +763,7 @@ impl<'a> SseDecoder<'a> {
                     return Ok(());
                 }
                 Err(_) => {
-                    return Err(AgenkitError::provider_failure(
+                    return Err(SnoutError::provider_failure(
                         ProviderFailure::InvalidToolArguments,
                     ));
                 }
@@ -783,7 +784,7 @@ impl<'a> SseDecoder<'a> {
     /// Emit a finished reasoning block (W4) as an internal `Thinking` chunk; the
     /// runtime folds it into the assembled response server-side but never streams
     /// it to the client (§D10).
-    fn emit_thinking(&mut self, index: u32, tx: &UnboundedSender<AgenkitResult<StreamChunk>>) {
+    fn emit_thinking(&mut self, index: u32, tx: &UnboundedSender<SnoutResult<StreamChunk>>) {
         let Some(acc) = self.thinking.remove(&index) else {
             return;
         };

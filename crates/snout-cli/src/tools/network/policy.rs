@@ -3,7 +3,7 @@
 //! unconditional SSRF deny-list (private / metadata / internal targets) lives in
 //! [`super::ssrf`] and always applies regardless of policy.
 
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 
 use super::ssrf::normalize_host;
 
@@ -45,9 +45,9 @@ impl Default for NetPolicy {
 
 impl NetPolicy {
     /// Build a policy, rejecting the mutually-exclusive misconfiguration.
-    pub fn new(allowed_domains: Vec<String>, blocked_domains: Vec<String>) -> AgenkitResult<Self> {
+    pub fn new(allowed_domains: Vec<String>, blocked_domains: Vec<String>) -> SnoutResult<Self> {
         if !allowed_domains.is_empty() && !blocked_domains.is_empty() {
-            return Err(AgenkitError::config(
+            return Err(SnoutError::config(
                 "net policy: `allowed_domains` and `blocked_domains` are mutually exclusive",
             ));
         }

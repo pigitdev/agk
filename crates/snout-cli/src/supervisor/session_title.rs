@@ -1,6 +1,6 @@
 use schemars::JsonSchema;
 use serde::Deserialize;
-use snout::prelude::{Agenkit, ModelRef};
+use snout::prelude::{ModelRef, Snout};
 use snout_core::stream::session_title_preview;
 
 use crate::tools::session::redact_text;
@@ -85,7 +85,7 @@ pub(crate) fn is_small_talk(prompt: &str) -> bool {
 
 /// Ask the model to name the task in `prompts`, the session's prompts so
 /// far. `None` when it finds no task yet, or the request fails.
-pub(super) async fn generate(kit: &Agenkit, model: &str, prompts: &[String]) -> Option<String> {
+pub(super) async fn generate(kit: &Snout, model: &str, prompts: &[String]) -> Option<String> {
     let mut text = String::new();
     for (index, prompt) in prompts.iter().enumerate() {
         let prompt = redact_text(prompt);
@@ -126,7 +126,7 @@ mod tests {
             assert!(is_small_talk(prompt), "{prompt}");
         }
         for prompt in [
-            "research on adding background executing for the agk",
+            "research on adding background executing for the snout",
             "what is this project about",
             "fix the flaky test",
             "hello, can you review the acp code",

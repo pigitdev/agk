@@ -1,10 +1,10 @@
 //! The `Ai` generation builder (RFC-093 Phase 2.2, §D3).
 //!
-//! `agenkit.ai().system(..).prompt(..).generate_text()` for text, or
+//! `snout.ai().system(..).prompt(..).generate_text()` for text, or
 //! `.schema::<T>().generate_structured()` for typed structured output. Model
 //! output is untrusted: structured output is validated by deserializing into
 //! `T`, and a non-JSON / shape-mismatched response surfaces as
-//! [`AgenkitError::Validation`] (§D10).
+//! [`SnoutError::Validation`] (§D10).
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -14,19 +14,19 @@ use futures::StreamExt;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use snout_core::{
-    AgenkitError, AgenkitResult, Content, ContentPart, DecisionRequest, DecisionResponse,
-    FlowStreamEvent, Message, ModelRef, Role, StepId, StepKind, StepStatus, ThinkingLevel,
-    TraceEvent, Usage, events,
+    Content, ContentPart, DecisionRequest, DecisionResponse, FlowStreamEvent, Message, ModelRef,
+    Role, SnoutError, SnoutResult, StepId, StepKind, StepStatus, ThinkingLevel, TraceEvent, Usage,
+    events,
 };
 
-use super::agenkit::AgenkitInner;
 use super::provider::{FinishReason, GenerateRequest, GenerateResponse, Provider, StreamChunk};
 use super::run::RunState;
 use super::schema::json_schema_for;
+use super::snout::SnoutInner;
 
 /// A pending generation request bound to a runtime.
 pub struct Ai {
-    inner: Arc<AgenkitInner>,
+    inner: Arc<SnoutInner>,
     model: Option<ModelRef>,
     system: Option<String>,
     messages: Vec<Message>,
@@ -38,7 +38,7 @@ pub struct Ai {
 }
 
 impl Ai {
-    pub(crate) fn new(inner: Arc<AgenkitInner>) -> Self {
+    pub(crate) fn new(inner: Arc<SnoutInner>) -> Self {
         Self {
             inner,
             model: None,
@@ -131,19 +131,17 @@ impl Ai {
     }
 
     /// Resolve the effective model: explicit override, else the runtime default.
-    fn resolve_model(&self) -> AgenkitResult<ModelRef> {
+    fn resolve_model(&self) -> SnoutResult<ModelRef> {
         self.model
             .clone()
             .or_else(|| self.inner.default_model.clone())
-            .ok_or_else(|| {
-                AgenkitError::config("no model specified and no default model configured")
-            })
+            .ok_or_else(|| SnoutError::config("no model specified and no default model configured"))
     }
 
     fn build_request(
         &self,
         json_schema: Option<serde_json::Value>,
-    ) -> AgenkitResult<GenerateRequest> {
+    ) -> SnoutResult<GenerateRequest> {
         Ok(GenerateRequest {
             model: self.resolve_model()?,
             model_info: None,
@@ -164,22 +162,19 @@ impl Ai {
         self.tracer
             .as_ref()
             .map(|run| run.principal.clone())
-            .unwrap_or_else(super::agenkit::current_principal)
+            .unwrap_or_else(super::snout::current_principal)
     }
 
     /// Resolve the provider credential for this request (W6). The store may
     /// return a per-principal override (BYOK); `None` lets the provider fall back
     /// to its built-in credential.
-    async fn provider_context(
-        &self,
-        alias: &str,
-    ) -> AgenkitResult<super::provider::ProviderContext> {
+    async fn provider_context(&self, alias: &str) -> SnoutResult<super::provider::ProviderContext> {
         let principal = self.principal();
         let credential = self.inner.credentials.resolve(alias, &principal).await?;
         Ok(super::provider::ProviderContext::for_request(credential))
     }
 
-    async fn run(&self, json_schema: Option<serde_json::Value>) -> AgenkitResult<GenerateResponse> {
+    async fn run(&self, json_schema: Option<serde_json::Value>) -> SnoutResult<GenerateResponse> {
         let mut request = self.build_request(json_schema)?;
         self.inner.check_model_allowed(&request.model)?;
         let provider = self.inner.providers.resolve(&request.model)?;
@@ -200,7 +195,7 @@ impl Ai {
         let model = request.model.clone();
         let model_meta = request.model_info.clone();
 
-        // RFC-123 §4 — `agk.ai.model`, traced run or not; the step id
+        // RFC-123 §4 — `snout.ai.model`, traced run or not; the step id
         // is recorded once a tracer has minted it.
         let span = super::spans::model_span(&model, provider.id(), None);
 
@@ -220,7 +215,7 @@ impl Ai {
         };
 
         let step_id = run.next_step_id();
-        span.record("agk.ai.step_id", step_id.as_str());
+        span.record("snout.ai.step_id", step_id.as_str());
         let mut started = run
             .event(
                 events::AI_MODEL_REQUEST,
@@ -281,7 +276,7 @@ impl Ai {
 
     /// Evaluate the request's named questions without executing a tool or action.
     /// The request supplies the model and evidence. In a flow this uses its principal and trace.
-    pub async fn decide(self, request: DecisionRequest) -> AgenkitResult<DecisionResponse> {
+    pub async fn decide(self, request: DecisionRequest) -> SnoutResult<DecisionResponse> {
         request.validate()?;
         self.inner.check_model_allowed(&request.model)?;
         let provider = self.inner.providers.resolve(&request.model)?;
@@ -290,7 +285,7 @@ impl Ai {
         let span = super::spans::model_span(&model, provider.id(), None);
         let traced = self.tracer.as_ref().map(|run| {
             let step = run.next_step_id();
-            span.record("agk.ai.step_id", step.as_str());
+            span.record("snout.ai.step_id", step.as_str());
             let mut event = run
                 .event(
                     events::AI_MODEL_REQUEST,
@@ -346,12 +341,12 @@ impl Ai {
     }
 
     /// Generate plain text.
-    pub async fn generate_text(self) -> AgenkitResult<String> {
+    pub async fn generate_text(self) -> SnoutResult<String> {
         Ok(self.run(None).await?.text_output())
     }
 
     /// Generate text plus its token usage.
-    pub async fn generate_text_with_usage(self) -> AgenkitResult<(String, Option<Usage>)> {
+    pub async fn generate_text_with_usage(self) -> SnoutResult<(String, Option<Usage>)> {
         let response = self.run(None).await?;
         Ok((response.text_output(), response.usage))
     }
@@ -362,7 +357,7 @@ impl Ai {
     /// Uses the provider's native streaming when available; otherwise the
     /// runtime's one-shot fallback delivers the result as a single delta. The
     /// returned string is always the complete output.
-    pub async fn stream_text(self) -> AgenkitResult<String> {
+    pub async fn stream_text(self) -> SnoutResult<String> {
         Ok(self.run_streamed(None, false).await?.display_text())
     }
 
@@ -374,7 +369,7 @@ impl Ai {
         &self,
         json_schema: Option<serde_json::Value>,
         structured: bool,
-    ) -> AgenkitResult<GenerateResponse> {
+    ) -> SnoutResult<GenerateResponse> {
         let mut request = self.build_request(json_schema)?;
         self.inner.check_model_allowed(&request.model)?;
         let provider = self.inner.providers.resolve(&request.model)?;
@@ -395,7 +390,7 @@ impl Ai {
 
         let model_step = self.tracer.as_ref().map(|run| {
             let step_id = run.next_step_id();
-            span.record("agk.ai.step_id", step_id.as_str());
+            span.record("snout.ai.step_id", step_id.as_str());
             let mut started = run
                 .event(
                     events::AI_MODEL_REQUEST,
@@ -621,14 +616,14 @@ fn apply_structured_fallback(request: &mut GenerateRequest, provider: &dyn Provi
     });
 }
 
-/// Reclassify a provider error as [`AgenkitError::ContextOverflow`] when its
+/// Reclassify a provider error as [`SnoutError::ContextOverflow`] when its
 /// message matches a known "input too long" shape (W3), so callers and W7
 /// compaction can branch on the kind instead of an opaque provider error.
-pub(crate) fn reclassify_overflow(err: AgenkitError) -> AgenkitError {
-    if let AgenkitError::Provider { message, .. } = &err
+pub(crate) fn reclassify_overflow(err: SnoutError) -> SnoutError {
+    if let SnoutError::Provider { message, .. } = &err
         && super::overflow::is_context_overflow(message)
     {
-        return AgenkitError::context_overflow(message.clone());
+        return SnoutError::context_overflow(message.clone());
     }
     err
 }
@@ -697,12 +692,12 @@ impl<T: DeserializeOwned + JsonSchema> AiStructured<T> {
     }
 
     /// Generate and validate typed structured output.
-    pub async fn generate_structured(self) -> AgenkitResult<T> {
+    pub async fn generate_structured(self) -> SnoutResult<T> {
         Ok(self.generate_structured_with_usage().await?.0)
     }
 
     /// Generate typed structured output plus its token usage.
-    pub async fn generate_structured_with_usage(self) -> AgenkitResult<(T, Option<Usage>)> {
+    pub async fn generate_structured_with_usage(self) -> SnoutResult<(T, Option<Usage>)> {
         // The real JSON Schema for `T` — providers that support it constrain
         // generation; others fall back to JSON mode + a prompt instruction.
         let schema = json_schema_for::<T>();
@@ -713,11 +708,11 @@ impl<T: DeserializeOwned + JsonSchema> AiStructured<T> {
             .cloned()
             .or_else(|| serde_json::from_str(&response.text_output()).ok())
             .ok_or_else(|| {
-                AgenkitError::validation("model did not return JSON for a structured request")
+                SnoutError::validation("model did not return JSON for a structured request")
             })?;
 
         let output = serde_json::from_value(value).map_err(|err| {
-            AgenkitError::validation(format!("structured output did not match schema: {err}"))
+            SnoutError::validation(format!("structured output did not match schema: {err}"))
         })?;
         Ok((output, response.usage))
     }
@@ -730,7 +725,7 @@ impl<T: DeserializeOwned + JsonSchema> AiStructured<T> {
     /// so a client can render a progressively-completing object. Uses native
     /// streaming when the provider supports it; otherwise the result arrives as
     /// a single partial.
-    pub async fn stream_structured(self) -> AgenkitResult<T> {
+    pub async fn stream_structured(self) -> SnoutResult<T> {
         let schema = json_schema_for::<T>();
         let response = self.ai.run_streamed(Some(schema), true).await?;
 
@@ -739,11 +734,11 @@ impl<T: DeserializeOwned + JsonSchema> AiStructured<T> {
             .cloned()
             .or_else(|| serde_json::from_str(&response.display_text()).ok())
             .ok_or_else(|| {
-                AgenkitError::validation("model did not return JSON for a structured request")
+                SnoutError::validation("model did not return JSON for a structured request")
             })?;
 
         serde_json::from_value(value).map_err(|err| {
-            AgenkitError::validation(format!("structured output did not match schema: {err}"))
+            SnoutError::validation(format!("structured output did not match schema: {err}"))
         })
     }
 }
@@ -752,16 +747,16 @@ impl<T: DeserializeOwned + JsonSchema> AiStructured<T> {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use super::super::agenkit::Agenkit;
     use super::super::provider::{
         BoxFuture, BoxStream, GenerateRequest, GenerateResponse, MockProvider, Provider,
         ProviderCapabilities, ProviderContext, StreamChunk,
     };
+    use super::super::snout::Snout;
     use serde::Deserialize;
-    use snout_core::{AgenkitResult, ModelRef};
+    use snout_core::{ModelRef, SnoutResult};
 
-    fn runtime(provider: MockProvider) -> Agenkit {
-        Agenkit::builder()
+    fn runtime(provider: MockProvider) -> Snout {
+        Snout::builder()
             .provider(provider)
             .default_model(ModelRef::new("local/default"))
             .build()
@@ -800,7 +795,7 @@ mod tests {
             &'a self,
             request: GenerateRequest,
             _cx: &'a ProviderContext,
-        ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>> {
+        ) -> BoxFuture<'a, SnoutResult<GenerateResponse>> {
             *self.last_system.lock().unwrap() = request.system.clone();
             let structured = request.json_schema.is_some();
             Box::pin(async move {
@@ -816,7 +811,7 @@ mod tests {
             &'a self,
             request: GenerateRequest,
             _cx: &'a ProviderContext,
-        ) -> BoxStream<'a, AgenkitResult<StreamChunk>> {
+        ) -> BoxStream<'a, SnoutResult<StreamChunk>> {
             assert!(
                 !self.panic_on_stream,
                 "runtime must not call generate_stream when streaming is unsupported"
@@ -825,8 +820,8 @@ mod tests {
         }
     }
 
-    fn probe_runtime(provider: ProbeProvider) -> Agenkit {
-        Agenkit::builder()
+    fn probe_runtime(provider: ProbeProvider) -> Snout {
+        Snout::builder()
             .provider(provider)
             .default_model(ModelRef::new("probe/default"))
             .build()
@@ -835,10 +830,10 @@ mod tests {
 
     #[tokio::test]
     async fn generate_text_uses_default_model() {
-        let agenkit = runtime(
+        let snout = runtime(
             MockProvider::new("local").on_prompt_text("uploads", "uploads use presigned URLs"),
         );
-        let answer = agenkit
+        let answer = snout
             .ai()
             .prompt("how do uploads work?")
             .generate_text()
@@ -855,11 +850,11 @@ mod tests {
 
     #[tokio::test]
     async fn generate_structured_validates_into_type() {
-        let agenkit = runtime(
+        let snout = runtime(
             MockProvider::new("local")
                 .default_structured(serde_json::json!({"title": "Uploads", "words": 12})),
         );
-        let summary: Summary = agenkit
+        let summary: Summary = snout
             .ai()
             .prompt("summarize the uploads doc")
             .schema::<Summary>()
@@ -877,9 +872,9 @@ mod tests {
 
     #[tokio::test]
     async fn structured_shape_mismatch_is_validation_error() {
-        let agenkit =
+        let snout =
             runtime(MockProvider::new("local").default_structured(serde_json::json!({"title": 7})));
-        let result = agenkit
+        let result = snout
             .ai()
             .prompt("x")
             .schema::<Summary>()
@@ -890,11 +885,11 @@ mod tests {
 
     #[tokio::test]
     async fn missing_model_is_config_error() {
-        let agenkit = Agenkit::builder()
+        let snout = Snout::builder()
             .provider(MockProvider::new("local"))
             .build()
             .unwrap();
-        let result = agenkit.ai().prompt("x").generate_text().await;
+        let result = snout.ai().prompt("x").generate_text().await;
         assert_eq!(result.unwrap_err().kind(), "config");
     }
 
@@ -908,8 +903,8 @@ mod tests {
             tools: true,
         });
         let seen = provider.last_system.clone();
-        let agenkit = probe_runtime(provider);
-        let _: Summary = agenkit
+        let snout = probe_runtime(provider);
+        let _: Summary = snout
             .ai()
             .prompt("summarize")
             .schema::<Summary>()
@@ -929,8 +924,8 @@ mod tests {
         // so the runtime must not inject a fallback instruction.
         let provider = ProbeProvider::new(ProviderCapabilities::all());
         let seen = provider.last_system.clone();
-        let agenkit = probe_runtime(provider);
-        let _: Summary = agenkit
+        let snout = probe_runtime(provider);
+        let _: Summary = snout
             .ai()
             .system("be terse")
             .prompt("summarize")
@@ -951,8 +946,8 @@ mod tests {
             tools: true,
         });
         provider.panic_on_stream = true; // fails the test if generate_stream is hit
-        let agenkit = probe_runtime(provider);
-        let text = agenkit.ai().prompt("hi").stream_text().await.unwrap();
+        let snout = probe_runtime(provider);
+        let text = snout.ai().prompt("hi").stream_text().await.unwrap();
         assert_eq!(text, "plain");
     }
 
@@ -977,9 +972,9 @@ mod tests {
             &'a self,
             _request: GenerateRequest,
             _cx: &'a ProviderContext,
-        ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>> {
+        ) -> BoxFuture<'a, SnoutResult<GenerateResponse>> {
             Box::pin(async {
-                Err(snout_core::AgenkitError::provider(
+                Err(snout_core::SnoutError::provider(
                     "This model's maximum context length is 8192 tokens, however you requested 9000",
                 ))
             })
@@ -989,21 +984,21 @@ mod tests {
             &'a self,
             request: GenerateRequest,
             _cx: &'a ProviderContext,
-        ) -> BoxStream<'a, AgenkitResult<StreamChunk>> {
+        ) -> BoxStream<'a, SnoutResult<StreamChunk>> {
             super::super::provider::fallback_stream(self, request, _cx)
         }
     }
 
     #[tokio::test]
     async fn provider_overflow_is_reclassified_unary_and_streamed() {
-        let agenkit = Agenkit::builder()
+        let snout = Snout::builder()
             .provider(OverflowProvider)
             .default_model(ModelRef::new("overflow/x"))
             .build()
             .unwrap();
-        let unary = agenkit.ai().prompt("x").generate_text().await.unwrap_err();
+        let unary = snout.ai().prompt("x").generate_text().await.unwrap_err();
         assert_eq!(unary.kind(), "context_overflow");
-        let streamed = agenkit.ai().prompt("x").stream_text().await.unwrap_err();
+        let streamed = snout.ai().prompt("x").stream_text().await.unwrap_err();
         assert_eq!(streamed.kind(), "context_overflow");
     }
 }

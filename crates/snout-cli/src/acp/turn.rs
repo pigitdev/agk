@@ -12,7 +12,7 @@ use crate::supervisor::LiveRun;
 
 use super::{approvals::Approval, rpc};
 
-pub(super) const STEER_NOTIFICATION: &str = "_io.github.pigitdev.agk/session/steered";
+pub(super) const STEER_NOTIFICATION: &str = "_io.github.pigitdev.snout/session/steered";
 
 pub(super) struct Turn {
     pub session_id: String,
@@ -117,7 +117,7 @@ impl Turn {
     pub fn permission(&mut self, approval: Approval) -> (Option<Value>, Value) {
         self.permission_sequence += 1;
         let request_id = format!(
-            "agk-permission-{}-{}",
+            "snout-permission-{}-{}",
             self.sequence, self.permission_sequence
         );
         let pending = approval

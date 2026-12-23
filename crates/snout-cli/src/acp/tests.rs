@@ -3,7 +3,7 @@ use std::path::Path;
 use crate::acp::turn;
 use crate::settings::SessionSettings;
 use clap::Parser;
-use snout::prelude::{Agenkit, ModelRef};
+use snout::prelude::{ModelRef, Snout};
 use snout::server::MockProvider;
 
 use super::*;
@@ -16,7 +16,7 @@ struct TestArgs {
 
 async fn tool_agent(dir: &Path) -> (Agent, String) {
     let transcript = dir.join("sessions");
-    let builder = Agenkit::builder()
+    let builder = Snout::builder()
         .provider(
             MockProvider::new("local")
                 .on_prompt_tool(
@@ -470,7 +470,7 @@ async fn replay_uses_the_live_invocation_ids_and_keeps_tool_events_in_turn_order
             .as_str()
             .unwrap()
             .to_owned();
-        assert!(id.starts_with("agk-"));
+        assert!(id.starts_with("snout-"));
         assert!(!ids.contains(&id));
         ids.push(id);
         turn.permission_result(
@@ -566,7 +566,7 @@ async fn usage_updates_include_turn_and_session_totals_and_replay_the_latest_sna
     let provider = MockProvider::new("local")
         .default_text("answer".repeat(6_666))
         .with_usage(Usage::new(10, 5).with_cache(6, 2));
-    let builder = Agenkit::builder()
+    let builder = Snout::builder()
         .model_registry(registry)
         .provider(provider)
         .default_model(ModelRef::new(model));
@@ -707,7 +707,7 @@ async fn image_prompts_reach_vision_models_and_survive_a_switch_to_text() {
 
     use snout::server::{BoxFuture, GenerateRequest, GenerateResponse, Provider, ProviderContext};
     use snout::server::{ModelInfo, ModelRegistry};
-    use snout_core::{AgenkitResult, ContentPart};
+    use snout_core::{ContentPart, SnoutResult};
 
     struct RecordingProvider(Arc<Mutex<Vec<GenerateRequest>>>);
 
@@ -720,7 +720,7 @@ async fn image_prompts_reach_vision_models_and_survive_a_switch_to_text() {
             &'a self,
             request: GenerateRequest,
             _context: &'a ProviderContext,
-        ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>> {
+        ) -> BoxFuture<'a, SnoutResult<GenerateResponse>> {
             self.0.lock().unwrap().push(request);
             Box::pin(async { Ok(GenerateResponse::text("fixture answer")) })
         }
@@ -742,7 +742,7 @@ async fn image_prompts_reach_vision_models_and_survive_a_switch_to_text() {
             .unwrap();
     }
     let requests = Arc::new(Mutex::new(Vec::new()));
-    let builder = Agenkit::builder()
+    let builder = Snout::builder()
         .model_registry(registry.clone())
         .provider(RecordingProvider(requests.clone()))
         .default_model(ModelRef::new(vision));
@@ -1178,7 +1178,7 @@ Verify plan drafting over ACP.
 ```js
 await group("A", [task(1, "local/default", "low")])
 ```"#;
-    let builder = Agenkit::builder()
+    let builder = Snout::builder()
         .provider(MockProvider::new("local").default_text(drafted_reply))
         .default_model(ModelRef::new("local/default"));
     let runner =
@@ -1320,7 +1320,7 @@ async fn a_goal_carries_the_turn_on_until_it_holds_then_clears_and_replays() {
             json!({"verdict":"not_yet","reason":"No file yet","next":"Write notes.txt."}),
         )
         .default_text("Wrote it.");
-    let builder = Agenkit::builder()
+    let builder = Snout::builder()
         .provider(provider)
         .default_model(ModelRef::new("local/default"));
     let runner = FrameworkRunner::from_builder_with_repo_tools_and_session_root(
@@ -1765,7 +1765,7 @@ async fn agent_on(
     provider: MockProvider,
     defaults: snout_agent::config::PlanConfigSection,
 ) -> (Agent, String) {
-    let builder = Agenkit::builder()
+    let builder = Snout::builder()
         .provider(provider)
         .default_model(ModelRef::new("local/default"));
     let runner =

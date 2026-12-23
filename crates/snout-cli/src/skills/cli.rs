@@ -7,7 +7,7 @@ use snout_skills::{
     LoadedSkill, Severity, SkillDiagnostic, SkillLimits, SkillLoader, load_skill_dir,
 };
 
-pub const JSON_SCHEMA_TAG: &str = "agenkitty-skills/v1";
+pub const JSON_SCHEMA_TAG: &str = "snout-skills/v1";
 
 #[derive(Debug, Args)]
 pub struct SkillsArgs {

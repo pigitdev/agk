@@ -6,15 +6,15 @@
 //! consumes events exposed by the host transport.
 
 pub use crate::server::{
-    Agenkit, AgenkitBuilder, AgentThreadHandle, Ai, AiAgent, AiAgentBuilder, AiEmbedder,
-    AiFlowContext, AiRetriever, AiTool, AiToolContext, BoxFuture, EmbedContext, Flow, MockProvider,
-    Provider, RetrievalContext,
+    AgentThreadHandle, Ai, AiAgent, AiAgentBuilder, AiEmbedder, AiFlowContext, AiRetriever, AiTool,
+    AiToolContext, BoxFuture, EmbedContext, Flow, MockProvider, Provider, RetrievalContext, Snout,
+    SnoutBuilder,
 };
 
 pub use snout_core::{
-    AgenkitError, AgenkitResult, Content, ContentPart, EmbedderDescriptor, FlowStreamEvent,
-    Message, ModelRef, ParallelJoin, RetrievalQuery, RetrievalSet, RetrieverDescriptor, Role,
-    SchemaRef, StreamMode, ToolDescriptor,
+    Content, ContentPart, EmbedderDescriptor, FlowStreamEvent, Message, ModelRef, ParallelJoin,
+    RetrievalQuery, RetrievalSet, RetrieverDescriptor, Role, SchemaRef, SnoutError, SnoutResult,
+    StreamMode, ToolDescriptor,
 };
 
 /// `schemars::JsonSchema` — derive it on structured-output types so the runtime

@@ -6,7 +6,7 @@ use std::process::{ExitStatus, Stdio};
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::oneshot;
 
@@ -21,7 +21,7 @@ pub(super) async fn run_cell(
     host: &CodeCellHost,
     source: String,
     broker: &CodeModeBroker,
-) -> AgenkitResult<String> {
+) -> SnoutResult<String> {
     // The cell needs nothing from this process's environment, so it gets none.
     let mut child = tokio::process::Command::new(&host.program)
         .args(&host.args)
@@ -32,13 +32,13 @@ pub(super) async fn run_cell(
         .kill_on_drop(true)
         .spawn()
         .map_err(|error| {
-            AgenkitError::config(format!("Code Mode could not start its cell: {error}"))
+            SnoutError::config(format!("Code Mode could not start its cell: {error}"))
         })?;
     let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
-        return Err(AgenkitError::internal("Code Mode cell has no pipes"));
+        return Err(SnoutError::internal("Code Mode cell has no pipes"));
     };
     match drive(output, input, broker, source).await {
-        Ok(result) => result.map_err(AgenkitError::validation),
+        Ok(result) => result.map_err(SnoutError::validation),
         Err(_) => Err(cell_stopped(child.wait().await.ok())),
     }
 }
@@ -95,7 +95,7 @@ where
 }
 
 /// Why a cell stopped before it reported a result.
-fn cell_stopped(status: Option<ExitStatus>) -> AgenkitError {
+fn cell_stopped(status: Option<ExitStatus>) -> SnoutError {
     #[cfg(unix)]
     if let Some(signal) = status
         .as_ref()
@@ -103,7 +103,7 @@ fn cell_stopped(status: Option<ExitStatus>) -> AgenkitError {
     {
         // SIGKILL from outside the agent: on Linux, the kernel's OOM killer.
         const SIGKILL: i32 = 9;
-        return AgenkitError::validation(if signal == SIGKILL {
+        return SnoutError::validation(if signal == SIGKILL {
             "Code Mode cell was killed by the system, most likely for running out of memory. \
              Use less memory in the script."
                 .to_owned()
@@ -111,7 +111,7 @@ fn cell_stopped(status: Option<ExitStatus>) -> AgenkitError {
             format!("Code Mode cell was stopped by signal {signal}")
         });
     }
-    AgenkitError::validation(match status {
+    SnoutError::validation(match status {
         Some(status) => format!("Code Mode cell stopped before it finished ({status})"),
         None => "Code Mode cell stopped before it finished".to_owned(),
     })

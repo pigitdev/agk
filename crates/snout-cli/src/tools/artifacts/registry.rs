@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use snout::server::AgenkitBuilder;
+use snout::server::SnoutBuilder;
 
 use super::common::ArtifactRuntime;
 use super::delete::{ARTIFACT_DELETE_TOOL_ID, ArtifactDeleteTool};
@@ -17,9 +17,9 @@ use super::write::{ARTIFACT_WRITE_TOOL_ID, ArtifactWriteTool};
 
 /// Register all five model-facing artifact tools against one runtime.
 pub fn register_artifact_tools(
-    builder: AgenkitBuilder,
+    builder: SnoutBuilder,
     runtime: Arc<ArtifactRuntime>,
-) -> AgenkitBuilder {
+) -> SnoutBuilder {
     builder
         .tool(ArtifactWriteTool::new(runtime.clone()))
         .tool(ArtifactReadTool::new(runtime.clone()))

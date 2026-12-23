@@ -25,7 +25,7 @@ use reqwest::StatusCode;
 use reqwest::header::{HeaderName, LOCATION};
 use reqwest::redirect::Policy;
 use snout::server::{BoxFuture, Principal, SecretString};
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 use url::Url;
 
 use super::error::{NetError, NetResult};
@@ -288,12 +288,12 @@ impl GuardedHttp {
         principal: &Principal,
         tool_id: &str,
         origin_host: &str,
-    ) -> AgenkitResult<Vec<(HeaderName, SecretString)>> {
+    ) -> SnoutResult<Vec<(HeaderName, SecretString)>> {
         let runtime = match (&self.secret_runtime, requested.is_empty()) {
             (_, true) => return Ok(Vec::new()),
             (Some(runtime), false) => runtime,
             (None, false) => {
-                return Err(AgenkitError::tool_policy(
+                return Err(SnoutError::tool_policy(
                     "network secret handles are not configured for this runtime",
                 ));
             }

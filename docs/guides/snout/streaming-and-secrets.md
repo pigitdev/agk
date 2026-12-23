@@ -44,10 +44,10 @@ tool args, retrieved content, credentials) stays redacted regardless.
 ```rust
 // Author opens the ceiling on the flow:
 #[ai_flow(public, reasoning, stream = "output_deltas")]
-async fn answer(input: Question, ctx: AiFlowContext) -> AgenkitResult<String> { … }
+async fn answer(input: Question, ctx: AiFlowContext) -> SnoutResult<String> { … }
 
 fn answer_stream(
-    runtime: &Agenkit,
+    runtime: &Snout,
     input: Question,
     show_thinking: bool,
 ) -> Result<PublicFlowStream, PublicFlowError> {
@@ -88,7 +88,7 @@ Declare the cap in the attribute (or `Flow::stream_mode`):
 
 ```rust
 #[ai_flow(public, stream = "progress")]   // or "final_only" / "output_deltas" / "debug_safe"
-async fn summarize(input: SummarizeInput, ctx: AiFlowContext) -> AgenkitResult<Summary> { … }
+async fn summarize(input: SummarizeInput, ctx: AiFlowContext) -> SnoutResult<Summary> { … }
 ```
 
 ## Streaming a flow
@@ -100,7 +100,7 @@ The host forwards the resulting `FlowStreamEvent`s through its chosen transport.
 ```rust
 use futures::StreamExt;
 
-let mut events = agenkit.flow(Summarize).input(input).stream()?;
+let mut events = snout.flow(Summarize).input(input).stream()?;
 while let Some(event) = events.next().await {
     let event = event?;
     // Forward the event through the host transport.
@@ -115,7 +115,7 @@ untrusted client:
 
 ```rust
 let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-let _final = agenkit.flow(Summarize).input(input).stream_into(tx).await?; // rx yields raw FlowStreamEvents
+let _final = snout.flow(Summarize).input(input).stream_into(tx).await?; // rx yields raw FlowStreamEvents
 ```
 
 ## Errors never leak internals
@@ -128,7 +128,7 @@ config, budget, cancellation, reducer errors) to a **stable kind only** —
 `FlowFailed { error_kind }`, never the message.
 
 ```rust
-async fn summarize(runtime: &Agenkit, input: In) -> Result<Out, PublicFlowError> {
+async fn summarize(runtime: &Snout, input: In) -> Result<Out, PublicFlowError> {
     runtime.flow(Summarize).input(input).run().await
         .map_err(|error| PublicFlowError::from(&error))
 }

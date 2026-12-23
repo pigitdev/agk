@@ -5,9 +5,9 @@
 mod common;
 
 use common::block_on;
-use snout::server::{Agenkit, AiFlowContext, Flow, MockProvider, with_principal};
+use snout::server::{AiFlowContext, Flow, MockProvider, Snout, with_principal};
 use snout::server::{AuthUser, Principal};
-use snout_core::{AgenkitResult, ModelRef};
+use snout_core::{ModelRef, SnoutResult};
 
 fn whoami_principal(ctx: &AiFlowContext) -> String {
     ctx.principal()
@@ -16,11 +16,11 @@ fn whoami_principal(ctx: &AiFlowContext) -> String {
         .unwrap_or_else(|| "anon".to_string())
 }
 
-async fn whoami(_input: (), ctx: AiFlowContext) -> AgenkitResult<String> {
+async fn whoami(_input: (), ctx: AiFlowContext) -> SnoutResult<String> {
     Ok(whoami_principal(&ctx))
 }
 
-async fn whoami_in_branch(_input: (), ctx: AiFlowContext) -> AgenkitResult<String> {
+async fn whoami_in_branch(_input: (), ctx: AiFlowContext) -> SnoutResult<String> {
     let branch_ctx = ctx.clone();
     let results = ctx
         .parallel::<String>("who")
@@ -30,8 +30,8 @@ async fn whoami_in_branch(_input: (), ctx: AiFlowContext) -> AgenkitResult<Strin
     Ok(results[0].clone())
 }
 
-fn runtime() -> Agenkit {
-    Agenkit::builder()
+fn runtime() -> Snout {
+    Snout::builder()
         .provider(MockProvider::new("local"))
         .default_model(ModelRef::new("local/default"))
         .flow(Flow::new("whoami", whoami).public())
@@ -46,23 +46,23 @@ fn alice() -> Principal {
 
 #[test]
 fn explicit_principal_flows_into_the_flow() {
-    let agenkit = runtime();
-    let id: String = block_on(agenkit.flow("whoami").principal(alice()).run()).unwrap();
+    let snout = runtime();
+    let id: String = block_on(snout.flow("whoami").principal(alice()).run()).unwrap();
     assert_eq!(id, "alice");
 }
 
 #[test]
 fn anonymous_when_no_principal() {
-    let agenkit = runtime();
-    let id: String = block_on(agenkit.flow("whoami").run()).unwrap();
+    let snout = runtime();
+    let id: String = block_on(snout.flow("whoami").run()).unwrap();
     assert_eq!(id, "anon");
 }
 
 #[test]
 fn scoped_principal_is_picked_up_by_run_flow() {
-    let agenkit = runtime();
+    let snout = runtime();
     let id: String = block_on(with_principal(alice(), async {
-        agenkit.flow("whoami").run::<String>().await
+        snout.flow("whoami").run::<String>().await
     }))
     .unwrap();
     assert_eq!(id, "alice");
@@ -70,7 +70,7 @@ fn scoped_principal_is_picked_up_by_run_flow() {
 
 #[test]
 fn principal_flows_into_a_parallel_branch() {
-    let agenkit = runtime();
-    let id: String = block_on(agenkit.flow("whoami_in_branch").principal(alice()).run()).unwrap();
+    let snout = runtime();
+    let id: String = block_on(snout.flow("whoami_in_branch").principal(alice()).run()).unwrap();
     assert_eq!(id, "alice");
 }

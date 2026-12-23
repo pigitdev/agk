@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use serde_json::{Map, Value};
 use snout::server::session::ThreadId;
 use snout_agent::config::SkillsConfigSection;
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 use snout_skills::{LoadedSkill, SkillCatalog, SkillError, SkillLimits, SkillLoader};
 
 /// Caller identity resolved from a runtime-injected `context_token`.
@@ -77,7 +77,7 @@ impl SkillRuntime {
         // Observability per RFC-069: counts only — never names, descriptions,
         // or paths beyond the project root already in scope.
         tracing::info!(
-            target: "agk.log",
+            target: "snout.log",
             skills = catalog.len(),
             shadowed = catalog.shadowed().len(),
             diagnostics = catalog.diagnostics().len(),
@@ -176,7 +176,7 @@ impl SkillRuntime {
     /// (RFC-118 recipe): the child shares the catalog snapshot, starts with
     /// fresh activations, and sees `narrow ∩ parent`. Widening — naming a
     /// skill the parent cannot see — is a loud error, never a silent clamp.
-    pub fn fork(&self, narrow: Option<&BTreeSet<String>>) -> AgenkitResult<SkillRuntime> {
+    pub fn fork(&self, narrow: Option<&BTreeSet<String>>) -> SnoutResult<SkillRuntime> {
         let catalog = self.catalog();
         let child_visible = match narrow {
             None => self.visible.clone(),
@@ -184,7 +184,7 @@ impl SkillRuntime {
                 for name in requested {
                     let parent_has = self.runtime_visible(name) && catalog.get(name).is_some();
                     if !parent_has {
-                        return Err(AgenkitError::validation(format!(
+                        return Err(SnoutError::validation(format!(
                             "skill view may only narrow: `{name}` is not visible to the parent"
                         )));
                     }
@@ -219,10 +219,10 @@ impl SkillRuntime {
     }
 
     /// Consume the context behind a token. A token is single-use.
-    pub fn take_context(&self, token: &str) -> AgenkitResult<CurrentSkillContext> {
+    pub fn take_context(&self, token: &str) -> SnoutResult<CurrentSkillContext> {
         let mut contexts = self.contexts.lock().map_err(lock_err)?;
         contexts.remove(token).ok_or_else(|| {
-            AgenkitError::validation("skill tool called without an active skill context")
+            SnoutError::validation("skill tool called without an active skill context")
         })
     }
 
@@ -261,19 +261,19 @@ pub fn limits_from_config(section: &SkillsConfigSection) -> SkillLimits {
     }
 }
 
-/// Map a loader error onto the Agenkit error taxonomy, kind for kind.
-pub(crate) fn map_skill_error(err: SkillError) -> AgenkitError {
+/// Map a loader error onto the Snout error taxonomy, kind for kind.
+pub(crate) fn map_skill_error(err: SkillError) -> SnoutError {
     let message = err.to_string();
     match err.kind() {
-        "not_found" => AgenkitError::not_found(message),
-        "tool_policy" => AgenkitError::tool_policy(message),
-        "validation" => AgenkitError::validation(message),
-        _ => AgenkitError::internal(message),
+        "not_found" => SnoutError::not_found(message),
+        "tool_policy" => SnoutError::tool_policy(message),
+        "validation" => SnoutError::validation(message),
+        _ => SnoutError::internal(message),
     }
 }
 
-fn lock_err<T>(_: std::sync::PoisonError<T>) -> AgenkitError {
-    AgenkitError::internal("skill runtime lock poisoned")
+fn lock_err<T>(_: std::sync::PoisonError<T>) -> SnoutError {
+    SnoutError::internal("skill runtime lock poisoned")
 }
 
 #[cfg(test)]

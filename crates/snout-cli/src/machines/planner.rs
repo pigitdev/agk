@@ -225,7 +225,7 @@ mod tests {
         SshCommandOutput {
             status_code: Some(0),
             stdout: format!(
-                "AGK_CHECK_BEGIN\n\
+                "SNOUT_CHECK_BEGIN\n\
                  OS=Ubuntu 24.04.1 LTS\n\
                  UNAME=Linux 6.8.0\n\
                  CORES={cores}\n\
@@ -240,7 +240,7 @@ mod tests {
                  TOOL=ast-grep|{ag}\n\
                  TOOL=sh|found|\n\
                  SUDO=no\n\
-                 AGK_CHECK_END\n"
+                 SNOUT_CHECK_END\n"
             ),
             stderr: String::new(),
             elapsed: Duration::from_millis(200),

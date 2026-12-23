@@ -13,7 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use snout::server::{AiTool, AiToolContext, BoxFuture};
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 
 use super::common::{
     canonical_root, clamp_limit, normalize_slashes, reject_secret_path, relative_display_path,
@@ -31,7 +31,7 @@ pub struct FsSearchTool {
 }
 
 impl FsSearchTool {
-    pub fn new(root: impl AsRef<Path>) -> AgenkitResult<Self> {
+    pub fn new(root: impl AsRef<Path>) -> SnoutResult<Self> {
         Ok(Self {
             root: canonical_root(root.as_ref())?,
             rg_binary: "rg".to_string(),
@@ -43,7 +43,7 @@ impl FsSearchTool {
         self
     }
 
-    pub fn run(&self, input: FsSearchInput) -> AgenkitResult<FsSearchOutput> {
+    pub fn run(&self, input: FsSearchInput) -> SnoutResult<FsSearchOutput> {
         let options = SearchOptions::from_input(input)?;
         match self.run_with_rg(&options) {
             Ok(output) => Ok(output),
@@ -79,21 +79,21 @@ impl FsSearchTool {
                 return Err(SearchError::RipgrepMissing);
             }
             Err(err) => {
-                return Err(SearchError::Other(AgenkitError::config(format!(
+                return Err(SearchError::Other(SnoutError::config(format!(
                     "spawn `{}`: {err}",
                     self.rg_binary
                 ))));
             }
         };
         let stdout = child.stdout.take().ok_or_else(|| {
-            SearchError::Other(AgenkitError::internal("rg stdout was not captured"))
+            SearchError::Other(SnoutError::internal("rg stdout was not captured"))
         })?;
         let mut hits = Vec::new();
         let mut truncated = false;
 
         for line in BufReader::new(stdout).lines() {
             let line = line.map_err(|err| {
-                SearchError::Other(AgenkitError::internal(format!("read rg output: {err}")))
+                SearchError::Other(SnoutError::internal(format!("read rg output: {err}")))
             })?;
             let Some(hit) = parse_rg_json_line(&line).map_err(SearchError::Other)? else {
                 continue;
@@ -109,18 +109,18 @@ impl FsSearchTool {
         }
 
         let status = child.wait().map_err(|err| {
-            SearchError::Other(AgenkitError::internal(format!("wait for rg: {err}")))
+            SearchError::Other(SnoutError::internal(format!("wait for rg: {err}")))
         })?;
         if !truncated && !status.success() {
             match status.code() {
                 Some(1) => {}
                 Some(code) => {
-                    return Err(SearchError::Other(AgenkitError::internal(format!(
+                    return Err(SearchError::Other(SnoutError::internal(format!(
                         "rg failed with status {code}"
                     ))));
                 }
                 None => {
-                    return Err(SearchError::Other(AgenkitError::internal(
+                    return Err(SearchError::Other(SnoutError::internal(
                         "rg terminated by signal",
                     )));
                 }
@@ -134,7 +134,7 @@ impl FsSearchTool {
         })
     }
 
-    fn run_with_rust_fallback(&self, options: &SearchOptions) -> AgenkitResult<FsSearchOutput> {
+    fn run_with_rust_fallback(&self, options: &SearchOptions) -> SnoutResult<FsSearchOutput> {
         let mut hits = Vec::new();
         let mut truncated = false;
         let mut matcher_builder = RegexMatcherBuilder::new();
@@ -143,7 +143,7 @@ impl FsSearchTool {
             .fixed_strings(options.fixed_strings);
         let matcher = matcher_builder
             .build(&options.query)
-            .map_err(|err| AgenkitError::validation(format!("fs.search pattern: {err}")))?;
+            .map_err(|err| SnoutError::validation(format!("fs.search pattern: {err}")))?;
 
         let mut walker = WalkBuilder::new(&self.root);
         walker.standard_filters(true);
@@ -151,11 +151,11 @@ impl FsSearchTool {
             let mut overrides = OverrideBuilder::new(&self.root);
             overrides
                 .add(glob)
-                .map_err(|err| AgenkitError::validation(format!("fs.search glob: {err}")))?;
+                .map_err(|err| SnoutError::validation(format!("fs.search glob: {err}")))?;
             walker.overrides(
                 overrides
                     .build()
-                    .map_err(|err| AgenkitError::validation(format!("fs.search glob: {err}")))?,
+                    .map_err(|err| SnoutError::validation(format!("fs.search glob: {err}")))?,
             );
         }
 
@@ -165,7 +165,7 @@ impl FsSearchTool {
 
         for entry in walker.build() {
             let entry =
-                entry.map_err(|err| AgenkitError::internal(format!("walk repository: {err}")))?;
+                entry.map_err(|err| SnoutError::internal(format!("walk repository: {err}")))?;
             if !is_regular_file(&entry) {
                 continue;
             }
@@ -200,7 +200,7 @@ impl FsSearchTool {
                     }),
                 )
                 .map_err(|err| {
-                    AgenkitError::internal(format!("search `{}`: {err}", path.display()))
+                    SnoutError::internal(format!("search `{}`: {err}", path.display()))
                 })?;
             if truncated {
                 break;
@@ -231,7 +231,7 @@ impl AiTool for FsSearchTool {
         &self,
         input: Self::Input,
         _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { self.run(input) })
     }
 }
@@ -281,12 +281,10 @@ struct SearchOptions {
 }
 
 impl SearchOptions {
-    fn from_input(input: FsSearchInput) -> AgenkitResult<Self> {
+    fn from_input(input: FsSearchInput) -> SnoutResult<Self> {
         let query = input.query.trim().to_string();
         if query.is_empty() {
-            return Err(AgenkitError::validation(
-                "fs.search query must not be empty",
-            ));
+            return Err(SnoutError::validation("fs.search query must not be empty"));
         }
         Ok(Self {
             query,
@@ -300,32 +298,32 @@ impl SearchOptions {
 
 enum SearchError {
     RipgrepMissing,
-    Other(AgenkitError),
+    Other(SnoutError),
 }
 
-fn parse_rg_json_line(line: &str) -> AgenkitResult<Option<FsSearchHit>> {
+fn parse_rg_json_line(line: &str) -> SnoutResult<Option<FsSearchHit>> {
     let value: Value = serde_json::from_str(line)
-        .map_err(|err| AgenkitError::internal(format!("parse rg json: {err}")))?;
+        .map_err(|err| SnoutError::internal(format!("parse rg json: {err}")))?;
     if value.get("type").and_then(Value::as_str) != Some("match") {
         return Ok(None);
     }
     let data = value
         .get("data")
-        .ok_or_else(|| AgenkitError::internal("rg match event missing data"))?;
+        .ok_or_else(|| SnoutError::internal("rg match event missing data"))?;
     let path = data
         .get("path")
         .and_then(|path| path.get("text"))
         .and_then(Value::as_str)
-        .ok_or_else(|| AgenkitError::internal("rg match event missing text path"))?;
+        .ok_or_else(|| SnoutError::internal("rg match event missing text path"))?;
     let line_number = data
         .get("line_number")
         .and_then(Value::as_u64)
-        .ok_or_else(|| AgenkitError::internal("rg match event missing line number"))?;
+        .ok_or_else(|| SnoutError::internal("rg match event missing line number"))?;
     let line_text = data
         .get("lines")
         .and_then(|lines| lines.get("text"))
         .and_then(Value::as_str)
-        .ok_or_else(|| AgenkitError::internal("rg match event missing line text"))?;
+        .ok_or_else(|| SnoutError::internal("rg match event missing line text"))?;
     let column = data
         .get("submatches")
         .and_then(Value::as_array)
@@ -424,7 +422,7 @@ mod tests {
         fs::write(dir.path().join("lib.rs"), "fn fallback_symbol() {}\n").unwrap();
         let tool = FsSearchTool::new(dir.path())
             .unwrap()
-            .with_rg_binary("agenkitty-rg-missing");
+            .with_rg_binary("snout-rg-missing");
 
         let output = tool
             .run(FsSearchInput {
@@ -447,7 +445,7 @@ mod tests {
         fs::write(dir.path().join(".envrc"), "TOKEN=secret\n").unwrap();
         let tool = FsSearchTool::new(dir.path())
             .unwrap()
-            .with_rg_binary("agenkitty-rg-missing");
+            .with_rg_binary("snout-rg-missing");
 
         let output = tool
             .run(FsSearchInput {
@@ -469,7 +467,7 @@ mod tests {
         fs::write(dir.path().join("lib.rs"), "fn fallback_symbol() {}\n").unwrap();
         let tool = FsSearchTool::new(dir.path())
             .unwrap()
-            .with_rg_binary("agenkitty-rg-missing");
+            .with_rg_binary("snout-rg-missing");
 
         let output = tool
             .run(FsSearchInput {
@@ -493,7 +491,7 @@ mod tests {
         fs::write(dir.path().join("lib.rs"), "fn fallback_symbol() {}\n").unwrap();
         let tool = FsSearchTool::new(dir.path())
             .unwrap()
-            .with_rg_binary("agenkitty-rg-missing");
+            .with_rg_binary("snout-rg-missing");
 
         let err = tool
             .run(FsSearchInput {

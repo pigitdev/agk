@@ -21,7 +21,7 @@ use snout_core::{SessionUsage, Usage};
 use crate::sessions::{SessionHost, SessionListFilter};
 use crate::tools::session::{SessionEventFilter, redact_text};
 
-pub(super) const USAGE_SUMMARY_REQUEST: &str = "_io.github.pigitdev.agk/usage/summary";
+pub(super) const USAGE_SUMMARY_REQUEST: &str = "_io.github.pigitdev.snout/usage/summary";
 
 const DAY_MS: u64 = 86_400_000;
 
@@ -52,7 +52,7 @@ pub(super) async fn summary(
     project: Option<String>,
     since_ms: u64,
     now_ms: u64,
-) -> snout_core::AgenkitResult<Value> {
+) -> snout_core::SnoutResult<Value> {
     let mut identities = Vec::new();
     for host in hosts {
         // Every workspace's: a thread that worked for a session may have
@@ -119,7 +119,7 @@ async fn usage_days(
     host: &SessionHost,
     thread: &str,
     since_ms: u64,
-) -> snout_core::AgenkitResult<SessionDays> {
+) -> snout_core::SnoutResult<SessionDays> {
     let events = host
         .store()
         .list_events(
@@ -275,7 +275,7 @@ mod tests {
     #[tokio::test]
     async fn the_wider_scope_reads_every_workspace_in_the_store() {
         let store = Arc::new(InMemorySessionMetadataStore::new());
-        for (thread, project) in [("one", "/work/agk"), ("two", "/work/site")] {
+        for (thread, project) in [("one", "/work/snout"), ("two", "/work/site")] {
             store
                 .upsert_identity(identity(thread, project))
                 .await
@@ -287,7 +287,7 @@ mod tests {
         }
         let host = [SessionHost::new(store)];
         let now = 20_000 * DAY_MS + 1;
-        let here = summary(&host, Some("/work/agk".to_owned()), 0, now)
+        let here = summary(&host, Some("/work/snout".to_owned()), 0, now)
             .await
             .unwrap();
         let ids = |value: &Value| {
@@ -298,20 +298,20 @@ mod tests {
                 .map(|session| session["cwd"].as_str().unwrap().to_owned())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(ids(&here), ["/work/agk"]);
+        assert_eq!(ids(&here), ["/work/snout"]);
         let mut all = ids(&summary(&host, None, 0, now).await.unwrap());
         all.sort();
-        assert_eq!(all, ["/work/agk", "/work/site"]);
+        assert_eq!(all, ["/work/site", "/work/snout"]);
 
         let params: SummaryParams =
-            serde_json::from_value(json!({"cwd": "/work/agk", "allWorkspaces": true})).unwrap();
+            serde_json::from_value(json!({"cwd": "/work/snout", "allWorkspaces": true})).unwrap();
         assert!(params.all_workspaces);
     }
 
     #[tokio::test]
     async fn sessions_in_other_stores_count_too() {
         let mut hosts = Vec::new();
-        for (thread, project) in [("here", "/work/agk"), ("copy", "/work/agk-copy")] {
+        for (thread, project) in [("here", "/work/snout"), ("copy", "/work/snout-copy")] {
             let store = Arc::new(InMemorySessionMetadataStore::new());
             store
                 .upsert_identity(identity(thread, project))
@@ -339,7 +339,7 @@ mod tests {
             ["copy", "here"]
         );
         assert_eq!(
-            ids(summary(&hosts, Some("/work/agk-copy".to_owned()), 0, now)
+            ids(summary(&hosts, Some("/work/snout-copy".to_owned()), 0, now)
                 .await
                 .unwrap()),
             ["copy"]
@@ -349,7 +349,7 @@ mod tests {
     #[tokio::test]
     async fn a_plan_draft_counts_in_the_session_that_asked_for_it() {
         let store = Arc::new(InMemorySessionMetadataStore::new());
-        let mut asked = identity("asked", "/work/agk");
+        let mut asked = identity("asked", "/work/snout");
         // The session was quiet in the range; only its draft worked.
         asked.last_active_at_ms = 1;
         store.upsert_identity(asked).await.unwrap();
@@ -358,7 +358,7 @@ mod tests {
             .await
             .unwrap();
         // A plan's agents work in a folder of their own.
-        let mut draft = identity("draft", "/data/worktrees/agk/plan/t1");
+        let mut draft = identity("draft", "/data/worktrees/snout/plan/t1");
         draft.parent_thread_id = Some("asked".to_owned());
         store.upsert_identity(draft).await.unwrap();
         store
@@ -367,7 +367,7 @@ mod tests {
             .unwrap();
         let host = [SessionHost::new(store)];
         let since = 20_000 * DAY_MS;
-        let summary = summary(&host, Some("/work/agk".to_owned()), since, since + 1)
+        let summary = summary(&host, Some("/work/snout".to_owned()), since, since + 1)
             .await
             .unwrap();
         let sessions = summary["sessions"].as_array().unwrap();

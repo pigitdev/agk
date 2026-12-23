@@ -13,7 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use snout::server::{AiTool, AiToolContext, BoxFuture};
 use snout_agent::{SessionEvent, SessionEventKind};
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 
 use super::common::{SessionEventFilter, SessionRuntime};
 use super::events::{SessionEventKindFilter, SessionEventView, bounded_event_views};
@@ -34,13 +34,13 @@ impl SessionSearchTool {
         Self { runtime }
     }
 
-    pub async fn run(&self, input: SessionSearchInput) -> AgenkitResult<SessionSearchOutput> {
+    pub async fn run(&self, input: SessionSearchInput) -> SnoutResult<SessionSearchOutput> {
         let context = self
             .runtime
             .take_context(input.context_token.as_deref().unwrap_or(""))?;
         let query = input.query.trim();
         if query.is_empty() {
-            return Err(AgenkitError::validation(
+            return Err(SnoutError::validation(
                 "session.search: `query` must not be empty",
             ));
         }
@@ -140,7 +140,7 @@ impl AiTool for SessionSearchTool {
         &self,
         input: Self::Input,
         _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { self.run(input).await })
     }
 }

@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use schemars::JsonSchema;
 use serde::Serialize;
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -16,10 +16,9 @@ pub enum FsPathKind {
     Other,
 }
 
-pub(crate) fn canonical_root(root: &Path) -> AgenkitResult<PathBuf> {
-    root.canonicalize().map_err(|err| {
-        AgenkitError::config(format!("canonicalize root `{}`: {err}", root.display()))
-    })
+pub(crate) fn canonical_root(root: &Path) -> SnoutResult<PathBuf> {
+    root.canonicalize()
+        .map_err(|err| SnoutError::config(format!("canonicalize root `{}`: {err}", root.display())))
 }
 
 #[cfg(unix)]
@@ -49,18 +48,18 @@ pub(crate) fn canonical_existing_path(
     root: &Path,
     path: &str,
     tool_id: &str,
-) -> AgenkitResult<PathBuf> {
+) -> SnoutResult<PathBuf> {
     let relative = validate_relative_path(path, tool_id)?;
     reject_secret_path(relative, tool_id)?;
     let canonical = root.join(relative).canonicalize().map_err(|err| {
-        AgenkitError::not_found(format!(
+        SnoutError::not_found(format!(
             "{tool_id} path `{}`: {err}",
             normalize_slashes(path)
         ))
     })?;
     ensure_inside_root(root, &canonical, path, tool_id)?;
     let resolved_relative = canonical.strip_prefix(root).map_err(|_| {
-        AgenkitError::tool_policy(format!(
+        SnoutError::tool_policy(format!(
             "{tool_id} path `{}` escapes the project root",
             normalize_slashes(path)
         ))
@@ -69,24 +68,20 @@ pub(crate) fn canonical_existing_path(
     Ok(canonical)
 }
 
-pub(crate) fn checked_target_path(
-    root: &Path,
-    path: &str,
-    tool_id: &str,
-) -> AgenkitResult<PathBuf> {
+pub(crate) fn checked_target_path(root: &Path, path: &str, tool_id: &str) -> SnoutResult<PathBuf> {
     let relative = validate_relative_path(path, tool_id)?;
     reject_secret_path(relative, tool_id)?;
     let target = root.join(relative);
     match fs::symlink_metadata(&target) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(AgenkitError::tool_policy(format!(
+            return Err(SnoutError::tool_policy(format!(
                 "{tool_id} path `{}` is a symlink and cannot be used as a write target",
                 normalize_slashes(path)
             )));
         }
         Ok(_) => {
             let canonical = target.canonicalize().map_err(|err| {
-                AgenkitError::not_found(format!(
+                SnoutError::not_found(format!(
                     "{tool_id} path `{}`: {err}",
                     normalize_slashes(path)
                 ))
@@ -95,22 +90,22 @@ pub(crate) fn checked_target_path(
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {
             let parent = target.parent().ok_or_else(|| {
-                AgenkitError::validation(format!("{tool_id} path `{path}` has no parent"))
+                SnoutError::validation(format!("{tool_id} path `{path}` has no parent"))
             })?;
             let parent_metadata = fs::symlink_metadata(parent).map_err(|err| {
-                AgenkitError::not_found(format!(
+                SnoutError::not_found(format!(
                     "{tool_id} parent for `{}`: {err}",
                     normalize_slashes(path)
                 ))
             })?;
             if parent_metadata.file_type().is_symlink() {
-                return Err(AgenkitError::tool_policy(format!(
+                return Err(SnoutError::tool_policy(format!(
                     "{tool_id} parent for `{}` is a symlink and cannot be used as a write target",
                     normalize_slashes(path)
                 )));
             }
             let canonical_parent = parent.canonicalize().map_err(|err| {
-                AgenkitError::not_found(format!(
+                SnoutError::not_found(format!(
                     "{tool_id} parent for `{}`: {err}",
                     normalize_slashes(path)
                 ))
@@ -118,7 +113,7 @@ pub(crate) fn checked_target_path(
             ensure_inside_root(root, &canonical_parent, path, tool_id)?;
         }
         Err(err) => {
-            return Err(AgenkitError::not_found(format!(
+            return Err(SnoutError::not_found(format!(
                 "{tool_id} path `{}`: {err}",
                 normalize_slashes(path)
             )));
@@ -217,25 +212,25 @@ pub(crate) fn checked_descendant_target_path(
     root: &Path,
     path: &str,
     tool_id: &str,
-) -> AgenkitResult<PathBuf> {
+) -> SnoutResult<PathBuf> {
     let relative = validate_relative_path(path, tool_id)?;
     reject_secret_path(relative, tool_id)?;
     let target = root.join(relative);
-    let mut ancestor = target.parent().ok_or_else(|| {
-        AgenkitError::validation(format!("{tool_id} path `{path}` has no parent"))
-    })?;
+    let mut ancestor = target
+        .parent()
+        .ok_or_else(|| SnoutError::validation(format!("{tool_id} path `{path}` has no parent")))?;
 
     loop {
         match fs::symlink_metadata(ancestor) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(AgenkitError::tool_policy(format!(
+                return Err(SnoutError::tool_policy(format!(
                     "{tool_id} parent for `{}` is a symlink and cannot be used as a write target",
                     normalize_slashes(path)
                 )));
             }
             Ok(_) => {
                 let canonical_ancestor = ancestor.canonicalize().map_err(|err| {
-                    AgenkitError::not_found(format!(
+                    SnoutError::not_found(format!(
                         "{tool_id} parent for `{}`: {err}",
                         normalize_slashes(path)
                     ))
@@ -245,14 +240,14 @@ pub(crate) fn checked_descendant_target_path(
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 ancestor = ancestor.parent().ok_or_else(|| {
-                    AgenkitError::not_found(format!(
+                    SnoutError::not_found(format!(
                         "{tool_id} no existing parent for `{}`",
                         normalize_slashes(path)
                     ))
                 })?;
             }
             Err(err) => {
-                return Err(AgenkitError::not_found(format!(
+                return Err(SnoutError::not_found(format!(
                     "{tool_id} parent for `{}`: {err}",
                     normalize_slashes(path)
                 )));
@@ -266,7 +261,7 @@ pub(crate) fn checked_existing_entry_path(
     path: &str,
     tool_id: &str,
     allow_final_symlink: bool,
-) -> AgenkitResult<PathBuf> {
+) -> SnoutResult<PathBuf> {
     let relative = validate_relative_path(path, tool_id)?;
     reject_secret_path(relative, tool_id)?;
     let components = relative
@@ -278,7 +273,7 @@ pub(crate) fn checked_existing_entry_path(
         })
         .collect::<Vec<OsString>>();
     if components.is_empty() {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "{tool_id} path `{path}` must name an entry below the project root"
         )));
     }
@@ -287,7 +282,7 @@ pub(crate) fn checked_existing_entry_path(
     for (index, component) in components.iter().enumerate() {
         current.push(component);
         let metadata = fs::symlink_metadata(&current).map_err(|err| {
-            AgenkitError::not_found(format!(
+            SnoutError::not_found(format!(
                 "{tool_id} path `{}`: {err}",
                 normalize_slashes(path)
             ))
@@ -296,7 +291,7 @@ pub(crate) fn checked_existing_entry_path(
             if allow_final_symlink && index + 1 == components.len() {
                 return Ok(current);
             }
-            return Err(AgenkitError::tool_policy(format!(
+            return Err(SnoutError::tool_policy(format!(
                 "{tool_id} path `{}` contains a symlink ancestor",
                 normalize_slashes(path)
             )));
@@ -304,14 +299,14 @@ pub(crate) fn checked_existing_entry_path(
     }
 
     let canonical = current.canonicalize().map_err(|err| {
-        AgenkitError::not_found(format!(
+        SnoutError::not_found(format!(
             "{tool_id} path `{}`: {err}",
             normalize_slashes(path)
         ))
     })?;
     ensure_inside_root(root, &canonical, path, tool_id)?;
     let resolved_relative = canonical.strip_prefix(root).map_err(|_| {
-        AgenkitError::tool_policy(format!(
+        SnoutError::tool_policy(format!(
             "{tool_id} path `{}` escapes the project root",
             normalize_slashes(path)
         ))
@@ -320,10 +315,10 @@ pub(crate) fn checked_existing_entry_path(
     Ok(canonical)
 }
 
-pub(crate) fn validate_relative_path<'a>(path: &'a str, tool_id: &str) -> AgenkitResult<&'a Path> {
+pub(crate) fn validate_relative_path<'a>(path: &'a str, tool_id: &str) -> SnoutResult<&'a Path> {
     let path = path.trim();
     if path.is_empty() {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "{tool_id} path must not be empty"
         )));
     }
@@ -333,7 +328,7 @@ pub(crate) fn validate_relative_path<'a>(path: &'a str, tool_id: &str) -> Agenki
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        return Err(AgenkitError::tool_policy(format!(
+        return Err(SnoutError::tool_policy(format!(
             "{tool_id} path must be relative and stay inside the project root"
         )));
     }
@@ -357,16 +352,16 @@ pub(crate) fn metadata_kind(metadata: &Metadata) -> FsPathKind {
     file_type_kind(metadata.file_type())
 }
 
-pub(crate) fn symlink_metadata_kind(path: &Path) -> AgenkitResult<FsPathKind> {
+pub(crate) fn symlink_metadata_kind(path: &Path) -> SnoutResult<FsPathKind> {
     let metadata = fs::symlink_metadata(path).map_err(|err| {
-        AgenkitError::internal(format!("read metadata `{}`: {err}", path.display()))
+        SnoutError::internal(format!("read metadata `{}`: {err}", path.display()))
     })?;
     Ok(file_type_kind(metadata.file_type()))
 }
 
-pub(crate) fn reject_secret_path(path: &Path, tool_id: &str) -> AgenkitResult<()> {
+pub(crate) fn reject_secret_path(path: &Path, tool_id: &str) -> SnoutResult<()> {
     if is_secret_path(path) {
-        return Err(AgenkitError::tool_policy(format!(
+        return Err(SnoutError::tool_policy(format!(
             "{tool_id} path `{}` is blocked by secret-file policy",
             normalize_slashes(&path.display().to_string())
         )));
@@ -435,9 +430,9 @@ fn ensure_inside_root(
     canonical: &Path,
     original: &str,
     tool_id: &str,
-) -> AgenkitResult<()> {
+) -> SnoutResult<()> {
     if !canonical.starts_with(root) {
-        return Err(AgenkitError::tool_policy(format!(
+        return Err(SnoutError::tool_policy(format!(
             "{tool_id} path `{}` escapes the project root",
             normalize_slashes(original)
         )));

@@ -6,12 +6,12 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use snout::server::{
-    Agenkit, AgenkitBuilder, AgentEvent, AgentEventRedactor, BoxFuture, Principal,
-    ProviderCredential, ProviderCredentials, SecretString,
+    AgentEvent, AgentEventRedactor, BoxFuture, Principal, ProviderCredential, ProviderCredentials,
+    SecretString, Snout, SnoutBuilder,
 };
 use snout_agent::{PolicyEvaluator, ToolProfile};
 use snout_anthropic::AnthropicProvider;
-use snout_core::{AgenkitResult, Content, DecisionRequest, ModelRef, Redactor, ThinkingLevel};
+use snout_core::{Content, DecisionRequest, ModelRef, Redactor, SnoutResult, ThinkingLevel};
 use snout_oai::{DecisionFormat, MaxTokensParam, OpenAiProvider};
 
 use crate::attachments::{PromptContent, UnsupportedImageModel, has_images, model_accepts_images};
@@ -181,7 +181,7 @@ pub(crate) struct SessionOptions {
     /// Disable the default JavaScript Code Mode tool for native sessions.
     #[arg(long)]
     no_code_mode: bool,
-    /// Agent id persisted on the thread.
+    /// Agent id persisted on the thread. An agent's memories are kept under it.
     #[arg(long, default_value = "agenkitty")]
     agent_id: String,
     /// Durable session root for transcript and session metadata. Relative
@@ -644,7 +644,7 @@ async fn decide(args: DecisionArgs) -> Result<()> {
     if let Some(endpoint) = args.endpoint.as_deref().or(endpoint) {
         provider = provider.with_decisions_endpoint(endpoint, format);
     }
-    let runtime = Agenkit::builder()
+    let runtime = Snout::builder()
         .provider(provider)
         .credentials(Arc::new(UseConfiguredCredential))
         .build()?;
@@ -764,7 +764,7 @@ async fn doctor(args: DoctorArgs) -> Result<()> {
     println!("  AGENTS.md: {}", yes_no(project.agents_md.is_some()));
     println!(
         "  .agenkitty/instructions.md: {}",
-        yes_no(project.agenkitty_instructions.is_some())
+        yes_no(project.snout_instructions.is_some())
     );
     // Doctor diagnoses; it must not die on the config it is diagnosing.
     match crate::project::load_project_config(&project.root) {
@@ -1323,7 +1323,7 @@ fn resolve_session_root(project_root: &Path, session_root: Option<&Path>) -> Pat
     }
 }
 
-fn qwen_provider(model: String, env_file: ProviderEnvFile) -> Result<AgenkitBuilder> {
+fn qwen_provider(model: String, env_file: ProviderEnvFile) -> Result<SnoutBuilder> {
     let api_key = env_file.key(ProviderArg::Qwen)?;
     let base_url = ProviderArg::Qwen
         .configured_base_url(&env_file)
@@ -1336,7 +1336,7 @@ fn qwen_provider(model: String, env_file: ProviderEnvFile) -> Result<AgenkitBuil
     .credentials(Arc::new(UseConfiguredCredential)))
 }
 
-fn anthropic_provider(model: String, env_file: ProviderEnvFile) -> Result<AgenkitBuilder> {
+fn anthropic_provider(model: String, env_file: ProviderEnvFile) -> Result<SnoutBuilder> {
     let api_key = env_file.key(ProviderArg::Anthropic)?;
     let mut provider = AnthropicProvider::new("anthropic", api_key.expose());
     let base_url = ProviderArg::Anthropic
@@ -1346,7 +1346,7 @@ fn anthropic_provider(model: String, env_file: ProviderEnvFile) -> Result<Agenki
         provider = provider.with_learned_file(file);
     }
     provider = provider.with_base_url(base_url);
-    Ok(Agenkit::builder()
+    Ok(Snout::builder()
         .provider(provider)
         .credentials(Arc::new(UseConfiguredCredential))
         .default_model(ModelRef::new(model)))
@@ -1356,7 +1356,7 @@ fn compatible_provider(
     selection: ProviderArg,
     model: String,
     env_file: ProviderEnvFile,
-) -> Result<AgenkitBuilder> {
+) -> Result<SnoutBuilder> {
     let api_key = env_file.key(selection)?;
     let mut provider = match selection {
         ProviderArg::Gemini => OpenAiProvider::gemini(api_key.expose()),
@@ -1375,7 +1375,7 @@ fn compatible_provider(
     if let Some(base_url) = selection.configured_base_url(&env_file) {
         provider = provider.with_base_url(base_url);
     }
-    Ok(Agenkit::builder()
+    Ok(Snout::builder()
         .provider(provider)
         .credentials(Arc::new(UseConfiguredCredential))
         .default_model(ModelRef::new(model)))
@@ -1389,7 +1389,7 @@ impl ProviderCredentials for UseConfiguredCredential {
         &'a self,
         _provider: &'a str,
         _principal: &'a Principal,
-    ) -> BoxFuture<'a, AgenkitResult<Option<ProviderCredential>>> {
+    ) -> BoxFuture<'a, SnoutResult<Option<ProviderCredential>>> {
         Box::pin(async { Ok(None) })
     }
 }
@@ -1589,8 +1589,8 @@ OTHER=value
             project.join("state/sessions")
         );
         assert_eq!(
-            resolve_session_root(project, Some(Path::new("/tmp/agenkitty-sessions"))),
-            Path::new("/tmp/agenkitty-sessions")
+            resolve_session_root(project, Some(Path::new("/tmp/snout-sessions"))),
+            Path::new("/tmp/snout-sessions")
         );
     }
 }

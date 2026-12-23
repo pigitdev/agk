@@ -1046,7 +1046,7 @@ impl<'a> App<'a> {
         };
         let action = if title.is_some() { "rename" } else { "delete" };
         let id = client.request(
-            "_io.github.pigitdev.agk/session/manageSaved",
+            "_io.github.pigitdev.snout/session/manageSaved",
             json!({"sessionId":client.session,"targetSessionId":target,"action":action,"title":title}),
         ).await?;
         self.request = Some((id, RequestKind::SavedSessionEdit));

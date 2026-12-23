@@ -1,11 +1,11 @@
 # Live model registry
 
-The host owns an `Arc<ModelRegistry>` and supplies it to `Agenkit::builder().model_registry(...)`. The default registry starts empty. A `ModelRef` remains a string alias such as `"anthropic/claude-opus-5-5"`. Generation resolves metadata once per request and reuses it for media and tool checks, reasoning controls, context windows, and usage accounting. Missing limits and capabilities leave those decisions to the provider.
+The host owns an `Arc<ModelRegistry>` and supplies it to `Snout::builder().model_registry(...)`. The default registry starts empty. A `ModelRef` remains a string alias such as `"anthropic/claude-opus-5-5"`. Generation resolves metadata once per request and reuses it for media and tool checks, reasoning controls, context windows, and usage accounting. Missing limits and capabilities leave those decisions to the provider.
 
 ```rust
 use std::sync::Arc;
 use snout::server::{
-    Agenkit, DEFAULT_MODEL_REFRESH_INTERVAL, FilePrices, Model, ModelRegistry,
+    Snout, DEFAULT_MODEL_REFRESH_INTERVAL, FilePrices, Model, ModelRegistry,
 };
 use snout_anthropic::AnthropicProvider;
 
@@ -21,12 +21,12 @@ let registry = Arc::new(
 registry.register(Model::new("local/coder", 65_536, 8_192))?;
 let report = registry.refresh().await;
 let refresher = registry.spawn_refresher(DEFAULT_MODEL_REFRESH_INTERVAL);
-let agenkit = Agenkit::builder()
+let snout = Snout::builder()
     .provider(provider)
     .model_registry(registry.clone())
     .default_model("anthropic/claude-opus-5-5")
     .build()?;
-# let _ = (report, refresher, agenkit);
+# let _ = (report, refresher, snout);
 ```
 
 Anthropic discovery is exposed by `AnthropicProvider::model_source()` and `AnthropicModelSource`. The latter also has `get` for one native model ID. `snout_oai::GeminiModelSource` reads Google's native model listing. `OpenAiModelSource` supplies IDs and creation dates from compatible endpoints. `OpenRouterModelSource` implements both `ModelSource` and `PriceSource`. `ModelsDev` implements both traits as a community fallback. `ModelsDev::only` keeps the rows for the namespaces a host reads. Hosts can implement either async trait for their own feeds.

@@ -4,7 +4,7 @@ Snout is [PiGit](https://pigit.dev)'s coding agent for the terminal. Run `snout`
 
 This repository also holds the Rust libraries Snout is built on. Use `snout` for the runtime, `snout-core` for shared contracts, and `snout-anthropic`, `snout-oai`, or `snout-qwen` for providers. The `snout-cli` package adds agent specifications, skills and tool policy, and provides the `snout` executable. The workspace builds independently from Pocopine.
 
-Snout was called AGK before. The `agk` command, `AGK_*` environment variables, and existing settings folders keep working. Project settings stay in `.agenkitty/`, and saved API keys and protocol names are unchanged.
+Snout was called AGK before. The `agk` command, `AGK_*` environment variables, and existing settings folders keep working. Project settings stay in `.agenkitty/`, and saved sessions and API keys carry over. The libraries, their `Agenkit` types, the `agk.log` and `agk.trace` log names, and the ACP extension names now say Snout too.
 
 ## Get started
 
@@ -13,7 +13,7 @@ cargo run --locked -p snout --example summarize
 cargo run --locked -p snout-cli --bin snout
 ```
 
-The summary example uses a mock model and needs no API key. See the [Agenkit guide](docs/guides/agenkit/README.md) for runtime setup and the [Qwen example](examples/snout-qwen/README.md) for running the `snout` CLI with a provider.
+The summary example uses a mock model and needs no API key. See the [runtime guide](docs/guides/snout/README.md) for runtime setup and the [Qwen example](examples/snout-qwen/README.md) for running the `snout` CLI with a provider.
 
 In a terminal, `snout` opens the launcher on first use. Use ↑/↓ to choose TUI, MCP, ACP, or command help, Space to remember the choice, and Enter to open it. Use `snout launcher` to choose again. The TUI opens directly with `snout tui`. Type `/` for commands or press Ctrl+P to search them, including during a turn. `/accounts` shows configured providers and their key status. Use `/skills` and `/mcp` to browse the active session’s available skills and MCP tools and add a selection to the draft. Use `/attach` to manage workspace images for a model that accepts them.
 
@@ -29,13 +29,13 @@ The TUI shows displayable thought summaries from supported Gemini models as a te
 
 The TUI remembers model, reasoning effort, and permission selections as defaults for new sessions in the same workspace. Explicit CLI settings take precedence. Use `/resume` to reopen an existing conversation with its saved session settings.
 
-In `/accounts`, select a provider and press **k** to add or replace its API key. Snout remembers keys in the OS keyring for TUI, ACP, and headless runs. Use `snout auth status` to check saved keys and `snout auth remove <provider>` to remove one. See [provider credentials](docs/guides/agenkit/session-interfaces.md#provider-credentials) for endpoint scoping and headless setup.
+In `/accounts`, select a provider and press **k** to add or replace its API key. Snout remembers keys in the OS keyring for TUI, ACP, and headless runs. Use `snout auth status` to check saved keys and `snout auth remove <provider>` to remove one. See [provider credentials](docs/guides/snout/session-interfaces.md#provider-credentials) for endpoint scoping and headless setup.
 
-New sessions start in Auto permission mode. Ordinary edits inside the workspace can proceed under the workspace policy. Commands, sensitive edits, and other restricted actions use the existing approval rules. When a tool asks for approval, use arrows and Enter or click a decision in the review panel. Use Shift+Tab to cycle Auto, Manual, and Read only, or open `/permissions` for all modes. The reasoning picker and model list use the live provider registry. Hosts can supply their own price file. Models.dev fills in context sizes and reasoning levels that a provider's list leaves out. See the [model registry guide](docs/guides/agenkit/model-registry.md).
+New sessions start in Auto permission mode. Ordinary edits inside the workspace can proceed under the workspace policy. Commands, sensitive edits, and other restricted actions use the existing approval rules. When a tool asks for approval, use arrows and Enter or click a decision in the review panel. Use Shift+Tab to cycle Auto, Manual, and Read only, or open `/permissions` for all modes. The reasoning picker and model list use the live provider registry. Hosts can supply their own price file. Models.dev fills in context sizes and reasoning levels that a provider's list leaves out. See the [model registry guide](docs/guides/snout/model-registry.md).
 
-Project settings live in `.agenkitty/config.toml`. The settings cover tool approval classes, writable folders, sandbox network access, skills, the web tools, and session titles. See the [project configuration reference](docs/guides/agenkit/project-config.md).
+Project settings live in `.agenkitty/config.toml`. The settings cover tool approval classes, writable folders, sandbox network access, skills, the web tools, and session titles. See the [project configuration reference](docs/guides/snout/project-config.md).
 
-Use `snout run --format stream-jsonl` for a headless turn, `snout acp` for an ACP client, or `snout mcp` to serve read-only session and model discovery over MCP. The [session guide](docs/guides/agenkit/session-interfaces.md) covers shared session IDs and client configuration.
+Use `snout run --format stream-jsonl` for a headless turn, `snout acp` for an ACP client, or `snout mcp` to serve read-only session and model discovery over MCP. The [session guide](docs/guides/snout/session-interfaces.md) covers shared session IDs and client configuration.
 
 New TUI, ACP, and headless sessions enable JavaScript Code Mode by default. The model can use `code.run` to run a script that calls the session's tools, such as a search, the reads it leads to, and the edits that follow, and return a compact JSON result in one tool request. The transcript shows the individual calls under Code Mode with their own arguments, status, and diffs.
 
@@ -51,13 +51,13 @@ Use `--no-code-mode` when starting a session to disable it. When specifying `--t
 
 Snout saves provider lists under `models/` in `SNOUT_CACHE_DIR`, an absolute `$XDG_CACHE_HOME/snout`, or `~/.cache/snout`. On Windows, the default is `%LOCALAPPDATA%\snout\cache`. A saved list can supply model metadata offline. The TUI can show a newer-model notice once per selected model per day.
 
-Price files are checked in order from `--model-prices PATH` to `SNOUT_MODEL_PRICES`, then `prices.toml` and `prices.json` in the Snout config directory. Model limits and details come from the Models.dev catalogue, which Snout downloads from its mirror at models.agenkitty.com. Snout caches the catalogue and refreshes it in the background at each launch and every hour. The provider's own list says which models the key can use. To use another source, pass `--models-url` or set `SNOUT_MODELS_URL`. To turn the catalogue off, pass `--no-models-dev` or set `SNOUT_MODELS_DEV=0`. Without `--model`, a session uses the model last used with that provider, else the newest one it lists. See the [model registry guide](docs/guides/agenkit/model-registry.md).
+Price files are checked in order from `--model-prices PATH` to `SNOUT_MODEL_PRICES`, then `prices.toml` and `prices.json` in the Snout config directory. Model limits and details come from the Models.dev catalogue, which Snout downloads from its mirror at models.agenkitty.com. Snout caches the catalogue and refreshes it in the background at each launch and every hour. The provider's own list says which models the key can use. To use another source, pass `--models-url` or set `SNOUT_MODELS_URL`. To turn the catalogue off, pass `--no-models-dev` or set `SNOUT_MODELS_DEV=0`. Without `--model`, a session uses the model last used with that provider, else the newest one it lists. See the [model registry guide](docs/guides/snout/model-registry.md).
 
 ## Host integration
 
-The host authenticates the caller and supplies a Snout `Principal` through `.principal(...)` or `with_principal`. Public flows expose redacted events through `PublicFlowStream` and report client-safe failures through `PublicFlowError`. The host maps these types to its own transport. The [streaming guide](docs/guides/agenkit/streaming-and-secrets.md) covers visibility and reasoning controls.
+The host authenticates the caller and supplies a Snout `Principal` through `.principal(...)` or `with_principal`. Public flows expose redacted events through `PublicFlowStream` and report client-safe failures through `PublicFlowError`. The host maps these types to its own transport. The [streaming guide](docs/guides/snout/streaming-and-secrets.md) covers visibility and reasoning controls.
 
-The libraries emit structured events on `agk.trace` and operational logs on `agk.log`. Run and step spans use the `agk.ai.*` namespace.
+The libraries emit structured events on `snout.trace` and operational logs on `snout.log`. Run and step spans use the `snout.ai.*` namespace.
 
 ## Development
 

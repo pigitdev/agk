@@ -256,8 +256,11 @@ impl Ship {
             status.state
         });
         if state.is_over() {
-            let ours = format!("refs/agk/ships/{}", self.status().id);
-            let _ = git(&self.workspace(), &["update-ref", "-d", &ours]).await;
+            // A ship that began while Snout was called AGK has the older ref.
+            for name in ["snout", "agk"] {
+                let ours = format!("refs/{name}/ships/{}", self.status().id);
+                let _ = git(&self.workspace(), &["update-ref", "-d", &ours]).await;
+            }
             let checkout = self.checkout();
             if let Err(error) = git::remove_worktree(&self.workspace(), &checkout, None).await {
                 tracing::warn!(%error, "could not take away a ship's checkout");
@@ -280,7 +283,7 @@ impl Ship {
     /// leaves what they fetched last alone.
     async fn fetch(&self, branch: &str) -> Result<String> {
         let workspace = self.workspace();
-        let ours = format!("refs/agk/ships/{}", self.status().id);
+        let ours = format!("refs/snout/ships/{}", self.status().id);
         let refs = format!("+refs/heads/{branch}:{ours}");
         let fetch = ["fetch", "--quiet", "--no-write-fetch-head", "origin", &refs];
         git_remote(&workspace, &fetch).await?;

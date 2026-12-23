@@ -7,9 +7,9 @@ mod common;
 
 use common::block_on;
 use serde::{Deserialize, Serialize};
-use snout::server::{Agenkit, AiAgent, AiAgentBuilder, AiFlowContext, Flow, MockProvider};
+use snout::server::{AiAgent, AiAgentBuilder, AiFlowContext, Flow, MockProvider, Snout};
 use snout::server::{AuthUser, Principal};
-use snout_core::{AgenkitResult, AgentThreadId, ModelRef};
+use snout_core::{AgentThreadId, ModelRef, SnoutResult};
 
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
 struct Question {
@@ -41,7 +41,7 @@ struct ThreadOut {
 
 /// Open a fresh thread and run the agent once so it has history, returning the
 /// new thread id and its message count.
-async fn start(_input: (), ctx: AiFlowContext) -> AgenkitResult<ThreadOut> {
+async fn start(_input: (), ctx: AiFlowContext) -> SnoutResult<ThreadOut> {
     let thread = ctx.thread::<Echo>().resume_or_create(None).await?;
     ctx.agent::<Echo>()
         .thread(thread.clone())
@@ -58,7 +58,7 @@ async fn start(_input: (), ctx: AiFlowContext) -> AgenkitResult<ThreadOut> {
 
 /// Resume the supplied thread id (if owned by the caller) and report what is
 /// visible — without running the agent, so it neither appends nor mutates.
-async fn peek(input: String, ctx: AiFlowContext) -> AgenkitResult<ThreadOut> {
+async fn peek(input: String, ctx: AiFlowContext) -> SnoutResult<ThreadOut> {
     let thread = ctx
         .thread::<Echo>()
         .resume_or_create(Some(AgentThreadId::new(input)))
@@ -69,8 +69,8 @@ async fn peek(input: String, ctx: AiFlowContext) -> AgenkitResult<ThreadOut> {
     })
 }
 
-fn runtime() -> Agenkit {
-    Agenkit::builder()
+fn runtime() -> Snout {
+    Snout::builder()
         .provider(
             MockProvider::new("local").default_structured(serde_json::json!({"answer": "ok"})),
         )
@@ -91,16 +91,16 @@ fn bob() -> Principal {
 
 #[test]
 fn principal_cannot_resume_another_principals_thread() {
-    let agenkit = runtime();
+    let snout = runtime();
 
     // Bob starts a thread; the agent run appends one user + one assistant msg.
-    let bobs: ThreadOut = block_on(agenkit.flow("start").principal(bob()).run()).unwrap();
+    let bobs: ThreadOut = block_on(snout.flow("start").principal(bob()).run()).unwrap();
     assert_eq!(bobs.history_len, 2);
 
     // Alice tries to resume Bob's thread id: resume is rejected, she gets a
     // fresh empty thread with a different id — never Bob's history.
     let alices: ThreadOut = block_on(
-        agenkit
+        snout
             .flow("peek")
             .input(bobs.thread_id.clone())
             .principal(alice())
@@ -115,12 +115,12 @@ fn principal_cannot_resume_another_principals_thread() {
 
     // An anonymous caller is likewise denied Bob's authenticated thread.
     let anons: ThreadOut =
-        block_on(agenkit.flow("peek").input(bobs.thread_id.clone()).run()).unwrap();
+        block_on(snout.flow("peek").input(bobs.thread_id.clone()).run()).unwrap();
     assert_eq!(anons.history_len, 0, "anonymous must not see Bob's history");
 
     // Bob himself resumes his own thread and sees its history intact.
     let resumed: ThreadOut = block_on(
-        agenkit
+        snout
             .flow("peek")
             .input(bobs.thread_id.clone())
             .principal(bob())

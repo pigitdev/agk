@@ -9,7 +9,7 @@
 //! full, and `index` renders the exact level-1 prompt block the runtime
 //! would inject.
 //!
-//! `--json` output is a versioned envelope (`"schema": "agenkitty-skills/v1"`
+//! `--json` output is a versioned envelope (`"schema": "snout-skills/v1"`
 //! — the envelope's schema identity, unchanged by where the CLI lives) that
 //! only evolves additively within v1. No default roots and no config
 //! resolution here: the subcommand is a pure function over what it is

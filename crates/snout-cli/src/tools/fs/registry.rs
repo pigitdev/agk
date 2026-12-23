@@ -1,7 +1,7 @@
 use std::path::Path;
 
-use snout::server::AgenkitBuilder;
-use snout_core::AgenkitResult;
+use snout::server::SnoutBuilder;
+use snout_core::SnoutResult;
 
 use super::common::canonical_root;
 use super::exists::{FS_EXISTS_TOOL_ID, FsExistsTool};
@@ -15,9 +15,9 @@ use super::search::{FS_SEARCH_TOOL_ID, FsSearchTool};
 use super::stat::{FS_STAT_TOOL_ID, FsStatTool};
 
 pub fn register_fs_tools(
-    builder: AgenkitBuilder,
+    builder: SnoutBuilder,
     root: impl AsRef<Path>,
-) -> AgenkitResult<AgenkitBuilder> {
+) -> SnoutResult<SnoutBuilder> {
     let root = canonical_root(root.as_ref())?;
     Ok(builder
         .tool(FsSearchTool::new(&root)?)

@@ -963,13 +963,13 @@ mod tests {
     fn a_command_reads_its_timeout_env_and_directory() {
         let fields = tool_fields(
             "process.run",
-            &json!({"command": ["cargo", "test", "-p", "snout-tui", "--locked", "viewport"], "cwd": "~/RustProjects/agk", "env": {"CARGO_TARGET_DIR": "target/sandbox"}, "timeout_ms": 900000}),
+            &json!({"command": ["cargo", "test", "-p", "snout-tui", "--locked", "viewport"], "cwd": "~/RustProjects/snout", "env": {"CARGO_TARGET_DIR": "target/sandbox"}, "timeout_ms": 900000}),
             "workspace",
         );
         assert_eq!(
             rows(&fields.fields, 60, None, ""),
             [
-                "  in       ~/RustProjects/agk",
+                "  in       ~/RustProjects/snout",
                 "  env      CARGO_TARGET_DIR = target/sandbox",
                 "  timeout  15m",
             ]
@@ -1015,7 +1015,7 @@ mod tests {
                 "description": "Open an issue in a repository",
                 "params_schema": {"type": "object"},
                 "transport": "stdio: github-mcp (1 arg(s)) (cwd: repo)",
-                "arguments": {"repo": "pigitdev/agk", "title": "Retry test is flaky under load", "labels": ["bug", "tests"],
+                "arguments": {"repo": "pigitdev/snout", "title": "Retry test is flaky under load", "labels": ["bug", "tests"],
                     "body": "The retry test sleeps for exactly the backoff delay, so a busy scheduler can wake it early. Under load the jitter rounds to zero and the first retry fires before the mock server is listening. The retry test sleeps for exactly the backoff delay, so a busy scheduler can wake it early. Under load the jitter rounds to zero and the first retry fires before the mock server is listening."}
             }),
             "workspace",
@@ -1059,7 +1059,7 @@ mod tests {
         );
         let rows = rows(&fields.fields, 120, Some(DOCK_FOLD), "");
         assert!(
-            rows.contains(&"  repo    pigitdev/agk".to_owned()),
+            rows.contains(&"  repo    pigitdev/snout".to_owned()),
             "{rows:?}"
         );
         assert!(
@@ -1099,7 +1099,7 @@ mod tests {
     fn an_http_server_and_a_verbose_transport_summary() {
         let fields = tool_fields(
             "mcp.linear.list_issues",
-            &json!({"server": "linear", "tool": "list_issues", "transport": "http: mcp.linear.app", "arguments": {"team": "AGK", "state": "open", "limit": 20}}),
+            &json!({"server": "linear", "tool": "list_issues", "transport": "http: mcp.linear.app", "arguments": {"team": "SNOUT", "state": "open", "limit": 20}}),
             "workspace",
         );
         assert_eq!(
@@ -1283,7 +1283,7 @@ mod tests {
     fn the_summary_reads_as_fields_after_the_tool_name() {
         let fields = tool_fields(
             "mcp.linear.list_issues",
-            &json!({"server": "linear", "tool": "list_issues", "transport": "http: mcp.linear.app", "arguments": {"team": "AGK", "state": "open", "limit": 20}}),
+            &json!({"server": "linear", "tool": "list_issues", "transport": "http: mcp.linear.app", "arguments": {"team": "PIG", "state": "open", "limit": 20}}),
             "workspace",
         );
         // The route is a dock detail, not part of the row's summary; a server's
@@ -1292,12 +1292,12 @@ mod tests {
         parts.fields.retain(|field| field.name != "via");
         assert_eq!(
             summary_of(parts.fields.iter().collect()).0,
-            "limit 20 · team AGK · state open"
+            "limit 20 · team PIG · state open"
         );
         parts.fields.push(Field::new("more", "x"));
         assert_eq!(
             summary_of(parts.fields.iter().collect()),
-            ("more x · limit 20 · team AGK".to_owned(), 1)
+            ("more x · limit 20 · team PIG".to_owned(), 1)
         );
         assert_eq!(summary_of(vec![]), (String::new(), 0));
     }
@@ -1305,7 +1305,7 @@ mod tests {
     #[test]
     fn result_text_links_its_addresses_and_keeps_the_rest() {
         let spans = linked(
-            "Created issue #418  https://github.com/pigitdev/agk/issues/418 (ok), done",
+            "Created issue #418  https://github.com/pigitdev/snout/issues/418 (ok), done",
             surface::foreground(),
         );
         let texts: Vec<_> = spans.iter().map(|span| span.content.to_string()).collect();
@@ -1313,7 +1313,7 @@ mod tests {
             texts,
             [
                 "Created issue #418  ".to_owned(),
-                "https://github.com/pigitdev/agk/issues/418".to_owned(),
+                "https://github.com/pigitdev/snout/issues/418".to_owned(),
                 " (ok), done".to_owned(),
             ]
         );

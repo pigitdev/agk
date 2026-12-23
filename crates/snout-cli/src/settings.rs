@@ -161,7 +161,7 @@ impl SessionSettings {
                 let images = metadata.as_ref().and_then(|entry| entry.vision);
                 let reasoning = metadata.as_ref().and_then(|entry| entry.reasoning);
                 json!({"value":model,"name":model, "_meta":{
-                    "io.github.pigitdev.agk/imageInput": images == Some(true),
+                    "io.github.pigitdev.snout/imageInput": images == Some(true),
                     (snout_core::stream::MODEL_DETAILS_META):{"contextWindow":context,"images":images,"reasoning":reasoning}
                 }})
             })

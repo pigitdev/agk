@@ -8,7 +8,7 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use snout_core::{
-    AgenkitResult, FlowStreamEvent, ReducerDecision, ReducerKind, StepId, StepKind, StepStatus,
+    FlowStreamEvent, ReducerDecision, ReducerKind, SnoutResult, StepId, StepKind, StepStatus,
     events,
 };
 use tracing::Instrument as _;
@@ -39,7 +39,7 @@ impl<'a, C> ReduceBuilder<'a, C> {
         self
     }
 
-    /// Mint the reducer step and its `agk.ai.step` span (RFC-123 §4);
+    /// Mint the reducer step and its `snout.ai.step` span (RFC-123 §4);
     /// the started event is emitted inside the span.
     fn emit_started(&self, kind: ReducerKind) -> (StepId, tracing::Span) {
         let run = self.ctx.run_state();
@@ -87,7 +87,7 @@ impl<'a, C> ReduceBuilder<'a, C> {
 
 impl<C: Serialize> ReduceBuilder<'_, C> {
     /// Reduce via a model judge, validating the merged answer into `O`.
-    pub async fn schema<O: DeserializeOwned + schemars::JsonSchema>(self) -> AgenkitResult<O> {
+    pub async fn schema<O: DeserializeOwned + schemars::JsonSchema>(self) -> SnoutResult<O> {
         let (step_id, span) = self.emit_started(ReducerKind::ModelJudge);
         let candidates_json = serde_json::to_string(&self.candidates).unwrap_or_default();
         let prompt = format!(
@@ -121,9 +121,9 @@ impl<C: Serialize> ReduceBuilder<'_, C> {
     }
 
     /// Reduce deterministically with a Rust function.
-    pub async fn fold<O, F>(self, reducer: F) -> AgenkitResult<O>
+    pub async fn fold<O, F>(self, reducer: F) -> SnoutResult<O>
     where
-        F: FnOnce(Vec<C>) -> AgenkitResult<O>,
+        F: FnOnce(Vec<C>) -> SnoutResult<O>,
     {
         let (step_id, span) = self.emit_started(ReducerKind::Deterministic);
         // Move candidates out via destructure so the closure can consume them

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use snout::server::{AiTool, AiToolContext, BoxFuture};
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 
 use super::common::{canonical_root, reject_secret_path, validate_relative_path};
 
@@ -17,20 +17,20 @@ pub struct FsExistsTool {
 }
 
 impl FsExistsTool {
-    pub fn new(root: impl AsRef<Path>) -> AgenkitResult<Self> {
+    pub fn new(root: impl AsRef<Path>) -> SnoutResult<Self> {
         Ok(Self {
             root: canonical_root(root.as_ref())?,
         })
     }
 
-    pub fn run(&self, input: FsExistsInput) -> AgenkitResult<FsExistsOutput> {
+    pub fn run(&self, input: FsExistsInput) -> SnoutResult<FsExistsOutput> {
         if input.paths.is_empty() {
-            return Err(AgenkitError::validation(
+            return Err(SnoutError::validation(
                 "fs.exists requires at least one path",
             ));
         }
         if input.paths.len() > MAX_EXISTS_PATHS {
-            return Err(AgenkitError::validation(format!(
+            return Err(SnoutError::validation(format!(
                 "fs.exists accepts at most {MAX_EXISTS_PATHS} paths"
             )));
         }
@@ -47,7 +47,7 @@ impl FsExistsTool {
                     } else {
                         let resolved_relative =
                             canonical.strip_prefix(&self.root).map_err(|_| {
-                                AgenkitError::tool_policy(format!(
+                                SnoutError::tool_policy(format!(
                                     "fs.exists path `{raw_path}` escapes the project root"
                                 ))
                             })?;
@@ -57,9 +57,7 @@ impl FsExistsTool {
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
                 Err(err) => {
-                    return Err(AgenkitError::internal(format!(
-                        "resolve `{raw_path}`: {err}"
-                    )));
+                    return Err(SnoutError::internal(format!("resolve `{raw_path}`: {err}")));
                 }
             };
             paths.push(FsExistsEntry {
@@ -88,7 +86,7 @@ impl AiTool for FsExistsTool {
         &self,
         input: Self::Input,
         _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { self.run(input) })
     }
 }

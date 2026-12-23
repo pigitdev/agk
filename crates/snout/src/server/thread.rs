@@ -16,8 +16,7 @@ use std::sync::Arc;
 
 use crate::server::Principal;
 use snout_core::{
-    AgenkitError, AgenkitResult, AgentThreadId, Message, StepKind, StepStatus, ThreadRetention,
-    events,
+    AgentThreadId, Message, SnoutError, SnoutResult, StepKind, StepStatus, ThreadRetention, events,
 };
 
 use super::provider::BoxFuture;
@@ -99,7 +98,7 @@ pub trait AgentThreadStore: Send + Sync + 'static {
         agent_id: &str,
         owner: ThreadOwner<'_>,
         retention: ThreadRetention,
-    ) -> BoxFuture<'_, AgenkitResult<AgentThreadId>>;
+    ) -> BoxFuture<'_, SnoutResult<AgentThreadId>>;
 
     /// Create a thread for `agent_id` owned by `owner` that records `parent` as
     /// its **lineage** — a provenance edge only: the child starts with an empty
@@ -120,10 +119,10 @@ pub trait AgentThreadStore: Send + Sync + 'static {
         owner: ThreadOwner<'_>,
         retention: ThreadRetention,
         parent: &AgentThreadId,
-    ) -> BoxFuture<'_, AgenkitResult<AgentThreadId>> {
+    ) -> BoxFuture<'_, SnoutResult<AgentThreadId>> {
         let _ = (agent_id, owner, retention, parent);
         Box::pin(async move {
-            Err(AgenkitError::config(
+            Err(SnoutError::config(
                 "thread store does not support child threads",
             ))
         })
@@ -135,7 +134,7 @@ pub trait AgentThreadStore: Send + Sync + 'static {
         &self,
         id: &AgentThreadId,
         owner: ThreadOwner<'_>,
-    ) -> BoxFuture<'_, AgenkitResult<Option<Vec<Message>>>>;
+    ) -> BoxFuture<'_, SnoutResult<Option<Vec<Message>>>>;
 
     /// Append messages to a thread owned by `owner`, as one unit where the
     /// store can: a session saves each step of a turn (a tool call with all its
@@ -145,16 +144,12 @@ pub trait AgentThreadStore: Send + Sync + 'static {
         id: &AgentThreadId,
         owner: ThreadOwner<'_>,
         messages: Vec<Message>,
-    ) -> BoxFuture<'_, AgenkitResult<()>>;
+    ) -> BoxFuture<'_, SnoutResult<()>>;
 
     /// Delete a thread and its state if it is owned by `owner`. A missing or
     /// foreign thread is a silent no-op; a thread that still has forks is
     /// **refused** (deleting it would orphan them — delete the forks first).
-    fn delete(
-        &self,
-        id: &AgentThreadId,
-        owner: ThreadOwner<'_>,
-    ) -> BoxFuture<'_, AgenkitResult<()>>;
+    fn delete(&self, id: &AgentThreadId, owner: ThreadOwner<'_>) -> BoxFuture<'_, SnoutResult<()>>;
 
     /// Append a compaction checkpoint summarizing the folded history, keeping
     /// `kept` (the most recent messages) verbatim in the active context. A
@@ -170,7 +165,7 @@ pub trait AgentThreadStore: Send + Sync + 'static {
         owner: ThreadOwner<'_>,
         summary: Message,
         kept: Vec<Message>,
-    ) -> BoxFuture<'_, AgenkitResult<()>> {
+    ) -> BoxFuture<'_, SnoutResult<()>> {
         let _ = kept;
         self.append(id, owner, vec![summary])
     }
@@ -182,7 +177,7 @@ pub trait AgentThreadStore: Send + Sync + 'static {
         &self,
         id: &AgentThreadId,
         owner: ThreadOwner<'_>,
-    ) -> BoxFuture<'_, AgenkitResult<Option<Vec<Message>>>> {
+    ) -> BoxFuture<'_, SnoutResult<Option<Vec<Message>>>> {
         self.load(id, owner)
     }
 
@@ -193,7 +188,7 @@ pub trait AgentThreadStore: Send + Sync + 'static {
         &self,
         id: &AgentThreadId,
         owner: ThreadOwner<'_>,
-    ) -> BoxFuture<'_, AgenkitResult<Option<AgentThreadId>>> {
+    ) -> BoxFuture<'_, SnoutResult<Option<AgentThreadId>>> {
         let _ = (id, owner);
         Box::pin(async move { Ok(None) })
     }
@@ -218,7 +213,7 @@ pub trait AgentThreadStore: Send + Sync + 'static {
         id: &AgentThreadId,
         owner: ThreadOwner<'_>,
         agent_id: &str,
-    ) -> BoxFuture<'_, AgenkitResult<Option<AgentThreadId>>> {
+    ) -> BoxFuture<'_, SnoutResult<Option<AgentThreadId>>> {
         let _ = (id, owner, agent_id);
         Box::pin(async move { Ok(None) })
     }
@@ -227,7 +222,7 @@ pub trait AgentThreadStore: Send + Sync + 'static {
     /// parent links so a caller can rebuild the fork tree (a chat sidebar's
     /// query). The default is empty — a store that doesn't support enumeration
     /// simply lists nothing (the `fork` → `Ok(None)` convention).
-    fn list(&self, owner: ThreadOwner<'_>) -> BoxFuture<'_, AgenkitResult<Vec<AgentThreadMeta>>> {
+    fn list(&self, owner: ThreadOwner<'_>) -> BoxFuture<'_, SnoutResult<Vec<AgentThreadMeta>>> {
         let _ = owner;
         Box::pin(async move { Ok(Vec::new()) })
     }
@@ -245,10 +240,10 @@ pub trait AgentThreadStore: Send + Sync + 'static {
         id: &AgentThreadId,
         owner: ThreadOwner<'_>,
         patch: serde_json::Value,
-    ) -> BoxFuture<'_, AgenkitResult<()>> {
+    ) -> BoxFuture<'_, SnoutResult<()>> {
         let _ = (id, owner, patch);
         Box::pin(async move {
-            Err(AgenkitError::config(
+            Err(SnoutError::config(
                 "thread store does not support attribute updates",
             ))
         })
@@ -264,7 +259,7 @@ pub trait AgentThreadStore: Send + Sync + 'static {
         id: &AgentThreadId,
         owner: ThreadOwner<'_>,
         data: serde_json::Value,
-    ) -> BoxFuture<'_, AgenkitResult<()>> {
+    ) -> BoxFuture<'_, SnoutResult<()>> {
         let _ = (id, owner, data);
         Box::pin(async move { Ok(()) })
     }
@@ -276,7 +271,7 @@ pub trait AgentThreadStore: Send + Sync + 'static {
         &self,
         id: &AgentThreadId,
         owner: ThreadOwner<'_>,
-    ) -> BoxFuture<'_, AgenkitResult<Vec<serde_json::Value>>> {
+    ) -> BoxFuture<'_, SnoutResult<Vec<serde_json::Value>>> {
         let _ = (id, owner);
         Box::pin(async move { Ok(Vec::new()) })
     }
@@ -319,7 +314,7 @@ impl SessionThreadStore {
         id: &AgentThreadId,
         owner: ThreadOwner<'_>,
         compacted: bool,
-    ) -> BoxFuture<'_, AgenkitResult<Option<Vec<Message>>>> {
+    ) -> BoxFuture<'_, SnoutResult<Option<Vec<Message>>>> {
         let sessions = self.sessions.clone();
         let tid = session::ThreadId::new(id.as_str());
         let want = owner.key().map(str::to_string);
@@ -344,7 +339,7 @@ impl SessionThreadStore {
                     RecordKind::Message => {
                         let message: Message =
                             serde_json::from_value(record.data).map_err(|e| {
-                                AgenkitError::internal(format!("thread message decode: {e}"))
+                                SnoutError::internal(format!("thread message decode: {e}"))
                             })?;
                         messages.push(message);
                     }
@@ -371,17 +366,17 @@ async fn owner_checked_meta(
     sessions: &dyn SessionStore,
     tid: &session::ThreadId,
     want: Option<&str>,
-) -> AgenkitResult<Option<session::ThreadMeta>> {
+) -> SnoutResult<Option<session::ThreadMeta>> {
     match sessions.meta(tid).await.map_err(session_err)? {
         Some(meta) if SessionThreadStore::stored_owner(&meta.attributes) == want => Ok(Some(meta)),
         _ => Ok(None),
     }
 }
 
-/// Map a session-store failure to an opaque internal agenkit error (§D10 — no
+/// Map a session-store failure to an opaque internal snout error (§D10 — no
 /// backend detail crosses to a client through the boundary).
-fn session_err(err: session::SessionError) -> AgenkitError {
-    AgenkitError::internal(format!("thread store: {err}"))
+fn session_err(err: session::SessionError) -> SnoutError {
+    SnoutError::internal(format!("thread store: {err}"))
 }
 
 /// The payload of a compaction [`RecordKind::Checkpoint`] in a session-backed
@@ -400,9 +395,9 @@ impl CheckpointPayload {
     /// Decode a checkpoint record. A failure is a hard error (a corrupt/truncated
     /// checkpoint surfaces, rather than silently degrading to "treat the bad JSON
     /// as a summary" — there is no legacy on-disk format to tolerate).
-    fn decode(data: serde_json::Value) -> AgenkitResult<Self> {
+    fn decode(data: serde_json::Value) -> SnoutResult<Self> {
         serde_json::from_value(data)
-            .map_err(|e| AgenkitError::internal(format!("thread checkpoint decode: {e}")))
+            .map_err(|e| SnoutError::internal(format!("thread checkpoint decode: {e}")))
     }
 }
 
@@ -412,7 +407,7 @@ impl AgentThreadStore for SessionThreadStore {
         agent_id: &str,
         owner: ThreadOwner<'_>,
         _retention: ThreadRetention,
-    ) -> BoxFuture<'_, AgenkitResult<AgentThreadId>> {
+    ) -> BoxFuture<'_, SnoutResult<AgentThreadId>> {
         // The owner is persisted on the thread so the scope survives a restart.
         let sessions = self.sessions.clone();
         let attributes = serde_json::json!({ "owner": owner.key(), "agent_id": agent_id });
@@ -431,7 +426,7 @@ impl AgentThreadStore for SessionThreadStore {
         owner: ThreadOwner<'_>,
         _retention: ThreadRetention,
         parent: &AgentThreadId,
-    ) -> BoxFuture<'_, AgenkitResult<AgentThreadId>> {
+    ) -> BoxFuture<'_, SnoutResult<AgentThreadId>> {
         let sessions = self.sessions.clone();
         let attributes = serde_json::json!({ "owner": owner.key(), "agent_id": agent_id });
         let parent_tid = session::ThreadId::new(parent.as_str());
@@ -443,7 +438,7 @@ impl AgentThreadStore for SessionThreadStore {
                 .await?
                 .is_none()
             {
-                return Err(AgenkitError::not_found("thread not found"));
+                return Err(SnoutError::not_found("thread not found"));
             }
             // A spawn edge: `children(parent)` finds this thread, but its
             // materialized history stays its own — including when the parent is
@@ -460,7 +455,7 @@ impl AgentThreadStore for SessionThreadStore {
         &self,
         id: &AgentThreadId,
         owner: ThreadOwner<'_>,
-    ) -> BoxFuture<'_, AgenkitResult<Option<Vec<Message>>>> {
+    ) -> BoxFuture<'_, SnoutResult<Option<Vec<Message>>>> {
         // The full message history (a foreign owner reads as not-found).
         self.read(id, owner, false)
     }
@@ -469,7 +464,7 @@ impl AgentThreadStore for SessionThreadStore {
         &self,
         id: &AgentThreadId,
         owner: ThreadOwner<'_>,
-    ) -> BoxFuture<'_, AgenkitResult<Option<Vec<Message>>>> {
+    ) -> BoxFuture<'_, SnoutResult<Option<Vec<Message>>>> {
         // The compacted view: from the last checkpoint (its summary leads).
         self.read(id, owner, true)
     }
@@ -479,7 +474,7 @@ impl AgentThreadStore for SessionThreadStore {
         id: &AgentThreadId,
         owner: ThreadOwner<'_>,
         messages: Vec<Message>,
-    ) -> BoxFuture<'_, AgenkitResult<()>> {
+    ) -> BoxFuture<'_, SnoutResult<()>> {
         let sessions = self.sessions.clone();
         let tid = session::ThreadId::new(id.as_str());
         let want = owner.key().map(str::to_string);
@@ -489,16 +484,16 @@ impl AgentThreadStore for SessionThreadStore {
                 .await?
                 .is_none()
             {
-                return Err(AgenkitError::not_found("thread not found"));
+                return Err(SnoutError::not_found("thread not found"));
             }
             let records = messages
                 .iter()
                 .map(|message| {
                     serde_json::to_value(message)
                         .map(|data| (RecordKind::Message, data))
-                        .map_err(|e| AgenkitError::internal(format!("thread message encode: {e}")))
+                        .map_err(|e| SnoutError::internal(format!("thread message encode: {e}")))
                 })
-                .collect::<AgenkitResult<Vec<_>>>()?;
+                .collect::<SnoutResult<Vec<_>>>()?;
             sessions
                 .append_all(&tid, records)
                 .await
@@ -507,11 +502,7 @@ impl AgentThreadStore for SessionThreadStore {
         })
     }
 
-    fn delete(
-        &self,
-        id: &AgentThreadId,
-        owner: ThreadOwner<'_>,
-    ) -> BoxFuture<'_, AgenkitResult<()>> {
+    fn delete(&self, id: &AgentThreadId, owner: ThreadOwner<'_>) -> BoxFuture<'_, SnoutResult<()>> {
         // Idempotent: only the owner can delete; a foreign/missing id is a
         // silent no-op so deletion never doubles as an existence oracle.
         let sessions = self.sessions.clone();
@@ -534,7 +525,7 @@ impl AgentThreadStore for SessionThreadStore {
         owner: ThreadOwner<'_>,
         summary: Message,
         kept: Vec<Message>,
-    ) -> BoxFuture<'_, AgenkitResult<()>> {
+    ) -> BoxFuture<'_, SnoutResult<()>> {
         let sessions = self.sessions.clone();
         let tid = session::ThreadId::new(id.as_str());
         let want = owner.key().map(str::to_string);
@@ -544,7 +535,7 @@ impl AgentThreadStore for SessionThreadStore {
                 .await?
                 .is_none()
             {
-                return Err(AgenkitError::not_found("thread not found"));
+                return Err(SnoutError::not_found("thread not found"));
             }
             // A `Checkpoint` record carrying the summary plus the verbatim tail:
             // `active_history` expands it to `[summary, ...kept]`, while the full
@@ -553,7 +544,7 @@ impl AgentThreadStore for SessionThreadStore {
             // the log never duplicates the messages it folds.
             let payload = CheckpointPayload { summary, kept };
             let data = serde_json::to_value(&payload)
-                .map_err(|e| AgenkitError::internal(format!("thread checkpoint encode: {e}")))?;
+                .map_err(|e| SnoutError::internal(format!("thread checkpoint encode: {e}")))?;
             sessions
                 .append(&tid, RecordKind::Checkpoint, data)
                 .await
@@ -566,7 +557,7 @@ impl AgentThreadStore for SessionThreadStore {
         &self,
         id: &AgentThreadId,
         owner: ThreadOwner<'_>,
-    ) -> BoxFuture<'_, AgenkitResult<Option<AgentThreadId>>> {
+    ) -> BoxFuture<'_, SnoutResult<Option<AgentThreadId>>> {
         let sessions = self.sessions.clone();
         let tid = session::ThreadId::new(id.as_str());
         let want = owner.key().map(str::to_string);
@@ -590,7 +581,7 @@ impl AgentThreadStore for SessionThreadStore {
         id: &AgentThreadId,
         owner: ThreadOwner<'_>,
         agent_id: &str,
-    ) -> BoxFuture<'_, AgenkitResult<Option<AgentThreadId>>> {
+    ) -> BoxFuture<'_, SnoutResult<Option<AgentThreadId>>> {
         let sessions = self.sessions.clone();
         let tid = session::ThreadId::new(id.as_str());
         let want = owner.key().map(str::to_string);
@@ -626,7 +617,7 @@ impl AgentThreadStore for SessionThreadStore {
         })
     }
 
-    fn list(&self, owner: ThreadOwner<'_>) -> BoxFuture<'_, AgenkitResult<Vec<AgentThreadMeta>>> {
+    fn list(&self, owner: ThreadOwner<'_>) -> BoxFuture<'_, SnoutResult<Vec<AgentThreadMeta>>> {
         let sessions = self.sessions.clone();
         let want = owner.key().map(str::to_string);
         Box::pin(async move {
@@ -661,13 +652,13 @@ impl AgentThreadStore for SessionThreadStore {
         id: &AgentThreadId,
         owner: ThreadOwner<'_>,
         patch: serde_json::Value,
-    ) -> BoxFuture<'_, AgenkitResult<()>> {
+    ) -> BoxFuture<'_, SnoutResult<()>> {
         let sessions = self.sessions.clone();
         let tid = session::ThreadId::new(id.as_str());
         let want = owner.key().map(str::to_string);
         Box::pin(async move {
             let Some(object) = patch.as_object() else {
-                return Err(AgenkitError::validation(
+                return Err(SnoutError::validation(
                     "thread attribute patch must be a JSON object",
                 ));
             };
@@ -676,7 +667,7 @@ impl AgentThreadStore for SessionThreadStore {
             // says, and the owner scope unrewritable through this path.
             for reserved in ["owner", "agent_id"] {
                 if object.contains_key(reserved) {
-                    return Err(AgenkitError::validation(format!(
+                    return Err(SnoutError::validation(format!(
                         "thread attribute `{reserved}` is reserved"
                     )));
                 }
@@ -684,7 +675,7 @@ impl AgentThreadStore for SessionThreadStore {
             // Owner-scoped, like every other mutation (no existence oracle).
             let Some(meta) = owner_checked_meta(sessions.as_ref(), &tid, want.as_deref()).await?
             else {
-                return Err(AgenkitError::not_found("thread not found"));
+                return Err(SnoutError::not_found("thread not found"));
             };
             let mut merged = match meta.attributes {
                 serde_json::Value::Object(map) => map,
@@ -718,7 +709,7 @@ impl AgentThreadStore for SessionThreadStore {
         id: &AgentThreadId,
         owner: ThreadOwner<'_>,
         data: serde_json::Value,
-    ) -> BoxFuture<'_, AgenkitResult<()>> {
+    ) -> BoxFuture<'_, SnoutResult<()>> {
         let sessions = self.sessions.clone();
         let tid = session::ThreadId::new(id.as_str());
         let want = owner.key().map(str::to_string);
@@ -728,7 +719,7 @@ impl AgentThreadStore for SessionThreadStore {
                 .await?
                 .is_none()
             {
-                return Err(AgenkitError::not_found("thread not found"));
+                return Err(SnoutError::not_found("thread not found"));
             }
             sessions
                 .append(&tid, RecordKind::StateChange, data)
@@ -742,7 +733,7 @@ impl AgentThreadStore for SessionThreadStore {
         &self,
         id: &AgentThreadId,
         owner: ThreadOwner<'_>,
-    ) -> BoxFuture<'_, AgenkitResult<Vec<serde_json::Value>>> {
+    ) -> BoxFuture<'_, SnoutResult<Vec<serde_json::Value>>> {
         let sessions = self.sessions.clone();
         let tid = session::ThreadId::new(id.as_str());
         let want = owner.key().map(str::to_string);
@@ -792,7 +783,7 @@ impl AgentThreadHandle {
     }
 
     /// Load the full message history.
-    pub async fn history(&self) -> AgenkitResult<Vec<Message>> {
+    pub async fn history(&self) -> SnoutResult<Vec<Message>> {
         Ok(self
             .store
             .load(&self.id, self.owner())
@@ -801,7 +792,7 @@ impl AgentThreadHandle {
     }
 
     /// The compacted history to send the model (from the last checkpoint).
-    pub async fn active_history(&self) -> AgenkitResult<Vec<Message>> {
+    pub async fn active_history(&self) -> SnoutResult<Vec<Message>> {
         Ok(self
             .store
             .active_history(&self.id, self.owner())
@@ -811,7 +802,7 @@ impl AgentThreadHandle {
 
     /// Append a compaction checkpoint: the summary of the folded prefix plus
     /// `kept`, the recent messages retained verbatim in the active context.
-    pub async fn checkpoint(&self, summary: Message, kept: Vec<Message>) -> AgenkitResult<()> {
+    pub async fn checkpoint(&self, summary: Message, kept: Vec<Message>) -> SnoutResult<()> {
         self.store
             .checkpoint(&self.id, self.owner(), summary, kept)
             .await
@@ -819,7 +810,7 @@ impl AgentThreadHandle {
 
     /// Fork a new branch from this thread's current state — a handle to a new
     /// thread that inherits the full history. `None` if the store can't branch.
-    pub async fn fork(&self) -> AgenkitResult<Option<AgentThreadHandle>> {
+    pub async fn fork(&self) -> SnoutResult<Option<AgentThreadHandle>> {
         let owner = self.owner.clone();
         Ok(self
             .store
@@ -834,7 +825,7 @@ impl AgentThreadHandle {
 
     /// Fork this thread for a **different** agent — same inherited history, own
     /// agent id (see [`AgentThreadStore::fork_as`]).
-    pub async fn fork_as(&self, agent_id: &str) -> AgenkitResult<Option<AgentThreadHandle>> {
+    pub async fn fork_as(&self, agent_id: &str) -> SnoutResult<Option<AgentThreadHandle>> {
         let owner = self.owner.clone();
         Ok(self
             .store
@@ -850,7 +841,7 @@ impl AgentThreadHandle {
     /// Merge `patch` into the thread's attributes (e.g. a title) — see
     /// [`AgentThreadStore::update_attributes`] for the merge semantics and the
     /// reserved keys.
-    pub async fn update_attributes(&self, patch: serde_json::Value) -> AgenkitResult<()> {
+    pub async fn update_attributes(&self, patch: serde_json::Value) -> SnoutResult<()> {
         self.store
             .update_attributes(&self.id, self.owner(), patch)
             .await
@@ -858,14 +849,14 @@ impl AgentThreadHandle {
 
     /// Record a provenance entry (model / usage / cost) outside the conversation
     /// history (see [`AgentThreadStore::append_state_change`]).
-    pub async fn append_state_change(&self, data: serde_json::Value) -> AgenkitResult<()> {
+    pub async fn append_state_change(&self, data: serde_json::Value) -> SnoutResult<()> {
         self.store
             .append_state_change(&self.id, self.owner(), data)
             .await
     }
 
     /// The provenance entries recorded for this thread, in order.
-    pub async fn state_changes(&self) -> AgenkitResult<Vec<serde_json::Value>> {
+    pub async fn state_changes(&self) -> SnoutResult<Vec<serde_json::Value>> {
         self.store.state_changes(&self.id, self.owner()).await
     }
 }
@@ -889,7 +880,7 @@ impl ThreadBuilder {
     }
 
     /// Create a fresh thread for the agent, owned by the caller principal.
-    pub async fn create(&self) -> AgenkitResult<AgentThreadHandle> {
+    pub async fn create(&self) -> SnoutResult<AgentThreadHandle> {
         let store = self.run.inner.thread_store.clone();
         let owner = self.owner();
         let id = store
@@ -921,7 +912,7 @@ impl ThreadBuilder {
     pub async fn resume_or_create(
         &self,
         id: Option<AgentThreadId>,
-    ) -> AgenkitResult<AgentThreadHandle> {
+    ) -> SnoutResult<AgentThreadHandle> {
         let store = self.run.inner.thread_store.clone();
         let owner = self.owner();
         if let Some(id) = id
@@ -1504,14 +1495,14 @@ mod tests {
                 _agent_id: &str,
                 _owner: ThreadOwner<'_>,
                 _retention: ThreadRetention,
-            ) -> BoxFuture<'_, AgenkitResult<AgentThreadId>> {
+            ) -> BoxFuture<'_, SnoutResult<AgentThreadId>> {
                 Box::pin(async { Ok(AgentThreadId::new("t-bare")) })
             }
             fn load(
                 &self,
                 _id: &AgentThreadId,
                 _owner: ThreadOwner<'_>,
-            ) -> BoxFuture<'_, AgenkitResult<Option<Vec<Message>>>> {
+            ) -> BoxFuture<'_, SnoutResult<Option<Vec<Message>>>> {
                 Box::pin(async { Ok(Some(Vec::new())) })
             }
             fn append(
@@ -1519,14 +1510,14 @@ mod tests {
                 _id: &AgentThreadId,
                 _owner: ThreadOwner<'_>,
                 _messages: Vec<Message>,
-            ) -> BoxFuture<'_, AgenkitResult<()>> {
+            ) -> BoxFuture<'_, SnoutResult<()>> {
                 Box::pin(async { Ok(()) })
             }
             fn delete(
                 &self,
                 _id: &AgentThreadId,
                 _owner: ThreadOwner<'_>,
-            ) -> BoxFuture<'_, AgenkitResult<()>> {
+            ) -> BoxFuture<'_, SnoutResult<()>> {
                 Box::pin(async { Ok(()) })
             }
         }

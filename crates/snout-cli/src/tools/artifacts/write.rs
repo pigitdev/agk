@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use snout::server::{AiTool, AiToolContext, BoxFuture};
 use snout_agent::SessionSourceRef;
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 use snout_primitives::base64_decode;
 
 use super::common::{
@@ -27,14 +27,14 @@ impl ArtifactWriteTool {
         Self { runtime }
     }
 
-    pub async fn run(&self, input: ArtifactWriteInput) -> AgenkitResult<ArtifactWriteOutput> {
+    pub async fn run(&self, input: ArtifactWriteInput) -> SnoutResult<ArtifactWriteOutput> {
         let context = self
             .runtime
             .take_context(input.context_token.as_deref().unwrap_or(""))?;
         // The namespace derives from the caller's context and scope, never
         // from the model — that is the isolation boundary.
         let namespace = context.namespace_for(input.scope).ok_or_else(|| {
-            AgenkitError::tool_policy(format!(
+            SnoutError::tool_policy(format!(
                 "artifact scope `{}` is not available in this run",
                 input.scope.as_str()
             ))
@@ -52,14 +52,14 @@ impl ArtifactWriteTool {
             ArtifactEncoding::Base64 => (MAX_CONTENT_BYTES / 3 + 1) * 4,
         };
         if input.content.len() > max_encoded {
-            return Err(AgenkitError::validation(format!(
+            return Err(SnoutError::validation(format!(
                 "artifact content exceeds {MAX_CONTENT_BYTES} bytes"
             )));
         }
         let contents = decode_contents(&input.content, encoding)?;
         // Exact post-decode gate (base64 whitespace/padding can shrink it).
         if contents.len() > MAX_CONTENT_BYTES {
-            return Err(AgenkitError::validation(format!(
+            return Err(SnoutError::validation(format!(
                 "artifact content exceeds {MAX_CONTENT_BYTES} bytes"
             )));
         }
@@ -103,7 +103,7 @@ impl ArtifactWriteTool {
         // Observability per RFC-069: id/scope/size/outcome only — never the
         // content or name.
         tracing::info!(
-            target: "agk.log",
+            target: "snout.log",
             tool = ARTIFACT_WRITE_TOOL_ID,
             id = %stored.id,
             scope = stored.scope.as_str(),
@@ -123,11 +123,11 @@ impl ArtifactWriteTool {
     }
 }
 
-pub(super) fn decode_contents(content: &str, encoding: ArtifactEncoding) -> AgenkitResult<Vec<u8>> {
+pub(super) fn decode_contents(content: &str, encoding: ArtifactEncoding) -> SnoutResult<Vec<u8>> {
     match encoding {
         ArtifactEncoding::Utf8 => Ok(content.as_bytes().to_vec()),
         ArtifactEncoding::Base64 => base64_decode(content)
-            .map_err(|err| AgenkitError::validation(format!("invalid base64 content: {err}"))),
+            .map_err(|err| SnoutError::validation(format!("invalid base64 content: {err}"))),
     }
 }
 
@@ -150,7 +150,7 @@ impl AiTool for ArtifactWriteTool {
         &self,
         input: Self::Input,
         _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { self.run(input).await })
     }
 }

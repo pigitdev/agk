@@ -12,12 +12,12 @@ use crate::server::Principal;
 use snout_core::{FlowStreamEvent, RunId, StepId, StepKind, StepStatus, TraceEvent, TraceId};
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::agenkit::AgenkitInner;
 use super::observe::emit_trace_event;
+use super::snout::SnoutInner;
 
 /// Shared state for one flow/agent invocation.
 pub(crate) struct RunState {
-    pub(crate) inner: Arc<AgenkitInner>,
+    pub(crate) inner: Arc<SnoutInner>,
     pub(crate) run_id: RunId,
     pub(crate) trace_id: TraceId,
     /// The caller principal this run executes under (anonymous by default).
@@ -34,7 +34,7 @@ pub(crate) struct RunState {
 impl RunState {
     /// Start a run.
     pub(crate) fn new(
-        inner: Arc<AgenkitInner>,
+        inner: Arc<SnoutInner>,
         run_id: RunId,
         trace_id: TraceId,
         principal: Principal,

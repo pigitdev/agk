@@ -31,7 +31,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use snout::server::{AiTool, AiToolContext, BoxFuture, Principal, SecretString};
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 
 use super::common::{
     MCP_GET_PROMPT_TOOL_ID, MCP_READ_RESOURCE_TOOL_ID, bound_text, redact_secrets,
@@ -111,7 +111,7 @@ impl McpReadResourceTool {
         &self,
         input: McpReadResourceInput,
         principal: &Principal,
-    ) -> AgenkitResult<McpReadResourceOutput> {
+    ) -> SnoutResult<McpReadResourceOutput> {
         let observer = self.runtime.observer();
         observer.call_started(MCP_READ_RESOURCE_TOOL_ID, &input.server, &input.uri);
         match self.run_inner(&input, principal).await {
@@ -144,7 +144,7 @@ impl McpReadResourceTool {
         &self,
         input: &McpReadResourceInput,
         principal: &Principal,
-    ) -> AgenkitResult<McpReadResourceOutput> {
+    ) -> SnoutResult<McpReadResourceOutput> {
         validate_resource_uri(&input.uri)?;
         let connection = self
             .runtime
@@ -173,7 +173,7 @@ impl AiTool for McpReadResourceTool {
         &self,
         input: Self::Input,
         ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         let principal = ctx.principal().clone();
         Box::pin(async move { self.run(input, &principal).await })
     }
@@ -240,7 +240,7 @@ impl McpGetPromptTool {
         &self,
         input: McpGetPromptInput,
         principal: &Principal,
-    ) -> AgenkitResult<McpGetPromptOutput> {
+    ) -> SnoutResult<McpGetPromptOutput> {
         let observer = self.runtime.observer();
         observer.call_started(MCP_GET_PROMPT_TOOL_ID, &input.server, &input.name);
         match self.run_inner(&input, principal).await {
@@ -268,7 +268,7 @@ impl McpGetPromptTool {
         &self,
         input: &McpGetPromptInput,
         principal: &Principal,
-    ) -> AgenkitResult<McpGetPromptOutput> {
+    ) -> SnoutResult<McpGetPromptOutput> {
         let connection = self
             .runtime
             .ensure_connected_as(&input.server, principal)
@@ -299,7 +299,7 @@ impl AiTool for McpGetPromptTool {
         &self,
         input: Self::Input,
         ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         let principal = ctx.principal().clone();
         Box::pin(async move { self.run(input, &principal).await })
     }
@@ -310,15 +310,15 @@ impl AiTool for McpGetPromptTool {
 /// Reject a uri whose scheme is not in [`ALLOWED_RESOURCE_SCHEMES`]. The scheme
 /// is parsed per RFC 3986 (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )` up to the
 /// first `:`); a missing/malformed scheme is refused too.
-fn validate_resource_uri(uri: &str) -> AgenkitResult<()> {
+fn validate_resource_uri(uri: &str) -> SnoutResult<()> {
     let scheme = uri_scheme(uri).ok_or_else(|| {
-        AgenkitError::validation(format!(
+        SnoutError::validation(format!(
             "mcp.read_resource: uri `{}` has no valid scheme",
             bound_text(uri, 256)
         ))
     })?;
     if !ALLOWED_RESOURCE_SCHEMES.contains(&scheme.as_str()) {
-        return Err(AgenkitError::tool_policy(format!(
+        return Err(SnoutError::tool_policy(format!(
             "mcp.read_resource: uri scheme `{scheme}` is not allowed (allowed: {})",
             ALLOWED_RESOURCE_SCHEMES.join(", ")
         )));

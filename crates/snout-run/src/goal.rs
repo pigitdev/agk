@@ -11,9 +11,9 @@ use std::fmt::Write as _;
 
 use schemars::JsonSchema;
 use serde::Deserialize;
-use snout::prelude::{Agenkit, ModelRef};
+use snout::prelude::{ModelRef, Snout};
 use snout::server::{GoalCheck, GoalVerdict};
-use snout_core::{AgenkitResult, ContentPart, Message, Role};
+use snout_core::{ContentPart, Message, Role, SnoutResult};
 
 const CHECKER: &str = "\
 You check whether an agent's goal holds, from its conversation so far. Pick \
@@ -65,12 +65,12 @@ pub fn checker_model(setting: Option<&str>, session_model: &str) -> String {
 /// Check the goal and the to-do list against the conversation.
 /// Pass an empty string for a session with no list.
 pub async fn check(
-    kit: &Agenkit,
+    kit: &Snout,
     model: &str,
     goal: &str,
     todos: &str,
     messages: &[Message],
-) -> AgenkitResult<GoalCheck> {
+) -> SnoutResult<GoalCheck> {
     let list = if todos.trim().is_empty() {
         String::new()
     } else {
@@ -171,14 +171,14 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn a_dropped_items_reason_goes_to_the_goal_check() -> AgenkitResult<()> {
+    async fn a_dropped_items_reason_goes_to_the_goal_check() -> SnoutResult<()> {
         let provider = snout::server::MockProvider::new("local")
             .on_prompt_structured(
                 "Reason: already tested",
                 serde_json::json!({"verdict":"not_yet","reason":"No test ran","next":"Run it."}),
             )
             .default_structured(serde_json::json!({"verdict":"met","reason":"Done"}));
-        let kit = Agenkit::builder().provider(provider).build()?;
+        let kit = Snout::builder().provider(provider).build()?;
         let messages = [Message::user("Check the count")];
         let list = "To do\n  1  dropped  Check zero  Reason: already tested";
         let answer = check(&kit, "local/model", "The count is right", list, &messages).await?;

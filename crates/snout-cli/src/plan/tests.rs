@@ -1,5 +1,5 @@
 use serde_json::json;
-use snout::prelude::{Agenkit, ModelRef};
+use snout::prelude::{ModelRef, Snout};
 use snout::server::MockProvider;
 use snout_agent::ToolProfile;
 use snout_agent::plan::{PlanState, parse};
@@ -79,7 +79,7 @@ async fn drafting_uses_agent_loop_with_read_only_tools_and_writes_files() {
     std::fs::write(dir.path().join("README.md"), "# Sample repo\n").unwrap();
     let sessions = dir.path().join("sessions");
 
-    let builder = Agenkit::builder()
+    let builder = Snout::builder()
         .provider(
             MockProvider::new("local")
                 .on_prompt_tool("Stacked reviews", "fs.read", json!({"path": "README.md"}))
@@ -155,7 +155,7 @@ async fn drafting_refuses_to_write_secret_material() {
         "Read src/model.rs and explain how pull request chains are linked. No edits.",
         "Set api_key = sk-live-1234567890abcdef.",
     );
-    let builder = Agenkit::builder()
+    let builder = Snout::builder()
         .provider(MockProvider::new("local").default_text(leaked_response))
         .default_model(ModelRef::new("local/default"));
     let runner = FrameworkRunner::from_builder_with_repo_tools_and_session_root(
@@ -205,7 +205,7 @@ async fn drafting_refuses_to_write_secret_material() {
 }
 
 pub(super) fn runner_with(dir: &std::path::Path, provider: MockProvider) -> FrameworkRunner {
-    let builder = Agenkit::builder()
+    let builder = Snout::builder()
         .provider(provider)
         .default_model(ModelRef::new("local/default"));
     FrameworkRunner::from_builder_with_repo_tools_and_session_root(

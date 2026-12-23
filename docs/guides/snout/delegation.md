@@ -9,7 +9,7 @@ A long-running agent eventually wants to hand work to a **child**: "go search
 the codebase and report back." Done well, the child burns its own context
 window and returns a conclusion; the parent's history stays short.
 
-Agenkit ships the **primitives** for that — the thread lineage and the session
+Snout ships the **primitives** for that — the thread lineage and the session
 plumbing — and deliberately stops there. The tool the model actually calls
 (`subagent.run`, a spawn/wait handle pair, whatever suits), the agent catalog,
 the budgets and the approval UX are **host concerns**: they are product and
@@ -42,7 +42,7 @@ spawned what). That link is not a private attribute you invent — it is the sam
 ### Spawn: fresh context, recorded lineage
 
 ```rust
-let child = AgentSession::builder(&agenkit)
+let child = AgentSession::builder(&snout)
     .agent_id("researcher")
     .config(child_config)          // narrowed tools, own system prompt
     .principal(principal.clone())  // same principal — delegation never escalates

@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use snout::server::{AiTool, AiToolContext, BoxFuture};
 use snout_agent::plan::PLAN_WRITE_TOOL;
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 
 use crate::tools::session::redact_text;
 
@@ -24,17 +24,17 @@ impl PlanWriteTool {
         }
     }
 
-    async fn run(&self, input: PlanWriteInput, session: String) -> AgenkitResult<PlanWriteOutput> {
+    async fn run(&self, input: PlanWriteInput, session: String) -> SnoutResult<PlanWriteOutput> {
         let plan = crate::plan::check_draft(&input.plan, &input.script)
             .await
-            .map_err(|error| AgenkitError::validation(redact_text(&format!("{error:#}"))))?;
+            .map_err(|error| SnoutError::validation(redact_text(&format!("{error:#}"))))?;
         let workspace = self.workspace.clone();
         let written = tokio::task::spawn_blocking(move || {
             crate::plan::write_draft(&workspace, &session, plan, &input.script)
         })
         .await
-        .map_err(|_| AgenkitError::internal("The plan couldn't be written"))?
-        .map_err(|error| AgenkitError::validation(redact_text(&format!("{error:#}"))))?;
+        .map_err(|_| SnoutError::internal("The plan couldn't be written"))?
+        .map_err(|error| SnoutError::validation(redact_text(&format!("{error:#}"))))?;
         Ok(PlanWriteOutput {
             slug: written.slug,
             title: written.title,
@@ -65,11 +65,11 @@ impl AiTool for PlanWriteTool {
         &self,
         input: Self::Input,
         ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         let session = ctx.thread_id().map(|id| id.as_str().to_owned());
         Box::pin(async move {
             let session =
-                session.ok_or_else(|| AgenkitError::validation("plan.write needs a session"))?;
+                session.ok_or_else(|| SnoutError::validation("plan.write needs a session"))?;
             self.run(input, session).await
         })
     }

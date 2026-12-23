@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::Result;
 use futures::future::BoxFuture;
 use serde_json::json;
-use snout::prelude::{Agenkit, ModelRef};
+use snout::prelude::{ModelRef, Snout};
 use snout::server::{MockProvider, ToolCall, ToolDecision, ToolEnded, ToolOutcome};
 use snout_agent::ToolProfile;
 use snout_agent::plan::{PlanRunStatus, RunCard, RunState, TaskRunState, TaskStatus, parse};
@@ -165,7 +165,7 @@ impl Runners for MockRunners {
         machine: Option<Arc<dyn snout_run::MachineFolder>>,
     ) -> BoxFuture<'a, Result<(FrameworkRunner, AgentRunOptions)>> {
         Box::pin(async move {
-            let builder = Agenkit::builder()
+            let builder = Snout::builder()
                 .provider(self.provider.clone())
                 .default_model(ModelRef::new("local/default"));
             let mut tool_ids = vec!["fs.read".to_owned(), "fs.write".to_owned()];
@@ -193,7 +193,7 @@ impl Runners for MockRunners {
                 overrides: Default::default(),
             });
             let options = AgentRunOptions {
-                agent_id: "agenkitty".to_owned(),
+                agent_id: "snout".to_owned(),
                 model: "local/default".to_owned(),
                 system: String::new(),
                 prompt: String::new(),
@@ -1775,7 +1775,7 @@ async fn a_tries_hooks_hear_each_tool_call_and_batch_and_lead_its_prompt() {
 }
 
 #[tokio::test]
-async fn agks_own_harness_hands_a_tries_tool_calls_to_its_answer() {
+async fn snouts_own_harness_hands_a_tries_tool_calls_to_its_answer() {
     let fixture = fixture();
     let memory = Arc::new(MemoryWorkspaces::new(fixture.worktrees.clone()));
     let lock = RunLock::take(&fixture.repo, "three").expect("the plan is free");

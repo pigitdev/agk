@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AgenkitError, AgenkitResult, Content, ContentPart, ModelRef, Usage};
+use crate::{Content, ContentPart, ModelRef, SnoutError, SnoutResult, Usage};
 
 /// Shared evidence and the closed-set questions to evaluate against it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -15,21 +15,21 @@ pub struct DecisionRequest {
 }
 
 impl DecisionRequest {
-    pub fn validate(&self) -> AgenkitResult<()> {
+    pub fn validate(&self) -> SnoutResult<()> {
         if self.input.is_empty() || self.questions.is_empty() {
-            return Err(AgenkitError::config("a decision needs input and questions"));
+            return Err(SnoutError::config("a decision needs input and questions"));
         }
         for part in &self.input.parts {
             match part {
                 ContentPart::Thinking { .. } => {
-                    return Err(AgenkitError::config(
+                    return Err(SnoutError::config(
                         "decisions cannot send internal reasoning",
                     ));
                 }
                 ContentPart::Media(media) => match (&media.url, &media.data_base64) {
                     (Some(source), None) | (None, Some(source)) if !source.is_empty() => {}
                     _ => {
-                        return Err(AgenkitError::config(
+                        return Err(SnoutError::config(
                             "decision media needs one URL or inline payload",
                         ));
                     }
@@ -43,7 +43,7 @@ impl DecisionRequest {
                 || question.instructions.trim().is_empty()
                 || !names.insert(&question.name)
             {
-                return Err(AgenkitError::config(
+                return Err(SnoutError::config(
                     "decision questions need unique names and instructions",
                 ));
             }
@@ -57,7 +57,7 @@ impl DecisionRequest {
                                 || !values.insert(&choice.value)
                         })
                     {
-                        return Err(AgenkitError::config(
+                        return Err(SnoutError::config(
                             "a choice needs 2 to 255 distinct, described values",
                         ));
                     }
@@ -66,7 +66,7 @@ impl DecisionRequest {
                     if !(2..=255).contains(&levels.len())
                         || levels.iter().any(|level| level.trim().is_empty()) =>
                 {
-                    return Err(AgenkitError::config(
+                    return Err(SnoutError::config(
                         "a score needs 2 to 255 described levels",
                     ));
                 }
@@ -138,7 +138,7 @@ pub enum DecisionAnswer {
 
 impl DecisionResponse {
     /// Check provider answers against the original questions before exposing them.
-    pub fn validate(&self, questions: &[DecisionQuestion]) -> AgenkitResult<()> {
+    pub fn validate(&self, questions: &[DecisionQuestion]) -> SnoutResult<()> {
         if self.answers.len() != questions.len()
             || questions.iter().any(|question| {
                 !self
@@ -147,7 +147,7 @@ impl DecisionResponse {
                     .is_some_and(|answer| answer.matches(&question.kind))
             })
         {
-            return Err(AgenkitError::validation(
+            return Err(SnoutError::validation(
                 "decision answers do not match the questions",
             ));
         }

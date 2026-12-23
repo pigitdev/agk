@@ -6,7 +6,7 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use snout::server::{AiTool, AiToolContext, BoxFuture};
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 use snout_skills::ReadOpts;
 
 use super::common::{SkillRuntime, map_skill_error};
@@ -23,13 +23,13 @@ impl SkillReadTool {
         Self { runtime }
     }
 
-    pub async fn run(&self, input: SkillReadInput) -> AgenkitResult<SkillReadOutput> {
+    pub async fn run(&self, input: SkillReadInput) -> SnoutResult<SkillReadOutput> {
         let context = self
             .runtime
             .take_context(input.context_token.as_deref().unwrap_or(""))?;
         let catalog = self.runtime.catalog();
         let Some(skill) = self.runtime.visible_skill(&catalog, &context, &input.name) else {
-            return Err(AgenkitError::not_found(format!(
+            return Err(SnoutError::not_found(format!(
                 "skill `{}` not found",
                 input.name
             )));
@@ -38,7 +38,7 @@ impl SkillReadTool {
             .runtime
             .is_activated(&context.activation_key(), &input.name)
         {
-            return Err(AgenkitError::tool_policy(format!(
+            return Err(SnoutError::tool_policy(format!(
                 "skill `{}` is not active in this session — call skill.use first",
                 input.name
             )));
@@ -55,7 +55,7 @@ impl SkillReadTool {
             )
             .map_err(map_skill_error)?;
         tracing::info!(
-            target: "agk.log",
+            target: "snout.log",
             skill = %input.name,
             digest = %digest,
             bytes_read = chunk.bytes_read,
@@ -89,7 +89,7 @@ impl AiTool for SkillReadTool {
         &self,
         input: Self::Input,
         _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { self.run(input).await })
     }
 }

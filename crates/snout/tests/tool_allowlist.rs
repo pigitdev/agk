@@ -17,11 +17,11 @@ mod common;
 use common::block_on;
 use serde::{Deserialize, Serialize};
 use snout::server::{
-    Agenkit, AgentEvent, AgentSession, AiAgent, AiAgentBuilder, AiFlowContext, AiTool,
-    AiToolContext, BoxFuture, BoxStream, Flow, GenerateRequest, GenerateResponse, MockProvider,
-    Provider, ProviderCapabilities, ProviderContext, StreamChunk,
+    AgentEvent, AgentSession, AiAgent, AiAgentBuilder, AiFlowContext, AiTool, AiToolContext,
+    BoxFuture, BoxStream, Flow, GenerateRequest, GenerateResponse, MockProvider, Provider,
+    ProviderCapabilities, ProviderContext, Snout, StreamChunk,
 };
-use snout_core::{AgenkitResult, ModelRef, ToolCall, ToolDescriptor};
+use snout_core::{ModelRef, SnoutResult, ToolCall, ToolDescriptor};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio_stream::StreamExt;
@@ -49,7 +49,7 @@ impl AiTool for Allowed {
         ToolDescriptor::new("allowed", "A tool the agent is permitted to call")
     }
 
-    fn call(&self, _input: Empty, _ctx: AiToolContext) -> BoxFuture<'_, AgenkitResult<Done>> {
+    fn call(&self, _input: Empty, _ctx: AiToolContext) -> BoxFuture<'_, SnoutResult<Done>> {
         self.0.fetch_add(1, Ordering::Relaxed);
         Box::pin(async move { Ok(Done { ok: true }) })
     }
@@ -83,7 +83,7 @@ impl Provider for RelentsAfterRefusal {
         &'a self,
         _request: GenerateRequest,
         _cx: &'a ProviderContext,
-    ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>> {
+    ) -> BoxFuture<'a, SnoutResult<GenerateResponse>> {
         let first = self.calls.fetch_add(1, Ordering::Relaxed) == 0;
         Box::pin(async move {
             Ok(if first {
@@ -105,7 +105,7 @@ impl Provider for RelentsAfterRefusal {
         &'a self,
         _request: GenerateRequest,
         _cx: &'a ProviderContext,
-    ) -> BoxStream<'a, AgenkitResult<StreamChunk>> {
+    ) -> BoxStream<'a, SnoutResult<StreamChunk>> {
         Box::pin(futures::stream::empty())
     }
 }
@@ -113,7 +113,7 @@ impl Provider for RelentsAfterRefusal {
 #[test]
 fn runtime_feeds_a_refused_tool_back_to_the_model_instead_of_killing_the_turn() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let agenkit = Agenkit::builder()
+    let snout = Snout::builder()
         .provider(RelentsAfterRefusal {
             calls: AtomicUsize::new(0),
         })
@@ -123,7 +123,7 @@ fn runtime_feeds_a_refused_tool_back_to_the_model_instead_of_killing_the_turn() 
         .unwrap();
 
     let events = block_on(async {
-        let session = AgentSession::builder(&agenkit).open(None).await.unwrap();
+        let session = AgentSession::builder(&snout).open(None).await.unwrap();
         let mut stream = session.prompt("please search for something");
         let mut seen = Vec::new();
         while let Some(event) = stream.next().await {
@@ -201,14 +201,14 @@ impl AiAgent for Strict {
     }
 }
 
-async fn strict_flow(input: Ask, ctx: AiFlowContext) -> AgenkitResult<Answer> {
+async fn strict_flow(input: Ask, ctx: AiFlowContext) -> SnoutResult<Answer> {
     ctx.agent::<Strict>().input(input).run().await
 }
 
 #[test]
 fn typed_run_still_fails_hard_on_a_call_outside_its_allowlist() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let agenkit = Agenkit::builder()
+    let snout = Snout::builder()
         .provider(
             MockProvider::new("anthropic")
                 .on_prompt_tool("search", "web.search", serde_json::json!({"q": "x"}))
@@ -220,8 +220,8 @@ fn typed_run_still_fails_hard_on_a_call_outside_its_allowlist() {
         .build()
         .unwrap();
 
-    let result: AgenkitResult<Answer> = block_on(
-        agenkit
+    let result: SnoutResult<Answer> = block_on(
+        snout
             .flow("strict")
             .input(Ask {
                 question: "please search for something".into(),

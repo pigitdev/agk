@@ -7,7 +7,7 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use snout::server::{AiTool, AiToolContext, BoxFuture};
-use snout_core::{AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutResult, ToolDescriptor};
 
 use super::common::{ArtifactRuntime, ArtifactScope};
 
@@ -23,7 +23,7 @@ impl ArtifactDeleteTool {
         Self { runtime }
     }
 
-    pub async fn run(&self, input: ArtifactDeleteInput) -> AgenkitResult<ArtifactDeleteOutput> {
+    pub async fn run(&self, input: ArtifactDeleteInput) -> SnoutResult<ArtifactDeleteOutput> {
         let context = self
             .runtime
             .take_context(input.context_token.as_deref().unwrap_or(""))?;
@@ -31,7 +31,7 @@ impl ArtifactDeleteTool {
         let deleted = self.runtime.store().delete(&input.id, &accessible).await?;
 
         tracing::info!(
-            target: "agk.log",
+            target: "snout.log",
             tool = ARTIFACT_DELETE_TOOL_ID,
             id = %deleted.id,
             scope = deleted.scope.as_str(),
@@ -64,7 +64,7 @@ impl AiTool for ArtifactDeleteTool {
         &self,
         input: Self::Input,
         _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { self.run(input).await })
     }
 }

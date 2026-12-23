@@ -1,5 +1,5 @@
 //! `snout-macros` — attribute macros that cut the boilerplate of
-//! authoring Agenkit tools, flows, and the public-flow server bridge. Sugar
+//! authoring Snout tools, flows, and the public-flow server bridge. Sugar
 //! over the hand-written `snout` API (RFC-093 §D14); the hand-written
 //! traits stay fully usable.
 //!
@@ -22,7 +22,7 @@ mod util;
 /// ```ignore
 /// /// Look up a fact about a term.       // becomes the tool description
 /// #[ai_tool]
-/// async fn lookup(input: LookupIn, ctx: AiToolContext) -> AgenkitResult<LookupOut> {
+/// async fn lookup(input: LookupIn, ctx: AiToolContext) -> SnoutResult<LookupOut> {
 ///     Ok(LookupOut { fact: format!("{} use presigned URLs", input.term) })
 /// }
 /// // register: .tool(Lookup)
@@ -40,15 +40,15 @@ pub fn ai_tool(attr: TokenStream, item: TokenStream) -> TokenStream {
 
 /// Turn a flow body into a typed marker — a unit struct (like `#[ai_tool]`'s)
 /// that implements `FlowHandler` (register it), `FlowDef` (its id + typed
-/// input/output), and `FlowKey` (the typed `agenkit.flow(Marker)` call).
+/// input/output), and `FlowKey` (the typed `snout.flow(Marker)` call).
 ///
 /// ```ignore
 /// #[ai_flow(public, agents("researcher"), tools("lookup"))]
-/// async fn research(input: Question, ctx: AiFlowContext) -> AgenkitResult<Answer> {
+/// async fn research(input: Question, ctx: AiFlowContext) -> SnoutResult<Answer> {
 ///     ctx.agent::<Researcher>().input(input).run().await
 /// }
 /// // register: .flow(Research)
-/// // call:     agenkit.flow(Research).input(q).run().await   // typed, no string id
+/// // call:     snout.flow(Research).input(q).run().await   // typed, no string id
 /// ```
 ///
 /// The generated marker is the PascalCase of the fn name (`research` →
@@ -57,7 +57,7 @@ pub fn ai_tool(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Declare resources with `agents(..)`, `tools(..)`, `retrievers(..)`,
 /// `state(..)`, mark the flow `public`, and optionally set `stream =
 /// "progress"`. The id string still works as a dynamic escape hatch:
-/// `agenkit.flow("research")`.
+/// `snout.flow("research")`.
 #[proc_macro_attribute]
 pub fn ai_flow(attr: TokenStream, item: TokenStream) -> TokenStream {
     ai_flow::expand(attr.into(), item.into())

@@ -6,8 +6,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use snout::server::ProviderCredential;
 use snout_core::{
-    AgenkitError, AgenkitResult, Content, ContentPart, DecisionAnswer, DecisionQuestion,
-    DecisionQuestionKind, DecisionRequest, DecisionResponse, MediaPart, Usage,
+    Content, ContentPart, DecisionAnswer, DecisionQuestion, DecisionQuestionKind, DecisionRequest,
+    DecisionResponse, MediaPart, SnoutError, SnoutResult, Usage,
 };
 
 use crate::OpenAiProvider;
@@ -29,7 +29,7 @@ impl OpenAiProvider {
     pub(crate) async fn request_decision(
         &self,
         request: &DecisionRequest,
-    ) -> AgenkitResult<DecisionResponse> {
+    ) -> SnoutResult<DecisionResponse> {
         request.validate()?;
         let (url, format) = self.decisions_endpoint.clone().unwrap_or_else(|| {
             if self.gemini_compatibility() {
@@ -45,7 +45,7 @@ impl OpenAiProvider {
         let key = match &self.credential {
             ProviderCredential::ApiKey(key) | ProviderCredential::Bearer(key) => key,
             _ => {
-                return Err(AgenkitError::config(
+                return Err(SnoutError::config(
                     "unsupported credential for the Decisions endpoint",
                 ));
             }
@@ -56,17 +56,17 @@ impl OpenAiProvider {
         }
         let post = if format == DecisionFormat::Gemini {
             let mut value = reqwest::header::HeaderValue::from_str(key.expose())
-                .map_err(|_| AgenkitError::config("invalid Gemini API key header"))?;
+                .map_err(|_| SnoutError::config("invalid Gemini API key header"))?;
             value.set_sensitive(true);
             post.header("x-goog-api-key", value)
         } else {
             post.bearer_auth(key.expose())
         };
         let response = post.send().await.map_err(|_| {
-            AgenkitError::provider("Decisions request could not reach the configured endpoint")
+            SnoutError::provider("Decisions request could not reach the configured endpoint")
         })?;
         if !response.status().is_success() {
-            return Err(AgenkitError::provider(format!(
+            return Err(SnoutError::provider(format!(
                 "Decisions endpoint returned HTTP {}",
                 response.status().as_u16()
             )));
@@ -74,14 +74,14 @@ impl OpenAiProvider {
         let result = response
             .json::<WireResponse>()
             .await
-            .map_err(|_| AgenkitError::provider("invalid Decisions response"))?
+            .map_err(|_| SnoutError::provider("invalid Decisions response"))?
             .into_response()?;
         result.validate(&request.questions)?;
         Ok(result)
     }
 }
 
-fn decision_http() -> AgenkitResult<&'static reqwest::Client> {
+fn decision_http() -> SnoutResult<&'static reqwest::Client> {
     static HTTP: OnceLock<Result<reqwest::Client, reqwest::Error>> = OnceLock::new();
     HTTP.get_or_init(|| {
         // Google's authentication header is destination-bound, including on redirects.
@@ -91,17 +91,17 @@ fn decision_http() -> AgenkitResult<&'static reqwest::Client> {
             .build()
     })
     .as_ref()
-    .map_err(|_| AgenkitError::provider("could not initialize Decisions HTTP client"))
+    .map_err(|_| SnoutError::provider("could not initialize Decisions HTTP client"))
 }
 
-fn encode_request(request: &DecisionRequest, format: DecisionFormat) -> AgenkitResult<Value> {
+fn encode_request(request: &DecisionRequest, format: DecisionFormat) -> SnoutResult<Value> {
     let max_questions = match format {
         DecisionFormat::OpenAi => Some(400),
         DecisionFormat::Gemini => Some(1000),
         DecisionFormat::OpenRouter => None,
     };
     if max_questions.is_some_and(|max| request.questions.len() > max) {
-        return Err(AgenkitError::config(
+        return Err(SnoutError::config(
             "too many questions for this Decisions endpoint",
         ));
     }
@@ -163,7 +163,7 @@ fn encode_question(question: &DecisionQuestion, openai: bool) -> Value {
     wire
 }
 
-fn encode_input(input: &Content, format: DecisionFormat) -> AgenkitResult<Value> {
+fn encode_input(input: &Content, format: DecisionFormat) -> SnoutResult<Value> {
     if let [ContentPart::Text { text }] = input.parts.as_slice() {
         return Ok(json!(text));
     }
@@ -195,11 +195,11 @@ fn encode_input(input: &Content, format: DecisionFormat) -> AgenkitResult<Value>
             }
             ContentPart::Json { value } => Ok(json!({"type":text_kind,"text":value.to_string()})),
             ContentPart::Media(media) => encode_media(media, format),
-            ContentPart::Thinking { .. } => Err(AgenkitError::config(
+            ContentPart::Thinking { .. } => Err(SnoutError::config(
                 "decisions cannot send internal reasoning",
             )),
         })
-        .collect::<AgenkitResult<Vec<_>>>()?;
+        .collect::<SnoutResult<Vec<_>>>()?;
     Ok(if format == DecisionFormat::OpenAi {
         json!([{"role":"user","content":parts}])
     } else {
@@ -207,11 +207,11 @@ fn encode_input(input: &Content, format: DecisionFormat) -> AgenkitResult<Value>
     })
 }
 
-fn encode_media(media: &MediaPart, format: DecisionFormat) -> AgenkitResult<Value> {
+fn encode_media(media: &MediaPart, format: DecisionFormat) -> SnoutResult<Value> {
     let kind = match media.media_type.split_once('/') {
         Some((kind @ ("image" | "audio" | "video"), _)) => kind,
         Some(("application", "pdf")) => "document",
-        _ => return Err(AgenkitError::config("unsupported decision media type")),
+        _ => return Err(SnoutError::config("unsupported decision media type")),
     };
     if format == DecisionFormat::Gemini {
         let mut part = json!({"type":kind,"mime_type":media.media_type});
@@ -223,7 +223,7 @@ fn encode_media(media: &MediaPart, format: DecisionFormat) -> AgenkitResult<Valu
         return Ok(part);
     }
     if kind != "image" {
-        return Err(AgenkitError::config(
+        return Err(SnoutError::config(
             "this Decisions adapter accepts image media",
         ));
     }
@@ -248,7 +248,7 @@ struct WireResponse {
 }
 
 impl WireResponse {
-    fn into_response(self) -> AgenkitResult<DecisionResponse> {
+    fn into_response(self) -> SnoutResult<DecisionResponse> {
         let mut answers = BTreeMap::new();
         let entries: Vec<_> = match self.answers {
             WireAnswers::Keyed(answers) => answers.into_iter().collect(),
@@ -259,9 +259,7 @@ impl WireResponse {
         };
         for (name, wire) in entries {
             if answers.insert(name, wire.into_answer()?).is_some() {
-                return Err(AgenkitError::validation(
-                    "duplicate provider decision answer",
-                ));
+                return Err(SnoutError::validation("duplicate provider decision answer"));
             }
         }
         Ok(DecisionResponse {
@@ -308,7 +306,7 @@ enum WireAnswer {
 }
 
 impl WireAnswer {
-    fn into_answer(self) -> AgenkitResult<DecisionAnswer> {
+    fn into_answer(self) -> SnoutResult<DecisionAnswer> {
         Ok(match self {
             Self::Predicate {
                 probability,
@@ -348,23 +346,23 @@ enum WireProbabilities<K: Ord> {
 }
 
 impl<K: Ord + std::str::FromStr> WireProbabilities<K> {
-    fn into_map(self) -> AgenkitResult<BTreeMap<K, f64>> {
+    fn into_map(self) -> SnoutResult<BTreeMap<K, f64>> {
         let entries = match self {
             Self::Keyed(map) => map
                 .into_iter()
                 .map(|(key, probability)| {
                     let value = key.parse().map_err(|_| {
-                        AgenkitError::validation("invalid provider decision probability label")
+                        SnoutError::validation("invalid provider decision probability label")
                     })?;
                     Ok(WireProbability { value, probability })
                 })
-                .collect::<AgenkitResult<Vec<_>>>()?,
+                .collect::<SnoutResult<Vec<_>>>()?,
             Self::List(entries) => entries,
         };
         let mut values = BTreeMap::new();
         for entry in entries {
             if values.insert(entry.value, entry.probability).is_some() {
-                return Err(AgenkitError::validation(
+                return Err(SnoutError::validation(
                     "duplicate provider decision probability",
                 ));
             }

@@ -67,7 +67,7 @@ pub(super) fn message_chunk(kind: &str, text: &str) -> Value {
     json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}})
 }
 
-pub(super) const USAGE_CAPABILITY: &str = "io.github.pigitdev.agk/usage";
+pub(super) const USAGE_CAPABILITY: &str = "io.github.pigitdev.snout/usage";
 
 pub(super) fn usage_frame(
     session_id: &str,
@@ -93,7 +93,7 @@ pub(super) fn usage_frame(
     }
     extension.then(|| {
         json!({
-            "jsonrpc":"2.0", "method":"_io.github.pigitdev.agk/session/usage",
+            "jsonrpc":"2.0", "method":"_io.github.pigitdev.snout/session/usage",
             "params":{"sessionId":session_id,"usage":usage},
         })
     })

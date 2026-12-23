@@ -5,7 +5,7 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use snout::server::{AiTool, AiToolContext, BoxFuture};
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 
 use super::common::{MemoryRuntime, MemoryScope};
 
@@ -21,7 +21,7 @@ impl MemoryForgetTool {
         Self { runtime }
     }
 
-    pub async fn run(&self, input: MemoryForgetInput) -> AgenkitResult<MemoryForgetOutput> {
+    pub async fn run(&self, input: MemoryForgetInput) -> SnoutResult<MemoryForgetOutput> {
         let context = self
             .runtime
             .take_context(input.context_token.as_deref().unwrap_or(""))?;
@@ -30,7 +30,7 @@ impl MemoryForgetTool {
             .filter(|entry| context.can_access(entry.scope, &entry.namespace))
             .is_some();
         if !accessible {
-            return Err(AgenkitError::not_found(format!(
+            return Err(SnoutError::not_found(format!(
                 "memory entry `{}` not found",
                 input.id
             )));
@@ -43,7 +43,7 @@ impl MemoryForgetTool {
             .await?;
 
         tracing::info!(
-            target: "agk.log",
+            target: "snout.log",
             tool = MEMORY_FORGET_TOOL_ID,
             id = %tombstone.id,
             scope = tombstone.scope.as_str(),
@@ -80,7 +80,7 @@ impl AiTool for MemoryForgetTool {
         &self,
         input: Self::Input,
         _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { self.run(input).await })
     }
 }

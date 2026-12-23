@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use snout::server::{AiTool, AiToolContext, BoxFuture};
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 
 use super::common::{canonical_existing_path, canonical_root, clamp_limit, normalize_slashes};
 
@@ -21,16 +21,16 @@ pub struct FsReadTool {
 }
 
 impl FsReadTool {
-    pub fn new(root: impl AsRef<Path>) -> AgenkitResult<Self> {
+    pub fn new(root: impl AsRef<Path>) -> SnoutResult<Self> {
         Ok(Self {
             root: canonical_root(root.as_ref())?,
         })
     }
 
-    pub fn run(&self, input: FsReadInput) -> AgenkitResult<FsReadOutput> {
+    pub fn run(&self, input: FsReadInput) -> SnoutResult<FsReadOutput> {
         let canonical = canonical_existing_path(&self.root, &input.path, FS_READ_TOOL_ID)?;
         if !canonical.is_file() {
-            return Err(AgenkitError::validation(format!(
+            return Err(SnoutError::validation(format!(
                 "fs.read path `{}` is not a file",
                 input.path
             )));
@@ -39,7 +39,7 @@ impl FsReadTool {
         let start_line = input.start_line.unwrap_or(1).max(1);
         let max_lines = clamp_limit(input.max_lines, DEFAULT_READ_LIMIT, MAX_READ_LIMIT);
         let file = fs::File::open(&canonical)
-            .map_err(|err| AgenkitError::internal(format!("open `{}`: {err}", input.path)))?;
+            .map_err(|err| SnoutError::internal(format!("open `{}`: {err}", input.path)))?;
         let mut reader = BufReader::new(file.take(MAX_READ_BYTES as u64 + 1));
         let mut lines = Vec::with_capacity(max_lines);
         let mut line_number = 0;
@@ -50,12 +50,12 @@ impl FsReadTool {
             let mut line = String::new();
             let count = reader.read_line(&mut line).map_err(|err| {
                 if err.kind() == std::io::ErrorKind::InvalidData {
-                    AgenkitError::validation(format!(
+                    SnoutError::validation(format!(
                         "fs.read path `{}` is not valid UTF-8 text",
                         input.path
                     ))
                 } else {
-                    AgenkitError::internal(format!("read `{}`: {err}", input.path))
+                    SnoutError::internal(format!("read `{}`: {err}", input.path))
                 }
             })?;
             if count == 0 {
@@ -76,12 +76,12 @@ impl FsReadTool {
                     let mut probe = String::new();
                     truncated = reader.read_line(&mut probe).map_err(|err| {
                         if err.kind() == std::io::ErrorKind::InvalidData {
-                            AgenkitError::validation(format!(
+                            SnoutError::validation(format!(
                                 "fs.read path `{}` is not valid UTF-8 text",
                                 input.path
                             ))
                         } else {
-                            AgenkitError::internal(format!("read `{}`: {err}", input.path))
+                            SnoutError::internal(format!("read `{}`: {err}", input.path))
                         }
                     })? > 0;
                     break;
@@ -116,7 +116,7 @@ impl AiTool for FsReadTool {
         &self,
         input: Self::Input,
         _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { self.run(input) })
     }
 }

@@ -1,7 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
-//! RFC-123 §4 — the `agk.ai.*` span tree opened beside the
+//! RFC-123 §4 — the `snout.ai.*` span tree opened beside the
 //! `TraceEvent` stream: run → step → model, parallel branches parented to
-//! their group, and `agk.ai.step_id` as the join key to the events.
+//! their group, and `snout.ai.step_id` as the join key to the events.
 
 mod common;
 
@@ -14,13 +14,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use common::block_on;
 use serde::{Deserialize, Serialize};
 use snout::server::{
-    Agenkit, AgentConfig, AgentEvent, AgentSession, AiFlowContext, AiRetriever, AiTool,
-    AiToolContext, BoxFuture, BoxStream, Flow, GenerateRequest, GenerateResponse, MockProvider,
-    Provider, ProviderCapabilities, ProviderContext, RetrievalContext, StreamChunk,
+    AgentConfig, AgentEvent, AgentSession, AiFlowContext, AiRetriever, AiTool, AiToolContext,
+    BoxFuture, BoxStream, Flow, GenerateRequest, GenerateResponse, MockProvider, Provider,
+    ProviderCapabilities, ProviderContext, RetrievalContext, Snout, StreamChunk,
 };
 use snout_core::{
-    AgenkitError, AgenkitResult, Content, ModelRef, ParallelJoin, RetrievalHit, RetrievalSet,
-    RetrieverDescriptor, SourceRef, ToolCall, ToolDescriptor, Usage,
+    Content, ModelRef, ParallelJoin, RetrievalHit, RetrievalSet, RetrieverDescriptor, SnoutError,
+    SnoutResult, SourceRef, ToolCall, ToolDescriptor, Usage,
 };
 use tokio_stream::StreamExt;
 use tracing::field::{Field, Visit};
@@ -191,7 +191,7 @@ impl AiRetriever for ProjectDocs {
         &self,
         query: DocsQuery,
         _ctx: RetrievalContext,
-    ) -> BoxFuture<'_, AgenkitResult<RetrievalSet>> {
+    ) -> BoxFuture<'_, SnoutResult<RetrievalSet>> {
         Box::pin(async move {
             Ok(RetrievalSet::new(vec![RetrievalHit {
                 source: SourceRef::new("doc", "uploads.md"),
@@ -203,7 +203,7 @@ impl AiRetriever for ProjectDocs {
     }
 }
 
-async fn answer_question(input: QuestionInput, ctx: AiFlowContext) -> AgenkitResult<Answer> {
+async fn answer_question(input: QuestionInput, ctx: AiFlowContext) -> SnoutResult<Answer> {
     let docs = ctx
         .retrieve::<ProjectDocs>()
         .query(DocsQuery {
@@ -214,7 +214,7 @@ async fn answer_question(input: QuestionInput, ctx: AiFlowContext) -> AgenkitRes
     let context = ctx
         .step("assemble_context", async move {
             tracing::info!(target: "app::flow", "assembling inside the step");
-            Ok::<_, AgenkitError>(docs.hits.len().to_string())
+            Ok::<_, SnoutError>(docs.hits.len().to_string())
         })
         .await?;
     ctx.ai()
@@ -225,7 +225,7 @@ async fn answer_question(input: QuestionInput, ctx: AiFlowContext) -> AgenkitRes
         .await
 }
 
-async fn fan_out(_input: (), ctx: AiFlowContext) -> AgenkitResult<Vec<i32>> {
+async fn fan_out(_input: (), ctx: AiFlowContext) -> SnoutResult<Vec<i32>> {
     ctx.parallel::<i32>("chunks")
         .join(ParallelJoin::All)
         .named_branch("left", async { Ok(1) })
@@ -234,13 +234,13 @@ async fn fan_out(_input: (), ctx: AiFlowContext) -> AgenkitResult<Vec<i32>> {
         .await
 }
 
-async fn failing(_input: (), ctx: AiFlowContext) -> AgenkitResult<()> {
-    ctx.step("explode", async { Err(AgenkitError::validation("nope")) })
+async fn failing(_input: (), ctx: AiFlowContext) -> SnoutResult<()> {
+    ctx.step("explode", async { Err(SnoutError::validation("nope")) })
         .await
 }
 
-fn runtime() -> Agenkit {
-    Agenkit::builder()
+fn runtime() -> Snout {
+    Snout::builder()
         .provider(
             MockProvider::new("local").default_structured(serde_json::json!({"text": "presigned"})),
         )
@@ -274,42 +274,42 @@ fn flow_run_step_and_model_form_one_span_tree() {
         assert_eq!(answer.text, "presigned");
     });
 
-    let run = cap.one("agk.ai.run");
+    let run = cap.one("snout.ai.run");
     assert_eq!(run.parent, None);
     assert_eq!(run.field("otel.kind"), Some("internal"));
-    assert_eq!(run.field("agk.ai.flow"), Some("answer_question"));
+    assert_eq!(run.field("snout.ai.flow"), Some("answer_question"));
     assert!(
-        run.field("agk.ai.run_id")
+        run.field("snout.ai.run_id")
             .is_some_and(|v| v.starts_with("run-"))
     );
     assert!(
-        run.field("agk.ai.trace_id")
+        run.field("snout.ai.trace_id")
             .is_some_and(|v| v.starts_with("trace-"))
     );
     assert_eq!(run.field("otel.status_code"), Some("OK"));
 
-    let steps = cap.named("agk.ai.step");
+    let steps = cap.named("snout.ai.step");
     assert_eq!(steps.len(), 2, "{steps:?}");
     let retrieval = steps
         .iter()
-        .find(|s| s.field("agk.ai.step_kind") == Some("retrieval"))
+        .find(|s| s.field("snout.ai.step_kind") == Some("retrieval"))
         .expect("retrieval step");
     assert_eq!(retrieval.parent, Some(run.id));
-    assert_eq!(retrieval.field("agk.ai.step_name"), Some("project_docs"));
+    assert_eq!(retrieval.field("snout.ai.step_name"), Some("project_docs"));
     assert_eq!(retrieval.field("otel.status_code"), Some("OK"));
     let custom = steps
         .iter()
-        .find(|s| s.field("agk.ai.step_kind") == Some("custom"))
+        .find(|s| s.field("snout.ai.step_kind") == Some("custom"))
         .expect("custom step");
     assert_eq!(custom.parent, Some(run.id));
-    assert_eq!(custom.field("agk.ai.step_name"), Some("assemble_context"));
+    assert_eq!(custom.field("snout.ai.step_name"), Some("assemble_context"));
     assert!(
         custom
-            .field("agk.ai.step_id")
+            .field("snout.ai.step_id")
             .is_some_and(|v| v.starts_with('s'))
     );
 
-    let model = cap.one("agk.ai.model");
+    let model = cap.one("snout.ai.model");
     assert_eq!(
         model.parent,
         Some(run.id),
@@ -320,13 +320,16 @@ fn flow_run_step_and_model_form_one_span_tree() {
     assert_eq!(model.field("gen_ai.provider.name"), Some("local"));
     assert_eq!(model.field("gen_ai.request.model"), Some("local/default"));
     assert_eq!(model.field("otel.status_code"), Some("OK"));
-    assert!(model.field("agk.ai.step_id").is_some(), "join key recorded");
+    assert!(
+        model.field("snout.ai.step_id").is_some(),
+        "join key recorded"
+    );
 
     // Every step id on a span is unique — the join key is unambiguous.
     let ids: Vec<&str> = cap
         .spans()
         .iter()
-        .filter_map(|s| s.fields.get("agk.ai.step_id"))
+        .filter_map(|s| s.fields.get("snout.ai.step_id"))
         .map(String::as_str)
         .map(|s| Box::leak(s.to_owned().into_boxed_str()) as &str)
         .collect();
@@ -334,18 +337,18 @@ fn flow_run_step_and_model_form_one_span_tree() {
     assert_eq!(ids.len(), unique.len());
 
     // Events land inside the matching spans — the stream did not move.
-    assert_eq!(cap.event("ai_flow_completed").ancestry, ["agk.ai.run"]);
+    assert_eq!(cap.event("ai_flow_completed").ancestry, ["snout.ai.run"]);
     assert_eq!(
         cap.event("ai_model_response").ancestry,
-        ["agk.ai.run", "agk.ai.model"]
+        ["snout.ai.run", "snout.ai.model"]
     );
     assert_eq!(
         cap.event("ai_step_completed").ancestry,
-        ["agk.ai.run", "agk.ai.step"]
+        ["snout.ai.run", "snout.ai.step"]
     );
     assert_eq!(
         cap.event("ai_retrieval_started").ancestry,
-        ["agk.ai.run", "agk.ai.step"]
+        ["snout.ai.run", "snout.ai.step"]
     );
     // App events inside a step nest for free.
     let inside = cap
@@ -353,10 +356,10 @@ fn flow_run_step_and_model_form_one_span_tree() {
         .lock()
         .unwrap()
         .iter()
-        .find(|e| e.ancestry.len() == 2 && e.ancestry[1] == "agk.ai.step")
+        .find(|e| e.ancestry.len() == 2 && e.ancestry[1] == "snout.ai.step")
         .cloned()
         .expect("app event inside the custom step");
-    assert_eq!(cap.by_id(inside.span.unwrap()).name, "agk.ai.step");
+    assert_eq!(cap.by_id(inside.span.unwrap()).name, "snout.ai.step");
 
     // Nothing sensitive: no prompt, doc text, or answer on any span.
     for span in cap.spans() {
@@ -374,28 +377,28 @@ fn parallel_branches_are_children_of_their_group() {
         assert_eq!(out.len(), 2);
     });
 
-    let run = cap.one("agk.ai.run");
-    let steps = cap.named("agk.ai.step");
+    let run = cap.one("snout.ai.run");
+    let steps = cap.named("snout.ai.step");
     let group = steps
         .iter()
-        .find(|s| s.field("agk.ai.step_kind") == Some("parallel"))
+        .find(|s| s.field("snout.ai.step_kind") == Some("parallel"))
         .expect("group step");
     assert_eq!(group.parent, Some(run.id));
-    assert_eq!(group.field("agk.ai.step_name"), Some("chunks"));
-    assert_eq!(group.field("agk.ai.parallel_group_id"), Some("chunks"));
+    assert_eq!(group.field("snout.ai.step_name"), Some("chunks"));
+    assert_eq!(group.field("snout.ai.parallel_group_id"), Some("chunks"));
     assert_eq!(group.field("otel.status_code"), Some("OK"));
 
     let branches: Vec<&Span> = steps
         .iter()
-        .filter(|s| s.field("agk.ai.step_kind") == Some("branch"))
+        .filter(|s| s.field("snout.ai.step_kind") == Some("branch"))
         .collect();
     assert_eq!(branches.len(), 2, "{steps:?}");
     for branch in branches {
         assert_eq!(branch.parent, Some(group.id));
-        assert_eq!(branch.field("agk.ai.parallel_group_id"), Some("chunks"));
+        assert_eq!(branch.field("snout.ai.parallel_group_id"), Some("chunks"));
         assert_eq!(branch.field("otel.status_code"), Some("OK"));
         assert!(matches!(
-            branch.field("agk.ai.step_name"),
+            branch.field("snout.ai.step_name"),
             Some("left" | "right")
         ));
     }
@@ -413,7 +416,7 @@ fn parallel_branches_are_children_of_their_group() {
     for ev in branch_completed {
         assert_eq!(
             ev.ancestry,
-            ["agk.ai.run", "agk.ai.step", "agk.ai.step"],
+            ["snout.ai.run", "snout.ai.step", "snout.ai.step"],
             "{ev:?}"
         );
     }
@@ -442,7 +445,7 @@ fn streamed_flow_keeps_the_callers_span_as_parent() {
         );
     });
     let caller = cap.one("caller");
-    let run = cap.one("agk.ai.run");
+    let run = cap.one("snout.ai.run");
     assert_eq!(run.parent, Some(caller.id), "ai.run hangs from the caller");
 }
 
@@ -452,10 +455,10 @@ fn failed_step_closes_step_and_run_as_error() {
         let err = block_on(runtime().flow("failing").run::<()>()).unwrap_err();
         assert_eq!(err.kind(), "validation");
     });
-    let step = cap.one("agk.ai.step");
+    let step = cap.one("snout.ai.step");
     assert_eq!(step.field("otel.status_code"), Some("ERROR"));
     assert_eq!(step.field("error.type"), Some("validation"));
-    let run = cap.one("agk.ai.run");
+    let run = cap.one("snout.ai.run");
     assert_eq!(run.field("otel.status_code"), Some("ERROR"));
     assert_eq!(run.field("error.type"), Some("validation"));
 }
@@ -481,7 +484,7 @@ impl AiTool for Lookup {
         ToolDescriptor::new("lookup", "Looks something up")
     }
 
-    fn call(&self, _input: NoInput, _ctx: AiToolContext) -> BoxFuture<'_, AgenkitResult<Done>> {
+    fn call(&self, _input: NoInput, _ctx: AiToolContext) -> BoxFuture<'_, SnoutResult<Done>> {
         Box::pin(async move {
             tracing::info!(target: "app::tool", "inside the tool");
             Ok(Done { ok: true })
@@ -511,7 +514,7 @@ impl Provider for CallsLookupThenAnswers {
         &'a self,
         _request: GenerateRequest,
         _cx: &'a ProviderContext,
-    ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>> {
+    ) -> BoxFuture<'a, SnoutResult<GenerateResponse>> {
         let first = self.calls.fetch_add(1, Ordering::Relaxed) == 0;
         Box::pin(async move {
             let mut response = if first {
@@ -531,14 +534,14 @@ impl Provider for CallsLookupThenAnswers {
         &'a self,
         _request: GenerateRequest,
         _cx: &'a ProviderContext,
-    ) -> BoxStream<'a, AgenkitResult<StreamChunk>> {
+    ) -> BoxStream<'a, SnoutResult<StreamChunk>> {
         Box::pin(futures::stream::empty())
     }
 }
 
 #[test]
 fn conversational_turn_parents_model_and_tool_spans_and_sums_usage() {
-    let agenkit = Agenkit::builder()
+    let snout = Snout::builder()
         .provider(CallsLookupThenAnswers {
             calls: AtomicUsize::new(0),
         })
@@ -549,7 +552,7 @@ fn conversational_turn_parents_model_and_tool_spans_and_sums_usage() {
 
     let cap = capture(|| {
         block_on(async {
-            let session = AgentSession::builder(&agenkit)
+            let session = AgentSession::builder(&snout)
                 .config(AgentConfig::new().tools(["lookup"]))
                 .open(None)
                 .await
@@ -563,7 +566,7 @@ fn conversational_turn_parents_model_and_tool_spans_and_sums_usage() {
         });
     });
 
-    let turn = cap.one("agk.ai.turn");
+    let turn = cap.one("snout.ai.turn");
     assert_eq!(turn.parent, None);
     assert_eq!(
         turn.field("gen_ai.request.model"),
@@ -577,7 +580,7 @@ fn conversational_turn_parents_model_and_tool_spans_and_sums_usage() {
     );
     assert_eq!(turn.field("gen_ai.usage.output_tokens"), Some("40"));
 
-    let models = cap.named("agk.ai.model");
+    let models = cap.named("snout.ai.model");
     assert_eq!(models.len(), 2, "{models:?}");
     for model in &models {
         assert_eq!(model.parent, Some(turn.id));
@@ -585,14 +588,14 @@ fn conversational_turn_parents_model_and_tool_spans_and_sums_usage() {
         assert_eq!(model.field("gen_ai.usage.input_tokens"), Some("100"));
         assert_eq!(model.field("gen_ai.usage.output_tokens"), Some("20"));
         assert_eq!(model.field("otel.status_code"), Some("OK"));
-        assert!(model.field("agk.ai.step_id").is_some());
+        assert!(model.field("snout.ai.step_id").is_some());
     }
 
-    let tool = cap.one("agk.ai.tool");
+    let tool = cap.one("snout.ai.tool");
     assert_eq!(tool.parent, Some(turn.id));
     assert_eq!(tool.field("gen_ai.tool.name"), Some("lookup"));
     assert_eq!(tool.field("otel.status_code"), Some("OK"));
-    assert!(tool.field("agk.ai.step_id").is_some());
+    assert!(tool.field("snout.ai.step_id").is_some());
     assert!(
         !tool.fields.values().any(|v| v.contains("call-1")),
         "no call payload on the span"
@@ -600,22 +603,22 @@ fn conversational_turn_parents_model_and_tool_spans_and_sums_usage() {
 
     assert_eq!(
         cap.event("ai_tool_completed").ancestry,
-        ["agk.ai.turn", "agk.ai.tool"]
+        ["snout.ai.turn", "snout.ai.tool"]
     );
     assert_eq!(
         cap.event("ai_model_request").ancestry,
-        ["agk.ai.turn", "agk.ai.model"]
+        ["snout.ai.turn", "snout.ai.model"]
     );
-    assert_eq!(cap.event("ai_step_started").ancestry, ["agk.ai.turn"]);
+    assert_eq!(cap.event("ai_step_started").ancestry, ["snout.ai.turn"]);
     let inside_tool = cap
         .events
         .lock()
         .unwrap()
         .iter()
         .find(|e| {
-            e.ancestry.last().map(String::as_str) == Some("agk.ai.tool") && e.event_name.is_none()
+            e.ancestry.last().map(String::as_str) == Some("snout.ai.tool") && e.event_name.is_none()
         })
         .cloned()
         .expect("the app event inside the tool");
-    assert_eq!(inside_tool.ancestry, ["agk.ai.turn", "agk.ai.tool"]);
+    assert_eq!(inside_tool.ancestry, ["snout.ai.turn", "snout.ai.tool"]);
 }

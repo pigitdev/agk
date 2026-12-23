@@ -3,9 +3,9 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use snout_core::{AgenkitError, FlowStreamEvent, StreamMode};
+use snout_core::{FlowStreamEvent, SnoutError, StreamMode};
 
-use super::agenkit::Agenkit;
+use super::snout::Snout;
 
 /// Error safe to return at a public flow boundary.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -27,24 +27,24 @@ impl fmt::Display for PublicFlowError {
 
 impl std::error::Error for PublicFlowError {}
 
-impl From<&AgenkitError> for PublicFlowError {
-    fn from(error: &AgenkitError) -> Self {
+impl From<&SnoutError> for PublicFlowError {
+    fn from(error: &SnoutError) -> Self {
         match error {
-            AgenkitError::Validation { message } => {
+            SnoutError::Validation { message } => {
                 Self::BadRequest(format!("invalid input: {message}"))
             }
-            AgenkitError::ToolPolicy { message } => {
+            SnoutError::ToolPolicy { message } => {
                 Self::Forbidden(format!("tool policy: {message}"))
             }
-            AgenkitError::NotFound { .. } => Self::BadRequest("unknown AI flow".into()),
-            AgenkitError::Json { .. } => Self::BadRequest("invalid AI payload".into()),
+            SnoutError::NotFound { .. } => Self::BadRequest("unknown AI flow".into()),
+            SnoutError::Json { .. } => Self::BadRequest("invalid AI payload".into()),
             // Preserve the stable kind without exposing provider internals.
             other => Self::RunFailed(other.kind().into()),
         }
     }
 }
 
-impl Agenkit {
+impl Snout {
     /// Whether a registered flow is public (callable from the client boundary).
     pub fn flow_is_public(&self, id: &str) -> bool {
         self.inner
@@ -161,7 +161,7 @@ mod tests {
 
     #[test]
     fn provider_errors_do_not_leak_details() {
-        let error = AgenkitError::provider("503 from secret-host:8443 with bearer abc");
+        let error = SnoutError::provider("503 from secret-host:8443 with bearer abc");
         let mapped = PublicFlowError::from(&error);
         let rendered = mapped.to_string();
         assert!(rendered.contains("ai error (provider)"));
@@ -171,13 +171,13 @@ mod tests {
 
     #[test]
     fn validation_maps_to_bad_request() {
-        let mapped = PublicFlowError::from(&AgenkitError::validation("missing field `q`"));
+        let mapped = PublicFlowError::from(&SnoutError::validation("missing field `q`"));
         assert!(matches!(mapped, PublicFlowError::BadRequest(_)));
     }
 
     #[test]
     fn tool_policy_maps_to_forbidden() {
-        let mapped = PublicFlowError::from(&AgenkitError::tool_policy("not allowlisted"));
+        let mapped = PublicFlowError::from(&SnoutError::tool_policy("not allowlisted"));
         assert!(matches!(mapped, PublicFlowError::Forbidden(_)));
     }
 
@@ -185,7 +185,7 @@ mod tests {
     fn context_overflow_surfaces_a_stable_detectable_kind() {
         // The raw provider message stays server-side; the client sees a stable
         // "context_overflow" kind it can detect to trigger compaction.
-        let mapped = PublicFlowError::from(&AgenkitError::context_overflow(
+        let mapped = PublicFlowError::from(&SnoutError::context_overflow(
             "prompt is too long: 250000 > 200000",
         ));
         let rendered = mapped.to_string();

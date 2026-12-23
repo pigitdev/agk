@@ -11,10 +11,10 @@
 //! On the machine, under the folder the user gave it:
 //!
 //! ```text
-//! <folder>/<plan>/.agk-plan               marks the folder as Snout's
-//! <folder>/<plan>/.agk-plan-active.<pid>  a command that runs now
-//! <folder>/<plan>/cache/                  stays between the plan's tasks
-//! <folder>/<plan>/<copy>/                 one task's files, or the checks'
+//! <folder>/<plan>/.snout-plan               marks the folder as Snout's
+//! <folder>/<plan>/.snout-plan-active.<pid>  a command that runs now
+//! <folder>/<plan>/cache/                    stays between the plan's tasks
+//! <folder>/<plan>/<copy>/                   one task's files, or the checks'
 //! ```
 
 use std::ffi::OsString;
@@ -32,12 +32,12 @@ use tokio::sync::{Mutex, watch};
 use super::ssh::{SshRunner, SystemSshRunner, shell_quote};
 
 /// The ref a copy's files arrive under.
-const SENT: &str = "refs/agk/sent";
+const SENT: &str = "refs/snout/sent";
 /// The ref that keeps what a command left.
-const LEFT: &str = "refs/agk/left";
+const LEFT: &str = "refs/snout/left";
 /// Starts the line that says how a command ended. It goes to ssh's own
 /// error output, which the command itself doesn't have.
-const ENDED: &str = "AGK_ENDED ";
+const ENDED: &str = "SNOUT_ENDED ";
 
 /// A machine that stopped answering, or never did, while a command was on
 /// its way there or under way.
@@ -127,11 +127,11 @@ fn find_plan(folder: &str, plan: &str) -> String {
 }
 
 /// Take a plan's folder away from a machine. A folder without Snout's mark in
-/// it stays.
+/// it stays. The older mark is from when Snout was called AGK.
 pub async fn remove_plan(ssh: &SystemSshRunner, spec: &MachineSpec, plan: &str) -> Result<()> {
     check_name(plan)?;
     let script = format!(
-        "{}[ -f \"$PLAN/.agk-plan\" ] || exit 0\nrm -rf -- \"$PLAN\"\n",
+        "{}[ -f \"$PLAN/.snout-plan\" ] || [ -f \"$PLAN/.agk-plan\" ] || exit 0\nrm -rf -- \"$PLAN\"\n",
         find_plan(&spec.folder, plan)
     );
     let output = ssh.run(&spec.host_target()?, &script).await?;
@@ -216,12 +216,12 @@ impl RemoteCopy {
         let script = format!(
             "set -e\numask 077\n{find}\
              mkdir -p \"$PLAN/cache\" \"$PLAN\"/{copy}\n\
-             : > \"$PLAN/.agk-plan\"\n\
+             : > \"$PLAN/.snout-plan\"\n\
              cd \"$PLAN\"/{copy}\n\
              export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null\n\
              [ -d .git ] || git init --quiet --template= .\n\
              git config core.hooksPath /dev/null\n\
-             printf 'AGK_COPY=%s\\n' \"$(pwd -P)\"\n",
+             printf 'SNOUT_COPY=%s\\n' \"$(pwd -P)\"\n",
             find = find_plan(&self.spec.folder, &self.plan),
             copy = shell_quote(&self.copy),
         );
@@ -241,7 +241,7 @@ impl RemoteCopy {
             .stdout
             .lines()
             .rev()
-            .find_map(|line| line.strip_prefix("AGK_COPY="))
+            .find_map(|line| line.strip_prefix("SNOUT_COPY="))
             .filter(|path| path.starts_with('/'))
             .map(str::to_owned)
             .with_context(|| format!("{} didn't say where its folder is", self.spec.name))
@@ -385,7 +385,7 @@ impl RemoteCopy {
                    cd \"$PLAN\"/{copy}\n\
                    git add --all\n\
                    TREE=$(git write-tree)\n\
-                   LEFT=$(git commit-tree \"$TREE\" -m 'agk: files from a machine')\n\
+                   LEFT=$(git commit-tree \"$TREE\" -m 'snout: files from a machine')\n\
                    git update-ref {LEFT} \"$LEFT\"\n\
                    printf '%s %s' \"$LEFT\" \"$TREE\"\n",
                 copy = shell_quote(&self.copy),
@@ -399,8 +399,8 @@ impl RemoteCopy {
              {find}\
              exec 3<&0 4>&2 </dev/null\n\
              export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null\n\
-             export GIT_AUTHOR_NAME=agk GIT_AUTHOR_EMAIL=agk@localhost\n\
-             export GIT_COMMITTER_NAME=agk GIT_COMMITTER_EMAIL=agk@localhost\n\
+             export GIT_AUTHOR_NAME=snout GIT_AUTHOR_EMAIL=snout@localhost\n\
+             export GIT_COMMITTER_NAME=snout GIT_COMMITTER_EMAIL=snout@localhost\n\
              cd \"$PLAN\"/{copy} && git checkout --quiet --force --detach {SENT} \
                && git clean --quiet --force -d && cd ./{folder} || exit 1\n\
              run() {{ exec env -u GIT_CONFIG_NOSYSTEM -u GIT_CONFIG_GLOBAL \
@@ -415,7 +415,7 @@ impl RemoteCopy {
                PID=$!\n\
                set +m\n\
              fi\n\
-             ACTIVE=\"$PLAN/.agk-plan-active.$PID\"\n\
+             ACTIVE=\"$PLAN/.snout-plan-active.$PID\"\n\
              : > \"$ACTIVE\"\n\
              ( cat <&3; kill -KILL \"-$PID\"; rm -f \"$ACTIVE\" ) >/dev/null 2>&1 4>&- &\n\
              WATCH=$!\n\

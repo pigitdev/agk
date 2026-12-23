@@ -172,7 +172,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn only_its_owner_can_read_it_and_agk_refuses_it_otherwise() {
+    fn only_its_owner_can_read_it_and_snout_refuses_it_otherwise() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("keys.toml");

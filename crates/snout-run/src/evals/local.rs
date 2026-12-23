@@ -13,7 +13,7 @@ use futures::future::{BoxFuture, select_all};
 use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 use tokio::time::Instant;
 
-use super::checkout::{checkout, git_folder, tracked, verify};
+use super::checkout::{checkout, git_folder, own_file, tracked, verify};
 use super::process::{self, End};
 use super::receipts::Receipts;
 use super::{
@@ -456,7 +456,7 @@ impl Runner {
             "The candidate tracks a kept folder"
         );
         checkout(&self.repo, slot, job, keep).await?;
-        let ready = git_folder(slot).join("agk-ready");
+        let ready = own_file(&git_folder(slot), "ready")?;
         if let Some(setup) = &self.settings.setup
             && !ready.try_exists()?
         {

@@ -6,7 +6,7 @@
 //!
 //! * **Reactive** — [`is_context_overflow`] recognizes a provider's "input too
 //!   long" rejection so the runtime can reclassify it as
-//!   [`AgenkitError::ContextOverflow`](snout_core::AgenkitError::ContextOverflow)
+//!   [`SnoutError::ContextOverflow`](snout_core::SnoutError::ContextOverflow)
 //!   (callers branch on the kind to compact + retry).
 //! * **Proactive** — [`context_headroom`] estimates the input against the
 //!   model's [`Model::context_window`](super::Model) *before* the call,

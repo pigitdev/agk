@@ -1,11 +1,11 @@
-//! OpenAI Chat Completions wire types and the mapping to/from Agenkit's
+//! OpenAI Chat Completions wire types and the mapping to/from Snout's
 //! neutral request/response.
 
 use serde::{Deserialize, Serialize};
 use snout::server::{FinishReason, GenerateRequest, GenerateResponse};
 use snout_core::{
-    AgenkitError, AgenkitResult, Content, ContentPart, Message, ProviderFailure, Role,
-    ThinkingLevel, ToolCall, ToolNameMap, Usage,
+    Content, ContentPart, Message, ProviderFailure, Role, SnoutError, SnoutResult, ThinkingLevel,
+    ToolCall, ToolNameMap, Usage,
 };
 
 use crate::{MaxTokensParam, ThinkingParam};
@@ -121,14 +121,14 @@ impl ChatRequest {
     /// Errors (config) when the request carries media this wire cannot deliver
     /// — see [`GenerateRequest::ensure_media_support`] — instead of silently
     /// dropping an attachment.
-    pub(crate) fn from_agenkit(
+    pub(crate) fn from_snout(
         request: &GenerateRequest,
         stream: bool,
         strict_schema: bool,
         max_tokens_param: MaxTokensParam,
         thinking_param: ThinkingParam,
         tool_replay_scope: Option<&str>,
-    ) -> AgenkitResult<Self> {
+    ) -> SnoutResult<Self> {
         request.ensure_media_support()?;
         request.ensure_tool_support()?;
         // A model the registry positively marks structured_output: false can't
@@ -288,7 +288,7 @@ fn response_format(
     {
         Some(ResponseFormat::JsonSchema {
             json_schema: JsonSchemaSpec {
-                name: "agenkit_output".to_string(),
+                name: "snout_output".to_string(),
                 strict: true,
                 schema: strict,
             },
@@ -697,16 +697,16 @@ pub(crate) struct ChatResponse {
 }
 
 impl ChatResponse {
-    pub(crate) fn into_agenkit(
+    pub(crate) fn into_snout(
         self,
         names: &ToolNameMap,
         tool_replay_scope: Option<&str>,
-    ) -> AgenkitResult<GenerateResponse> {
+    ) -> SnoutResult<GenerateResponse> {
         let choice = self
             .choices
             .into_iter()
             .next()
-            .ok_or_else(|| AgenkitError::provider("OpenAI response contained no choices"))?;
+            .ok_or_else(|| SnoutError::provider("OpenAI response contained no choices"))?;
         let reason = choice.finish_reason.as_deref();
         if reason != Some("length") || !choice.message.tool_calls.is_empty() {
             validate_stream_finish(reason)?;
@@ -729,7 +729,7 @@ impl ChatResponse {
             .tool_calls
             .into_iter()
             .map(|call| call.into_call(names, tool_replay_scope))
-            .collect::<AgenkitResult<Vec<_>>>()?;
+            .collect::<SnoutResult<Vec<_>>>()?;
         let finish_reason = finish_reason(choice.finish_reason.as_deref());
         let usage = self.usage.map(WireUsage::into_usage);
 
@@ -771,7 +771,7 @@ pub(crate) struct ResponseToolCall {
 }
 
 impl ResponseToolCall {
-    fn into_call(self, names: &ToolNameMap, scope: Option<&str>) -> AgenkitResult<ToolCall> {
+    fn into_call(self, names: &ToolNameMap, scope: Option<&str>) -> SnoutResult<ToolCall> {
         let tool_id = names.resolve(&self.function.name);
         Ok(with_tool_signature(
             tool_call(self.id, tool_id, &self.function.arguments),
@@ -842,14 +842,14 @@ pub(crate) fn finish_reason(raw: Option<&str>) -> FinishReason {
     }
 }
 
-pub(crate) fn validate_stream_finish(reason: Option<&str>) -> AgenkitResult<()> {
+pub(crate) fn validate_stream_finish(reason: Option<&str>) -> SnoutResult<()> {
     let failure = match reason {
         None | Some("stop" | "tool_calls") => return Ok(()),
         Some("length") => ProviderFailure::OutputLimit,
         Some("content_filter" | "refusal") => ProviderFailure::Refused,
         Some(_) => ProviderFailure::InvalidResponse,
     };
-    Err(AgenkitError::provider_failure(failure))
+    Err(SnoutError::provider_failure(failure))
 }
 
 // ---- streaming response -----------------------------------------------------
@@ -973,7 +973,7 @@ mod tests {
             "search_options".to_string(),
             serde_json::json!({"forced_search": true}),
         );
-        let wire = ChatRequest::from_agenkit(
+        let wire = ChatRequest::from_snout(
             &request,
             false,
             false,
@@ -1013,7 +1013,7 @@ mod tests {
             json_schema: Some(schema.clone()),
             ..GenerateRequest::default()
         };
-        let wire = ChatRequest::from_agenkit(
+        let wire = ChatRequest::from_snout(
             &request("openai/gpt-3.5-turbo"),
             false,
             true,
@@ -1026,7 +1026,7 @@ mod tests {
             wire.response_format,
             Some(ResponseFormat::JsonObject)
         ));
-        let wire = ChatRequest::from_agenkit(
+        let wire = ChatRequest::from_snout(
             &request("openrouter/unlisted"),
             false,
             true,
@@ -1053,7 +1053,7 @@ mod tests {
             tools: vec![snout_core::ToolDescriptor::new("echo", "Echo")],
             ..GenerateRequest::default()
         };
-        let result = ChatRequest::from_agenkit(
+        let result = ChatRequest::from_snout(
             &request,
             false,
             false,
@@ -1078,7 +1078,7 @@ mod tests {
             ..GenerateRequest::default()
         };
         // OpenAI dialect: `reasoning_effort`, no `enable_thinking`.
-        let wire = ChatRequest::from_agenkit(
+        let wire = ChatRequest::from_snout(
             &request,
             false,
             false,
@@ -1091,7 +1091,7 @@ mod tests {
         assert_eq!(body["reasoning_effort"], "medium");
         assert!(body.get("enable_thinking").is_none());
         // DashScope dialect: `enable_thinking: true`, no `reasoning_effort`.
-        let wire = ChatRequest::from_agenkit(
+        let wire = ChatRequest::from_snout(
             &request,
             false,
             false,
@@ -1134,7 +1134,7 @@ mod tests {
         };
         for request in [&off, &non_reasoning] {
             for param in params {
-                let wire = ChatRequest::from_agenkit(
+                let wire = ChatRequest::from_snout(
                     request,
                     false,
                     false,
@@ -1181,7 +1181,7 @@ mod tests {
             )],
             ..GenerateRequest::default()
         };
-        let wire = ChatRequest::from_agenkit(
+        let wire = ChatRequest::from_snout(
             &request,
             false,
             false,
@@ -1221,7 +1221,7 @@ mod tests {
             messages: vec![Message::new(Role::User, "hi")],
             ..GenerateRequest::default()
         };
-        let wire = ChatRequest::from_agenkit(
+        let wire = ChatRequest::from_snout(
             &request,
             false,
             false,
@@ -1252,7 +1252,7 @@ mod tests {
             )],
             ..GenerateRequest::default()
         };
-        let result = ChatRequest::from_agenkit(
+        let result = ChatRequest::from_snout(
             &request,
             false,
             false,

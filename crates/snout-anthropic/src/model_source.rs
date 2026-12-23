@@ -5,7 +5,7 @@ use snout::server::{
     ModelDiscoveryHttp, ModelInfo, ModelSource, SecretString, ThinkingStyle, async_trait,
     model_limit, model_rows, model_time,
 };
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 
 use crate::{AnthropicProvider, DEFAULT_ANTHROPIC_VERSION, DEFAULT_BASE_URL};
 
@@ -18,7 +18,7 @@ pub struct AnthropicModelSource {
 }
 
 impl AnthropicModelSource {
-    pub fn new(key: SecretString) -> AgenkitResult<Self> {
+    pub fn new(key: SecretString) -> SnoutResult<Self> {
         Self::with_endpoint(
             "anthropic",
             DEFAULT_BASE_URL,
@@ -32,7 +32,7 @@ impl AnthropicModelSource {
         base: &str,
         key: SecretString,
         version: impl Into<String>,
-    ) -> AgenkitResult<Self> {
+    ) -> SnoutResult<Self> {
         Ok(Self {
             provider: provider.into(),
             http: ModelDiscoveryHttp::new(base, true)?,
@@ -48,18 +48,18 @@ impl AnthropicModelSource {
         mut self,
         connect: std::time::Duration,
         idle: std::time::Duration,
-    ) -> AgenkitResult<Self> {
+    ) -> SnoutResult<Self> {
         self.http = self.http.with_timeouts(connect, idle)?;
         Ok(self)
     }
 
-    pub async fn get(&self, id: &str) -> AgenkitResult<ModelInfo> {
+    pub async fn get(&self, id: &str) -> SnoutResult<ModelInfo> {
         let row = self.request(Some(id), &[]).await?;
         self.parse(&row)
-            .ok_or_else(|| AgenkitError::provider("Anthropic model detail has no ID"))
+            .ok_or_else(|| SnoutError::provider("Anthropic model detail has no ID"))
     }
 
-    async fn request(&self, id: Option<&str>, query: &[(&str, &str)]) -> AgenkitResult<Value> {
+    async fn request(&self, id: Option<&str>, query: &[(&str, &str)]) -> SnoutResult<Value> {
         self.http
             .get(
                 id,
@@ -116,9 +116,9 @@ impl AnthropicModelSource {
 
 impl AnthropicProvider {
     /// Build a model source with this provider's origin, API version and API key.
-    pub fn model_source(&self) -> AgenkitResult<AnthropicModelSource> {
+    pub fn model_source(&self) -> SnoutResult<AnthropicModelSource> {
         let snout::server::ProviderCredential::ApiKey(key) = &self.credential else {
-            return Err(AgenkitError::config(
+            return Err(SnoutError::config(
                 "Anthropic model discovery requires an API key",
             ));
         };
@@ -132,7 +132,7 @@ impl ModelSource for AnthropicModelSource {
         &self.provider
     }
 
-    async fn list(&self) -> AgenkitResult<Vec<ModelInfo>> {
+    async fn list(&self) -> SnoutResult<Vec<ModelInfo>> {
         let mut models = Vec::new();
         let mut seen = HashSet::new();
         let mut cursor = None::<String>;
@@ -153,7 +153,7 @@ impl ModelSource for AnthropicModelSource {
                 .map(str::to_owned)
                 .filter(|cursor| seen.insert(cursor.clone()));
             if cursor.is_none() {
-                return Err(AgenkitError::provider("invalid Anthropic model pagination"));
+                return Err(SnoutError::provider("invalid Anthropic model pagination"));
             }
         }
     }

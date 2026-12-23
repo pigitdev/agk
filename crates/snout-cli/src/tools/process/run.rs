@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use snout::server::{AiTool, AiToolContext, BoxFuture, Principal, SecretString};
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 use tokio::io::AsyncReadExt;
 
 use super::auto::ReadOnlyCommand;
@@ -47,7 +47,7 @@ pub struct ProcessRunTool {
 }
 
 impl ProcessRunTool {
-    pub fn new(root: impl AsRef<Path>) -> AgenkitResult<Self> {
+    pub fn new(root: impl AsRef<Path>) -> SnoutResult<Self> {
         let root = super::common::canonical_root(root.as_ref())?;
         Ok(Self {
             sandbox: SandboxPolicy::workspace(root.clone()),
@@ -113,7 +113,7 @@ impl ProcessRunTool {
         self
     }
 
-    pub async fn run(&self, input: ProcessRunInput) -> AgenkitResult<ProcessRunOutput> {
+    pub async fn run(&self, input: ProcessRunInput) -> SnoutResult<ProcessRunOutput> {
         self.run_for(input, &Principal::anonymous()).await
     }
 
@@ -121,7 +121,7 @@ impl ProcessRunTool {
         &self,
         input: ProcessRunInput,
         caller: &Principal,
-    ) -> AgenkitResult<ProcessRunOutput> {
+    ) -> SnoutResult<ProcessRunOutput> {
         self.run_until_cancelled(input, caller, std::future::pending())
             .await
     }
@@ -131,7 +131,7 @@ impl ProcessRunTool {
         mut input: ProcessRunInput,
         caller: &Principal,
         cancelled: impl Future<Output = ()> + Send,
-    ) -> AgenkitResult<ProcessRunOutput> {
+    ) -> SnoutResult<ProcessRunOutput> {
         tokio::pin!(cancelled);
         let shell = input.shell.unwrap_or(false);
         if !shell {
@@ -153,7 +153,7 @@ impl ProcessRunTool {
         } else {
             tokio::select! {
                 biased;
-                () = &mut cancelled => return Err(AgenkitError::Cancelled),
+                () = &mut cancelled => return Err(SnoutError::Cancelled),
                 result = self.resolve_secret_env(&input.secret_env, caller) => result?,
             }
         };
@@ -199,7 +199,7 @@ impl ProcessRunTool {
 
         let started = Instant::now();
         let mut child = cmd.spawn().map_err(|err| {
-            AgenkitError::not_found(format!("spawn `{}`: {err}", input.command.join(" ")))
+            SnoutError::not_found(format!("spawn `{}`: {err}", input.command.join(" ")))
         })?;
         let pgid = child.id();
         if let (Some(cgroup), Some(pid)) = (cgroup.as_ref(), pgid) {
@@ -234,11 +234,11 @@ impl ProcessRunTool {
         let (status, timed_out) = match captured {
             None => {
                 let _ = shutdown_child(&mut child, pgid, KILL_GRACE).await;
-                return Err(AgenkitError::Cancelled);
+                return Err(SnoutError::Cancelled);
             }
             Some(Ok(Ok(status))) => (Some(status), false),
             Some(Ok(Err(err))) => {
-                return Err(AgenkitError::internal(format!(
+                return Err(SnoutError::internal(format!(
                     "run `{}`: {err}",
                     input.command.join(" ")
                 )));
@@ -268,7 +268,7 @@ impl ProcessRunTool {
             input.command.first().map(String::as_str).unwrap_or("")
         };
         tracing::info!(
-            target: "agk.log",
+            target: "snout.log",
             tool = PROCESS_RUN_TOOL_ID,
             program = logged_program,
             exit_code = ?exit_code,
@@ -353,13 +353,13 @@ impl ProcessRunTool {
         &self,
         requested: &BTreeMap<String, String>,
         caller: &Principal,
-    ) -> AgenkitResult<BTreeMap<String, SecretString>> {
+    ) -> SnoutResult<BTreeMap<String, SecretString>> {
         let mut secrets = self.secrets.clone();
         if requested.is_empty() {
             return Ok(secrets);
         }
         let runtime = self.secret_runtime.as_ref().ok_or_else(|| {
-            AgenkitError::tool_policy("process secret handles are not configured for this runtime")
+            SnoutError::tool_policy("process secret handles are not configured for this runtime")
         })?;
         for (env_name, handle_id) in requested {
             validate_secret_env_name(env_name)?;
@@ -551,7 +551,7 @@ impl AiTool for ProcessRunTool {
         &self,
         input: Self::Input,
         ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move {
             self.run_until_cancelled(input, ctx.principal(), ctx.cancelled())
                 .await
@@ -618,7 +618,7 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(3), operation)
             .await
             .unwrap();
-        assert!(matches!(result, Err(AgenkitError::Cancelled)));
+        assert!(matches!(result, Err(SnoutError::Cancelled)));
         assert_eq!(
             nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
             Err(nix::errno::Errno::ESRCH)
@@ -663,9 +663,9 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_env_is_passed() {
-        let mut req = input(&["printenv", "AGENKITTY_TEST"]);
+        let mut req = input(&["printenv", "SNOUT_TEST"]);
         req.env = Some(BTreeMap::from([(
-            "AGENKITTY_TEST".to_string(),
+            "SNOUT_TEST".to_string(),
             "present".to_string(),
         )]));
         let out = tool().run(req).await.unwrap();
@@ -1163,9 +1163,9 @@ mod sandbox_tests {
         let tool = ProcessRunTool::new(workspace.path())
             .unwrap()
             .with_sandbox(SandboxPolicy::workspace(workspace.path()).using_bubblewrap());
-        let mut req = run_input(&["printenv", "AGENKITTY_BWRAP"]);
+        let mut req = run_input(&["printenv", "SNOUT_BWRAP"]);
         req.env = Some(BTreeMap::from([(
-            "AGENKITTY_BWRAP".to_string(),
+            "SNOUT_BWRAP".to_string(),
             "via-setenv".to_string(),
         )]));
         let out = tool.run(req).await.unwrap();

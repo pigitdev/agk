@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
-use snout_core::{AgenkitError, AgenkitResult, DecisionRequest, DecisionResponse, ProviderFailure};
+use snout_core::{DecisionRequest, DecisionResponse, ProviderFailure, SnoutError, SnoutResult};
 
 use super::provider::{
     BoxFuture, BoxStream, GenerateRequest, GenerateResponse, Provider, ProviderCapabilities,
@@ -29,8 +29,8 @@ impl SilenceLimit {
     }
 }
 
-fn silent(limit: Duration) -> AgenkitError {
-    AgenkitError::classified_provider(
+fn silent(limit: Duration) -> SnoutError {
+    SnoutError::classified_provider(
         ProviderFailure::RequestTimedOut,
         format!(
             "The model sent nothing for {} seconds, the limit set for a silent model",
@@ -39,10 +39,7 @@ fn silent(limit: Duration) -> AgenkitError {
     )
 }
 
-async fn within<T>(
-    limit: Duration,
-    work: impl Future<Output = AgenkitResult<T>>,
-) -> AgenkitResult<T> {
+async fn within<T>(limit: Duration, work: impl Future<Output = SnoutResult<T>>) -> SnoutResult<T> {
     tokio::time::timeout(limit, work)
         .await
         .unwrap_or_else(|_| Err(silent(limit)))
@@ -61,7 +58,7 @@ impl Provider for SilenceLimit {
         &'a self,
         request: GenerateRequest,
         cx: &'a ProviderContext,
-    ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>> {
+    ) -> BoxFuture<'a, SnoutResult<GenerateResponse>> {
         Box::pin(within(self.limit, self.inner.generate(request, cx)))
     }
 
@@ -69,7 +66,7 @@ impl Provider for SilenceLimit {
         &'a self,
         request: &'a DecisionRequest,
         cx: &'a ProviderContext,
-    ) -> BoxFuture<'a, AgenkitResult<DecisionResponse>> {
+    ) -> BoxFuture<'a, SnoutResult<DecisionResponse>> {
         Box::pin(within(self.limit, self.inner.decide(request, cx)))
     }
 
@@ -77,7 +74,7 @@ impl Provider for SilenceLimit {
         &'a self,
         request: GenerateRequest,
         cx: &'a ProviderContext,
-    ) -> BoxStream<'a, AgenkitResult<StreamChunk>> {
+    ) -> BoxStream<'a, SnoutResult<StreamChunk>> {
         let limit = self.limit;
         let stream = self.inner.generate_stream(request, cx);
         // After a silent stretch the stream ends with its error.

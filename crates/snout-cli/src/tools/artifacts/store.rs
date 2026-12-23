@@ -4,7 +4,7 @@
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 use snout_primitives::base64_encode;
 
 use super::common::{
@@ -182,7 +182,7 @@ fn find_accessible<'r>(
     records: &'r [StoredArtifact],
     id: &str,
     accessible: &[(ArtifactScope, String)],
-) -> AgenkitResult<&'r StoredArtifact> {
+) -> SnoutResult<&'r StoredArtifact> {
     records
         .iter()
         .find(|record| record.metadata.id == id && is_accessible(&record.metadata, accessible))
@@ -193,7 +193,7 @@ fn find_accessible_mut<'r>(
     records: &'r mut [StoredArtifact],
     id: &str,
     accessible: &[(ArtifactScope, String)],
-) -> AgenkitResult<&'r mut StoredArtifact> {
+) -> SnoutResult<&'r mut StoredArtifact> {
     records
         .iter_mut()
         .find(|record| record.metadata.id == id && is_accessible(&record.metadata, accessible))
@@ -210,16 +210,16 @@ pub(super) fn is_accessible(
         .any(|(scope, namespace)| metadata.scope == *scope && metadata.namespace == *namespace)
 }
 
-pub(super) fn not_found(id: &str) -> AgenkitError {
-    AgenkitError::not_found(format!("unknown artifact `{id}`"))
+pub(super) fn not_found(id: &str) -> SnoutError {
+    SnoutError::not_found(format!("unknown artifact `{id}`"))
 }
 
-pub(super) fn deleted_err(id: &str) -> AgenkitError {
-    AgenkitError::tool_policy(format!("artifact `{id}` was deleted"))
+pub(super) fn deleted_err(id: &str) -> SnoutError {
+    SnoutError::tool_policy(format!("artifact `{id}` was deleted"))
 }
 
-fn lock_err<T>(_err: std::sync::PoisonError<T>) -> AgenkitError {
-    AgenkitError::internal("artifact store lock poisoned")
+fn lock_err<T>(_err: std::sync::PoisonError<T>) -> SnoutError {
+    SnoutError::internal("artifact store lock poisoned")
 }
 
 /// Cut a bounded window out of `bytes`: UTF-8 text when the slice is text,
@@ -274,21 +274,21 @@ pub(super) fn content_window(bytes: &[u8], offset: u64, max_bytes: usize) -> Art
 pub(super) fn read_linked_file(
     workspace_root: Option<&Path>,
     link_path: &str,
-) -> AgenkitResult<Vec<u8>> {
+) -> SnoutResult<Vec<u8>> {
     let root = workspace_root.ok_or_else(|| {
-        AgenkitError::config("artifact store has no workspace root for link references")
+        SnoutError::config("artifact store has no workspace root for link references")
     })?;
     let resolved = resolve_link_target(root, link_path)?;
     let metadata = std::fs::metadata(&resolved)
-        .map_err(|err| AgenkitError::internal(format!("stat linked artifact: {err}")))?;
+        .map_err(|err| SnoutError::internal(format!("stat linked artifact: {err}")))?;
     if !metadata.is_file() {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "linked path `{link_path}` is not a regular file"
         )));
     }
     let cap = super::common::MAX_CONTENT_BYTES;
     if metadata.len() > cap as u64 {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "linked file `{link_path}` exceeds the {cap} byte artifact cap"
         )));
     }
@@ -298,16 +298,16 @@ pub(super) fn read_linked_file(
     // the cap is enforced on the bytes actually loaded, never bypassed.
     use std::io::Read;
     let file = std::fs::File::open(&resolved).map_err(|err| {
-        AgenkitError::internal(format!("open linked artifact `{link_path}`: {err}"))
+        SnoutError::internal(format!("open linked artifact `{link_path}`: {err}"))
     })?;
     let mut bytes = Vec::new();
     file.take(cap as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|err| {
-            AgenkitError::internal(format!("read linked artifact `{link_path}`: {err}"))
+            SnoutError::internal(format!("read linked artifact `{link_path}`: {err}"))
         })?;
     if bytes.len() > cap {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "linked file `{link_path}` exceeds the {cap} byte artifact cap"
         )));
     }
@@ -321,10 +321,10 @@ pub(super) fn read_linked_file(
 /// rejected before any join, so metadata never records a host-absolute path
 /// (which would leak the local checkout location and break after a move) and
 /// a `..`/absolute input can't sidestep the confinement check.
-pub(super) fn resolve_link_target(root: &Path, link_path: &str) -> AgenkitResult<PathBuf> {
+pub(super) fn resolve_link_target(root: &Path, link_path: &str) -> SnoutResult<PathBuf> {
     let relative = Path::new(link_path);
     if relative.is_absolute() {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "artifact link path `{link_path}` must be workspace-relative, not absolute"
         )));
     }
@@ -332,18 +332,17 @@ pub(super) fn resolve_link_target(root: &Path, link_path: &str) -> AgenkitResult
         .components()
         .any(|component| matches!(component, Component::ParentDir | Component::Prefix(_)))
     {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "artifact link path `{link_path}` must not traverse parent directories"
         )));
     }
     let root = std::fs::canonicalize(root)
-        .map_err(|err| AgenkitError::config(format!("canonicalize workspace root: {err}")))?;
+        .map_err(|err| SnoutError::config(format!("canonicalize workspace root: {err}")))?;
     let candidate = root.join(relative);
-    let resolved = std::fs::canonicalize(&candidate).map_err(|_| {
-        AgenkitError::not_found(format!("linked file `{link_path}` does not exist"))
-    })?;
+    let resolved = std::fs::canonicalize(&candidate)
+        .map_err(|_| SnoutError::not_found(format!("linked file `{link_path}` does not exist")))?;
     let Ok(under_root) = resolved.strip_prefix(&root) else {
-        return Err(AgenkitError::tool_policy(format!(
+        return Err(SnoutError::tool_policy(format!(
             "linked path `{link_path}` escapes the workspace"
         )));
     };

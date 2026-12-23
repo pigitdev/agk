@@ -13,7 +13,7 @@ pub struct FrameworkEvent {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
-    /// The per-invocation tool-call id (the same id the agenkit loop hands the
+    /// The per-invocation tool-call id (the same id the snout loop hands the
     /// `before_tool_call` hook), so policy decisions and events correlate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_id: Option<String>,

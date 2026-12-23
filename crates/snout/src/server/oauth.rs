@@ -5,11 +5,11 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use crate::server::Principal;
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 
 use super::credentials::{ProviderCredential, ProviderCredentials};
 
-// Re-export the neutral OAuth surface so the agenkit credential API is one stop.
+// Re-export the neutral OAuth surface so the snout credential API is one stop.
 mod flow;
 
 pub use flow::{
@@ -17,11 +17,11 @@ pub use flow::{
     begin_authorization, complete_authorization, refresh,
 };
 
-/// Collapse a neutral [`OAuthError`] into an [`AgenkitError`]. The neutral error
+/// Collapse a neutral [`OAuthError`] into a [`SnoutError`]. The neutral error
 /// already carries only stable, redacted detail (never a token-endpoint body),
-/// so this is safe; the agenkit boundary further reduces it to a kind (§D10).
-fn to_agenkit(err: OAuthError) -> AgenkitError {
-    AgenkitError::provider(format!("oauth ({err})"))
+/// so this is safe; the snout boundary further reduces it to a kind (§D10).
+fn to_snout(err: OAuthError) -> SnoutError {
+    SnoutError::provider(format!("oauth ({err})"))
 }
 
 /// A [`ProviderCredentials`] that resolves a principal's stored OAuth token to a
@@ -76,7 +76,7 @@ impl<S: OAuthTokenStore> ProviderCredentials for OAuthCredentials<S> {
         &'a self,
         provider: &'a str,
         principal: &'a Principal,
-    ) -> Pin<Box<dyn Future<Output = AgenkitResult<Option<ProviderCredential>>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = SnoutResult<Option<ProviderCredential>>> + Send + 'a>> {
         Box::pin(async move {
             // Scoped resolver: a request for any other provider gets nothing from
             // here (its default credential applies), so one provider's OAuth token
@@ -91,7 +91,7 @@ impl<S: OAuthTokenStore> ProviderCredentials for OAuthCredentials<S> {
             let Some(subject) = principal.user().map(|u| u.id.clone()) else {
                 return Ok(None);
             };
-            let Some(mut token) = self.store.load(&subject).await.map_err(to_agenkit)? else {
+            let Some(mut token) = self.store.load(&subject).await.map_err(to_snout)? else {
                 // No token for this subject → fall back to the provider default.
                 return Ok(None);
             };
@@ -103,11 +103,11 @@ impl<S: OAuthTokenStore> ProviderCredentials for OAuthCredentials<S> {
             {
                 token = refresh(&self.config, refresh_token)
                     .await
-                    .map_err(to_agenkit)?;
+                    .map_err(to_snout)?;
                 self.store
                     .save(&subject, token.clone())
                     .await
-                    .map_err(to_agenkit)?;
+                    .map_err(to_snout)?;
             }
             Ok(Some(ProviderCredential::Bearer(token.access_token)))
         })

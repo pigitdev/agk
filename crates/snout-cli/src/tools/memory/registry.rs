@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use snout::server::AgenkitBuilder;
+use snout::server::SnoutBuilder;
 
 use super::common::MemoryRuntime;
 use super::forget::{MEMORY_FORGET_TOOL_ID, MemoryForgetTool};
@@ -16,10 +16,7 @@ use super::update::{MEMORY_UPDATE_TOOL_ID, MemoryUpdateTool};
 use super::write::{MEMORY_WRITE_TOOL_ID, MemoryWriteTool};
 
 /// Register all five model-facing memory tools against one runtime.
-pub fn register_memory_tools(
-    builder: AgenkitBuilder,
-    runtime: Arc<MemoryRuntime>,
-) -> AgenkitBuilder {
+pub fn register_memory_tools(builder: SnoutBuilder, runtime: Arc<MemoryRuntime>) -> SnoutBuilder {
     builder
         .tool(MemorySearchTool::new(runtime.clone()))
         .tool(MemoryReadTool::new(runtime.clone()))

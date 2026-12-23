@@ -190,7 +190,7 @@ async fn a_budget_no_price_can_keep_asks_the_person() {
 }
 
 #[tokio::test]
-async fn agks_own_harness_says_when_a_turn_has_no_price() {
+async fn snouts_own_harness_says_when_a_turn_has_no_price() {
     let fixture = fixture();
     change_plan(&fixture, "at_once: 2\n", "at_once: 2\nbudget: 50.00\n");
     let harness = Arc::new(SnoutHarness::new(Arc::new(MockRunners {

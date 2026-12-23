@@ -33,7 +33,7 @@ use crate::{
     },
 };
 
-pub(crate) const RECENT: &str = "io.github.pigitdev.agk/recentSessions";
+pub(crate) const RECENT: &str = "io.github.pigitdev.snout/recentSessions";
 
 /// The title column, wide enough for most generated titles.
 const TITLE: usize = 38;
@@ -669,8 +669,8 @@ mod tests {
         json!({"sessions": [
             entry("t-current", "This session", 0, 4, "now", "now"),
             entry("t-sandbox", "Sandbox blocks cargo builds", 2 * HOUR_MS, 5,
-                "why does cargo test say permission denied inside agk",
-                "make the proper fix in agenkitty"),
+                "why does cargo test say permission denied inside snout",
+                "make the proper fix in snout"),
             entry("t-review", "Review ACP agent turns", 2 * DAY_MS, 1,
                 "review the acp and the code for the agent turns", ""),
             entry("t-checks", "Workspace checks before commit", 9 * DAY_MS, 2,
@@ -742,8 +742,8 @@ mod tests {
             shown,
             [
                 "",
-                "  First   why does cargo test say permission denied inside agk",
-                "  Latest  make the proper fix in agenkitty",
+                "  First   why does cargo test say permission denied inside snout",
+                "  Latest  make the proper fix in snout",
             ]
         );
         // One prompt has no separate latest line.

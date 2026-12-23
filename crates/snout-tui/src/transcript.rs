@@ -159,7 +159,7 @@ pub(crate) struct ToolRow {
 }
 
 /// The `sessionUpdate` a goal check comes as, live or replayed.
-pub(crate) const GOAL_UPDATE: &str = "agk_goal";
+pub(crate) const GOAL_UPDATE: &str = "snout_goal";
 
 /// What a goal check found, as the transcript says it.
 fn goal_label(verdict: &str) -> (&'static str, ratatui::style::Style) {
@@ -2046,13 +2046,13 @@ mod tests {
         let mut transcript = Transcript::default();
         transcript.update(&json!({
             "sessionUpdate":"tool_call", "toolCallId":"issue", "title":"mcp.github.create_issue", "status":"completed",
-            "rawInput":{"repo": "pigitdev/agk", "title": "Retry test is flaky under load", "body": body, "labels": ["bug", "tests"]},
-            "content":[{"type":"content","content":{"type":"text","text":"Created issue #418  https://github.com/pigitdev/agk/issues/418"}}]
+            "rawInput":{"repo": "pigitdev/snout", "title": "Retry test is flaky under load", "body": body, "labels": ["bug", "tests"]},
+            "content":[{"type":"content","content":{"type":"text","text":"Created issue #418  https://github.com/pigitdev/snout/issues/418"}}]
         }));
         // The closed row summarises with the same field names as the opened one.
         let header = transcript.viewport(120, false).lines[0].to_string();
         assert!(header.contains("✓ MCP  github › create_issue"), "{header}");
-        assert!(header.contains("· repo pigitdev/agk"), "{header}");
+        assert!(header.contains("· repo pigitdev/snout"), "{header}");
         assert!(
             header.contains("· title Retry test is flaky under load"),
             "{header}"
@@ -2079,7 +2079,7 @@ mod tests {
         assert!(text.contains("more lines  ^T shows all"), "{text}");
         assert!(
             text.contains(
-                "    result  Created issue #418  https://github.com/pigitdev/agk/issues/418"
+                "    result  Created issue #418  https://github.com/pigitdev/snout/issues/418"
             ),
             "{text}"
         );
@@ -2089,7 +2089,7 @@ mod tests {
             .lines
             .iter()
             .flat_map(|line| &line.spans)
-            .find(|span| span.content == "https://github.com/pigitdev/agk/issues/418")
+            .find(|span| span.content == "https://github.com/pigitdev/snout/issues/418")
             .cloned()
             .expect("the issue link");
         assert_eq!(link.style, surface::accent_plain().underlined());
@@ -2109,7 +2109,7 @@ mod tests {
     #[test]
 
     fn late_diffs_expand_on_the_original_activity_and_appear_in_the_pager() {
-        let workspace = std::env::temp_dir().join("agk-diff-fixture");
+        let workspace = std::env::temp_dir().join("snout-diff-fixture");
         let path = workspace.join("src/main.rs");
         let mut transcript = Transcript::in_workspace(workspace);
         transcript.update(&json!({"sessionUpdate":"tool_call","toolCallId":"edit","title":"Edit"}));

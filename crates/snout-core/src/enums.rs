@@ -1,6 +1,6 @@
 //! Payload-free leaf enums (RFC-093 Phase 1.1).
 //!
-//! These carry no other Agenkit types, so everything downstream can embed
+//! These carry no other Snout types, so everything downstream can embed
 //! them freely. All serialize `snake_case` for stable, inspectable payloads.
 
 /// Who authored a [`crate::Message`].

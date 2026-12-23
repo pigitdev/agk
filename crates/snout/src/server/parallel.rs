@@ -14,7 +14,7 @@ use std::time::Duration;
 use tracing::Instrument as _;
 
 use snout_core::{
-    AgenkitError, AgenkitResult, FlowStreamEvent, ParallelGroupId, ParallelJoin, StepId, StepKind,
+    FlowStreamEvent, ParallelGroupId, ParallelJoin, SnoutError, SnoutResult, StepId, StepKind,
     StepStatus, events,
 };
 use tokio::sync::Semaphore;
@@ -23,7 +23,7 @@ use tokio::task::JoinSet;
 use super::flow::AiFlowContext;
 use super::run::RunState;
 
-type BranchFuture<T> = Pin<Box<dyn Future<Output = AgenkitResult<T>> + Send + 'static>>;
+type BranchFuture<T> = Pin<Box<dyn Future<Output = SnoutResult<T>> + Send + 'static>>;
 
 /// Builder for a parallel branch group (`ctx.parallel(...)`).
 pub struct ParallelBuilder<'a, T> {
@@ -76,7 +76,7 @@ impl<'a, T: Send + 'static> ParallelBuilder<'a, T> {
     /// Add an auto-named branch.
     pub fn branch<F>(mut self, future: F) -> Self
     where
-        F: Future<Output = AgenkitResult<T>> + Send + 'static,
+        F: Future<Output = SnoutResult<T>> + Send + 'static,
     {
         let name = format!("branch-{}", self.branches.len());
         self.branches.push((name, Box::pin(future)));
@@ -86,20 +86,20 @@ impl<'a, T: Send + 'static> ParallelBuilder<'a, T> {
     /// Add a named branch.
     pub fn named_branch<F>(mut self, name: impl Into<String>, future: F) -> Self
     where
-        F: Future<Output = AgenkitResult<T>> + Send + 'static,
+        F: Future<Output = SnoutResult<T>> + Send + 'static,
     {
         self.branches.push((name.into(), Box::pin(future)));
         self
     }
 
     /// Run the branches, returning the successful outputs per the join policy.
-    pub async fn run(self) -> AgenkitResult<Vec<T>> {
+    pub async fn run(self) -> SnoutResult<Vec<T>> {
         let run = self.ctx.run_state().clone();
         let group_id = ParallelGroupId::new(self.group.clone());
         let group_step = run.next_step_id();
         let branch_count = self.branches.len() as u32;
 
-        // RFC-123 §4 — the group is one `agk.ai.step`; each branch
+        // RFC-123 §4 — the group is one `snout.ai.step`; each branch
         // future carries its own, parented here, so overlapping branches
         // show as overlapping spans with no parent bookkeeping.
         let group_span =
@@ -128,7 +128,7 @@ impl<'a, T: Send + 'static> ParallelBuilder<'a, T> {
             let semaphore = Arc::new(Semaphore::new(permits));
             let timeout = self.timeout;
 
-            let mut set: JoinSet<(usize, AgenkitResult<T>)> = JoinSet::new();
+            let mut set: JoinSet<(usize, SnoutResult<T>)> = JoinSet::new();
             let mut branch_steps: Vec<StepId> = Vec::with_capacity(self.branches.len());
             let mut branch_names: Vec<String> = Vec::with_capacity(self.branches.len());
             // Kept beside the futures: a branch's terminal event and status are
@@ -173,7 +173,7 @@ impl<'a, T: Send + 'static> ParallelBuilder<'a, T> {
                             Some(duration) => match tokio::time::timeout(duration, future).await {
                                 Ok(result) => result,
                                 Err(_) => {
-                                    Err(AgenkitError::budget_exhausted("branch exceeded timeout"))
+                                    Err(SnoutError::budget_exhausted("branch exceeded timeout"))
                                 }
                             },
                             None => future.await,
@@ -197,7 +197,7 @@ impl<'a, T: Send + 'static> ParallelBuilder<'a, T> {
 
             let mut successes: Vec<T> = Vec::new();
             let mut success_count: u32 = 0;
-            let mut first_error: Option<AgenkitError> = None;
+            let mut first_error: Option<SnoutError> = None;
             // Track which branches reached a terminal (completed/failed) event so
             // any started-but-undrained branch left behind by `abort_all` can be
             // closed with a cancelled event — otherwise a client reconstructing the
@@ -330,7 +330,7 @@ impl<'a, T: Send + 'static> ParallelBuilder<'a, T> {
             if let ParallelJoin::Quorum(n) = self.join
                 && success_count < n
             {
-                return Err(AgenkitError::reducer_disagreement(format!(
+                return Err(SnoutError::reducer_disagreement(format!(
                     "parallel group `{}` reached {success_count} of the required quorum {n}",
                     self.group
                 )));
@@ -338,14 +338,14 @@ impl<'a, T: Send + 'static> ParallelBuilder<'a, T> {
             if let Some(min) = self.min_success
                 && success_count < min
             {
-                return Err(AgenkitError::reducer_disagreement(format!(
+                return Err(SnoutError::reducer_disagreement(format!(
                     "parallel group `{}` had {success_count} successes, need {min}",
                     self.group
                 )));
             }
             if success_count == 0 {
                 return Err(first_error.unwrap_or_else(|| {
-                    AgenkitError::reducer_disagreement(format!(
+                    SnoutError::reducer_disagreement(format!(
                         "parallel group `{}` produced no successful branch",
                         self.group
                     ))
@@ -365,10 +365,10 @@ impl<'a, T: Send + 'static> ParallelBuilder<'a, T> {
 /// outcome and is skipped (`None`); a panicked branch is mapped to a branch
 /// *failure* so the join policy treats it uniformly.
 fn branch_outcome<T>(
-    joined: Result<(usize, AgenkitResult<T>), tokio::task::JoinError>,
+    joined: Result<(usize, SnoutResult<T>), tokio::task::JoinError>,
     task_branch: &HashMap<tokio::task::Id, usize>,
     branch_names: &[String],
-) -> Option<(usize, AgenkitResult<T>)> {
+) -> Option<(usize, SnoutResult<T>)> {
     match joined {
         Ok(pair) => Some(pair),
         Err(join_error) if join_error.is_cancelled() => None,
@@ -376,7 +376,7 @@ fn branch_outcome<T>(
             let index = task_branch.get(&join_error.id()).copied()?;
             Some((
                 index,
-                Err(AgenkitError::internal(format!(
+                Err(SnoutError::internal(format!(
                     "parallel branch `{}` panicked",
                     branch_names[index]
                 ))),
@@ -393,7 +393,7 @@ fn emit_branch_terminal<T>(
     step_id: &StepId,
     name: &str,
     span: &tracing::Span,
-    result: &AgenkitResult<T>,
+    result: &SnoutResult<T>,
 ) {
     super::spans::close(span, result);
     let _inside = span.enter();
@@ -437,7 +437,7 @@ fn emit_branch_terminal<T>(
 /// success tally — the join target is already met, so drained successes are not
 /// added to the result set (preserving `FirstSuccess`/`Quorum` semantics).
 /// The per-branch tables `run` keeps in lockstep: step id, name, and the
-/// `agk.ai.step` span the branch future was instrumented with.
+/// `snout.ai.step` span the branch future was instrumented with.
 struct BranchRefs<'a> {
     steps: &'a [StepId],
     names: &'a [String],
@@ -445,7 +445,7 @@ struct BranchRefs<'a> {
 }
 
 fn drain_ready<T: 'static>(
-    set: &mut JoinSet<(usize, AgenkitResult<T>)>,
+    set: &mut JoinSet<(usize, SnoutResult<T>)>,
     task_branch: &HashMap<tokio::task::Id, usize>,
     run: &RunState,
     group_id: &ParallelGroupId,

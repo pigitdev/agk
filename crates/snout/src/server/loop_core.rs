@@ -9,7 +9,7 @@
 //! tool batch (allowlist, `before_tool_call` hook, execute, feed back). Those
 //! mechanics live here once, parameterized by a [`LoopObserver`] so each loop
 //! projects the same step onto its own surface: the typed run emits only
-//! `agk.trace` events ([`TraceObserver`]); the runtime emits the
+//! `snout.trace` events ([`TraceObserver`]); the runtime emits the
 //! [`AgentEvent`](super::runtime::AgentEvent) firehose *and* the same trace (its
 //! observer wraps a [`TraceObserver`]) — which is how conversational turns get
 //! cost/usage metering, closing the formerly-duplicated loops.
@@ -22,11 +22,10 @@ use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use serde_json::Value;
 use snout_core::{
-    AgenkitError, AgenkitResult, Content, ContentPart, Message, ModelRef, StepId, StepKind,
-    StepStatus, ToolCall, ToolFileChange, Usage, events,
+    Content, ContentPart, Message, ModelRef, SnoutError, SnoutResult, StepId, StepKind, StepStatus,
+    ToolCall, ToolFileChange, Usage, events,
 };
 
-use super::agenkit::AgenkitInner;
 use super::artifact::{ArtifactDispatch, Artifacts};
 use super::code_mode::{CODE_MODE_TOOL_ID, CodeModeBroker};
 use super::context::AiContext;
@@ -35,6 +34,7 @@ use super::provider::{
 };
 use super::run::RunState;
 use super::runtime::AbortHandle;
+use super::snout::SnoutInner;
 
 /// A `before_tool_call` hook's decision for one tool call (L3). Mirrors the
 /// (parked) WIT `hook-decision` so the extension world projects onto it.
@@ -198,7 +198,7 @@ pub(crate) async fn run_model_step(
     // runs on a spawned (Send) task, so the observer must be shareable.
     observer: &(dyn LoopObserver + Sync),
     abort: Option<&AbortHandle>,
-) -> AgenkitResult<GenerateResponse> {
+) -> SnoutResult<GenerateResponse> {
     // RFC-122 §4.1 replay: persisted assistant artifact refs become text
     // placeholders before any wire sees them.
     let request = request.normalize_media_for_wire();
@@ -208,7 +208,7 @@ pub(crate) async fn run_model_step(
     let span = super::spans::model_span(model, provider.id(), None);
     let step = span.in_scope(|| observer.model_request(model));
     if let Some(step) = &step {
-        span.record("agk.ai.step_id", step.as_str());
+        span.record("snout.ai.step_id", step.as_str());
     }
     let generation = provider.generate(request, cx).instrument(span.clone());
     let result = if let Some(abort) = abort {
@@ -216,7 +216,7 @@ pub(crate) async fn run_model_step(
             biased;
             () = abort.cancelled() => {
                 span.in_scope(|| observer.model_cancelled(step.clone(), model));
-                Err(AgenkitError::Cancelled)
+                Err(SnoutError::Cancelled)
             }
             result = generation => result,
         }
@@ -252,7 +252,7 @@ pub(crate) async fn run_model_step_streamed(
     model: &ModelRef,
     observer: &(dyn LoopObserver + Sync),
     cancelled: impl Future<Output = ()> + Send,
-) -> AgenkitResult<GenerateResponse> {
+) -> SnoutResult<GenerateResponse> {
     // RFC-122 §4.1 replay: persisted assistant artifact refs become text
     // placeholders before any wire sees them.
     let request = request.normalize_media_for_wire();
@@ -262,7 +262,7 @@ pub(crate) async fn run_model_step_streamed(
     let span = super::spans::model_span(model, provider.id(), None);
     let step = span.in_scope(|| observer.model_request(model));
     if let Some(step) = &step {
-        span.record("agk.ai.step_id", step.as_str());
+        span.record("snout.ai.step_id", step.as_str());
     }
 
     let generate = async {
@@ -337,7 +337,7 @@ pub(crate) async fn run_model_step_streamed(
         biased;
         () = cancelled => {
             span.in_scope(|| observer.model_cancelled(step.clone(), model));
-            Err(AgenkitError::Cancelled)
+            Err(SnoutError::Cancelled)
         },
         result = generate => result,
     };
@@ -362,7 +362,7 @@ pub(crate) async fn run_model_step_streamed(
 /// ``agent `weather` `` for the typed run, `agent` for the runtime).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch_tool_calls(
-    inner: &Arc<AgenkitInner>,
+    inner: &Arc<SnoutInner>,
     allowlist: &[String],
     ctx: &AiContext,
     response: &GenerateResponse,
@@ -371,7 +371,7 @@ pub(crate) async fn dispatch_tool_calls(
     observer: &(dyn LoopObserver + Sync),
     artifacts: Option<&ArtifactDispatch>,
     controls: ToolDispatchControls<'_>,
-) -> AgenkitResult<Vec<Message>> {
+) -> SnoutResult<Vec<Message>> {
     let mut out = Vec::with_capacity(response.tool_calls.len() + 1);
     // The assistant's tool-request turn — kept (with any text the model emitted
     // alongside the calls) so the next request carries the protocol linkage.
@@ -420,7 +420,7 @@ pub(crate) async fn dispatch_tool_calls(
         if let Some(fault) = provider_call.malformed_arguments() {
             match error_mode {
                 ToolErrorMode::Propagate => {
-                    return Err(AgenkitError::provider_failure(
+                    return Err(SnoutError::provider_failure(
                         snout_core::ProviderFailure::InvalidToolArguments,
                     ));
                 }
@@ -441,14 +441,14 @@ pub(crate) async fn dispatch_tool_calls(
         }
         if let Some(reason) = refusal {
             match error_mode {
-                ToolErrorMode::Propagate => return Err(AgenkitError::tool_policy(reason)),
+                ToolErrorMode::Propagate => return Err(SnoutError::tool_policy(reason)),
                 ToolErrorMode::FeedBack => {
                     // Observed, never swallowed: a call outside the allowlist
                     // can be the visible edge of a prompt injection, so it has
                     // to stay findable in logs and traces even though the run
                     // continues.
                     tracing::warn!(
-                        target: "agk.log",
+                        target: "snout.log",
                         %reason,
                         "tool call refused by policy"
                     );
@@ -478,7 +478,7 @@ pub(crate) async fn dispatch_tool_calls(
             active: true,
         });
         if let Some(step) = &step {
-            tool_span.record("agk.ai.step_id", step.as_str());
+            tool_span.record("snout.ai.step_id", step.as_str());
         }
 
         // `before_tool_call` hook (L3): block (approval/trust gate) or replace the
@@ -511,7 +511,7 @@ pub(crate) async fn dispatch_tool_calls(
                 tool_span.in_scope(|| observer.tool_blocked(call, &reason));
                 if let Some(lifecycle) = nested_lifecycle.as_mut() {
                     lifecycle.active = false;
-                    return Err(AgenkitError::tool_policy(reason));
+                    return Err(SnoutError::tool_policy(reason));
                 }
                 serde_json::json!({ "blocked": reason }).to_string()
             }
@@ -602,7 +602,7 @@ pub(crate) async fn dispatch_tool_calls(
                             observer.tool_file_changes(call, changes);
                         }
                         serde_json::to_string(&output).map_err(|e| {
-                            AgenkitError::internal(format!(
+                            SnoutError::internal(format!(
                                 "tool `{}` output encode: {e}",
                                 call.tool_id
                             ))
@@ -646,14 +646,14 @@ impl Drop for NestedLifecycle<'_> {
 }
 
 async fn run_code_mode(
-    cell: BoxFuture<'_, AgenkitResult<Value>>,
+    cell: BoxFuture<'_, SnoutResult<Value>>,
     mut requests: tokio::sync::mpsc::UnboundedReceiver<super::code_mode::NestedCall>,
     names: Vec<String>,
-    inner: &Arc<AgenkitInner>,
+    inner: &Arc<SnoutInner>,
     ctx: &AiContext,
     observer: &(dyn LoopObserver + Sync),
     controls: ToolDispatchControls<'_>,
-) -> AgenkitResult<Value> {
+) -> SnoutResult<Value> {
     let mut pending = FuturesUnordered::new();
     let mut next = 0_u32;
     let mut accepting = true;
@@ -677,7 +677,7 @@ async fn run_code_mode(
 }
 
 async fn dispatch_nested(
-    inner: &Arc<AgenkitInner>,
+    inner: &Arc<SnoutInner>,
     names: &[String],
     ctx: &AiContext,
     observer: &(dyn LoopObserver + Sync),
@@ -704,15 +704,15 @@ async fn dispatch_nested(
     .and_then(|messages| {
         let output = messages
             .get(1)
-            .ok_or_else(|| AgenkitError::internal("Missing Code Mode tool result"))?;
-        serde_json::from_str(&output.text()).map_err(AgenkitError::from)
+            .ok_or_else(|| SnoutError::internal("Missing Code Mode tool result"))?;
+        serde_json::from_str(&output.text()).map_err(SnoutError::from)
     })
     // The same text the model would see for this call made directly.
     .map_err(|error| error.to_string());
     let _ = request.reply.send(result);
 }
 
-/// A [`LoopObserver`] that emits the `agk.trace` step events for one agent
+/// A [`LoopObserver`] that emits the `snout.trace` step events for one agent
 /// step — the model request/response (with token usage) and tool start/complete
 /// spans, all parented to the enclosing agent step. Shared by the typed run and
 /// (wrapped) the runtime, so trace emission lives in exactly one place.

@@ -6,7 +6,7 @@ description: "Configure provider credentials from the environment, per-user keys
 # Provider credentials
 
 A provider needs a secret to call its API — an API key, or an OAuth access
-token. Agenkit resolves that credential **per request**, optionally per
+token. Snout resolves that credential **per request**, optionally per
 **`Principal`** (so each user can bring their own key), and refreshes OAuth
 tokens as they expire. It never stores the secret itself: the app owns the
 store, and every credential type is host-only and redacted (§D10).
@@ -36,14 +36,14 @@ graph LR
 
 ## 1. Env (the default)
 
-Do nothing and Agenkit reads `{PROVIDER}_API_KEY` from the environment
+Do nothing and Snout reads `{PROVIDER}_API_KEY` from the environment
 (`EnvCredentials`). First-party provider constructors follow the provider's
 native env naming where needed: `AnthropicProvider::from_env` reads
 `ANTHROPIC_API_KEY`, and `QwenProvider::from_env` reads `DASHSCOPE_API_KEY`
 with `QWEN_API_KEY` as a local-development fallback.
 
 ```rust
-let agenkit = Agenkit::builder()
+let snout = Snout::builder()
     .provider(AnthropicProvider::from_env("anthropic")?)  // ANTHROPIC_API_KEY
     .default_model("anthropic/claude-opus-4-8")
     .build()?;
@@ -58,7 +58,7 @@ lives in *your* app (a DB, a secrets manager); Snout calls it at runtime.
 use snout::server::{
     BoxFuture, Principal, ProviderCredential, ProviderCredentials,
 };
-use snout_core::AgenkitResult;
+use snout_core::SnoutResult;
 
 struct PerUserKeys { /* a handle to your store */ }
 
@@ -67,7 +67,7 @@ impl ProviderCredentials for PerUserKeys {
         &'a self,
         provider: &'a str,
         principal: &'a Principal,
-    ) -> BoxFuture<'a, AgenkitResult<Option<ProviderCredential>>> {
+    ) -> BoxFuture<'a, SnoutResult<Option<ProviderCredential>>> {
         Box::pin(async move {
             let Some(user) = principal.user() else { return Ok(None) };
             let key = self.lookup(provider, &user.id).await?;        // your store
@@ -76,7 +76,7 @@ impl ProviderCredentials for PerUserKeys {
     }
 }
 
-let agenkit = Agenkit::builder()
+let snout = Snout::builder()
     .provider(AnthropicProvider::new("anthropic", "")) // no baked key — BYOK only
     .credentials(std::sync::Arc::new(PerUserKeys { /* … */ }))
     .default_model("anthropic/claude-opus-4-8")
@@ -84,7 +84,7 @@ let agenkit = Agenkit::builder()
 ```
 
 The principal is the one in scope for the request (set by the
-`agenkit_server_plugin` principal layer). Each user's call carries their own key.
+`snout_server_plugin` principal layer). Each user's call carries their own key.
 
 ## 3. OAuth (auth-code + PKCE)
 
@@ -123,7 +123,7 @@ impl OAuthTokenStore for MyTokenStore {
     fn save<'a>(&'a self, subject: &'a str, token: OAuthToken) -> StoreFuture<'a, ()> { … }
 }
 
-let agenkit = Agenkit::builder()
+let snout = Snout::builder()
     .provider(provider)
     .credentials(std::sync::Arc::new(OAuthCredentials::new(config, MyTokenStore::new())))
     .default_model(model)

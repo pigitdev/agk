@@ -4,8 +4,9 @@
 use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
 
-use snout_agent::{MachineUse, MachineWhen};
+use snout_agent::{MachineCheckOutcome, MachineUse, MachineWhen};
 
+use super::super::check::{CheckRequest, check_machine};
 use super::*;
 
 /// A machine that is a folder of this computer, reached through a stand-in
@@ -51,7 +52,7 @@ impl TestMachine {
         MachineSpec {
             name: name.to_owned(),
             host: name.to_owned(),
-            folder: "~/agk work".to_owned(),
+            folder: "~/snout work".to_owned(),
             use_for: MachineUse::Build,
             when: MachineWhen::Always,
         }
@@ -112,7 +113,7 @@ impl Fixture {
     }
 
     fn remote(&self) -> PathBuf {
-        self.machine.home.join("agk work/a-plan-1")
+        self.machine.home.join("snout work/a-plan-1")
     }
 
     async fn run(&self, copy: &RemoteCopy, command: &str) -> Result<(MachineRun, String)> {
@@ -146,7 +147,7 @@ async fn a_command_runs_on_the_files_as_they_stand_and_its_changes_come_back() -
     );
     assert!(said.contains("not committed"), "{said}");
     assert!(said.contains("to-stderr"), "{said}");
-    assert!(said.contains("agk work/a-plan-1/task-1/app"), "{said}");
+    assert!(said.contains("snout work/a-plan-1/task-1/app"), "{said}");
     assert!(!said.contains("gone.txt"), "{said}");
     let app = f.tree.join("app");
     assert_eq!(std::fs::read_to_string(app.join("made.txt"))?, "made\n");
@@ -202,7 +203,7 @@ async fn ignored_files_settings_history_and_this_computers_environment_stay_here
 }
 
 #[tokio::test]
-async fn a_machine_cant_write_agks_own_files_or_outside_the_folder() -> Result<()> {
+async fn a_machine_cant_write_snouts_own_files_or_outside_the_folder() -> Result<()> {
     let f = fixture()?;
     let copy = f.copy(true)?;
     let (run, _) = f
@@ -315,7 +316,7 @@ async fn stopping_a_command_ends_it_on_the_machine_and_its_mark_goes() -> Result
                 entry
                     .file_name()
                     .to_string_lossy()
-                    .starts_with(".agk-plan-active.")
+                    .starts_with(".snout-plan-active.")
             })
     };
     {
@@ -353,19 +354,41 @@ async fn what_a_command_leaves_running_ends_with_it() -> Result<()> {
 }
 
 #[tokio::test]
-async fn only_agks_own_folder_is_removed() -> Result<()> {
+async fn a_check_counts_the_commands_of_other_plans_by_both_marks() -> Result<()> {
+    let f = fixture()?;
+    let folder = f.machine.home.join("snout work");
+    for (plan, mark) in [("now", ".snout-plan"), ("before", ".agk-plan")] {
+        std::fs::create_dir_all(folder.join(plan))?;
+        let active = format!("{mark}-active.{}", std::process::id());
+        std::fs::write(folder.join(plan).join(active), "")?;
+    }
+    let request = CheckRequest::new("~/snout work").for_plan("mine", &[]);
+    match check_machine(&f.machine.ssh, "build-box", &request).await {
+        MachineCheckOutcome::Ready(check) => assert_eq!(check.active_plans, 2),
+        other => panic!("{other:?}"),
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_snouts_own_folder_is_removed() -> Result<()> {
     let f = fixture()?;
     let copy = f.copy(true)?;
     f.run(&copy, "true").await?;
     let spec = TestMachine::spec("build-box");
-    let other = f.machine.home.join("agk work/not-agks");
+    let other = f.machine.home.join("snout work/not-snouts");
     std::fs::create_dir_all(&other)?;
-    remove_plan(&f.machine.ssh, &spec, "not-agks").await?;
+    remove_plan(&f.machine.ssh, &spec, "not-snouts").await?;
     assert!(other.exists());
     remove_plan(&f.machine.ssh, &spec, "a-plan-1").await?;
     assert!(!f.remote().exists());
+
+    // A plan's folder from when Snout was called AGK.
+    std::fs::write(other.join(".agk-plan"), "")?;
+    remove_plan(&f.machine.ssh, &spec, "not-snouts").await?;
+    assert!(!other.exists());
     assert!(
-        remove_plan(&f.machine.ssh, &spec, "../agk work")
+        remove_plan(&f.machine.ssh, &spec, "../snout work")
             .await
             .is_err()
     );

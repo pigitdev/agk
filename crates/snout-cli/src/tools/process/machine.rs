@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use snout::server::{AiTool, AiToolContext, BoxFuture};
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 use snout_run::MachineFolder;
 
 use super::common::{CapturedStream, truncate_output};
@@ -56,12 +56,12 @@ impl MachineRunTool {
         Self { folder }
     }
 
-    async fn run(&self, input: MachineRunInput) -> AgenkitResult<MachineRunOutput> {
+    async fn run(&self, input: MachineRunInput) -> SnoutResult<MachineRunOutput> {
         if input.command.trim().is_empty() {
-            return Err(AgenkitError::validation("The command is empty"));
+            return Err(SnoutError::validation("The command is empty"));
         }
         let log = tempfile::NamedTempFile::new()
-            .map_err(|error| AgenkitError::internal(format!("keep the output: {error}")))?;
+            .map_err(|error| SnoutError::internal(format!("keep the output: {error}")))?;
         let started = Instant::now();
         let running = self.folder.run(
             &input.command,
@@ -75,9 +75,9 @@ impl MachineRunTool {
                 .transpose(),
             None => running.await.map(Some),
         }
-        .map_err(|error| AgenkitError::internal(redact_text(&format!("{error:#}"))))?;
+        .map_err(|error| SnoutError::internal(redact_text(&format!("{error:#}"))))?;
         let output = read_ends(log.path())
-            .map_err(|error| AgenkitError::internal(format!("read the output: {error}")))?;
+            .map_err(|error| SnoutError::internal(format!("read the output: {error}")))?;
         let text = redact_text(&String::from_utf8_lossy(&output));
         Ok(MachineRunOutput {
             machine: self.folder.machine().to_owned(),
@@ -137,11 +137,11 @@ impl AiTool for MachineRunTool {
         &self,
         input: Self::Input,
         ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move {
             tokio::select! {
                 biased;
-                () = ctx.cancelled() => Err(AgenkitError::Cancelled),
+                () = ctx.cancelled() => Err(SnoutError::Cancelled),
                 output = self.run(input) => output,
             }
         })

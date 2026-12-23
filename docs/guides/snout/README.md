@@ -1,18 +1,18 @@
 ---
-title: "AI (Agenkit)"
+title: "The Snout runtime"
 description: "Author principal-scoped flows, register tools, and expose client-safe streams with Snout."
 ---
 
-# Agenkit
+# The Snout runtime
 
-Agenkit is Snout's generative AI runtime. Configure providers and tools once,
+`Snout` is the generative AI runtime that the app is built on. Configure providers and tools once,
 register typed flows, and call them from your CLI, worker, or request handler.
 The runtime traces provider calls, tool execution, and client-safe streams
 under the host-supplied caller identity.
 
 ```mermaid
 graph LR
-  app["Host application"] --> AK["Agenkit"]
+  app["Host application"] --> AK["Snout"]
   AK --> FL["flow(Marker)<br/>typed input/output"]
   FL --> CTX["AiFlowContext"]
   CTX --> AI["ctx.ai() · generate"]
@@ -52,8 +52,8 @@ server-side only — they never reach app code or the client bundle (§D10).
 use snout::prelude::*;
 use snout_anthropic::AnthropicProvider;
 
-fn agenkit() -> Agenkit {
-    Agenkit::builder()
+fn snout() -> Snout {
+    Snout::builder()
         .provider(AnthropicProvider::from_env("anthropic").expect("ANTHROPIC_API_KEY"))
         .default_model(ModelRef::new("anthropic/claude-opus-4-8"))
         .allow_models(["anthropic/claude-opus-4-8"]) // optional allowlist (§D10)
@@ -90,13 +90,13 @@ struct WordCountInput { text: String }
 
 /// Count the words in a string.        // doc comment → tool description
 #[ai_tool]
-async fn word_count(input: WordCountInput, _ctx: AiToolContext) -> AgenkitResult<u32> {
+async fn word_count(input: WordCountInput, _ctx: AiToolContext) -> SnoutResult<u32> {
     Ok(input.text.split_whitespace().count() as u32)
 }
 
 /// Declare the resources the flow uses, right in the attribute (§D6).
 #[ai_flow(tools("word_count"))]
-async fn summarize(input: SummarizeInput, ctx: AiFlowContext) -> AgenkitResult<Summary> {
+async fn summarize(input: SummarizeInput, ctx: AiFlowContext) -> SnoutResult<Summary> {
     ctx.ai()
         .system("Summarize the prompt as a title and a word count.")
         .prompt(input.prompt)
@@ -121,7 +121,7 @@ mistyped, the input is checked against the flow's `Input`, and the output is
 inferred:
 
 ```rust
-let summary: Summary = agenkit()
+let summary: Summary = snout()
     .flow(Summarize)                                   // typed marker
     .input(SummarizeInput { prompt: "How do uploads work?".into() })
     .run()
@@ -132,7 +132,7 @@ The **dynamic** form takes an id string for when the flow isn't known at compile
 time (a dev runner, a telemetry console); you pick the output type:
 
 ```rust
-let value: serde_json::Value = agenkit().flow("summarize").input(input).run().await?;
+let value: serde_json::Value = snout().flow("summarize").input(input).run().await?;
 ```
 
 Both builders accept `.principal(p)` to supply the caller identity explicitly.
@@ -145,10 +145,10 @@ the verified identity. Pass it to the flow or use `with_principal` to scope a
 whole async operation. Convert internal errors before returning them to a client.
 
 ```rust
-use snout::server::{Agenkit, Principal, PublicFlowError};
+use snout::server::{Snout, Principal, PublicFlowError};
 
 async fn summarize_request(
-    runtime: &Agenkit,
+    runtime: &Snout,
     caller: Principal,
     input: SummarizeInput,
 ) -> Result<Summary, PublicFlowError> {

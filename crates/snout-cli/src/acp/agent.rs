@@ -45,9 +45,9 @@ use super::usage;
 use crate::shipping::ShipSession;
 
 const SESSION_PAGE_SIZE: usize = 50;
-const STEER_CAPABILITY: &str = "io.github.pigitdev.agk/steering";
-const STEER_REQUEST: &str = "_io.github.pigitdev.agk/session/steer";
-const CATALOG_REQUEST: &str = "_io.github.pigitdev.agk/session/catalog";
+const STEER_CAPABILITY: &str = "io.github.pigitdev.snout/steering";
+const STEER_REQUEST: &str = "_io.github.pigitdev.snout/session/steer";
+const CATALOG_REQUEST: &str = "_io.github.pigitdev.snout/session/catalog";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -888,14 +888,16 @@ impl Agent {
             usage::USAGE_SUMMARY_REQUEST => self.usage_summary(id, params).await,
             "session/set_config_option" => self.set_config_option(id, params).await,
             CATALOG_REQUEST => self.session_catalog(id, &params).await,
-            "_io.github.pigitdev.agk/session/rename" => {
+            "_io.github.pigitdev.snout/session/rename" => {
                 self.session_action(id, &params, false).await
             }
-            "_io.github.pigitdev.agk/session/manageSaved" => {
+            "_io.github.pigitdev.snout/session/manageSaved" => {
                 self.manage_saved_session(id, &params).await
             }
-            "_io.github.pigitdev.agk/session/fork" => self.session_action(id, &params, true).await,
-            "_io.github.pigitdev.agk/session/export" => self.export_session(id, &params).await,
+            "_io.github.pigitdev.snout/session/fork" => {
+                self.session_action(id, &params, true).await
+            }
+            "_io.github.pigitdev.snout/session/export" => self.export_session(id, &params).await,
             PLAN_DRAFT_RETRY_REQUEST => self.plan_draft_action(id, &params, true),
             PLAN_RUN_REQUEST
             | PLAN_RUN_PAUSE_REQUEST
@@ -965,7 +967,7 @@ impl Agent {
                     "promptCapabilities": {"embeddedContext":true, "image":self.options.accepts_image_prompts()},
                     "mcpCapabilities": {"http": self.options.supports_mcp_http()},
                     "sessionCapabilities": {"list": {}, "resume": {}, "close": {}},
-                    "_meta": {(STEER_CAPABILITY): true, (rpc::USAGE_CAPABILITY):true, (SESSION_TITLE_META):true, "io.github.pigitdev.agk/catalog":true}
+                    "_meta": {(STEER_CAPABILITY): true, (rpc::USAGE_CAPABILITY):true, (SESSION_TITLE_META):true, "io.github.pigitdev.snout/catalog":true}
                 },
                 "authMethods": []
             }),
@@ -1435,7 +1437,7 @@ impl Agent {
     }
 
     async fn list_sessions(&self, id: Value, params: Value) -> Value {
-        const RECENT: &str = "io.github.pigitdev.agk/recentSessions";
+        const RECENT: &str = "io.github.pigitdev.snout/recentSessions";
         let params = if params.is_null() {
             ListSessions::default()
         } else {

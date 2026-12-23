@@ -1,5 +1,5 @@
 #![cfg(not(target_arch = "wasm32"))]
-//! The long-lived conversational runtime emits `agk.trace` for its turns —
+//! The long-lived conversational runtime emits `snout.trace` for its turns —
 //! the same agent/model spans (with token [`Usage`] → registry cost) the
 //! single-shot agent loop does, now that both drive the shared loop core. This is
 //! the regression guard for "conversational turns are metered": before the loop
@@ -12,7 +12,7 @@ mod common;
 
 use common::{block_on, capture};
 use snout::server::{
-    Agenkit, AgentEvent, AgentSession, MockProvider, Model, ModelRegistry, PriceTier, Pricing,
+    AgentEvent, AgentSession, MockProvider, Model, ModelRegistry, PriceTier, Pricing, Snout,
 };
 use snout_core::{ModelRef, Usage};
 use tokio_stream::StreamExt;
@@ -20,7 +20,7 @@ use tokio_stream::StreamExt;
 /// A registry model so cost is resolvable from usage.
 const MODEL: &str = "anthropic/claude-sonnet-4-6";
 
-fn runtime() -> Agenkit {
+fn runtime() -> Snout {
     let registry = std::sync::Arc::new(ModelRegistry::default());
     let mut model = Model::new(MODEL, 200_000, 32_000);
     model.pricing = Some(Pricing {
@@ -34,7 +34,7 @@ fn runtime() -> Agenkit {
         web_search_per_1k: None,
     });
     registry.register(model).unwrap();
-    Agenkit::builder()
+    Snout::builder()
         .model_registry(registry)
         .provider(
             MockProvider::new("anthropic")
@@ -54,9 +54,9 @@ fn a_conversational_turn_emits_model_trace_with_cost() {
     let expected = (1_000.0 * 3.0 + 500.0 * 15.0) / 1_000_000.0;
 
     let cap = capture(|| {
-        let agenkit = runtime();
+        let snout = runtime();
         block_on(async {
-            let session = AgentSession::builder(&agenkit).open(None).await.unwrap();
+            let session = AgentSession::builder(&snout).open(None).await.unwrap();
             // Drain the turn to completion so the spawned task (which emits the
             // trace) runs on this current-thread runtime, under the subscriber.
             let mut stream = session.prompt("hi");

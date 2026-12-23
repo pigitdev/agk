@@ -30,27 +30,28 @@ pub fn lit_string(expr: &Expr) -> syn::Result<String> {
     }
 }
 
-/// The `T` in `-> Result<T, E>` or `-> AgenkitResult<T>`.
+/// The `T` in `-> Result<T, E>` or `-> SnoutResult<T>`.
 pub fn result_ok_type(ret: &ReturnType) -> syn::Result<Type> {
     let ReturnType::Type(_, ty) = ret else {
         return Err(syn::Error::new_spanned(
             ret,
-            "expected a return type of `AgenkitResult<T>`",
+            "expected a return type of `SnoutResult<T>`",
         ));
     };
     let Type::Path(path) = ty.as_ref() else {
         return Err(syn::Error::new_spanned(
             ty,
-            "expected `AgenkitResult<T>` / `Result<T, _>`",
+            "expected `SnoutResult<T>` / `Result<T, _>`",
         ));
     };
-    let segment = path.path.segments.last().ok_or_else(|| {
-        syn::Error::new_spanned(ty, "expected `AgenkitResult<T>` / `Result<T, _>`")
-    })?;
+    let segment =
+        path.path.segments.last().ok_or_else(|| {
+            syn::Error::new_spanned(ty, "expected `SnoutResult<T>` / `Result<T, _>`")
+        })?;
     let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
         return Err(syn::Error::new_spanned(
             ty,
-            "expected `AgenkitResult<T>` / `Result<T, _>` with a type argument",
+            "expected `SnoutResult<T>` / `Result<T, _>` with a type argument",
         ));
     };
     for arg in &args.args {

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use snout_core::{AgenkitError, AgenkitResult, ModelRef, ProviderFailure};
+use snout_core::{ModelRef, ProviderFailure, SnoutError, SnoutResult};
 use snout_primitives::SecretString;
 use tokio::time::Instant;
 
@@ -21,7 +21,7 @@ const MISS_INTERVAL: Duration = Duration::from_secs(600);
 #[async_trait]
 pub trait ModelSource: Send + Sync {
     fn provider(&self) -> &str;
-    async fn list(&self) -> AgenkitResult<Vec<ModelInfo>>;
+    async fn list(&self) -> SnoutResult<Vec<ModelInfo>>;
 
     /// Community sources may fill fields left unknown by provider sources.
     fn fallback(&self) -> bool {
@@ -36,10 +36,10 @@ pub trait PriceSource: Send + Sync {
         None
     }
 
-    async fn prices(&self) -> AgenkitResult<Vec<(ModelRef, Pricing)>>;
+    async fn prices(&self) -> SnoutResult<Vec<(ModelRef, Pricing)>>;
 
     /// Local sources can supply their current rows at startup without saving them in the cache.
-    fn initial_prices(&self) -> Option<AgenkitResult<Vec<(ModelRef, Pricing)>>> {
+    fn initial_prices(&self) -> Option<SnoutResult<Vec<(ModelRef, Pricing)>>> {
         None
     }
 
@@ -489,7 +489,7 @@ impl ModelRegistry {
             .any(|key| key.starts_with("1:"))
     }
 
-    pub fn register(&self, model: impl Into<Model>) -> AgenkitResult<()> {
+    pub fn register(&self, model: impl Into<Model>) -> SnoutResult<()> {
         let model = model.into();
         if !valid_id(&model.id)
             || model.context_window == Some(0)
@@ -499,7 +499,7 @@ impl ModelRegistry {
                 .zip(model.max_output)
                 .is_some_and(|(window, output)| output > window)
         {
-            return Err(AgenkitError::config("invalid model id or token limit"));
+            return Err(SnoutError::config("invalid model id or token limit"));
         }
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.manual.get(model.id.as_str()) != Some(&model) {
@@ -784,7 +784,7 @@ fn source_key(fallback: bool, index: usize, provider: &str) -> String {
 /// requests: HTTP sources stop a connection that goes quiet, so a slow but
 /// live download is never cut off.
 fn checked<T>(
-    rows: AgenkitResult<Vec<T>>,
+    rows: SnoutResult<Vec<T>>,
     valid: impl Fn(&T) -> bool,
 ) -> Result<Vec<T>, RefreshFailureReason> {
     let rows = rows.map_err(|error| {

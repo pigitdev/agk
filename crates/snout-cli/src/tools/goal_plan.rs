@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use snout::server::{AiTool, AiToolContext, BoxFuture};
 use snout_agent::plan::GOAL_PLAN_TOOL;
 use snout_agent::sessions::GoalHandOff;
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 
 use crate::sessions::LOCAL_PRINCIPAL;
 use crate::tools::session::{SessionRuntime, redact_text};
@@ -32,14 +32,14 @@ impl GoalPlanTool {
         }
     }
 
-    async fn run(&self, input: GoalPlanInput, session: String) -> AgenkitResult<GoalPlanOutput> {
+    async fn run(&self, input: GoalPlanInput, session: String) -> SnoutResult<GoalPlanOutput> {
         let reason = input
             .reason
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
         if reason.is_empty() {
-            return Err(AgenkitError::validation(
+            return Err(SnoutError::validation(
                 "Say in a line why the goal needs a plan",
             ));
         }
@@ -51,26 +51,26 @@ impl GoalPlanTool {
                 identity.deleted_at_ms.is_none()
                     && identity.principal_key.as_deref() == Some(LOCAL_PRINCIPAL)
             })
-            .ok_or_else(|| AgenkitError::validation("goal.plan needs a session"))?;
+            .ok_or_else(|| SnoutError::validation("goal.plan needs a session"))?;
         let Some(mut config) = config else {
-            return Err(AgenkitError::validation("The session holds no goal"));
+            return Err(SnoutError::validation("The session holds no goal"));
         };
         let Some(goal) = config.goal.clone() else {
-            return Err(AgenkitError::validation("The session holds no goal"));
+            return Err(SnoutError::validation("The session holds no goal"));
         };
         if let Some(plan) = &config.goal_owner {
-            return Err(AgenkitError::validation(format!(
+            return Err(SnoutError::validation(format!(
                 "The goal is on the plan {plan} already"
             )));
         }
         if config.planning {
-            return Err(AgenkitError::validation(
+            return Err(SnoutError::validation(
                 "The session is planning already: write the draft with plan.write",
             ));
         }
         let (base, snapshot) = crate::plan::run::work_base(&self.workspace)
             .await
-            .map_err(|error| AgenkitError::validation(redact_text(&format!("{error:#}"))))?;
+            .map_err(|error| SnoutError::validation(redact_text(&format!("{error:#}"))))?;
         config.planning = true;
         config.goal_hand_off = Some(GoalHandOff {
             reason: reason.clone(),
@@ -110,11 +110,11 @@ impl AiTool for GoalPlanTool {
         &self,
         input: Self::Input,
         ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         let session = ctx.thread_id().map(|id| id.as_str().to_owned());
         Box::pin(async move {
             let session =
-                session.ok_or_else(|| AgenkitError::validation("goal.plan needs a session"))?;
+                session.ok_or_else(|| SnoutError::validation("goal.plan needs a session"))?;
             self.run(input, session).await
         })
     }

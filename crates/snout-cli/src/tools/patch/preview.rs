@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use snout::server::{AiTool, AiToolContext, BoxFuture};
-use snout_core::{AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutResult, ToolDescriptor};
 
 use super::operation::{PatchInput, PatchOutput, output_for, prepare_patch};
 use crate::tools::fs::common::canonical_root;
@@ -14,13 +14,13 @@ pub struct PatchPreviewTool {
 }
 
 impl PatchPreviewTool {
-    pub fn new(root: impl AsRef<Path>) -> AgenkitResult<Self> {
+    pub fn new(root: impl AsRef<Path>) -> SnoutResult<Self> {
         Ok(Self {
             root: canonical_root(root.as_ref())?,
         })
     }
 
-    pub fn run(&self, input: PatchInput) -> AgenkitResult<PatchOutput> {
+    pub fn run(&self, input: PatchInput) -> SnoutResult<PatchOutput> {
         let changes = prepare_patch(&self.root, &input.patch, PATCH_PREVIEW_TOOL_ID)?;
         Ok(output_for(&changes, false))
     }
@@ -42,7 +42,7 @@ impl AiTool for PatchPreviewTool {
         &self,
         input: Self::Input,
         _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { self.run(input) })
     }
 }

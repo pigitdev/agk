@@ -1,6 +1,5 @@
 //! Host runtime for providers, flows, agents, tools, and conversation sessions.
 
-pub mod agenkit;
 pub mod agent;
 pub mod artifact;
 pub mod bridge;
@@ -40,13 +39,11 @@ mod schema;
 pub mod session;
 /// A limit on how long a model may send nothing, when the host sets one.
 mod silence;
+pub mod snout;
 mod spans;
 pub mod thread;
 pub mod tool;
 
-pub use agenkit::{
-    Agenkit, AgenkitBuilder, FlowCall, FlowKey, PublicFlowStream, TypedFlowCall, with_principal,
-};
 pub use agent::{AgentRun, AiAgent, AiAgentBuilder};
 pub use artifact::{
     ArtifactCx, ArtifactFuture, ArtifactGroup, ArtifactOrigin, ArtifactSink,
@@ -95,6 +92,9 @@ pub use retrieval::{AiRetriever, DynRetriever, RetrieverRegistry, retriever_as_t
 pub use runtime::{
     AbortHandle, AgentConfig, AgentEvent, AgentEventRedactor, AgentSession, AgentSessionBuilder,
     CapturePolicy, GoalCheck, StopReason, ToolDecision, ToolEnded, ToolOutcome,
+};
+pub use snout::{
+    FlowCall, FlowKey, PublicFlowStream, Snout, SnoutBuilder, TypedFlowCall, with_principal,
 };
 pub use snout_core::FlowDescriptor;
 // Beside [`AgentEventRedactor`]: the policy it applies and the wire type it

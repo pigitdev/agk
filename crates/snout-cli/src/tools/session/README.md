@@ -2,8 +2,8 @@
 
 The session framework is Snout's public contract for durable agent
 identity, model-safe introspection, resumable local runs, and provenance. It
-sits on top of `snout::server::AgentSession`: Agenkit owns the
-conversation transcript and branchable thread log, while Snout stores
+sits on top of `snout::server::AgentSession`: the runtime owns the
+conversation transcript and branchable thread log, while the framework stores
 bounded metadata beside that transcript.
 
 This is deliberately a framework layer. Hosted orchestration, cluster runners,
@@ -39,14 +39,14 @@ There are three layers:
 
 The runtime flow is:
 
-1. A host opens or creates an Agenkit `AgentSession`.
+1. A host opens or creates a Snout `AgentSession`.
 2. `FrameworkRunner` upserts a `SessionIdentity` for that thread.
-3. Agenkit emits `AgentEvent` values during the turn.
+3. Snout emits `AgentEvent` values during the turn.
 4. Snout maps those events to `FrameworkEvent`, redacts model/tool payloads,
    then persists normalized `SessionEvent` records through
    `SessionMetadataStore`.
 5. If the model calls a `session.*` tool, `SessionRuntime` injects a one-time
-   context token through Agenkit's `before_tool_call` hook.
+   context token through Snout's `before_tool_call` hook.
 6. The session tool consumes that token and reads or writes metadata for the
    active thread only.
 
@@ -94,8 +94,8 @@ from.
 
 `SessionEvent`
 
-A bounded, redacted event in the metadata stream. Events normalize Agenkit and
-Snout runtime events into stable kinds:
+A bounded, redacted event in the metadata stream. Events normalize runtime and
+framework events into stable kinds:
 
 - `started`
 - `assistant_text`
@@ -232,7 +232,7 @@ tool call cannot replay a previous session context.
 uses the workspace host-store future shape:
 
 ```rust
-Pin<Box<dyn Future<Output = AgenkitResult<T>> + Send + 'a>>
+Pin<Box<dyn Future<Output = SnoutResult<T>> + Send + 'a>>
 ```
 
 The operations are grouped by responsibility.
@@ -320,7 +320,7 @@ JSONL record kinds:
 
 ## Event Capture
 
-`FrameworkRunner` maps Agenkit runtime events into Snout framework events:
+`FrameworkRunner` maps runtime events into framework events:
 
 - `AgentEvent::Started`
 - `AgentEvent::AssistantText`
@@ -415,7 +415,7 @@ contract level: exactly one racing call should observe `already_closed == false`
 
 `fork_live_session(session, source_identity)`
 
-Calls Agenkit `AgentSession::fork` for a live session and creates metadata for
+Calls Snout `AgentSession::fork` for a live session and creates metadata for
 the child branch if the transcript store supports forks. The helper sets the
 child metadata store label from the `SessionHost` store.
 

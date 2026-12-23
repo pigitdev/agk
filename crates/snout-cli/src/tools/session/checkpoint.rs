@@ -7,7 +7,7 @@ use snout_agent::{
     SessionCheckpoint, SessionCheckpointKind, SessionEvent, SessionEventKind, SessionEventPolicy,
     SessionEventRange, SessionSourceRef,
 };
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 
 use super::common::{SessionRuntime, current_time_ms, redact_text};
 use super::source_ref::{
@@ -26,10 +26,7 @@ impl SessionCheckpointTool {
         Self { runtime }
     }
 
-    pub async fn run(
-        &self,
-        input: SessionCheckpointInput,
-    ) -> AgenkitResult<SessionCheckpointOutput> {
+    pub async fn run(&self, input: SessionCheckpointInput) -> SnoutResult<SessionCheckpointOutput> {
         let context = self
             .runtime
             .take_context(input.context_token.as_deref().unwrap_or(""))?;
@@ -44,7 +41,7 @@ impl SessionCheckpointTool {
             .map(|range| validate_event_range(SESSION_CHECKPOINT_TOOL_ID, "covered_records", range))
             .transpose()?;
         if covered_events.is_none() && covered_records.is_none() && input.source_refs.is_empty() {
-            return Err(AgenkitError::validation(
+            return Err(SnoutError::validation(
                 "session.checkpoint requires source_refs, covered_events, or covered_records",
             ));
         }
@@ -151,7 +148,7 @@ impl AiTool for SessionCheckpointTool {
         &self,
         input: Self::Input,
         _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { self.run(input).await })
     }
 }
@@ -234,10 +231,10 @@ impl From<SessionCheckpointKind> for SessionCheckpointKindSpec {
     }
 }
 
-fn required_text(field: &str, value: String) -> AgenkitResult<String> {
+fn required_text(field: &str, value: String) -> SnoutResult<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
-        return Err(AgenkitError::validation(format!("{field} is required")));
+        return Err(SnoutError::validation(format!("{field} is required")));
     }
     Ok(redact_text(trimmed))
 }

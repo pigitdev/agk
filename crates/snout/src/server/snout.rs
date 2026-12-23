@@ -1,7 +1,7 @@
-//! The `Agenkit` facade and its builder (RFC-093 Phase 2.2, §D3).
+//! The `Snout` facade and its builder (RFC-093 Phase 2.2, §D3).
 //!
-//! `Agenkit` is the one canonical entry point. Apps configure it once and then
-//! call [`Agenkit::ai`] (and, in later checkpoints, registered flows/agents)
+//! `Snout` is the one canonical entry point. Apps configure it once and then
+//! call [`Snout::ai`] (and, in later checkpoints, registered flows/agents)
 //! from server functions, jobs, and evals.
 
 use std::any::Any;
@@ -14,7 +14,7 @@ use tracing::Instrument as _;
 use crate::server::Principal;
 use serde::{Serialize, de::DeserializeOwned};
 use snout_core::{
-    AgenkitError, AgenkitResult, FlowStreamEvent, ModelRef, RunId, StepKind, StepStatus, TraceId,
+    FlowStreamEvent, ModelRef, RunId, SnoutError, SnoutResult, StepKind, StepStatus, TraceId,
     events,
 };
 use std::future::Future;
@@ -51,8 +51,8 @@ use super::run::RunState;
 use super::thread::{AgentThreadStore, SessionThreadStore};
 use super::tool::{AiTool, DynTool, ToolRegistry};
 
-/// Shared, immutable runtime state behind an [`Agenkit`] handle.
-pub(crate) struct AgenkitInner {
+/// Shared, immutable runtime state behind a [`Snout`] handle.
+pub(crate) struct SnoutInner {
     pub(crate) providers: ProviderRegistry,
     pub(crate) models: Arc<super::ModelRegistry>,
     /// Resolves the provider credential per request (W6), possibly per principal
@@ -74,13 +74,13 @@ pub(crate) struct AgenkitInner {
     pub(crate) run_seq: AtomicU64,
 }
 
-impl AgenkitInner {
+impl SnoutInner {
     /// Reject a model alias that is not allowlisted, before any provider call.
-    pub(crate) fn check_model_allowed(&self, model: &ModelRef) -> AgenkitResult<()> {
+    pub(crate) fn check_model_allowed(&self, model: &ModelRef) -> SnoutResult<()> {
         if let Some(allow) = &self.model_allowlist
             && !allow.contains(model.as_str())
         {
-            return Err(AgenkitError::config(format!(
+            return Err(SnoutError::config(format!(
                 "model alias `{}` is not allowlisted",
                 model.as_str()
             )));
@@ -89,16 +89,16 @@ impl AgenkitInner {
     }
 }
 
-/// The unified Agenkit runtime handle. Cheap to clone (`Arc` inside).
+/// The unified Snout runtime handle. Cheap to clone (`Arc` inside).
 #[derive(Clone)]
-pub struct Agenkit {
-    pub(crate) inner: Arc<AgenkitInner>,
+pub struct Snout {
+    pub(crate) inner: Arc<SnoutInner>,
 }
 
-impl Agenkit {
+impl Snout {
     /// Start configuring a runtime.
-    pub fn builder() -> AgenkitBuilder {
-        AgenkitBuilder::default()
+    pub fn builder() -> SnoutBuilder {
+        SnoutBuilder::default()
     }
 
     /// Begin a generation request.
@@ -132,7 +132,7 @@ impl Agenkit {
     }
 
     /// The configured agent-thread store — e.g. to list a principal's threads
-    /// for a sidebar (`agenkit.thread_store().list(owner)`).
+    /// for a sidebar (`snout.thread_store().list(owner)`).
     pub fn thread_store(&self) -> &Arc<dyn AgentThreadStore> {
         &self.inner.thread_store
     }
@@ -153,12 +153,12 @@ impl Agenkit {
         input: serde_json::Value,
         principal: Option<Principal>,
         sink: Option<UnboundedSender<FlowStreamEvent>>,
-    ) -> AgenkitResult<serde_json::Value> {
+    ) -> SnoutResult<serde_json::Value> {
         let handler: Arc<dyn FlowHandler> = self
             .inner
             .flows
             .get(id)
-            .ok_or_else(|| AgenkitError::not_found(format!("flow `{id}` is not registered")))?;
+            .ok_or_else(|| SnoutError::not_found(format!("flow `{id}` is not registered")))?;
 
         // Identity: an explicit principal wins; otherwise pick up the
         // task-local set by the adapter; otherwise anonymous (§D15 DC-5).
@@ -176,7 +176,7 @@ impl Agenkit {
         let descriptor = handler.descriptor();
         let ctx = AiFlowContext::new(run.clone(), id.to_string(), descriptor.manifest.clone());
 
-        // RFC-123 §4 — `agk.ai.run` wraps the invocation; every step,
+        // RFC-123 §4 — `snout.ai.run` wraps the invocation; every step,
         // model, and tool span below hangs from it.
         let span = super::spans::run_span(id, &run_id, &trace_id);
         let result = async {
@@ -244,12 +244,12 @@ impl Agenkit {
     /// Begin a flow invocation. Two call styles, one method:
     ///
     /// - **Typed** (preferred) — pass the `#[ai_flow]`-generated marker:
-    ///   `agenkit.flow(Summarize).input(x).run().await`. The id can't be
+    ///   `snout.flow(Summarize).input(x).run().await`. The id can't be
     ///   mistyped, `.input(..)` is checked against the flow's `Input`, and
     ///   `.run()` infers its `Output` (no turbofish).
     /// - **Dynamic** — pass the id string when the flow isn't statically known
     ///   (a dev runner, a telemetry console):
-    ///   `agenkit.flow("summarize").input(value).run::<O>().await`.
+    ///   `snout.flow("summarize").input(value).run::<O>().await`.
     ///
     /// `.input(..)` is optional (defaults to `null`, which deserializes to a
     /// `()`-input flow); `.principal(..)` is optional (defaults to the ambient
@@ -260,48 +260,48 @@ impl Agenkit {
     }
 }
 
-/// The key accepted by [`Agenkit::flow`]: either a `#[ai_flow]` marker (typed —
+/// The key accepted by [`Snout::flow`]: either a `#[ai_flow]` marker (typed —
 /// yields a [`TypedFlowCall`]) or an id string (dynamic — yields a [`FlowCall`]).
 /// The typed impls are generated by `#[ai_flow]`; the string impls below are the
 /// escape hatch. App code rarely implements this by hand.
 pub trait FlowKey {
     /// The pending-call builder this key produces.
     type Call;
-    /// Begin the call against `agenkit` (a cheap `Arc` clone).
-    fn into_call(self, agenkit: Agenkit) -> Self::Call;
+    /// Begin the call against `snout` (a cheap `Arc` clone).
+    fn into_call(self, snout: Snout) -> Self::Call;
 }
 
 impl FlowKey for &str {
     type Call = FlowCall;
-    fn into_call(self, agenkit: Agenkit) -> FlowCall {
-        FlowCall::new(agenkit, self.to_string())
+    fn into_call(self, snout: Snout) -> FlowCall {
+        FlowCall::new(snout, self.to_string())
     }
 }
 
 impl FlowKey for String {
     type Call = FlowCall;
-    fn into_call(self, agenkit: Agenkit) -> FlowCall {
-        FlowCall::new(agenkit, self)
+    fn into_call(self, snout: Snout) -> FlowCall {
+        FlowCall::new(snout, self)
     }
 }
 
-/// A dynamic (id-string) pending flow invocation, from `agenkit.flow("id")`. The
+/// A dynamic (id-string) pending flow invocation, from `snout.flow("id")`. The
 /// output type is chosen at the terminal (`run::<O>()`); prefer the typed
-/// [`TypedFlowCall`] (`agenkit.flow(Marker)`) when the flow is statically known.
+/// [`TypedFlowCall`] (`snout.flow(Marker)`) when the flow is statically known.
 pub struct FlowCall {
-    agenkit: Agenkit,
+    snout: Snout,
     id: String,
     /// Serialized eagerly in [`FlowCall::input`]; a serialize failure is stashed
     /// and surfaced at the terminal.
-    input: AgenkitResult<serde_json::Value>,
+    input: SnoutResult<serde_json::Value>,
     principal: Option<Principal>,
     request_reasoning: bool,
 }
 
 impl FlowCall {
-    fn new(agenkit: Agenkit, id: String) -> Self {
+    fn new(snout: Snout, id: String) -> Self {
         Self {
-            agenkit,
+            snout,
             id,
             input: Ok(serde_json::Value::Null),
             principal: None,
@@ -312,7 +312,7 @@ impl FlowCall {
     /// Set the flow input (serialized now). Omit for a `()`-input flow.
     pub fn input(mut self, input: impl Serialize) -> Self {
         self.input = serde_json::to_value(input)
-            .map_err(|err| AgenkitError::validation(format!("flow `{}` input: {err}", self.id)));
+            .map_err(|err| SnoutError::validation(format!("flow `{}` input: {err}", self.id)));
         self
     }
 
@@ -340,14 +340,14 @@ impl FlowCall {
     /// Run the flow and deserialize its typed output. `O` is inferred from the
     /// binding (`Value` works for untyped output). Emits `ai_flow_started` /
     /// `ai_flow_completed` / `ai_flow_failed` under a fresh trace tree.
-    pub async fn run<O: DeserializeOwned>(self) -> AgenkitResult<O> {
+    pub async fn run<O: DeserializeOwned>(self) -> SnoutResult<O> {
         let input = self.input?;
         let output = self
-            .agenkit
+            .snout
             .run_flow_inner(&self.id, input, self.principal, None)
             .await?;
         serde_json::from_value(output)
-            .map_err(|err| AgenkitError::validation(format!("flow `{}` output: {err}", self.id)))
+            .map_err(|err| SnoutError::validation(format!("flow `{}` output: {err}", self.id)))
     }
 
     /// Stream the flow's [`FlowStreamEvent`]s into a caller-owned `sink`,
@@ -366,9 +366,9 @@ impl FlowCall {
     pub async fn stream_into(
         self,
         sink: UnboundedSender<FlowStreamEvent>,
-    ) -> AgenkitResult<serde_json::Value> {
+    ) -> SnoutResult<serde_json::Value> {
         let input = self.input?;
-        self.agenkit
+        self.snout
             .run_flow_inner(&self.id, input, self.principal, Some(sink))
             .await
     }
@@ -378,7 +378,7 @@ impl FlowCall {
     /// and the caller opts in via [`Self::request_reasoning`].
     pub fn stream(self) -> Result<PublicFlowStream, PublicFlowError> {
         stream_flow_to_client(
-            self.agenkit,
+            self.snout,
             self.id,
             self.input,
             self.principal,
@@ -387,24 +387,24 @@ impl FlowCall {
     }
 }
 
-/// A typed pending flow invocation, from `agenkit.flow(Marker)` where `Marker`
+/// A typed pending flow invocation, from `snout.flow(Marker)` where `Marker`
 /// is a [`FlowDef`] (generated by `#[ai_flow]`). The flow id, the input type,
 /// and the output type are all compile-time — no stringly-typed call site.
 pub struct TypedFlowCall<F: FlowDef> {
-    agenkit: Agenkit,
-    input: AgenkitResult<serde_json::Value>,
+    snout: Snout,
+    input: SnoutResult<serde_json::Value>,
     principal: Option<Principal>,
     request_reasoning: bool,
     _marker: PhantomData<fn() -> F>,
 }
 
 impl<F: FlowDef> TypedFlowCall<F> {
-    /// Construct from a runtime handle. Prefer `agenkit.flow(Marker)`; this is
+    /// Construct from a runtime handle. Prefer `snout.flow(Marker)`; this is
     /// the seam the `#[ai_flow]`-generated [`FlowKey`] impl calls.
     #[doc(hidden)]
-    pub fn from_handle(agenkit: Agenkit) -> Self {
+    pub fn from_handle(snout: Snout) -> Self {
         Self {
-            agenkit,
+            snout,
             input: Ok(serde_json::Value::Null),
             principal: None,
             request_reasoning: false,
@@ -416,7 +416,7 @@ impl<F: FlowDef> TypedFlowCall<F> {
     /// Omit for a `()`-input flow.
     pub fn input(mut self, input: F::Input) -> Self {
         self.input = serde_json::to_value(input)
-            .map_err(|err| AgenkitError::validation(format!("flow `{}` input: {err}", F::ID)));
+            .map_err(|err| SnoutError::validation(format!("flow `{}` input: {err}", F::ID)));
         self
     }
 
@@ -439,14 +439,14 @@ impl<F: FlowDef> TypedFlowCall<F> {
     /// Run the flow, returning its [`FlowDef::Output`] (inferred — no turbofish).
     /// Emits `ai_flow_started` / `ai_flow_completed` / `ai_flow_failed` under a
     /// fresh trace tree.
-    pub async fn run(self) -> AgenkitResult<F::Output> {
+    pub async fn run(self) -> SnoutResult<F::Output> {
         let input = self.input?;
         let output = self
-            .agenkit
+            .snout
             .run_flow_inner(F::ID, input, self.principal, None)
             .await?;
         serde_json::from_value(output)
-            .map_err(|err| AgenkitError::validation(format!("flow `{}` output: {err}", F::ID)))
+            .map_err(|err| SnoutError::validation(format!("flow `{}` output: {err}", F::ID)))
     }
 
     /// Stream the flow's [`FlowStreamEvent`]s into a caller-owned `sink`,
@@ -457,21 +457,21 @@ impl<F: FlowDef> TypedFlowCall<F> {
     pub async fn stream_into(
         self,
         sink: UnboundedSender<FlowStreamEvent>,
-    ) -> AgenkitResult<F::Output> {
+    ) -> SnoutResult<F::Output> {
         let input = self.input?;
         let output = self
-            .agenkit
+            .snout
             .run_flow_inner(F::ID, input, self.principal, Some(sink))
             .await?;
         serde_json::from_value(output)
-            .map_err(|err| AgenkitError::validation(format!("flow `{}` output: {err}", F::ID)))
+            .map_err(|err| SnoutError::validation(format!("flow `{}` output: {err}", F::ID)))
     }
 
     /// Stream client-safe events for a public flow. See
     /// [`FlowCall::stream`].
     pub fn stream(self) -> Result<PublicFlowStream, PublicFlowError> {
         stream_flow_to_client(
-            self.agenkit,
+            self.snout,
             F::ID.to_string(),
             self.input,
             self.principal,
@@ -488,9 +488,9 @@ pub type PublicFlowStream = BoxStream<'static, Result<FlowStreamEvent, PublicFlo
 /// return a redacted [`PublicFlowStream`]. The visibility filter applies to
 /// each event before it is handed to the host transport.
 fn stream_flow_to_client(
-    agenkit: Agenkit,
+    snout: Snout,
     id: String,
-    input: AgenkitResult<serde_json::Value>,
+    input: SnoutResult<serde_json::Value>,
     principal: Option<Principal>,
     request_reasoning: bool,
 ) -> Result<PublicFlowStream, PublicFlowError> {
@@ -498,17 +498,17 @@ fn stream_flow_to_client(
 
     // Only public flows are reachable; a private one is indistinguishable from
     // an unknown one (§D9/§D10).
-    if !agenkit.flow_is_public(&id) {
+    if !snout.flow_is_public(&id) {
         return Err(PublicFlowError::BadRequest("unknown AI flow".into()));
     }
     // An input-serialization error is the outer (handshake-level) failure.
     let input = input.map_err(|error| PublicFlowError::from(&error))?;
     // The author-declared visibility cap; the filter is the wire chokepoint (§D8).
-    let mode = agenkit.flow_stream_mode(&id);
+    let mode = snout.flow_stream_mode(&id);
     // Reasoning text crosses only when the author permits it (the ceiling) AND
     // the caller requested it; either off → only a redacted count crosses (§D10),
     // so a public flow's reasoning can't be extracted by a caller it didn't opt in.
-    let expose_reasoning = agenkit.flow_exposes_reasoning(&id) && request_reasoning;
+    let expose_reasoning = snout.flow_exposes_reasoning(&id) && request_reasoning;
     // Capture the ambient principal now — the spawned task loses the task-local.
     let principal = principal.unwrap_or_else(current_principal);
 
@@ -517,7 +517,7 @@ fn stream_flow_to_client(
     // the `ai.run` opened inside is its child, not a new root (RFC-123 §4).
     tokio::spawn(
         async move {
-            let _ = agenkit
+            let _ = snout
                 .run_flow_inner(&id, input, Some(principal), Some(tx))
                 .await;
         }
@@ -535,9 +535,9 @@ fn stream_flow_to_client(
     Ok(stream)
 }
 
-/// Builder for [`Agenkit`].
+/// Builder for [`Snout`].
 #[derive(Default)]
-pub struct AgenkitBuilder {
+pub struct SnoutBuilder {
     models: Arc<super::ModelRegistry>,
     providers: ProviderRegistry,
     credentials: Option<Arc<dyn super::credentials::ProviderCredentials>>,
@@ -554,7 +554,7 @@ pub struct AgenkitBuilder {
     model_silence: Option<std::time::Duration>,
 }
 
-impl AgenkitBuilder {
+impl SnoutBuilder {
     /// Use a host-owned live model registry.
     pub fn model_registry(mut self, models: Arc<super::ModelRegistry>) -> Self {
         self.models = models;
@@ -690,17 +690,15 @@ impl AgenkitBuilder {
     }
 
     /// Finalize the runtime. Fails if no provider was registered.
-    pub fn build(mut self) -> AgenkitResult<Agenkit> {
+    pub fn build(mut self) -> SnoutResult<Snout> {
         if self.providers.is_empty() {
-            return Err(AgenkitError::config(
-                "Agenkit requires at least one provider",
-            ));
+            return Err(SnoutError::config("Snout requires at least one provider"));
         }
         if let Some(limit) = self.model_silence {
             self.providers.limit_silence(limit);
         }
-        Ok(Agenkit {
-            inner: Arc::new(AgenkitInner {
+        Ok(Snout {
+            inner: Arc::new(SnoutInner {
                 providers: self.providers,
                 models: self.models,
                 credentials: self
@@ -737,8 +735,8 @@ mod tests {
 
     #[test]
     fn build_requires_a_provider() {
-        assert!(Agenkit::builder().build().is_err());
-        let ok = Agenkit::builder()
+        assert!(Snout::builder().build().is_err());
+        let ok = Snout::builder()
             .provider(MockProvider::new("local"))
             .default_model(ModelRef::new("local/default"))
             .build();

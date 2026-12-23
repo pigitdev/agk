@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use snout::server::{AiTool, AiToolContext, BoxFuture};
 use snout_agent::recipes::{RECIPES_FILE, TEST_TOOL};
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 use snout_run::Checker;
 
 use crate::tools::session::redact_text;
@@ -113,13 +113,13 @@ impl AiTool for TestTool {
         &self,
         input: Self::Input,
         ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move {
             tokio::select! {
                 biased;
-                () = ctx.cancelled() => Err(AgenkitError::Cancelled),
+                () = ctx.cancelled() => Err(SnoutError::Cancelled),
                 output = self.run(input) => output.map_err(|error| {
-                    AgenkitError::validation(redact_text(&format!("{error:#}")))
+                    SnoutError::validation(redact_text(&format!("{error:#}")))
                 }),
             }
         })

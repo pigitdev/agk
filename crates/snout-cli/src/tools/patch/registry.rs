@@ -1,16 +1,16 @@
 use std::path::Path;
 
-use snout::server::AgenkitBuilder;
-use snout_core::AgenkitResult;
+use snout::server::SnoutBuilder;
+use snout_core::SnoutResult;
 
 use super::apply::{PATCH_APPLY_TOOL_ID, PatchApplyTool};
 use super::preview::{PATCH_PREVIEW_TOOL_ID, PatchPreviewTool};
 use crate::tools::fs::common::canonical_root;
 
 pub fn register_patch_tools(
-    builder: AgenkitBuilder,
+    builder: SnoutBuilder,
     root: impl AsRef<Path>,
-) -> AgenkitResult<AgenkitBuilder> {
+) -> SnoutResult<SnoutBuilder> {
     let root = canonical_root(root.as_ref())?;
     Ok(builder
         .tool(PatchPreviewTool::new(&root)?)

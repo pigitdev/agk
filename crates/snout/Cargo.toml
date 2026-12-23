@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Snout runtime facade — the unified generative-AI app surface: Agenkit/Ai builders, providers, flows, tools/retrievers/embedders, agents, threads, parallel orchestration, and trace emission. App authors depend on this crate; it re-exports the stable contracts from snout-core."
+description = "Snout runtime facade — the unified generative-AI app surface: `Snout` and `Ai` builders, providers, flows, tools/retrievers/embedders, agents, threads, parallel orchestration, and trace emission. App authors depend on this crate; it re-exports the stable contracts from snout-core."
 
 [features]
 default = []
@@ -48,7 +48,7 @@ webpki-root-certs = "1"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time", "sync"] }
 # Tests/examples derive JsonSchema on their structured-output types.
 schemars = "1"
-# Capture emitted `agk.trace` events in flow/parallel trace-tree tests.
+# Capture emitted `snout.trace` events in flow/parallel trace-tree tests.
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["fmt", "registry", "std"] }
 # Mock the OAuth token endpoint for the W6.3 flow tests (no network).

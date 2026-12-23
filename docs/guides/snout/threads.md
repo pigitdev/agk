@@ -14,7 +14,7 @@ and **owned by the principal that created them** (§D5).
 Inside a flow, create or open a thread for an agent and pass it to the run:
 
 ```rust
-async fn threaded(input: Question, ctx: AiFlowContext) -> AgenkitResult<Answer> {
+async fn threaded(input: Question, ctx: AiFlowContext) -> SnoutResult<Answer> {
     let thread = ctx.thread::<Researcher>().create().await?;
     let answer = ctx.agent::<Researcher>()
         .thread(thread.clone())     // the run appends to this thread's history
@@ -51,7 +51,7 @@ graph LR
   TA -.->|rejected: wrong owner| bob
 ```
 
-> This ownership scoping is part of the agenkit hardening work — see the
+> This ownership scoping is part of the snout hardening work — see the
 > thread-ownership fix (issue #214) for the enforcement details and tests.
 
 ## Retention
@@ -116,11 +116,11 @@ use snout::server::{Model, ModelRegistry};
 
 let registry = Arc::new(ModelRegistry::default());
 registry.register(Model::new("ollama/qwen3-coder", 65_536, 8_192))?;
-// Pass the shared registry to Agenkit::builder().model_registry(registry).
+// Pass the shared registry to Snout::builder().model_registry(registry).
 ```
 
 A model nobody sized is never compacted; a provider that rejects an
-over-long request still surfaces it as `AgenkitError::ContextOverflow`.
+over-long request still surfaces it as `SnoutError::ContextOverflow`.
 
 ## Custom stores
 
@@ -132,7 +132,7 @@ durability, back the same `SessionThreadStore` with a durable `SessionStore`:
 use std::sync::Arc;
 use snout::server::{SessionThreadStore, session::SqliteSessionStore};
 
-Agenkit::builder()
+Snout::builder()
     .provider(provider)
     .thread_store(SessionThreadStore::new(Arc::new(
         SqliteSessionStore::open("/var/lib/myapp/threads.db")?,

@@ -1,4 +1,4 @@
-//! Shared test support: capture emitted `agk.trace` event names.
+//! Shared test support: capture emitted `snout.trace` event names.
 //!
 //! This installs a thread-local subscriber that
 //! collects those names so flow/parallel tests can assert the trace tree.

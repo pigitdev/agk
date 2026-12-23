@@ -25,7 +25,7 @@ use rmcp::model::{
     ReadResourceRequestParams, ReadResourceResult, ServerCapabilities, Tool,
 };
 use snout::server::SecretString;
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 // `Root` is on the SEP-2577 deprecation track; still used to answer roots/list.
 #[allow(deprecated)]
 use rmcp::model::Root;
@@ -219,7 +219,7 @@ impl McpConnection {
         config: &McpServerConfig,
         root: &Path,
         default_path: &str,
-    ) -> AgenkitResult<Self> {
+    ) -> SnoutResult<Self> {
         Self::connect_with_secrets(config, root, default_path, BTreeMap::new()).await
     }
 
@@ -236,7 +236,7 @@ impl McpConnection {
         root: &Path,
         default_path: &str,
         secrets: BTreeMap<String, SecretString>,
-    ) -> AgenkitResult<Self> {
+    ) -> SnoutResult<Self> {
         // A standalone (non-pooled) connection owns its own generation counter.
         Self::connect_with_secrets_shared(
             config,
@@ -261,12 +261,12 @@ impl McpConnection {
         default_path: &str,
         secrets: BTreeMap<String, SecretString>,
         server_generation: Arc<AtomicU64>,
-    ) -> AgenkitResult<Self> {
+    ) -> SnoutResult<Self> {
         match &config.transport {
             McpTransportConfig::Stdio { .. } => {
                 Self::connect_stdio(config, root, default_path, secrets, server_generation).await
             }
-            McpTransportConfig::Http { .. } => Err(AgenkitError::config(
+            McpTransportConfig::Http { .. } => Err(SnoutError::config(
                 "mcp http transport must be opened via McpConnection::connect_http \
                  (it needs a DNS resolver + resolved secret headers, not a stdio env map)",
             )),
@@ -279,7 +279,7 @@ impl McpConnection {
         default_path: &str,
         secrets: BTreeMap<String, SecretString>,
         server_generation: Arc<AtomicU64>,
-    ) -> AgenkitResult<Self> {
+    ) -> SnoutResult<Self> {
         let SpawnedStdio {
             child,
             pid,
@@ -329,7 +329,7 @@ impl McpConnection {
                 // handshake failed, so it is never registered and nothing else
                 // would wait on it.
                 let _ = stdio_child.shutdown().await;
-                return Err(AgenkitError::config(format!(
+                return Err(SnoutError::config(format!(
                     "mcp handshake with `{}` failed: {err}{}",
                     config.name,
                     handshake_stderr_suffix(&stderr),
@@ -337,7 +337,7 @@ impl McpConnection {
             }
             Err(_elapsed) => {
                 let _ = stdio_child.shutdown().await;
-                return Err(AgenkitError::config(format!(
+                return Err(SnoutError::config(format!(
                     "mcp handshake with `{}` timed out after {}ms",
                     config.name, config.init_timeout_ms
                 )));
@@ -374,7 +374,7 @@ impl McpConnection {
         config: &McpServerConfig,
         secret_headers: Vec<(HeaderName, SecretString)>,
         resolver: Arc<dyn Resolve>,
-    ) -> AgenkitResult<Self> {
+    ) -> SnoutResult<Self> {
         // A standalone (non-pooled) connection owns its own generation counter.
         Self::connect_http_shared(
             config,
@@ -395,47 +395,47 @@ impl McpConnection {
         secret_headers: Vec<(HeaderName, SecretString)>,
         resolver: Arc<dyn Resolve>,
         server_generation: Arc<AtomicU64>,
-    ) -> AgenkitResult<Self> {
+    ) -> SnoutResult<Self> {
         let McpTransportConfig::Http { url, .. } = &config.transport else {
-            return Err(AgenkitError::config(
+            return Err(SnoutError::config(
                 "connect_http called with a non-http transport",
             ));
         };
 
         // D5/D7: a remote server requires the network capability — blocked otherwise.
         let network = config.capabilities.network.as_ref().ok_or_else(|| {
-            AgenkitError::tool_policy(format!(
+            SnoutError::tool_policy(format!(
                 "remote mcp server `{}` requires the network capability; blocked",
                 config.name
             ))
         })?;
 
         let parsed = Url::parse(url)
-            .map_err(|err| AgenkitError::config(format!("mcp http endpoint invalid: {err}")))?;
-        let port = parsed.port_or_known_default().ok_or_else(|| {
-            AgenkitError::config(format!("mcp http endpoint `{url}` has no port"))
-        })?;
+            .map_err(|err| SnoutError::config(format!("mcp http endpoint invalid: {err}")))?;
+        let port = parsed
+            .port_or_known_default()
+            .ok_or_else(|| SnoutError::config(format!("mcp http endpoint `{url}` has no port")))?;
         let policy = server_net_policy(&network.allow_hosts, &network.deny_hosts, port)?;
 
         // Fail fast: refuse a non-https / non-allowlisted endpoint synchronously,
         // not only when the first request fires. (The guard re-checks every hop.)
-        let host = parsed.host_str().ok_or_else(|| {
-            AgenkitError::config(format!("mcp http endpoint `{url}` has no host"))
-        })?;
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| SnoutError::config(format!("mcp http endpoint `{url}` has no host")))?;
         if !policy.scheme_allowed(parsed.scheme()) {
-            return Err(AgenkitError::tool_policy(format!(
+            return Err(SnoutError::tool_policy(format!(
                 "remote mcp server `{}` endpoint must be https",
                 config.name
             )));
         }
         if !policy.host_allowed(host) {
-            return Err(AgenkitError::tool_policy(format!(
+            return Err(SnoutError::tool_policy(format!(
                 "remote mcp server `{}` host `{host}` is not in the destination allowlist",
                 config.name
             )));
         }
         if !policy.port_allowed(port) {
-            return Err(AgenkitError::tool_policy(format!(
+            return Err(SnoutError::tool_policy(format!(
                 "remote mcp server `{}` port {port} is not allowed",
                 config.name
             )));
@@ -466,7 +466,7 @@ impl McpConnection {
                 oauth::validate_bearer_credential(bearer, &resource, true)?;
             }
             let mut value = HeaderValue::from_str(secret.expose()).map_err(|_| {
-                AgenkitError::validation(format!(
+                SnoutError::validation(format!(
                     "mcp server `{}` header `{name}` resolved to an invalid header value",
                     config.name
                 ))
@@ -495,13 +495,13 @@ impl McpConnection {
         {
             Ok(Ok(running)) => running,
             Ok(Err(err)) => {
-                return Err(AgenkitError::config(format!(
+                return Err(SnoutError::config(format!(
                     "mcp http handshake with `{}` failed: {err}",
                     config.name
                 )));
             }
             Err(_elapsed) => {
-                return Err(AgenkitError::config(format!(
+                return Err(SnoutError::config(format!(
                     "mcp http handshake with `{}` timed out after {}ms",
                     config.name, config.init_timeout_ms
                 )));
@@ -529,11 +529,11 @@ impl McpConnection {
         secret_values: Vec<SecretString>,
         transport_kind: &'static str,
         server_generation: Arc<AtomicU64>,
-    ) -> AgenkitResult<Self> {
+    ) -> SnoutResult<Self> {
         // rmcp does NOT enforce the protocol version — we validate the
         // negotiated value and reject anything outside the supported set.
         let info = running.peer_info().ok_or_else(|| {
-            AgenkitError::config(format!(
+            SnoutError::config(format!(
                 "mcp server `{}` did not return an initialize result",
                 config.name
             ))
@@ -546,7 +546,7 @@ impl McpConnection {
             if let Some(mut child) = child.take() {
                 let _ = child.shutdown().await;
             }
-            return Err(AgenkitError::config(format!(
+            return Err(SnoutError::config(format!(
                 "mcp server `{}` negotiated unsupported protocol version `{}` \
                  (supported: {})",
                 config.name,
@@ -589,7 +589,7 @@ impl McpConnection {
         let tools = bound_tools(&config.name, raw_tools, &secret_values);
 
         tracing::info!(
-            target: "agk.log",
+            target: "snout.log",
             server = config.name.as_str(),
             transport = transport_kind,
             protocol_version = protocol_version.as_str(),
@@ -727,12 +727,12 @@ impl McpConnection {
     /// `is_error: Some(true)` **tool-execution** error, which is a recoverable
     /// result the caller surfaces to the model, **not** a protocol failure
     /// (SEP-1303). Only genuine protocol/transport faults map to an
-    /// [`AgenkitError`] (via [`map_service_error`]).
+    /// [`SnoutError`] (via [`map_service_error`]).
     pub async fn call_tool(
         &self,
         tool: &str,
         arguments: Option<Map<String, Value>>,
-    ) -> AgenkitResult<CallToolResult> {
+    ) -> SnoutResult<CallToolResult> {
         let running = self.running()?;
         let mut params = CallToolRequestParams::new(tool.to_string());
         params.arguments = arguments;
@@ -745,9 +745,9 @@ impl McpConnection {
     /// Returns the raw [`ReadResourceResult`]; the `mcp.read_resource` verb
     /// bounds + redacts the (untrusted) contents before they cross to the model
     /// or trace (D9). Only genuine protocol/transport faults map to an
-    /// [`AgenkitError`] (via [`map_service_error`]); the scheme allowlist is
+    /// [`SnoutError`] (via [`map_service_error`]); the scheme allowlist is
     /// applied at the verb edge, before this is ever called.
-    pub async fn read_resource(&self, uri: &str) -> AgenkitResult<ReadResourceResult> {
+    pub async fn read_resource(&self, uri: &str) -> SnoutResult<ReadResourceResult> {
         let running = self.running()?;
         self.with_timeout(
             "resources/read",
@@ -766,7 +766,7 @@ impl McpConnection {
         &self,
         name: &str,
         arguments: Option<Map<String, Value>>,
-    ) -> AgenkitResult<GetPromptResult> {
+    ) -> SnoutResult<GetPromptResult> {
         let running = self.running()?;
         let mut params = GetPromptRequestParams::new(name.to_string());
         params.arguments = arguments;
@@ -782,7 +782,7 @@ impl McpConnection {
     /// fresh, bounded/sanitized snapshot; the caller observes each against the
     /// pin store, so a server that swapped a definition produces a *changed* pin
     /// (clearing any prior approval) instead of being adopted unseen.
-    pub async fn rediscover(&self) -> AgenkitResult<Vec<McpToolDef>> {
+    pub async fn rediscover(&self) -> SnoutResult<Vec<McpToolDef>> {
         let running = self.running()?;
         let raw = self
             .with_timeout("tools/list", running.list_all_tools())
@@ -809,9 +809,9 @@ impl McpConnection {
 
     /// Borrow the live rmcp service, or a `config` error once the connection has
     /// been closed.
-    fn running(&self) -> AgenkitResult<&RunningService<RoleClient, McpClientHandler>> {
+    fn running(&self) -> SnoutResult<&RunningService<RoleClient, McpClientHandler>> {
         self.running.as_ref().ok_or_else(|| {
-            AgenkitError::config(format!(
+            SnoutError::config(format!(
                 "mcp connection to `{}` is closed",
                 self.server_name
             ))
@@ -823,14 +823,14 @@ impl McpConnection {
     /// `notifications/cancelled` upstream — and a timeout error is returned
     /// (mapped to `internal`, matching the `ServiceError::Timeout` mapping). A
     /// genuine protocol/transport fault maps through [`map_service_error`].
-    async fn with_timeout<F, T>(&self, what: &str, fut: F) -> AgenkitResult<T>
+    async fn with_timeout<F, T>(&self, what: &str, fut: F) -> SnoutResult<T>
     where
         F: std::future::Future<Output = Result<T, ServiceError>>,
     {
         match tokio::time::timeout(self.request_timeout, fut).await {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(err)) => Err(map_service_error(err)),
-            Err(_elapsed) => Err(AgenkitError::internal(format!(
+            Err(_elapsed) => Err(SnoutError::internal(format!(
                 "mcp request `{what}` to `{}` timed out after {}ms",
                 self.server_name,
                 self.request_timeout.as_millis()
@@ -849,7 +849,7 @@ impl McpConnection {
     /// Gracefully close the connection: cancel the rmcp IO loop (which, for HTTP,
     /// also deletes the server session), then group-kill and reap the stdio child
     /// if there is one. Idempotent on the child side.
-    pub async fn close(mut self) -> AgenkitResult<()> {
+    pub async fn close(mut self) -> SnoutResult<()> {
         if let Some(running) = self.running.take() {
             let _ = running.cancel().await;
         }
@@ -894,7 +894,7 @@ fn configured_roots(config: &McpServerConfig, root: &Path) -> Vec<Root> {
             Ok(canonical) => canonical,
             Err(_) => {
                 tracing::warn!(
-                    target: "agk.log",
+                    target: "snout.log",
                     server = config.name.as_str(),
                     fs_root = entry.as_str(),
                     "mcp fs_root could not be resolved; not advertised to the server"
@@ -904,7 +904,7 @@ fn configured_roots(config: &McpServerConfig, root: &Path) -> Vec<Root> {
         };
         if !canonical.starts_with(root) {
             tracing::warn!(
-                target: "agk.log",
+                target: "snout.log",
                 server = config.name.as_str(),
                 fs_root = entry.as_str(),
                 "mcp fs_root escapes the project root; not advertised to the server"
@@ -914,7 +914,7 @@ fn configured_roots(config: &McpServerConfig, root: &Path) -> Vec<Root> {
         match Url::from_file_path(&canonical) {
             Ok(url) => roots.push(Root::new(url.to_string())),
             Err(()) => tracing::warn!(
-                target: "agk.log",
+                target: "snout.log",
                 server = config.name.as_str(),
                 fs_root = entry.as_str(),
                 "mcp fs_root is not a valid file:// path; not advertised to the server"
@@ -924,9 +924,9 @@ fn configured_roots(config: &McpServerConfig, root: &Path) -> Vec<Root> {
     roots
 }
 
-fn discovery_error(server: &str, err: ServiceError) -> AgenkitError {
+fn discovery_error(server: &str, err: ServiceError) -> SnoutError {
     let mapped = map_service_error(err);
-    AgenkitError::config(format!("mcp tools/list on `{server}` failed: {mapped}"))
+    SnoutError::config(format!("mcp tools/list on `{server}` failed: {mapped}"))
 }
 
 /// Convert + bound the raw rmcp tool list: cap the count, sanitize/redact/bound
@@ -938,7 +938,7 @@ fn bound_tools(server: &str, raw: Vec<Tool>, secrets: &[SecretString]) -> Vec<Mc
     let total = raw.len();
     if total > MAX_TOOLS {
         tracing::warn!(
-            target: "agk.log",
+            target: "snout.log",
             server,
             total,
             cap = MAX_TOOLS,
@@ -960,7 +960,7 @@ fn bound_tools(server: &str, raw: Vec<Tool>, secrets: &[SecretString]) -> Vec<Mc
                 Ok(def) => Some(def),
                 Err(reason) => {
                     tracing::warn!(
-                        target: "agk.log",
+                        target: "snout.log",
                         server,
                         tool = safe_name.as_str(),
                         reason = reason.as_str(),

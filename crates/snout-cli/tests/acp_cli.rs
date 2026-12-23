@@ -10,8 +10,8 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 const SNOUT: &str = env!("CARGO_BIN_EXE_snout");
 const TIMEOUT: Duration = Duration::from_secs(10);
-const USAGE_CAPABILITY: &str = "io.github.pigitdev.agk/usage";
-const USAGE_NOTIFICATION: &str = "_io.github.pigitdev.agk/session/usage";
+const USAGE_CAPABILITY: &str = "io.github.pigitdev.snout/usage";
+const USAGE_NOTIFICATION: &str = "_io.github.pigitdev.snout/session/usage";
 
 /// The host under test, with a model cache and config directory of its own
 /// and Models.dev turned off, so a run neither writes to the developer's
@@ -166,8 +166,8 @@ impl Client {
 #[tokio::test]
 #[ignore = "requires live provider credentials and uses paid API calls"]
 async fn live_provider_smoke_runs_acp_and_headless() {
-    let provider = std::env::var("AGK_LIVE_PROVIDER")
-        .expect("select qwen, anthropic, or gemini with AGK_LIVE_PROVIDER");
+    let provider = std::env::var("SNOUT_LIVE_PROVIDER")
+        .expect("select qwen, anthropic, or gemini with SNOUT_LIVE_PROVIDER");
     assert!(matches!(provider.as_str(), "qwen" | "anthropic" | "gemini"));
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().canonicalize().unwrap();
@@ -666,8 +666,8 @@ async fn code_mode_is_default_and_keeps_nested_calls_visible_across_replay() {
 
     let root = tempfile::tempdir().unwrap();
     let cwd = root.path().canonicalize().unwrap();
-    std::fs::write(cwd.join("a.txt"), "AGK-CODE-FIXTURE\nvalue 13").unwrap();
-    std::fs::write(cwd.join("b.txt"), "AGK-CODE-FIXTURE\nvalue 29").unwrap();
+    std::fs::write(cwd.join("a.txt"), "SNOUT-CODE-FIXTURE\nvalue 13").unwrap();
+    std::fs::write(cwd.join("b.txt"), "SNOUT-CODE-FIXTURE\nvalue 29").unwrap();
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(|request: &Request| {
@@ -680,7 +680,7 @@ async fn code_mode_is_default_and_keeps_nested_calls_visible_across_replay() {
             let delta = if has_code && tool_messages.is_empty() {
                 let source = r#"
                     const names = Object.keys(tools).sort();
-                    const search = await tools['fs.search']({query: 'AGK-CODE-FIXTURE', glob: '*.txt'});
+                    const search = await tools['fs.search']({query: 'SNOUT-CODE-FIXTURE', glob: '*.txt'});
                     const paths = [...new Set(search.hits.map(hit => hit.path))].sort();
                     const files = await Promise.all(paths.map(path => tools['fs.read']({path})));
                     return { names, values: files.map(file => Number(file.lines[1].text.split(' ')[1])) };
@@ -1872,7 +1872,7 @@ async fn native_mcp_uses_only_host_approved_session_servers() {
     let id = result["result"]["sessionId"]
         .as_str()
         .unwrap_or_else(|| panic!("{result}"));
-    const CATALOG: &str = "_io.github.pigitdev.agk/session/catalog";
+    const CATALOG: &str = "_io.github.pigitdev.snout/session/catalog";
     for (kind, expected_id) in [("mcp", "mcp.docs.alpha"), ("skills", "fixture-check")] {
         client
             .send(json!(5), CATALOG, json!({"sessionId":id,"kind":kind}))
@@ -1950,11 +1950,11 @@ async fn native_mcp_resolves_an_operator_credential_into_the_selected_child() {
     let mut file = json!({"mcpServers": {"docs": {
         "command":fixture,
         "args":["--require-env","DOCS_TOKEN","--leak-env-tool","DOCS_TOKEN"],
-        "env":{"DOCS_TOKEN":"env:AGK_MCP_FIXTURE_TOKEN"},
+        "env":{"DOCS_TOKEN":"env:SNOUT_MCP_FIXTURE_TOKEN"},
         "allowedTools":["alpha"]
     }}});
     std::fs::write(&config, file.to_string()).unwrap();
-    const SOURCE: &str = "AGK_MCP_FIXTURE_TOKEN";
+    const SOURCE: &str = "SNOUT_MCP_FIXTURE_TOKEN";
     const FIXTURE_VALUE: &str = "synthetic-docs-credential-81fac2";
     let mut acp = snout();
     acp.current_dir(&root)
@@ -2134,7 +2134,7 @@ async fn a_large_named_image_sent_inline_is_kept_and_replayed_with_its_name() {
             json!({"sessionId":id,"prompt":[
                 {"type":"text","text":"See "},
                 {"type":"image","mimeType":"image/png","data":data,
-                 "_meta":{"io.github.pigitdev.agk/attachmentName":name}}
+                 "_meta":{"io.github.pigitdev.snout/attachmentName":name}}
             ]}),
         )
         .await;
@@ -2157,7 +2157,7 @@ async fn a_large_named_image_sent_inline_is_kept_and_replayed_with_its_name() {
         .expect("the image is replayed");
     assert_eq!(image["content"]["data"], data);
     assert_eq!(
-        image["_meta"]["io.github.pigitdev.agk/attachmentName"],
+        image["_meta"]["io.github.pigitdev.snout/attachmentName"],
         name
     );
     client.shutdown().await;
@@ -2486,7 +2486,7 @@ async fn a_push_asks_even_in_auto_and_is_then_reviewed_and_watched() {
             .unwrap();
             frame.push(b'\n');
             client.input.write_all(&frame).await.unwrap();
-        } else if message["method"] == "_agk/ship/status" {
+        } else if message["method"] == "_snout/ship/status" {
             ship = message["params"].clone();
             assert_ne!(ship["state"], "failed", "{ship}");
         }
@@ -2510,14 +2510,14 @@ async fn a_push_asks_even_in_auto_and_is_then_reviewed_and_watched() {
     assert_eq!(ship["base"], "main");
 
     let ask = json!({"sessionId": id, "id": ship["id"]});
-    client.send(json!(3), "_agk/ship/diff", ask.clone()).await;
-    client.send(json!(4), "_agk/ship/stop", ask).await;
+    client.send(json!(3), "_snout/ship/diff", ask.clone()).await;
+    client.send(json!(4), "_snout/ship/stop", ask).await;
     let mut diff = Value::Null;
     while ship["state"] != "stopped" || diff.is_null() {
         let message = client.read().await;
         if message["id"] == 3 {
             diff = message["result"]["diff"].clone();
-        } else if message["method"] == "_agk/ship/status" {
+        } else if message["method"] == "_snout/ship/status" {
             ship = message["params"].clone();
         }
     }

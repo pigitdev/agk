@@ -106,7 +106,8 @@ impl Permission {
                 .filter_map(|part| FileDiff::from_acp(part, workspace))
                 .take(snout_core::ToolFileChange::MAX_FILES)
                 .collect(),
-            preview_unavailable: tool["_meta"]["io.github.pigitdev.agk/previewUnavailable"] == true,
+            preview_unavailable: tool["_meta"]["io.github.pigitdev.snout/previewUnavailable"]
+                == true,
             allow,
             allow_always: option("allow_always"),
             deny,
@@ -513,7 +514,7 @@ mod tests {
                 "description":"Open an issue in a repository",
                 "params_schema":{"type":"object", "properties":{"repo":{"type":"string"}}},
                 "transport":"stdio: github-mcp (1 arg(s)) (cwd: repo)",
-                "arguments":{"repo":"pigitdev/agk", "title":"Retry test is flaky under load",
+                "arguments":{"repo":"pigitdev/snout", "title":"Retry test is flaky under load",
                     "labels":["bug", "tests"],
                     "body":"The retry test sleeps for exactly the backoff delay, so a busy scheduler can wake it early. Under load the jitter rounds to zero and the first retry fires before the mock server is listening."}}},
             "options":[{"kind":"allow_once", "optionId":"allow"},
@@ -550,7 +551,7 @@ mod tests {
         assert!(
             screen
                 .iter()
-                .any(|row| row.contains("repo    pigitdev/agk")),
+                .any(|row| row.contains("repo    pigitdev/snout")),
             "{screen:?}"
         );
         assert!(

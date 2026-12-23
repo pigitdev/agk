@@ -594,7 +594,7 @@ impl StreamableHttpClient for GuardedHttpClient {
                     Ok(message) => Ok(StreamableHttpPostResponse::Json(message, session_id)),
                     Err(err) => {
                         tracing::warn!(
-                            target: "agk.log",
+                            target: "snout.log",
                             error = %err,
                             "mcp http: 200 json body was not a JSON-RPC message; treating as accepted"
                         );
@@ -718,7 +718,7 @@ pub fn server_net_policy(
     allow_hosts: &[String],
     deny_hosts: &[String],
     port: u16,
-) -> Result<NetPolicy, snout_core::AgenkitError> {
+) -> Result<NetPolicy, snout_core::SnoutError> {
     // Fail-closed (H3). The `NetworkCapability` contract is "empty `allow_hosts`
     // = deny all" (never an implicit allow-all). A `deny_hosts`-only config would
     // otherwise build a `NetPolicy` whose `host_allowed` permits *every* host
@@ -729,7 +729,7 @@ pub fn server_net_policy(
     // empty allow list — exactly this fail-open case — making `deny_hosts`
     // unsupported for MCP HTTP servers. Stdio already rejects any host list.)
     if allow_hosts.is_empty() && !deny_hosts.is_empty() {
-        return Err(snout_core::AgenkitError::config(
+        return Err(snout_core::SnoutError::config(
             "remote mcp server network capability sets deny_hosts but no allow_hosts; \
              an empty allow_hosts denies all (the deny list would be fail-open) — \
              specify an explicit allow_hosts allowlist instead",

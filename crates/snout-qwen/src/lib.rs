@@ -6,19 +6,19 @@
 //! `snout-oai` while providing Qwen defaults, and credentials.
 //!
 //! ```no_run
-//! use snout::server::Agenkit;
+//! use snout::server::Snout;
 //! use snout_qwen::{QwenProvider};
 //!
-//! let agenkit = Agenkit::builder()
+//! let snout = Snout::builder()
 //!     // Credentials are read from DASHSCOPE_API_KEY — server-only (§D10).
 //!     .provider(QwenProvider::from_env("qwen").expect("DASHSCOPE_API_KEY"))
 //!     .default_model("qwen/qwen-plus")
 //!     .build()
 //!     .unwrap();
-//! # let _ = agenkit;
+//! # let _ = snout;
 //! ```
 //!
-//! Supports the OpenAI-compatible Agenkit contract: text, native SSE streaming,
+//! Supports the OpenAI-compatible Snout contract: text, native SSE streaming,
 //! function tools, `json_object` structured output, usage, retries, BYOK via
 //! `ProviderContext`, and redacted provider credentials.
 #![cfg(not(target_arch = "wasm32"))]
@@ -30,7 +30,7 @@ use snout::server::{
     BoxFuture, BoxStream, GenerateRequest, GenerateResponse, Provider, ProviderCapabilities,
     ProviderContext, StreamChunk,
 };
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 use snout_oai::{MaxTokensParam, OpenAiProvider, ThinkingParam};
 
 /// The default DashScope OpenAI-compatible API base URL.
@@ -79,10 +79,10 @@ impl QwenProvider {
     ///
     /// Reads `DASHSCOPE_API_KEY` (preferred) or `QWEN_API_KEY`, and optionally
     /// `DASHSCOPE_BASE_URL` or `QWEN_BASE_URL`.
-    pub fn from_env(alias: impl Into<String>) -> AgenkitResult<Self> {
+    pub fn from_env(alias: impl Into<String>) -> SnoutResult<Self> {
         let api_key = std::env::var("DASHSCOPE_API_KEY")
             .or_else(|_| std::env::var("QWEN_API_KEY"))
-            .map_err(|_| AgenkitError::config("DASHSCOPE_API_KEY or QWEN_API_KEY is not set"))?;
+            .map_err(|_| SnoutError::config("DASHSCOPE_API_KEY or QWEN_API_KEY is not set"))?;
         let mut provider = Self::new(alias, api_key);
         if let Ok(base_url) =
             std::env::var("DASHSCOPE_BASE_URL").or_else(|_| std::env::var("QWEN_BASE_URL"))
@@ -163,7 +163,7 @@ impl Provider for QwenProvider {
         &'a self,
         request: GenerateRequest,
         cx: &'a ProviderContext,
-    ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>> {
+    ) -> BoxFuture<'a, SnoutResult<GenerateResponse>> {
         self.inner.generate(request, cx)
     }
 
@@ -171,7 +171,7 @@ impl Provider for QwenProvider {
         &'a self,
         mut request: GenerateRequest,
         cx: &'a ProviderContext,
-    ) -> BoxStream<'a, AgenkitResult<StreamChunk>> {
+    ) -> BoxStream<'a, SnoutResult<StreamChunk>> {
         for tool in &mut request.tools {
             tool.stream_input = false;
         }

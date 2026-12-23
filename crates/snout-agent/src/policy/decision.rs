@@ -10,7 +10,7 @@ pub enum ToolMode {
     Deny,
 }
 
-/// Framework-level policy result before it is adapted to Agenkit's
+/// Framework-level policy result before it is adapted to Snout's
 /// `ToolDecision`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use serde_json::{Value, json};
-use snout::prelude::{Agenkit, ModelRef};
+use snout::prelude::{ModelRef, Snout};
 use snout::server::{
     AgentConfig, AgentEvent, AgentSession, AuthUser, MockProvider, Principal, SecretString,
 };
@@ -29,13 +29,13 @@ use snout_cli::tools::{
 
 // --- harness -------------------------------------------------------------
 
-/// An `Agenkit` whose mock model issues one `process.run` call with `args` when
+/// A `Snout` whose mock model issues one `process.run` call with `args` when
 /// it sees a prompt containing "run". `shell` toggles the tool's shell grant.
-fn agent_calling_process_run(root: &Path, args: Value, shell: bool) -> Agenkit {
+fn agent_calling_process_run(root: &Path, args: Value, shell: bool) -> Snout {
     let provider = MockProvider::new("local")
         .on_prompt_tool("run", "process.run", args)
         .default_text("done");
-    Agenkit::builder()
+    Snout::builder()
         .provider(provider)
         .default_model(ModelRef::new("local/default"))
         .tool(ProcessRunTool::new(root).unwrap().with_shell(shell))
@@ -44,8 +44,8 @@ fn agent_calling_process_run(root: &Path, args: Value, shell: bool) -> Agenkit {
 }
 
 /// Drive one prompt through a fresh session and collect every event.
-async fn drive(agenkit: &Agenkit, prompt: &str) -> Vec<AgentEvent> {
-    let session = AgentSession::builder(agenkit)
+async fn drive(snout: &Snout, prompt: &str) -> Vec<AgentEvent> {
+    let session = AgentSession::builder(snout)
         .agent_id("example")
         .principal(Principal::from_user(AuthUser::new("local:example")))
         .config(
@@ -89,9 +89,9 @@ fn failed(events: &[AgentEvent]) -> &str {
 #[tokio::test]
 async fn agent_runs_a_command() {
     let dir = tempfile::tempdir().unwrap();
-    let agenkit =
+    let snout =
         agent_calling_process_run(dir.path(), json!({ "command": ["echo", "marker"] }), false);
-    let events = drive(&agenkit, "run a command").await;
+    let events = drive(&snout, "run a command").await;
 
     let output = completed(&events);
     assert_eq!(output["exit_code"], json!(0));
@@ -109,8 +109,8 @@ async fn agent_runs_a_command() {
 #[tokio::test]
 async fn agent_sees_nonzero_exit_as_data() {
     let dir = tempfile::tempdir().unwrap();
-    let agenkit = agent_calling_process_run(dir.path(), json!({ "command": ["false"] }), false);
-    let events = drive(&agenkit, "run a command").await;
+    let snout = agent_calling_process_run(dir.path(), json!({ "command": ["false"] }), false);
+    let events = drive(&snout, "run a command").await;
 
     let output = completed(&events);
     assert_eq!(output["exit_code"], json!(1));
@@ -120,12 +120,12 @@ async fn agent_sees_nonzero_exit_as_data() {
 #[tokio::test]
 async fn agent_run_times_out() {
     let dir = tempfile::tempdir().unwrap();
-    let agenkit = agent_calling_process_run(
+    let snout = agent_calling_process_run(
         dir.path(),
         json!({ "command": ["sleep", "5"], "timeout_ms": 150 }),
         false,
     );
-    let events = drive(&agenkit, "run a command").await;
+    let events = drive(&snout, "run a command").await;
 
     let output = completed(&events);
     assert_eq!(output["timed_out"], json!(true));
@@ -136,12 +136,12 @@ async fn agent_run_times_out() {
 #[tokio::test]
 async fn agent_shell_mode_is_denied_by_default() {
     let dir = tempfile::tempdir().unwrap();
-    let agenkit = agent_calling_process_run(
+    let snout = agent_calling_process_run(
         dir.path(),
         json!({ "command": ["echo hi"], "shell": true }),
         false, // no shell grant
     );
-    let events = drive(&agenkit, "run a command").await;
+    let events = drive(&snout, "run a command").await;
 
     let error = failed(&events);
     assert!(error.contains("shell"), "error was: {error:?}");
@@ -151,12 +151,12 @@ async fn agent_shell_mode_is_denied_by_default() {
 #[tokio::test]
 async fn agent_shell_mode_runs_when_granted() {
     let dir = tempfile::tempdir().unwrap();
-    let agenkit = agent_calling_process_run(
+    let snout = agent_calling_process_run(
         dir.path(),
         json!({ "command": ["echo from-shell"], "shell": true }),
         true, // shell granted
     );
-    let events = drive(&agenkit, "run a command").await;
+    let events = drive(&snout, "run a command").await;
 
     let output = completed(&events);
     assert_eq!(output["exit_code"], json!(0));
@@ -179,8 +179,8 @@ async fn register_process_tools_exposes_the_family() {
             json!({ "command": ["echo", "registered"] }),
         )
         .default_text("done");
-    let agenkit = register_process_tools(
-        Agenkit::builder()
+    let snout = register_process_tools(
+        Snout::builder()
             .provider(provider)
             .default_model(ModelRef::new("local/default")),
         dir.path(),
@@ -189,7 +189,7 @@ async fn register_process_tools_exposes_the_family() {
     .build()
     .unwrap();
 
-    let events = drive(&agenkit, "run a command").await;
+    let events = drive(&snout, "run a command").await;
     assert!(
         completed(&events)["stdout"]["text"]
             .as_str()
@@ -215,8 +215,8 @@ async fn config_enables_shell_mode() {
         allow_shell: true,
         ..Default::default()
     };
-    let agenkit = register_process_tools_with(
-        Agenkit::builder()
+    let snout = register_process_tools_with(
+        Snout::builder()
             .provider(provider)
             .default_model(ModelRef::new("local/default")),
         dir.path(),
@@ -226,7 +226,7 @@ async fn config_enables_shell_mode() {
     .build()
     .unwrap();
 
-    let events = drive(&agenkit, "run a command").await;
+    let events = drive(&snout, "run a command").await;
     let output = completed(&events);
     assert_eq!(output["exit_code"], json!(0));
     assert!(
@@ -263,8 +263,8 @@ async fn agent_can_request_a_secret_handle_without_value() {
         ))
         .with_request_mode(ToolMode::Allow),
     );
-    let agenkit = register_secret_tools(
-        Agenkit::builder()
+    let snout = register_secret_tools(
+        Snout::builder()
             .provider(provider)
             .default_model(ModelRef::new("local/default")),
         runtime,
@@ -273,7 +273,7 @@ async fn agent_can_request_a_secret_handle_without_value() {
     .build()
     .unwrap();
 
-    let session = AgentSession::builder(&agenkit)
+    let session = AgentSession::builder(&snout)
         .agent_id("secret-example")
         .principal(Principal::from_user(AuthUser::new("local:example")))
         .config(

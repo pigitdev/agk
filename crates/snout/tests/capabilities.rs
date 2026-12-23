@@ -9,11 +9,11 @@ mod common;
 use common::block_on;
 use serde::{Deserialize, Serialize};
 use snout::server::{
-    Agenkit, AiAgent, AiAgentBuilder, AiFlowContext, AiTool, AiToolContext, BoxFuture, BoxStream,
-    Flow, GenerateRequest, GenerateResponse, Provider, ProviderCapabilities, ProviderContext,
+    AiAgent, AiAgentBuilder, AiFlowContext, AiTool, AiToolContext, BoxFuture, BoxStream, Flow,
+    GenerateRequest, GenerateResponse, Provider, ProviderCapabilities, ProviderContext, Snout,
     StreamChunk,
 };
-use snout_core::{AgenkitResult, ModelRef, ToolDescriptor};
+use snout_core::{ModelRef, SnoutResult, ToolDescriptor};
 
 /// A provider that supports plain generation but not tool calling.
 struct NoToolsProvider;
@@ -35,7 +35,7 @@ impl Provider for NoToolsProvider {
         &'a self,
         _request: GenerateRequest,
         _cx: &'a ProviderContext,
-    ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>> {
+    ) -> BoxFuture<'a, SnoutResult<GenerateResponse>> {
         Box::pin(async move { Ok(GenerateResponse::text("unused")) })
     }
 
@@ -43,7 +43,7 @@ impl Provider for NoToolsProvider {
         &'a self,
         _request: GenerateRequest,
         _cx: &'a ProviderContext,
-    ) -> BoxStream<'a, AgenkitResult<StreamChunk>> {
+    ) -> BoxStream<'a, SnoutResult<StreamChunk>> {
         Box::pin(futures::stream::empty())
     }
 }
@@ -69,11 +69,7 @@ impl AiTool for Lookup {
         ToolDescriptor::new("lookup", "Look up a fact")
     }
 
-    fn call(
-        &self,
-        input: LookupIn,
-        _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<LookupOut>> {
+    fn call(&self, input: LookupIn, _ctx: AiToolContext) -> BoxFuture<'_, SnoutResult<LookupOut>> {
         Box::pin(async move { Ok(LookupOut { fact: input.term }) })
     }
 }
@@ -103,13 +99,13 @@ impl AiAgent for Researcher {
     }
 }
 
-async fn research(input: Question, ctx: AiFlowContext) -> AgenkitResult<Answer> {
+async fn research(input: Question, ctx: AiFlowContext) -> SnoutResult<Answer> {
     ctx.agent::<Researcher>().input(input).run().await
 }
 
 #[test]
 fn agent_with_tools_on_a_toolless_provider_fails_fast() {
-    let agenkit = Agenkit::builder()
+    let snout = Snout::builder()
         .provider(NoToolsProvider)
         .default_model(ModelRef::new("local/default"))
         .tool(Lookup)
@@ -118,7 +114,7 @@ fn agent_with_tools_on_a_toolless_provider_fails_fast() {
         .unwrap();
 
     let result: Result<Answer, _> = block_on(
-        agenkit
+        snout
             .flow("research")
             .input(Question {
                 question: "hi".to_string(),

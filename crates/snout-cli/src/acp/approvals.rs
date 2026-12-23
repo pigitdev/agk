@@ -163,7 +163,7 @@ impl Approval {
         if let Some(change) = &self.change {
             tool["content"] = json!([{"type":"diff", "path":change.path,"oldText":change.old_text,"newText":change.new_text}]);
         } else if matches!(self.request.tool_id.as_str(), "fs.write" | "fs.append") {
-            tool["_meta"]["io.github.pigitdev.agk/previewUnavailable"] = json!(true);
+            tool["_meta"]["io.github.pigitdev.snout/previewUnavailable"] = json!(true);
         }
         frame
     }

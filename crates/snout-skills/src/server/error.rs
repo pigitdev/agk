@@ -19,7 +19,7 @@ pub enum SkillError {
 }
 
 impl SkillError {
-    /// Stable kind tag, mirroring `AgenkitError::kind()` vocabulary so the
+    /// Stable kind tag, mirroring `SnoutError::kind()` vocabulary so the
     /// runtime family maps 1:1.
     pub fn kind(&self) -> &'static str {
         match self {

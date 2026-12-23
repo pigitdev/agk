@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use snout::server::{AiTool, AiToolContext, BoxFuture};
 use snout_agent::SessionSourceRef;
-use snout_core::{AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutResult, ToolDescriptor};
 
 use super::common::{
     MemoryEntry, MemoryKind, MemoryRetention, MemoryRuntime, MemoryScope, MemorySource,
@@ -26,7 +26,7 @@ impl MemoryWriteTool {
         Self { runtime }
     }
 
-    pub async fn run(&self, input: MemoryWriteInput) -> AgenkitResult<MemoryWriteOutput> {
+    pub async fn run(&self, input: MemoryWriteInput) -> SnoutResult<MemoryWriteOutput> {
         let context = self
             .runtime
             .take_context(input.context_token.as_deref().unwrap_or(""))?;
@@ -56,7 +56,7 @@ impl MemoryWriteTool {
         // Observability per RFC-069: id/scope/kind/outcome only — never the
         // title, body, tags, or reason.
         tracing::info!(
-            target: "agk.log",
+            target: "snout.log",
             tool = MEMORY_WRITE_TOOL_ID,
             id = %stored.id,
             scope = stored.scope.as_str(),
@@ -96,7 +96,7 @@ impl AiTool for MemoryWriteTool {
         &self,
         input: Self::Input,
         _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { self.run(input).await })
     }
 }

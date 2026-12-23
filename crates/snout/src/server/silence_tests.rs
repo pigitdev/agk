@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
-use snout_core::{AgenkitError, AgenkitResult, Message, ModelRef, ProviderFailure, Role};
+use snout_core::{Message, ModelRef, ProviderFailure, Role, SnoutError, SnoutResult};
 
 use super::SilenceLimit;
 use crate::server::provider::{
@@ -36,15 +36,15 @@ impl Provider for Drip {
         &'a self,
         _request: GenerateRequest,
         _cx: &'a ProviderContext,
-    ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>> {
-        Box::pin(async { Err(AgenkitError::config("Drip only streams")) })
+    ) -> BoxFuture<'a, SnoutResult<GenerateResponse>> {
+        Box::pin(async { Err(SnoutError::config("Drip only streams")) })
     }
 
     fn generate_stream<'a>(
         &'a self,
         _request: GenerateRequest,
         _cx: &'a ProviderContext,
-    ) -> BoxStream<'a, AgenkitResult<StreamChunk>> {
+    ) -> BoxStream<'a, SnoutResult<StreamChunk>> {
         if self.parts == 0 {
             return Box::pin(futures::stream::pending());
         }
@@ -58,10 +58,10 @@ impl Provider for Drip {
     }
 }
 
-fn is_silent(error: &AgenkitError) -> bool {
+fn is_silent(error: &SnoutError) -> bool {
     matches!(
         error,
-        AgenkitError::Provider {
+        SnoutError::Provider {
             failure: Some(ProviderFailure::RequestTimedOut),
             message,
         } if message.starts_with("The model sent nothing for 0 seconds")

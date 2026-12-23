@@ -10,7 +10,7 @@ use serde_json::Value;
 use snout::server::{AiTool, AiToolContext, BoxFuture};
 use snout_agent::recipes::RECIPES_FILE;
 use snout_agent::ship::{SHIP_TOOL, ShipReport};
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 use snout_run::Checker;
 use snout_run::git::git;
 
@@ -189,7 +189,7 @@ impl AiTool for ShipTool {
         &self,
         input: Self::Input,
         ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move {
             let shipped = async {
                 let report = self.run(input).await?;
@@ -197,9 +197,9 @@ impl AiTool for ShipTool {
             };
             tokio::select! {
                 biased;
-                () = ctx.cancelled() => Err(AgenkitError::Cancelled),
+                () = ctx.cancelled() => Err(SnoutError::Cancelled),
                 output = shipped => output.map_err(|error| {
-                    AgenkitError::validation(redact_text(&format!("{error:#}")))
+                    SnoutError::validation(redact_text(&format!("{error:#}")))
                 }),
             }
         })

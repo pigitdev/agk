@@ -187,11 +187,15 @@ mod tests {
         let McpTransportConfig::Stdio { env, .. } = &mut stdio.transport else {
             unreachable!();
         };
-        env.insert("DOCS_TOKEN".to_owned(), "env:AGK_DOCS".to_owned());
+        env.insert("DOCS_TOKEN".to_owned(), "env:SNOUT_DOCS".to_owned());
         let http = McpServerConfig {
             transport: McpTransportConfig::Http {
                 url: "https://api.example.com/mcp".to_owned(),
-                headers: [("Authorization".to_owned(), "env:AGK_REMOTE_AUTH".to_owned())].into(),
+                headers: [(
+                    "Authorization".to_owned(),
+                    "env:SNOUT_REMOTE_AUTH".to_owned(),
+                )]
+                .into(),
             },
             ..McpServerConfig::stdio("remote", "/unused")
         };

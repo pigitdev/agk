@@ -94,7 +94,7 @@ mod tests {
             ("assistant", "Hi! How can I help?"),
             (
                 "user",
-                "research on adding background executing for the agk",
+                "research on adding background executing for the snout",
             ),
             ("assistant", "Here is what I found."),
         ] {
@@ -110,7 +110,7 @@ mod tests {
         assert_eq!(prompts.first.as_deref(), Some("hello"));
         assert_eq!(
             prompts.latest.as_deref(),
-            Some("research on adding background executing for the agk")
+            Some("research on adding background executing for the snout")
         );
     }
 

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use schemars::JsonSchema;
 use serde::{Serialize, de::DeserializeOwned};
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 
 use super::context::AiToolContext;
 use super::provider::BoxFuture;
@@ -39,7 +39,7 @@ pub trait AiTool: Send + Sync + 'static {
         &self,
         input: Self::Input,
         ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>>;
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>>;
 }
 
 /// Object-safe erased tool. Stored as `Arc<dyn DynTool>`.
@@ -53,7 +53,7 @@ pub trait DynTool: Send + Sync + 'static {
         &'a self,
         args: serde_json::Value,
         ctx: AiToolContext,
-    ) -> BoxFuture<'a, AgenkitResult<serde_json::Value>>;
+    ) -> BoxFuture<'a, SnoutResult<serde_json::Value>>;
 }
 
 impl<T: AiTool> DynTool for T {
@@ -79,15 +79,15 @@ impl<T: AiTool> DynTool for T {
         &'a self,
         args: serde_json::Value,
         ctx: AiToolContext,
-    ) -> BoxFuture<'a, AgenkitResult<serde_json::Value>> {
+    ) -> BoxFuture<'a, SnoutResult<serde_json::Value>> {
         Box::pin(async move {
             let input: T::Input = decode_tool_input(args, || self.descriptor().input.json_schema)
                 .map_err(|err| {
-                AgenkitError::validation(format!("tool `{}` input: {err}", T::ID))
+                SnoutError::validation(format!("tool `{}` input: {err}", T::ID))
             })?;
             let output = T::call(self, input, ctx).await?;
             serde_json::to_value(output)
-                .map_err(|err| AgenkitError::validation(format!("tool `{}` output: {err}", T::ID)))
+                .map_err(|err| SnoutError::validation(format!("tool `{}` output: {err}", T::ID)))
         })
     }
 }
@@ -161,7 +161,7 @@ mod tests {
             &self,
             input: SearchInput,
             _ctx: AiToolContext,
-        ) -> BoxFuture<'_, AgenkitResult<Vec<SearchHit>>> {
+        ) -> BoxFuture<'_, SnoutResult<Vec<SearchHit>>> {
             Box::pin(async move {
                 Ok(vec![SearchHit {
                     title: format!("hit for {}", input.query),
@@ -234,7 +234,7 @@ mod tests {
             &self,
             input: ReadInput,
             _ctx: AiToolContext,
-        ) -> BoxFuture<'_, AgenkitResult<serde_json::Value>> {
+        ) -> BoxFuture<'_, SnoutResult<serde_json::Value>> {
             Box::pin(async move { Ok(serde_json::json!([input.path, input.max_lines])) })
         }
     }

@@ -11,7 +11,7 @@ use reqwest::header::HeaderName;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use snout::server::{AiTool, AiToolContext, BoxFuture, Principal, SecretString};
-use snout_core::{AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutResult, ToolDescriptor};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -103,10 +103,10 @@ impl NetFetchTool {
         );
         let truncated = response.truncated || page_truncated;
 
-        // One event per call (RFC-069 `agk.log`): host + outcome only —
+        // One event per call (RFC-069 `snout.log`): host + outcome only —
         // never the full URL (a query can carry secrets), headers, or body.
         tracing::info!(
-            target: "agk.log",
+            target: "snout.log",
             tool = NET_FETCH_TOOL_ID,
             host = %response.origin_host,
             status = response.status.as_u16(),
@@ -226,7 +226,7 @@ impl AiTool for NetFetchTool {
         &self,
         input: Self::Input,
         ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         let principal = ctx.principal().clone();
         Box::pin(async move { self.fetch(input, &principal).await.map_err(Into::into) })
     }

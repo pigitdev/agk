@@ -1,4 +1,4 @@
-//! The canonical Agenkit example (RFC-093), authored with the `#[ai_tool]` /
+//! The canonical Snout example (RFC-093), authored with the `#[ai_tool]` /
 //! `#[ai_flow]` macros (RFC-093 §D14).
 //!
 //! Run with: `cargo run -p snout --example summarize`
@@ -30,13 +30,13 @@ mod host {
 
     /// Count the words in a string.
     #[ai_tool]
-    async fn word_count(input: WordCountInput, _ctx: AiToolContext) -> AgenkitResult<u32> {
+    async fn word_count(input: WordCountInput, _ctx: AiToolContext) -> SnoutResult<u32> {
         Ok(input.text.split_whitespace().count() as u32)
     }
 
     /// The flow: typed input, typed structured output, one trace tree.
     #[ai_flow(tools("word_count"))]
-    async fn summarize(input: SummarizeInput, ctx: AiFlowContext) -> AgenkitResult<Summary> {
+    async fn summarize(input: SummarizeInput, ctx: AiFlowContext) -> SnoutResult<Summary> {
         ctx.ai()
             .system("Summarize the prompt as a title and a word count.")
             .prompt(input.prompt)
@@ -46,8 +46,8 @@ mod host {
     }
 
     /// Configure AI once (§D3).
-    fn agenkit() -> Agenkit {
-        Agenkit::builder()
+    fn snout() -> Snout {
+        Snout::builder()
             .provider(
                 MockProvider::new("local")
                     .default_structured(serde_json::json!({"title": "Uploads", "words": 12})),
@@ -63,7 +63,7 @@ mod host {
         // here we run the flow directly. The typed `flow(Summarize)` call checks
         // the input against `SummarizeInput` and infers the `Summary` output; it
         // runs under the ambient principal (anonymous in this standalone example).
-        let summary: Summary = agenkit()
+        let summary: Summary = snout()
             .flow(Summarize)
             .input(SummarizeInput {
                 prompt: "How do uploads work?".to_string(),

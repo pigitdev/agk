@@ -1,4 +1,4 @@
-//! The unified error type for Agenkit (RFC-093 §D13, §D15 DC-2).
+//! The unified error type for Snout (RFC-093 §D13, §D15 DC-2).
 //!
 //! Modelled as a manual enum + `Display` + `std::error::Error` + helper
 //! constructors + `impl From`, matching the workspace convention
@@ -8,8 +8,8 @@
 
 use std::fmt;
 
-/// Convenient `Result` alias for Agenkit APIs.
-pub type AgenkitResult<T> = Result<T, AgenkitError>;
+/// Convenient `Result` alias for Snout APIs.
+pub type SnoutResult<T> = Result<T, SnoutError>;
 
 /// Public categories for provider failures. These carry no response body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -83,14 +83,14 @@ impl ProviderFailure {
     }
 }
 
-/// Every way an Agenkit operation can fail.
+/// Every way a Snout operation can fail.
 ///
 /// Serializable so it can ride trace payloads and be asserted in tests; the
 /// facade maps it to `PublicFlowError` before it crosses the
 /// client boundary (provider internals never leak).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum AgenkitError {
+pub enum SnoutError {
     /// A model provider call failed (network, provider error, bad response).
     Provider {
         message: String,
@@ -126,7 +126,7 @@ pub enum AgenkitError {
     Internal { message: String },
 }
 
-impl AgenkitError {
+impl SnoutError {
     /// A model provider failure.
     pub fn provider(message: impl Into<String>) -> Self {
         Self::Provider {
@@ -234,7 +234,7 @@ impl AgenkitError {
     }
 }
 
-impl fmt::Display for AgenkitError {
+impl fmt::Display for SnoutError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Provider { message, .. } => write!(f, "provider error: {message}"),
@@ -254,9 +254,9 @@ impl fmt::Display for AgenkitError {
     }
 }
 
-impl std::error::Error for AgenkitError {}
+impl std::error::Error for SnoutError {}
 
-impl From<serde_json::Error> for AgenkitError {
+impl From<serde_json::Error> for SnoutError {
     fn from(err: serde_json::Error) -> Self {
         Self::Json {
             message: err.to_string(),
@@ -270,40 +270,40 @@ mod tests {
 
     #[test]
     fn constructors_set_kind() {
-        assert_eq!(AgenkitError::provider("x").kind(), "provider");
-        assert_eq!(AgenkitError::validation("x").kind(), "validation");
-        assert_eq!(AgenkitError::Cancelled.kind(), "cancelled");
+        assert_eq!(SnoutError::provider("x").kind(), "provider");
+        assert_eq!(SnoutError::validation("x").kind(), "validation");
+        assert_eq!(SnoutError::Cancelled.kind(), "cancelled");
     }
 
     #[test]
     fn only_provider_errors_are_retryable() {
-        assert!(AgenkitError::provider("timeout").is_retryable());
-        assert!(!AgenkitError::validation("bad").is_retryable());
-        assert!(!AgenkitError::Cancelled.is_retryable());
+        assert!(SnoutError::provider("timeout").is_retryable());
+        assert!(!SnoutError::validation("bad").is_retryable());
+        assert!(!SnoutError::Cancelled.is_retryable());
     }
 
     #[test]
     fn context_overflow_has_its_own_kind_and_is_not_retryable() {
-        let e = AgenkitError::context_overflow("prompt is too long");
+        let e = SnoutError::context_overflow("prompt is too long");
         assert_eq!(e.kind(), "context_overflow");
         assert!(!e.is_retryable());
         let json = serde_json::to_string(&e).unwrap();
         assert!(json.contains("\"kind\":\"context_overflow\""));
-        assert_eq!(serde_json::from_str::<AgenkitError>(&json).unwrap(), e);
+        assert_eq!(serde_json::from_str::<SnoutError>(&json).unwrap(), e);
     }
 
     #[test]
     fn serde_round_trip_is_tagged() {
-        let err = AgenkitError::tool_policy("not allowlisted");
+        let err = SnoutError::tool_policy("not allowlisted");
         let json = serde_json::to_string(&err).unwrap();
         assert!(json.contains("\"kind\":\"tool_policy\""));
-        let back: AgenkitError = serde_json::from_str(&json).unwrap();
+        let back: SnoutError = serde_json::from_str(&json).unwrap();
         assert_eq!(err, back);
     }
 
     #[test]
     fn json_error_maps_through_from() {
-        let err: AgenkitError = serde_json::from_str::<i32>("not json").unwrap_err().into();
+        let err: SnoutError = serde_json::from_str::<i32>("not json").unwrap_err().into();
         assert_eq!(err.kind(), "json");
     }
 }

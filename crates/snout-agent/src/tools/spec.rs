@@ -58,7 +58,7 @@ impl ToolClass {
     }
 }
 
-/// Snout's policy/research wrapper around Agenkit's descriptor.
+/// The framework's policy/research wrapper around the runtime's descriptor.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolSpec {
     pub descriptor: ToolDescriptor,

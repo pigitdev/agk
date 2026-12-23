@@ -55,7 +55,7 @@ pub async fn work_base(workspace: &Path) -> Result<(String, bool)> {
     let head = head(&root).await?;
     // Snout's own files, at the top and in the workspace.
     let own_here = format!(":(top,exclude){}", prefix.join(".agenkitty").display());
-    let index = git(&root, &["rev-parse", "--git-path", "agk-snapshot-index"]).await?;
+    let index = git(&root, &["rev-parse", "--git-path", "snout-snapshot-index"]).await?;
     let index = root.join(index);
     let in_index = |args: &[&str]| {
         let mut command = command(&root, args);
@@ -85,7 +85,7 @@ pub async fn work_base(workspace: &Path) -> Result<(String, bool)> {
             &root,
             &[
                 "update-ref",
-                &format!("refs/agk/snapshots/{snapshot}"),
+                &format!("refs/snout/snapshots/{snapshot}"),
                 &snapshot,
             ],
         )
@@ -111,7 +111,7 @@ pub async fn snapshot(dir: &Path, leave_out: &[PathBuf]) -> Result<String> {
     let index = dir.join(git(dir, &["rev-parse", "--git-path", "index"]).await?);
     let folder = index.parent().context("The worktree has no git folder")?;
     let copy = tempfile::Builder::new()
-        .prefix("agk-index")
+        .prefix("snout-index")
         .tempfile_in(folder)
         .context("Could not make an index to send the files from")?
         .into_temp_path();
@@ -147,12 +147,12 @@ pub async fn snapshot(dir: &Path, leave_out: &[PathBuf]) -> Result<String> {
     let tree = run(in_index(&["write-tree"])).await?;
     let mut commit = command(
         dir,
-        &["commit-tree", &tree, "-m", "agk: files for a machine"],
+        &["commit-tree", &tree, "-m", "snout: files for a machine"],
     );
     // Who made the commit isn't the machine's business.
     for role in ["AUTHOR", "COMMITTER"] {
-        commit.env(format!("GIT_{role}_NAME"), "agk");
-        commit.env(format!("GIT_{role}_EMAIL"), "agk@localhost");
+        commit.env(format!("GIT_{role}_NAME"), "snout");
+        commit.env(format!("GIT_{role}_EMAIL"), "snout@localhost");
     }
     run(commit).await
 }

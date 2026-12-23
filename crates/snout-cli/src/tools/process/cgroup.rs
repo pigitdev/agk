@@ -34,7 +34,7 @@ mod linux {
             }
             let base = current_cgroup_dir()?;
             let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = base.join(format!("agenkitty.{}.{id}", std::process::id()));
+            let path = base.join(format!("snout.{}.{id}", std::process::id()));
             std::fs::create_dir(&path).ok()?;
 
             let memory_set = memory_bytes

@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::server::Principal;
-use snout_core::{AgenkitError, AgenkitResult, AgentThreadId, ToolFileChange};
+use snout_core::{AgentThreadId, SnoutError, SnoutResult, ToolFileChange};
 
 use super::runtime::AbortHandle;
 
@@ -178,9 +178,9 @@ impl AiContext {
     }
 
     /// Fetch a framework-mediated app resource by key, downcast to `T`.
-    pub fn state<T: Any + Send + Sync>(&self, key: &str) -> AgenkitResult<Arc<T>> {
+    pub fn state<T: Any + Send + Sync>(&self, key: &str) -> SnoutResult<Arc<T>> {
         self.state.get::<T>(key).ok_or_else(|| {
-            AgenkitError::not_found(format!("app state `{key}` not found (or wrong type)"))
+            SnoutError::not_found(format!("app state `{key}` not found (or wrong type)"))
         })
     }
 
@@ -194,11 +194,11 @@ impl AiContext {
     /// the host wired no [`ArtifactSink`](super::artifact::ArtifactSink). A
     /// tool that can degrade should treat the error as "artifacts
     /// unavailable" and fall back to text.
-    pub fn artifacts(&self) -> AgenkitResult<super::artifact::Artifacts> {
+    pub fn artifacts(&self) -> SnoutResult<super::artifact::Artifacts> {
         self.artifacts.clone().ok_or_else(|| {
-            AgenkitError::config(
+            SnoutError::config(
                 "no artifact sink configured: wire one with \
-                 Agenkit::builder().artifact_sink(...)",
+                 Snout::builder().artifact_sink(...)",
             )
         })
     }

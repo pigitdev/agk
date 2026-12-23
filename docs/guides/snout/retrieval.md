@@ -62,21 +62,21 @@ impl AiRetriever for ProjectDocs {
     fn descriptor() -> RetrieverDescriptor {
         RetrieverDescriptor::new("project_docs", "Search project docs").with_source_kinds(["doc"])
     }
-    fn retrieve(&self, q: DocsQuery, _ctx: RetrievalContext) -> BoxFuture<'_, AgenkitResult<RetrievalSet>> {
+    fn retrieve(&self, q: DocsQuery, _ctx: RetrievalContext) -> BoxFuture<'_, SnoutResult<RetrievalSet>> {
         Box::pin(async move { /* … */ })
     }
 }
 
 // register: .retriever(ProjectDocs)   ·   declare: uses_retriever("project_docs")
 #[ai_flow(retrievers("project_docs"))]
-async fn answer(input: Question, ctx: AiFlowContext) -> AgenkitResult<Answer> {
+async fn answer(input: Question, ctx: AiFlowContext) -> SnoutResult<Answer> {
     let docs = ctx.retrieve::<ProjectDocs>()
         .query(DocsQuery { question: input.question })
         .top_k(3)
         .run()
         .await?;
     let context = ctx.step("assemble", async move {
-        Ok::<_, AgenkitError>(docs.hits.iter().map(|h| h.content.as_text()).collect::<Vec<_>>().join("\n"))
+        Ok::<_, SnoutError>(docs.hits.iter().map(|h| h.content.as_text()).collect::<Vec<_>>().join("\n"))
     }).await?;
     ctx.ai().system("Answer using the retrieved docs.").prompt(context)
         .schema::<Answer>().generate_structured().await
@@ -93,7 +93,7 @@ To let the model invoke retrieval, expose the retriever in an agent's tool set.
 and `builder.tool_dyn(..)` registers it under the same id:
 
 ```rust
-let agenkit = Agenkit::builder()
+let snout = Snout::builder()
     .provider(provider)
     .tool_dyn(ProjectDocs::as_tool())   // the retriever, now callable by the model as "project_docs"
     .build()?;

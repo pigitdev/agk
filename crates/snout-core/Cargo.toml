@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Dependency-light, wasm-friendly contract and payload types for Snout. Defines model/provider refs, content/messages, tool/retriever/embedder descriptors, flow + orchestration types, trace/stream payloads, and AgenkitError. Stays observe-neutral so generated clients, tests, and tooling share the same types."
+description = "Dependency-light, wasm-friendly contract and payload types for Snout. Defines model/provider refs, content/messages, tool/retriever/embedder descriptors, flow + orchestration types, trace/stream payloads, and SnoutError. Stays observe-neutral so generated clients, tests, and tooling share the same types."
 
 # RFC-093 — intentionally dependency-light and wasm-friendly (no provider
 # SDKs, no tracing, no server runtime). `serde` carries

@@ -21,13 +21,13 @@ use serde_json::{Map, Value};
 use snout::server::session::ThreadId;
 use snout_agent::SessionSourceRef;
 use snout_agent::looks_like_secret;
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 
 use crate::tools::session::SessionSourceRefSpec;
 
 /// Host async shape used by every `MemoryStore` method, mirroring
 /// `SessionMetadataFuture` so memory and session share one future pattern.
-pub type MemoryFuture<'a, T> = Pin<Box<dyn Future<Output = AgenkitResult<T>> + Send + 'a>>;
+pub type MemoryFuture<'a, T> = Pin<Box<dyn Future<Output = SnoutResult<T>> + Send + 'a>>;
 
 /// Maximum stored title size in bytes.
 pub const MAX_TITLE_BYTES: usize = 256;
@@ -189,12 +189,10 @@ impl MemoryEntry {
         reason: impl Into<String>,
         retention: MemoryRetention,
         confidence: Option<f32>,
-    ) -> AgenkitResult<Self> {
+    ) -> SnoutResult<Self> {
         let namespace = namespace.into();
         if namespace.trim().is_empty() {
-            return Err(AgenkitError::validation(
-                "memory entry namespace is required",
-            ));
+            return Err(SnoutError::validation("memory entry namespace is required"));
         }
         let title = require_non_empty("title", title.into())?;
         let body = require_non_empty("body", body.into())?;
@@ -512,7 +510,7 @@ impl CurrentMemoryContext {
     }
 
     /// Whether an entry in `(scope, namespace)` is visible to this caller.
-    /// Mirrors Agenkit's no-existence-oracle behavior: foreign owners look like
+    /// Mirrors Snout's no-existence-oracle behavior: foreign owners look like
     /// missing entries, so the caller cannot probe another namespace by id.
     pub fn can_access(&self, scope: MemoryScope, namespace: &str) -> bool {
         self.namespace_for(scope).as_deref() == Some(namespace)
@@ -564,10 +562,10 @@ impl MemoryRuntime {
     }
 
     /// Consume the context behind a token. A token is single-use.
-    pub fn take_context(&self, token: &str) -> AgenkitResult<CurrentMemoryContext> {
+    pub fn take_context(&self, token: &str) -> SnoutResult<CurrentMemoryContext> {
         let mut contexts = self.contexts.lock().map_err(lock_err)?;
         contexts.remove(token).ok_or_else(|| {
-            AgenkitError::validation("memory tool called without an active memory context")
+            SnoutError::validation("memory tool called without an active memory context")
         })
     }
 
@@ -650,30 +648,30 @@ fn non_empty(value: &str) -> Option<String> {
     (!value.trim().is_empty()).then(|| value.to_string())
 }
 
-fn require_non_empty(field: &str, value: String) -> AgenkitResult<String> {
+fn require_non_empty(field: &str, value: String) -> SnoutResult<String> {
     if value.trim().is_empty() {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "memory entry {field} is required"
         )));
     }
     Ok(value)
 }
 
-fn reject_secret_like(field: &str, value: &str) -> AgenkitResult<()> {
+fn reject_secret_like(field: &str, value: &str) -> SnoutResult<()> {
     // Memory *rejects* secret-like content (rather than redacting): secrets
     // must never land in a durable agent store. The classifier is the shared
     // one in `snout_agent` (F3) — one predicate across memory / artifacts /
     // the session redactor.
     if looks_like_secret(value) {
-        return Err(AgenkitError::tool_policy(format!(
+        return Err(SnoutError::tool_policy(format!(
             "memory entry {field} looks like a secret; secrets must not be written to memory"
         )));
     }
     Ok(())
 }
 
-pub(super) fn lock_err<T>(_: std::sync::PoisonError<T>) -> AgenkitError {
-    AgenkitError::internal("memory store lock poisoned")
+pub(super) fn lock_err<T>(_: std::sync::PoisonError<T>) -> SnoutError {
+    SnoutError::internal("memory store lock poisoned")
 }
 
 #[cfg(test)]

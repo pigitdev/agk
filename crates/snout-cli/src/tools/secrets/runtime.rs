@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use snout::server::{Principal, SecretString};
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 
 use crate::policy::{
     ApprovalDecision, ApprovalRequest, ToolApprover, ToolMode, no_approver_reason,
@@ -161,7 +161,7 @@ impl SecretRuntime {
         self.approver.lock().ok().and_then(|slot| slot.clone())
     }
 
-    pub async fn list(&self, principal: &Principal) -> AgenkitResult<Vec<SecretMetadata>> {
+    pub async fn list(&self, principal: &Principal) -> SnoutResult<Vec<SecretMetadata>> {
         self.resolver.list(principal).await
     }
 
@@ -169,15 +169,15 @@ impl SecretRuntime {
         &self,
         input: SecretRequestInput,
         principal: &Principal,
-    ) -> AgenkitResult<SecretGrant> {
+    ) -> SnoutResult<SecretGrant> {
         if input.secret_ref.trim().is_empty() {
-            return Err(AgenkitError::validation("secret_ref is required"));
+            return Err(SnoutError::validation("secret_ref is required"));
         }
         if input.purpose.trim().is_empty() {
-            return Err(AgenkitError::validation("purpose is required"));
+            return Err(SnoutError::validation("purpose is required"));
         }
         if input.target_tool.trim().is_empty() {
-            return Err(AgenkitError::validation("target_tool is required"));
+            return Err(SnoutError::validation("target_tool is required"));
         }
 
         let metadata = self.resolver.list(principal).await?;
@@ -185,7 +185,7 @@ impl SecretRuntime {
             .iter()
             .find(|secret| secret.secret_ref == input.secret_ref)
         else {
-            return Err(AgenkitError::not_found(format!(
+            return Err(SnoutError::not_found(format!(
                 "secret `{}` is not available",
                 input.secret_ref
             )));
@@ -195,7 +195,7 @@ impl SecretRuntime {
             &input.target_tool,
             input.destination.as_deref(),
         ) {
-            return Err(AgenkitError::tool_policy(format!(
+            return Err(SnoutError::tool_policy(format!(
                 "secret `{}` is not authorized for `{}`",
                 input.secret_ref, input.target_tool
             )));
@@ -208,7 +208,7 @@ impl SecretRuntime {
                     input.secret_ref, input.target_tool
                 );
                 let Some(approver) = self.approver() else {
-                    return Err(AgenkitError::tool_policy(no_approver_reason(&reason)));
+                    return Err(SnoutError::tool_policy(no_approver_reason(&reason)));
                 };
                 // The detail carries every security-relevant field the operator
                 // is authorizing — including the lifetime knobs (`ttl_ms`,
@@ -227,7 +227,7 @@ impl SecretRuntime {
                 match approver.approve(request).await {
                     ApprovalDecision::Approved => {}
                     ApprovalDecision::Denied { reason } => {
-                        return Err(AgenkitError::tool_policy(format!(
+                        return Err(SnoutError::tool_policy(format!(
                             "secret request denied: {reason}"
                         )));
                     }
@@ -296,7 +296,7 @@ impl SecretRuntime {
         };
 
         tracing::info!(
-            target: "agk.log",
+            target: "snout.log",
             tool = SECRET_REQUEST_TOOL_ID,
             secret_ref = grant.secret_ref.as_str(),
             target_tool = grant.target_tool.as_str(),
@@ -309,7 +309,7 @@ impl SecretRuntime {
         grant
     }
 
-    fn request_gate(&self, input: &SecretRequestInput) -> AgenkitResult<RequestGate> {
+    fn request_gate(&self, input: &SecretRequestInput) -> SnoutResult<RequestGate> {
         let key = SecretGrantKey::from_request(input);
         if self.policy.preauthorized.contains(&key) {
             return Ok(RequestGate::Allowed);
@@ -317,7 +317,7 @@ impl SecretRuntime {
         match self.policy.mode {
             ToolMode::Allow => Ok(RequestGate::Allowed),
             ToolMode::Ask => Ok(RequestGate::NeedsApproval),
-            ToolMode::Deny => Err(AgenkitError::tool_policy(format!(
+            ToolMode::Deny => Err(SnoutError::tool_policy(format!(
                 "secret request `{}` for `{}` is not pre-authorized",
                 input.secret_ref, input.target_tool
             ))),
@@ -330,11 +330,11 @@ impl SecretRuntime {
         principal: &Principal,
         target_tool: &str,
         destination: Option<&str>,
-    ) -> AgenkitResult<SecretGrant> {
+    ) -> SnoutResult<SecretGrant> {
         let inner = self.inner.lock().expect("secret runtime poisoned");
         let Some(record) = inner.grants.get(handle_id) else {
             audit_use_denied(principal, target_tool, destination, "not_found");
-            return Err(AgenkitError::not_found(format!(
+            return Err(SnoutError::not_found(format!(
                 "unknown secret handle `{handle_id}`"
             )));
         };
@@ -352,7 +352,7 @@ impl SecretRuntime {
         principal: &Principal,
         target_tool: &str,
         destination: Option<&str>,
-    ) -> AgenkitResult<SecretString> {
+    ) -> SnoutResult<SecretString> {
         let grant = self.validate_use(handle_id, principal, target_tool, destination)?;
         self.resolver
             .resolve(
@@ -364,26 +364,26 @@ impl SecretRuntime {
             )
             .await?
             .ok_or_else(|| {
-                AgenkitError::not_found(format!("secret `{}` is unavailable", grant.secret_ref))
+                SnoutError::not_found(format!("secret `{}` is unavailable", grant.secret_ref))
             })
     }
 
-    pub fn revoke(&self, handle_id: &str, principal: &Principal) -> AgenkitResult<bool> {
+    pub fn revoke(&self, handle_id: &str, principal: &Principal) -> SnoutResult<bool> {
         let mut inner = self.inner.lock().expect("secret runtime poisoned");
         let Some(record) = inner.grants.get_mut(handle_id) else {
-            return Err(AgenkitError::not_found(format!(
+            return Err(SnoutError::not_found(format!(
                 "unknown secret handle `{handle_id}`"
             )));
         };
         if &record.owner != principal {
-            return Err(AgenkitError::not_found(format!(
+            return Err(SnoutError::not_found(format!(
                 "unknown secret handle `{handle_id}`"
             )));
         }
         let changed = !record.revoked;
         record.revoked = true;
         tracing::info!(
-            target: "agk.log",
+            target: "snout.log",
             tool = SECRET_REVOKE_TOOL_ID,
             handle_id,
             secret_ref = record.grant.secret_ref.as_str(),
@@ -452,27 +452,27 @@ fn validate_record(
     principal: &Principal,
     target_tool: &str,
     destination: Option<&str>,
-) -> AgenkitResult<()> {
+) -> SnoutResult<()> {
     if &record.owner != principal {
-        return Err(AgenkitError::not_found(format!(
+        return Err(SnoutError::not_found(format!(
             "unknown secret handle `{}`",
             record.grant.handle_id
         )));
     }
     if record.revoked {
-        return Err(AgenkitError::tool_policy(format!(
+        return Err(SnoutError::tool_policy(format!(
             "secret handle `{}` has been revoked",
             record.grant.handle_id
         )));
     }
     if grant_expired(&record.grant) {
-        return Err(AgenkitError::tool_policy(format!(
+        return Err(SnoutError::tool_policy(format!(
             "secret handle `{}` has expired",
             record.grant.handle_id
         )));
     }
     if record.grant.target_tool != target_tool {
-        return Err(AgenkitError::tool_policy(format!(
+        return Err(SnoutError::tool_policy(format!(
             "secret handle `{}` is scoped to `{}`",
             record.grant.handle_id, record.grant.target_tool
         )));
@@ -480,7 +480,7 @@ fn validate_record(
     if let Some(expected) = record.grant.destination.as_deref()
         && destination != Some(expected)
     {
-        return Err(AgenkitError::tool_policy(format!(
+        return Err(SnoutError::tool_policy(format!(
             "secret handle `{}` is scoped to destination `{expected}`",
             record.grant.handle_id
         )));
@@ -495,7 +495,7 @@ fn audit_use(
     outcome: &'static str,
 ) {
     tracing::info!(
-        target: "agk.log",
+        target: "snout.log",
         tool = SECRET_USE_TOOL_ID,
         secret_ref = record.grant.secret_ref.as_str(),
         target_tool = record.grant.target_tool.as_str(),
@@ -514,7 +514,7 @@ fn audit_use_denied(
     outcome: &'static str,
 ) {
     tracing::info!(
-        target: "agk.log",
+        target: "snout.log",
         tool = SECRET_USE_TOOL_ID,
         target_tool,
         principal = principal_key(principal),

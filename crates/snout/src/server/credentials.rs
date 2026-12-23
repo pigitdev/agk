@@ -11,13 +11,13 @@
 //! (backed by env, a database, or a secrets manager). This is the §D10 boundary
 //! and the [no-app-secret-storage] rule: the deploy-time `credentials.toml` is a
 //! separate concern (it authenticates the *deploy* process to a host), and these
-//! types are host-only — they never appear in a client payload or `agenkit-core`.
+//! types are host-only — they never appear in a client payload or `snout-core`.
 
 use std::future::Future;
 use std::pin::Pin;
 
 use crate::server::Principal;
-use snout_core::AgenkitResult;
+use snout_core::SnoutResult;
 
 // The in-memory secret primitive (redacted Debug/Display, zeroized on drop)
 // lives in `snout-primitives` so OAuth tokens and provider credentials share it.
@@ -53,7 +53,7 @@ impl ProviderCredential {
 
 /// The object-safe return shape for the async [`ProviderCredentials::resolve`].
 type ResolveFuture<'a> =
-    Pin<Box<dyn Future<Output = AgenkitResult<Option<ProviderCredential>>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = SnoutResult<Option<ProviderCredential>>> + Send + 'a>>;
 
 /// Resolves the credential for a provider at request time, optionally per
 /// [`Principal`] (per-user BYOK).

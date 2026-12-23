@@ -32,7 +32,7 @@ pub enum FlowStreamEvent {
     FlowFailed {
         /// The run id.
         run_id: String,
-        /// The public error kind (`AgenkitError::kind`).
+        /// The public error kind (`SnoutError::kind`).
         error_kind: String,
         /// The trace id for local correlation.
         trace_id: String,
@@ -223,43 +223,43 @@ pub enum FlowStreamEvent {
 }
 
 /// ACP tool update metadata which links nested tool calls to their script.
-pub const TOOL_PARENT_META: &str = "io.github.pigitdev.agk/parentToolCallId";
+pub const TOOL_PARENT_META: &str = "io.github.pigitdev.snout/parentToolCallId";
 
 /// Process result details used by ACP clients for compact command rows.
-pub const PROCESS_RESULT_META: &str = "io.github.pigitdev.agk/processResult";
+pub const PROCESS_RESULT_META: &str = "io.github.pigitdev.snout/processResult";
 
 /// Display metadata for model choices advertised to ACP clients.
-pub const MODEL_DETAILS_META: &str = "io.github.pigitdev.agk/modelDetails";
+pub const MODEL_DETAILS_META: &str = "io.github.pigitdev.snout/modelDetails";
 
 /// Opt-in transcript boundaries and diagnostics during ACP session replay.
-pub const TURN_REPLAY_META: &str = "io.github.pigitdev.agk/turnReplay";
+pub const TURN_REPLAY_META: &str = "io.github.pigitdev.snout/turnReplay";
 
 /// Marks the first ACP replay chunk of a user message, including a steer.
-pub const USER_MESSAGE_START_META: &str = "io.github.pigitdev.agk/userMessageStart";
+pub const USER_MESSAGE_START_META: &str = "io.github.pigitdev.snout/userMessageStart";
 
 /// Session title metadata shared by the native terminal and ACP host.
-pub const SESSION_TITLE_META: &str = "io.github.pigitdev.agk/sessionTitle";
-pub const SESSION_TITLE_EVENT: &str = "_io.github.pigitdev.agk/session/title";
-pub const SESSION_COMPACT_REQUEST: &str = "_io.github.pigitdev.agk/session/compact";
+pub const SESSION_TITLE_META: &str = "io.github.pigitdev.snout/sessionTitle";
+pub const SESSION_TITLE_EVENT: &str = "_io.github.pigitdev.snout/session/title";
+pub const SESSION_COMPACT_REQUEST: &str = "_io.github.pigitdev.snout/session/compact";
 /// The session's goal, set with `/goal`, in a session's open result and in
 /// the answer to setting it: a string, absent when it has none.
-pub const SESSION_GOAL_META: &str = "agk/sessionGoal";
+pub const SESSION_GOAL_META: &str = "snout/sessionGoal";
 /// Who owns the session's goal, beside [`SESSION_GOAL_META`] (RFC-123):
 /// `"session"` while the session works it, or `{"plan": "<slug>"}` while a
 /// plan carries it.
-pub const SESSION_GOAL_OWNER_META: &str = "agk/sessionGoalOwner";
+pub const SESSION_GOAL_OWNER_META: &str = "snout/sessionGoalOwner";
 /// What `plan.write` wrote, on its result: `slug`, `title`, `tasks`,
 /// `groups`, `questions` and `revised` (RFC-123).
-pub const PLAN_WRITE_META: &str = "agk/planWrite";
+pub const PLAN_WRITE_META: &str = "snout/planWrite";
 
 /// What `goal.plan` did, on its result: the `reason` the goal needs a plan,
 /// and whether its plan branches from a `snapshot` of uncommitted work.
-pub const GOAL_PLAN_META: &str = "agk/goalPlan";
+pub const GOAL_PLAN_META: &str = "snout/goalPlan";
 /// A goal check, sent when the agent was about to stop: `sessionId`,
 /// `verdict` (`met`, `not_yet`, `stuck` or `unchecked`) and `reason`. When a
 /// plan carried the goal and ended, `plan` names it and `title` gives its
 /// title: `met` when it was done, `cleared` when it was stopped or deleted.
-pub const SESSION_GOAL_EVENT: &str = "_agk/session/goal";
+pub const SESSION_GOAL_EVENT: &str = "_snout/session/goal";
 
 pub fn session_title_preview(prompt: &str) -> Option<String> {
     const MAX_CHARS: usize = 60;

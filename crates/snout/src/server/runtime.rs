@@ -1,7 +1,7 @@
 //! The long-lived, multi-turn **agent runtime** (the `kitty` runtime — Layer 2 /
 //! pi's `pi-agent-core`).
 //!
-//! agenkit's [`AgentRun`](super::agent::AgentRun) is a *single-shot, flow-scoped*
+//! snout's [`AgentRun`](super::agent::AgentRun) is a *single-shot, flow-scoped*
 //! loop: typed `input → run → typed output`, inside one request. This module is
 //! the **conversational** counterpart: an [`AgentSession`] you `open` once and
 //! [`prompt`](AgentSession::prompt) over time, watching a typed [`AgentEvent`]
@@ -18,7 +18,7 @@
 //! ([`AgentLoop::run_turn`]) and the single-shot [`run_loop`](super::agent) drive
 //! the shared [`loop_core`](super::loop_core) (model call + tool dispatch),
 //! differing only in lifecycle and termination. A conversational turn opens its
-//! own trace run and emits the same `agk.trace` events + token usage as the
+//! own trace run and emits the same `snout.trace` events + token usage as the
 //! typed run (its observer wraps the shared `TraceObserver`), so conversational
 //! turns are metered too — alongside the [`AgentEvent`] firehose.
 
@@ -29,9 +29,9 @@ use tracing::Instrument as _;
 use crate::server::Principal;
 use futures::future::BoxFuture;
 use snout_core::{
-    AgenkitError, AgenkitResult, AgentThreadId, AgentWireEvent, ArtifactRef, Content, ContentPart,
-    CostEstimate, GoalVerdict, MediaGroupRef, Message, ModelRef, ProviderFailure, Redactor, Role,
-    RunId, SessionContextUsage, SessionUsage, StepId, StepKind, StepStatus, ThinkingLevel,
+    AgentThreadId, AgentWireEvent, ArtifactRef, Content, ContentPart, CostEstimate, GoalVerdict,
+    MediaGroupRef, Message, ModelRef, ProviderFailure, Redactor, Role, RunId, SessionContextUsage,
+    SessionUsage, SnoutError, SnoutResult, StepId, StepKind, StepStatus, ThinkingLevel,
     ThreadRetention, ToolCall, ToolDescriptor, ToolFileChange, TraceId, TurnUsage, Usage,
     WireArtifactOrigin, WireMediaMode, WireStopReason, events,
 };
@@ -39,7 +39,6 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use super::agenkit::{Agenkit, AgenkitInner};
 use super::artifact::{ArtifactDispatch, ArtifactEvents};
 use super::context::AiContext;
 use super::loop_core::{
@@ -48,6 +47,7 @@ use super::loop_core::{
 pub use super::loop_core::{ToolDecision, ToolEnded, ToolOutcome};
 use super::provider::{GenerateRequest, Provider, ProviderContext};
 use super::run::RunState;
+use super::snout::{Snout, SnoutInner};
 use super::thread::{AgentThreadHandle, ThreadOwner};
 
 /// How a [`prompt`](AgentSession::prompt) turn ended.
@@ -676,7 +676,7 @@ impl StepLog {
     /// together with all its results — and is stored as one unit where the
     /// store can ([`SessionStore::append_all`](super::session::SessionStore::append_all)),
     /// so resume never sees a half-open tool call.
-    async fn save(&self, produced: &[Message]) -> AgenkitResult<()> {
+    async fn save(&self, produced: &[Message]) -> SnoutResult<()> {
         // Drop any truly-empty message (no content parts, no tool calls, no
         // result linkage) — e.g. an empty completion — so resume doesn't replay a
         // contentless turn that some providers reject. A thinking-only or
@@ -798,7 +798,7 @@ pub(crate) struct Hooks {
 /// Checks the session's goal when the agent is about to stop, from the whole
 /// conversation so far. See [`AgentSessionBuilder::goal_check`].
 pub(crate) type GoalHook =
-    dyn for<'a> Fn(&'a [Message]) -> BoxFuture<'a, AgenkitResult<GoalCheck>> + Send + Sync;
+    dyn for<'a> Fn(&'a [Message]) -> BoxFuture<'a, SnoutResult<GoalCheck>> + Send + Sync;
 
 /// What a goal hook found.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -895,7 +895,7 @@ pub(crate) const CONTINUE_AFTER_COMPACTION: &str = "The conversation so far was 
 /// [`AgentEvent`]s, and returns where it stopped. [`AgentSession`] (L2) wraps it
 /// with a W7 session; [`AgentLoop`] is reusable on its own for tests / embedding.
 pub struct AgentLoop {
-    inner: Arc<AgenkitInner>,
+    inner: Arc<SnoutInner>,
     principal: Principal,
     config: AgentConfig,
     /// The session thread this loop runs inside, if any — capture provenance
@@ -907,7 +907,7 @@ pub struct AgentLoop {
 }
 
 impl AgentLoop {
-    pub(crate) fn new(inner: Arc<AgenkitInner>, principal: Principal, config: AgentConfig) -> Self {
+    pub(crate) fn new(inner: Arc<SnoutInner>, principal: Principal, config: AgentConfig) -> Self {
         Self {
             inner,
             principal,
@@ -933,7 +933,7 @@ impl AgentLoop {
     /// transcript is well-formed after every push `run_turn` makes (a steered
     /// prompt, an answer, a whole tool batch: the call and all its results), so
     /// whatever has been pushed can be saved and replays.
-    async fn save_steps(&self, messages: &[Message], saved: &mut usize) -> AgenkitResult<()> {
+    async fn save_steps(&self, messages: &[Message], saved: &mut usize) -> SnoutResult<()> {
         if let Some(steps) = &self.steps {
             steps.save(&messages[*saved..]).await?;
         }
@@ -942,12 +942,12 @@ impl AgentLoop {
     }
 
     /// The resolved model for this loop (config override, else runtime default).
-    fn model(&self) -> AgenkitResult<ModelRef> {
+    fn model(&self) -> SnoutResult<ModelRef> {
         self.config
             .model
             .clone()
             .or_else(|| self.inner.default_model.clone())
-            .ok_or_else(|| AgenkitError::config("agent runtime has no model"))
+            .ok_or_else(|| SnoutError::config("agent runtime has no model"))
     }
 
     /// Run one turn over `messages` (which must already include the new user
@@ -973,7 +973,7 @@ impl AgentLoop {
         messages: &mut Vec<Message>,
         events: &UnboundedSender<AgentEvent>,
         controls: &TurnControls,
-    ) -> AgenkitResult<(StopReason, ProviderContext, TurnCharge)> {
+    ) -> SnoutResult<(StopReason, ProviderContext, TurnCharge)> {
         let model = self.model()?;
         self.inner.check_model_allowed(&model)?;
         let metadata = self.inner.models.resolve(&model).await;
@@ -987,7 +987,7 @@ impl AgentLoop {
         events: &UnboundedSender<AgentEvent>,
         controls: &TurnControls,
         metadata: Option<&Arc<super::Model>>,
-    ) -> AgenkitResult<(StopReason, ProviderContext, TurnCharge)> {
+    ) -> SnoutResult<(StopReason, ProviderContext, TurnCharge)> {
         let model = self.model()?;
         self.inner.check_model_allowed(&model)?;
         // RFC-122 §4.1: an image-output model with no sink has nowhere to put
@@ -1006,7 +1006,7 @@ impl AgentLoop {
             .filter_map(|id| self.inner.tools.get(id).map(|t| t.descriptor()))
             .collect();
         if !tools.is_empty() && !provider.capabilities().tools {
-            return Err(AgenkitError::config(format!(
+            return Err(SnoutError::config(format!(
                 "provider `{}` does not support tool calling",
                 provider.id()
             )));
@@ -1027,7 +1027,7 @@ impl AgentLoop {
 
         // Open a trace run for this turn: mint correlation ids and an agent step
         // that parents the model/tool spans, so a conversational turn emits the
-        // same `agk.trace` events + token usage the single-shot loop does.
+        // same `snout.trace` events + token usage the single-shot loop does.
         let seq = self.inner.run_seq.fetch_add(1, Ordering::Relaxed);
         let run = RunState::new(
             self.inner.clone(),
@@ -1036,7 +1036,7 @@ impl AgentLoop {
             self.principal.clone(),
             None,
         );
-        // RFC-123 §4 — `agk.ai.turn`: the turn's model/tool spans hang
+        // RFC-123 §4 — `snout.ai.turn`: the turn's model/tool spans hang
         // from it and its token total lands on it at close.
         let turn_span = super::spans::turn_span(&run.run_id, &run.trace_id, &model);
         let agent_step = run.next_step_id();
@@ -1088,7 +1088,7 @@ impl AgentLoop {
         let mut saved = messages.len();
         // The model↔tool steps, with the agent step closed afterwards so the trace
         // run is balanced on every exit (idle / steered / max-steps / error).
-        let outcome: AgenkitResult<StopReason> = async {
+        let outcome: SnoutResult<StopReason> = async {
             // Whether the last step ran a tool batch, so steers queued meanwhile
             // are read before the next model call.
             let mut after_tools = false;
@@ -1149,7 +1149,7 @@ impl AgentLoop {
                 )
                 .await
                 {
-                    Err(AgenkitError::Cancelled) => return Ok(StopReason::Aborted),
+                    Err(SnoutError::Cancelled) => return Ok(StopReason::Aborted),
                     result => result?,
                 };
                 // RFC-122 §4.1 capture rule: inline model media goes through
@@ -1225,7 +1225,7 @@ impl AgentLoop {
                     .iter()
                     .any(|call| call.malformed_arguments().is_some());
                 if malformed && correcting_arguments {
-                    return Err(AgenkitError::provider_failure(
+                    return Err(SnoutError::provider_failure(
                         ProviderFailure::InvalidToolArguments,
                     ));
                 }
@@ -1300,7 +1300,7 @@ impl AgentLoop {
             Err(error) => {
                 if let Err(save) = self.save_steps(messages, &mut saved).await {
                     tracing::warn!(
-                        target: "agk.log",
+                        target: "snout.log",
                         error = %save,
                         "failed to save the steps of a failed turn",
                     );
@@ -1333,7 +1333,7 @@ impl AgentLoop {
 }
 
 /// The runtime's [`LoopObserver`]: emits the [`AgentEvent`] firehose for a turn
-/// **and** the `agk.trace` spans (by delegating to the wrapped
+/// **and** the `snout.trace` spans (by delegating to the wrapped
 /// [`TraceObserver`]), so a conversational turn is both observable live and
 /// metered like the typed run.
 struct RuntimeObserver<'a> {
@@ -1547,7 +1547,7 @@ impl ArtifactEvents for ChannelArtifactEvents {
 /// configured store's (the default is in-memory; see [`open`](AgentSessionBuilder::open)).
 #[derive(Clone)]
 pub struct AgentSession {
-    inner: Arc<AgenkitInner>,
+    inner: Arc<SnoutInner>,
     principal: Principal,
     config: AgentConfig,
     thread: AgentThreadHandle,
@@ -1572,10 +1572,10 @@ impl Drop for CompactionGuard<'_> {
 }
 
 impl AgentSession {
-    /// Begin building a session over `agenkit`'s runtime.
-    pub fn builder(agenkit: &Agenkit) -> AgentSessionBuilder {
+    /// Begin building a session over `snout`'s runtime.
+    pub fn builder(snout: &Snout) -> AgentSessionBuilder {
         AgentSessionBuilder {
-            inner: agenkit.inner.clone(),
+            inner: snout.inner.clone(),
             principal: Principal::anonymous(),
             config: AgentConfig::new(),
             agent_id: "kitty".to_string(),
@@ -1609,15 +1609,15 @@ impl AgentSession {
     }
 
     /// The full stored conversation (every turn, pre-compaction view).
-    pub async fn history(&self) -> AgenkitResult<Vec<Message>> {
+    pub async fn history(&self) -> SnoutResult<Vec<Message>> {
         self.thread.history().await
     }
 
     /// Fold older context into a checkpoint without adding a user turn.
-    pub async fn compact_context(&self) -> AgenkitResult<bool> {
+    pub async fn compact_context(&self) -> SnoutResult<bool> {
         self.busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| AgenkitError::config("a turn is already running on this session"))?;
+            .map_err(|_| SnoutError::config("a turn is already running on this session"))?;
         let _guard = CompactionGuard(&self.busy);
         self.controls.abort.0.send_replace(false);
         let model = self
@@ -1625,7 +1625,7 @@ impl AgentSession {
             .model
             .as_ref()
             .or(self.inner.default_model.as_ref())
-            .ok_or_else(|| AgenkitError::config("agent runtime has no model"))?;
+            .ok_or_else(|| SnoutError::config("agent runtime has no model"))?;
         self.inner.check_model_allowed(model)?;
         let provider = self.inner.providers.resolve(model)?;
         let metadata = self.inner.models.resolve(model).await;
@@ -1644,14 +1644,14 @@ impl AgentSession {
     /// can label the conversation) — see
     /// [`AgentThreadStore`](super::thread::AgentThreadStore::update_attributes)
     /// for the merge semantics and the reserved keys.
-    pub async fn update_attributes(&self, patch: serde_json::Value) -> AgenkitResult<()> {
+    pub async fn update_attributes(&self, patch: serde_json::Value) -> SnoutResult<()> {
         self.thread.update_attributes(patch).await
     }
 
     /// The durable usage provenance entries for this thread (this thread's own
     /// turns only — a fork reports its own usage, not the inherited prefix's).
     /// Empty if the backing store doesn't record provenance.
-    async fn usage_records(&self) -> AgenkitResult<Vec<UsageRecord>> {
+    async fn usage_records(&self) -> SnoutResult<Vec<UsageRecord>> {
         Ok(self
             .thread
             .state_changes()
@@ -1667,7 +1667,7 @@ impl AgentSession {
     /// Aggregate token [`Usage`] across this conversation's turns, summed from the
     /// durable usage provenance (P5). Zero if the backing store doesn't record
     /// provenance (e.g. a custom store that no-ops `append_state_change`).
-    pub async fn usage(&self) -> AgenkitResult<Usage> {
+    pub async fn usage(&self) -> SnoutResult<Usage> {
         Ok(self
             .usage_records()
             .await?
@@ -1679,19 +1679,19 @@ impl AgentSession {
     /// durable usage provenance (P5). `None` if no turn recorded a cost (no
     /// provenance, or no registry pricing for the model). Entries in a currency
     /// other than the first seen are skipped rather than summed as if fungible.
-    pub async fn cost(&self) -> AgenkitResult<Option<CostEstimate>> {
+    pub async fn cost(&self) -> SnoutResult<Option<CostEstimate>> {
         Ok(total_usage_cost(&self.usage_records().await?))
     }
 
     /// Capture the count of durable usage records while holding exclusive
     /// access to this thread, immediately before prompting it.
-    pub async fn usage_checkpoint(&self) -> AgenkitResult<usize> {
+    pub async fn usage_checkpoint(&self) -> SnoutResult<usize> {
         Ok(self.usage_records().await?.len())
     }
 
     /// Read cumulative usage from durable provenance and estimate the next
     /// request's input size from the current compacted history and config.
-    pub async fn usage_snapshot(&self) -> AgenkitResult<SessionUsage> {
+    pub async fn usage_snapshot(&self) -> SnoutResult<SessionUsage> {
         self.usage_snapshot_since(None).await
     }
 
@@ -1700,7 +1700,7 @@ impl AgentSession {
     pub async fn usage_snapshot_since(
         &self,
         checkpoint: Option<usize>,
-    ) -> AgenkitResult<SessionUsage> {
+    ) -> SnoutResult<SessionUsage> {
         let records = self.usage_records().await?;
         let cumulative = usage_breakdown(&records);
         let mut usage = SessionUsage {
@@ -1815,7 +1815,7 @@ impl AgentSession {
     /// Fork the conversation into an independent branch (a `/fork`): a new
     /// session over a forked thread that inherits the full history; the original
     /// is untouched. `None` if the store can't branch.
-    pub async fn fork(&self) -> AgenkitResult<Option<AgentSession>> {
+    pub async fn fork(&self) -> SnoutResult<Option<AgentSession>> {
         Ok(self
             .thread
             .fork()
@@ -1836,7 +1836,7 @@ impl AgentSession {
         &self,
         agent_id: impl Into<String>,
         config: AgentConfig,
-    ) -> AgenkitResult<Option<AgentSession>> {
+    ) -> SnoutResult<Option<AgentSession>> {
         let agent_id = agent_id.into();
         Ok(self
             .thread
@@ -1908,7 +1908,7 @@ impl AgentSession {
         content: Content,
         adapt_history: bool,
         events: &UnboundedSender<AgentEvent>,
-    ) -> AgenkitResult<StopReason> {
+    ) -> SnoutResult<StopReason> {
         // Seed the model context from the compacted history (W7) — already
         // `Vec<Message>` (full fidelity), so any persisted tool turns replay
         // verbatim — then append the new prompt.
@@ -1918,7 +1918,7 @@ impl AgentSession {
             .model
             .clone()
             .or_else(|| self.inner.default_model.clone())
-            .ok_or_else(|| AgenkitError::config("agent runtime has no model"))?;
+            .ok_or_else(|| SnoutError::config("agent runtime has no model"))?;
         self.inner.check_model_allowed(&model)?;
         let provider = self.inner.providers.resolve(&model)?;
         let metadata = self.inner.models.resolve(&model).await;
@@ -1926,7 +1926,7 @@ impl AgentSession {
             adapt_history && metadata.as_ref().and_then(|model| model.vision) == Some(false);
         if omit_historical_images {
             if content.parts.iter().any(|part| matches!(part, ContentPart::Media(media) if media.media_type.starts_with("image/"))) {
-                return Err(AgenkitError::config("the selected model does not accept image input"));
+                return Err(SnoutError::config("the selected model does not accept image input"));
             }
             replace_history_images(&mut messages);
         }
@@ -1975,7 +1975,7 @@ impl AgentSession {
                 .compact(&model, &provider, &cx, metadata.as_ref(), full, events)
                 .await
             {
-                Err(AgenkitError::Cancelled) => return Ok(StopReason::Aborted),
+                Err(SnoutError::Cancelled) => return Ok(StopReason::Aborted),
                 result => result?,
             };
             if !full || !compacted {
@@ -2030,7 +2030,7 @@ impl AgentSession {
             Ok(data) => {
                 if let Err(error) = self.thread.append_state_change(data).await {
                     tracing::warn!(
-                        target: "agk.log",
+                        target: "snout.log",
                         thread_id = self.thread.id().as_str(),
                         error = %error,
                         "failed to record usage provenance",
@@ -2038,7 +2038,7 @@ impl AgentSession {
                 }
             }
             Err(error) => tracing::warn!(
-                target: "agk.log",
+                target: "snout.log",
                 error = %error,
                 "failed to encode usage provenance",
             ),
@@ -2056,7 +2056,7 @@ impl AgentSession {
         metadata: Option<&Arc<super::Model>>,
         force: bool,
         events: &UnboundedSender<AgentEvent>,
-    ) -> AgenkitResult<bool> {
+    ) -> SnoutResult<bool> {
         let max_output = self.config.max_tokens.unwrap_or(1024);
         // Compaction runs after the turn closed its own trace run, so give it one.
         // Without this its model call is untraced and its tokens unrecorded — the
@@ -2119,7 +2119,7 @@ impl AgentSession {
 
 /// Builder for [`AgentSession`].
 pub struct AgentSessionBuilder {
-    inner: Arc<AgenkitInner>,
+    inner: Arc<SnoutInner>,
     principal: Principal,
     config: AgentConfig,
     agent_id: String,
@@ -2193,7 +2193,7 @@ impl AgentSessionBuilder {
     /// times a turn goes on: the hook decides, and an abort stops it.
     pub fn goal_check<F>(mut self, hook: F) -> Self
     where
-        F: for<'a> Fn(&'a [Message]) -> BoxFuture<'a, AgenkitResult<GoalCheck>>
+        F: for<'a> Fn(&'a [Message]) -> BoxFuture<'a, SnoutResult<GoalCheck>>
             + Send
             + Sync
             + 'static,
@@ -2251,9 +2251,9 @@ impl AgentSessionBuilder {
     /// `thread_store` is in-memory (process-local — resume works within the
     /// process, but the thread is lost on restart). For across-restart durability,
     /// build the runtime with a durable store, e.g.
-    /// `Agenkit::builder().thread_store(SessionThreadStore::new(Arc::new(
+    /// `Snout::builder().thread_store(SessionThreadStore::new(Arc::new(
     /// JsonlSessionStore::new(path))))`.
-    pub async fn open(self, id: Option<AgentThreadId>) -> AgenkitResult<AgentSession> {
+    pub async fn open(self, id: Option<AgentThreadId>) -> SnoutResult<AgentSession> {
         if let Some(id) = id {
             return self.open_existing(id).await;
         }
@@ -2278,9 +2278,9 @@ impl AgentSessionBuilder {
     /// Open an existing owned thread. An ID that is unknown, or owned by
     /// another principal, is a `not_found` error; the two answer the same, so
     /// the error doesn't reveal whether someone else's thread exists.
-    pub async fn open_existing(self, id: AgentThreadId) -> AgenkitResult<AgentSession> {
+    pub async fn open_existing(self, id: AgentThreadId) -> SnoutResult<AgentSession> {
         if self.parent.is_some() {
-            return Err(AgenkitError::config(
+            return Err(SnoutError::config(
                 "AgentSessionBuilder::parent cannot be combined with resuming an \
                  existing thread — the resumed thread's lineage is already recorded",
             ));
@@ -2288,7 +2288,7 @@ impl AgentSessionBuilder {
         let owner = ThreadOwner::from_principal(&self.principal);
         let owner_key = owner.key().map(str::to_owned);
         if self.inner.thread_store.load(&id, owner).await?.is_none() {
-            return Err(AgenkitError::not_found("agent thread not found"));
+            return Err(SnoutError::not_found("agent thread not found"));
         }
         Ok(self.attach_thread(id, owner_key))
     }
@@ -2319,15 +2319,15 @@ impl AgentSessionBuilder {
 mod tests {
     use super::*;
     use crate::server::{
-        Agenkit, AiTool, AiToolContext, BoxFuture, MemoryArtifactSink, MockProvider,
+        AiTool, AiToolContext, BoxFuture, MemoryArtifactSink, MockProvider, Snout,
     };
     use futures::StreamExt;
     use serde::{Deserialize, Serialize};
     use snout_core::{ModelRef, Role, ToolDescriptor as Td};
     use tokio::sync::mpsc::unbounded_channel;
 
-    fn chat(answer: &str) -> Agenkit {
-        Agenkit::builder()
+    fn chat(answer: &str) -> Snout {
+        Snout::builder()
             .provider(MockProvider::new("local").default_text(answer))
             .default_model(ModelRef::new("local/default"))
             .build()
@@ -2350,17 +2350,13 @@ mod tests {
         fn descriptor() -> Td {
             Td::new("echo", "Echo the input")
         }
-        fn call(
-            &self,
-            input: EchoIn,
-            _ctx: AiToolContext,
-        ) -> BoxFuture<'_, AgenkitResult<EchoOut>> {
+        fn call(&self, input: EchoIn, _ctx: AiToolContext) -> BoxFuture<'_, SnoutResult<EchoOut>> {
             Box::pin(async move { Ok(EchoOut { echoed: input.text }) })
         }
     }
 
-    fn runtime() -> Agenkit {
-        Agenkit::builder()
+    fn runtime() -> Snout {
+        Snout::builder()
             .provider(
                 MockProvider::new("local")
                     // First model call → a tool call; second → a plain answer.
@@ -2391,20 +2387,20 @@ mod tests {
                 &'a self,
                 request: GenerateRequest,
                 _cx: &'a ProviderContext,
-            ) -> crate::server::BoxFuture<'a, AgenkitResult<GenerateResponse>> {
+            ) -> crate::server::BoxFuture<'a, SnoutResult<GenerateResponse>> {
                 *self.last.lock().unwrap() = Some(request);
                 Box::pin(async { Ok(GenerateResponse::text("ok")) })
             }
         }
 
         let last = Arc::new(Mutex::new(None));
-        let agenkit = Agenkit::builder()
+        let snout = Snout::builder()
             .provider(Recorder { last: last.clone() })
             .default_model(ModelRef::new("local/default"))
             .build()
             .unwrap();
         let loop_ = AgentLoop::new(
-            agenkit.inner.clone(),
+            snout.inner.clone(),
             Principal::anonymous(),
             AgentConfig::new()
                 .thinking(ThinkingLevel::High)
@@ -2445,7 +2441,7 @@ mod tests {
             &self,
             _input: PaintIn,
             ctx: AiToolContext,
-        ) -> BoxFuture<'_, AgenkitResult<PaintOut>> {
+        ) -> BoxFuture<'_, SnoutResult<PaintOut>> {
             Box::pin(async move {
                 match ctx.artifacts() {
                     Ok(artifacts) => {
@@ -2470,8 +2466,8 @@ mod tests {
         }
     }
 
-    fn painting_runtime(sink: Option<MemoryArtifactSink>) -> Agenkit {
-        let mut builder = Agenkit::builder()
+    fn painting_runtime(sink: Option<MemoryArtifactSink>) -> Snout {
+        let mut builder = Snout::builder()
             .provider(
                 MockProvider::new("local")
                     .on_prompt_tool("paint", "paint", serde_json::json!({}))
@@ -2488,9 +2484,9 @@ mod tests {
     #[tokio::test]
     async fn tool_captures_stream_events_ride_the_turn_firehose() {
         let sink = MemoryArtifactSink::new();
-        let agenkit = painting_runtime(Some(sink.clone()));
+        let snout = painting_runtime(Some(sink.clone()));
         let loop_ = AgentLoop::new(
-            agenkit.inner.clone(),
+            snout.inner.clone(),
             Principal::anonymous(),
             AgentConfig::new().tools(["paint"]),
         );
@@ -2558,7 +2554,7 @@ mod tests {
             &'a self,
             _request: crate::server::GenerateRequest,
             _cx: &'a crate::server::ProviderContext,
-        ) -> BoxFuture<'a, AgenkitResult<crate::server::GenerateResponse>> {
+        ) -> BoxFuture<'a, SnoutResult<crate::server::GenerateResponse>> {
             Box::pin(async {
                 let mut response = crate::server::GenerateResponse::text("behold:");
                 response.content.parts.push(snout_core::ContentPart::Media(
@@ -2577,14 +2573,14 @@ mod tests {
     #[tokio::test]
     async fn model_media_is_captured_through_the_sink_and_persisted_as_a_ref() {
         let sink = MemoryArtifactSink::new();
-        let agenkit = Agenkit::builder()
+        let snout = Snout::builder()
             .provider(ImageModel)
             .default_model(ModelRef::new("local/default"))
             .artifact_sink(sink.clone())
             .build()
             .unwrap();
         let loop_ = AgentLoop::new(
-            agenkit.inner.clone(),
+            snout.inner.clone(),
             Principal::anonymous(),
             AgentConfig::new(),
         );
@@ -2633,13 +2629,13 @@ mod tests {
 
     #[tokio::test]
     async fn model_media_without_a_sink_fails_the_turn_loudly() {
-        let agenkit = Agenkit::builder()
+        let snout = Snout::builder()
             .provider(ImageModel)
             .default_model(ModelRef::new("local/default"))
             .build()
             .unwrap();
         let loop_ = AgentLoop::new(
-            agenkit.inner.clone(),
+            snout.inner.clone(),
             Principal::anonymous(),
             AgentConfig::new(),
         );
@@ -2668,20 +2664,20 @@ mod tests {
                 &'a self,
                 request: GenerateRequest,
                 _cx: &'a ProviderContext,
-            ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>> {
+            ) -> BoxFuture<'a, SnoutResult<GenerateResponse>> {
                 *self.last.lock().unwrap() = Some(request);
                 Box::pin(async { Ok(GenerateResponse::text("ok")) })
             }
         }
 
         let last = Arc::new(Mutex::new(None));
-        let agenkit = Agenkit::builder()
+        let snout = Snout::builder()
             .provider(Recorder { last: last.clone() })
             .default_model(ModelRef::new("local/default"))
             .build()
             .unwrap();
         let loop_ = AgentLoop::new(
-            agenkit.inner.clone(),
+            snout.inner.clone(),
             Principal::anonymous(),
             AgentConfig::new(),
         );
@@ -2722,9 +2718,9 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_sink_ctx_artifacts_errors_loudly_and_tools_can_degrade() {
-        let agenkit = painting_runtime(None);
+        let snout = painting_runtime(None);
         let loop_ = AgentLoop::new(
-            agenkit.inner.clone(),
+            snout.inner.clone(),
             Principal::anonymous(),
             AgentConfig::new().tools(["paint"]),
         );
@@ -2756,9 +2752,9 @@ mod tests {
 
     #[tokio::test]
     async fn run_turn_loops_through_a_tool_then_answers() {
-        let agenkit = runtime();
+        let snout = runtime();
         let loop_ = AgentLoop::new(
-            agenkit.inner.clone(),
+            snout.inner.clone(),
             Principal::anonymous(),
             AgentConfig::new().tools(["echo"]),
         );
@@ -2801,11 +2797,11 @@ mod tests {
             fn descriptor() -> Td {
                 Td::new("boom", "Always fails")
             }
-            fn call(&self, _i: EchoIn, _c: AiToolContext) -> BoxFuture<'_, AgenkitResult<EchoOut>> {
-                Box::pin(async move { Err(AgenkitError::internal("kaboom")) })
+            fn call(&self, _i: EchoIn, _c: AiToolContext) -> BoxFuture<'_, SnoutResult<EchoOut>> {
+                Box::pin(async move { Err(SnoutError::internal("kaboom")) })
             }
         }
-        let agenkit = Agenkit::builder()
+        let snout = Snout::builder()
             .provider(
                 MockProvider::new("local")
                     .on_prompt_tool("go", "boom", serde_json::json!({ "text": "x" }))
@@ -2816,7 +2812,7 @@ mod tests {
             .build()
             .unwrap();
         let loop_ = AgentLoop::new(
-            agenkit.inner.clone(),
+            snout.inner.clone(),
             Principal::anonymous(),
             AgentConfig::new().tools(["boom"]),
         );
@@ -2842,8 +2838,8 @@ mod tests {
 
     #[tokio::test]
     async fn session_prompt_streams_events_and_persists_the_turn() {
-        let agenkit = chat("hello back");
-        let session = AgentSession::builder(&agenkit).open(None).await.unwrap();
+        let snout = chat("hello back");
+        let session = AgentSession::builder(&snout).open(None).await.unwrap();
 
         let events: Vec<AgentEvent> = session.prompt("hi").collect().await;
         assert!(
@@ -3075,8 +3071,8 @@ mod tests {
 
     #[tokio::test]
     async fn session_prompt_streams_assistant_deltas_that_assemble_the_final_text() {
-        let agenkit = chat("hello streaming world");
-        let session = AgentSession::builder(&agenkit).open(None).await.unwrap();
+        let snout = chat("hello streaming world");
+        let session = AgentSession::builder(&snout).open(None).await.unwrap();
 
         let events: Vec<AgentEvent> = session.prompt("hi").collect().await;
 
@@ -3108,17 +3104,14 @@ mod tests {
 
     #[tokio::test]
     async fn session_resumes_by_thread_id() {
-        let agenkit = chat("ok");
+        let snout = chat("ok");
         let id = {
-            let s = AgentSession::builder(&agenkit).open(None).await.unwrap();
+            let s = AgentSession::builder(&snout).open(None).await.unwrap();
             let _ = s.prompt("remember this").collect::<Vec<_>>().await;
             s.id().clone()
         };
         // Reopen by id over the same store → the conversation resumes.
-        let resumed = AgentSession::builder(&agenkit)
-            .open(Some(id))
-            .await
-            .unwrap();
+        let resumed = AgentSession::builder(&snout).open(Some(id)).await.unwrap();
         let history = resumed.history().await.unwrap();
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].content.as_text(), "remember this");
@@ -3126,8 +3119,8 @@ mod tests {
 
     #[tokio::test]
     async fn session_forks_into_an_independent_branch() {
-        let agenkit = chat("done");
-        let session = AgentSession::builder(&agenkit).open(None).await.unwrap();
+        let snout = chat("done");
+        let session = AgentSession::builder(&snout).open(None).await.unwrap();
         let _ = session.prompt("first").collect::<Vec<_>>().await;
 
         let forked = session.fork().await.unwrap().expect("store can branch");
@@ -3143,9 +3136,9 @@ mod tests {
 
     #[tokio::test]
     async fn pre_set_abort_stops_the_turn_immediately() {
-        let agenkit = chat("won't run");
+        let snout = chat("won't run");
         let loop_ = AgentLoop::new(
-            agenkit.inner.clone(),
+            snout.inner.clone(),
             Principal::anonymous(),
             AgentConfig::new(),
         );
@@ -3176,7 +3169,7 @@ mod tests {
                 &'a self,
                 request: GenerateRequest,
                 _context: &'a ProviderContext,
-            ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>> {
+            ) -> BoxFuture<'a, SnoutResult<GenerateResponse>> {
                 Box::pin(async move {
                     if request
                         .messages
@@ -3192,12 +3185,12 @@ mod tests {
         }
 
         let started = Arc::new(Notify::new());
-        let agenkit = Agenkit::builder()
+        let snout = Snout::builder()
             .provider(PendingFirstCall(started.clone()))
             .default_model(ModelRef::new("local/default"))
             .build()
             .unwrap();
-        let session = AgentSession::builder(&agenkit).open(None).await.unwrap();
+        let session = AgentSession::builder(&snout).open(None).await.unwrap();
         let turn = session.prompt("interrupt me");
         tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
             .await
@@ -3233,9 +3226,9 @@ mod tests {
     #[tokio::test]
     async fn cancelling_a_pending_tool_gate_records_a_blocked_result() {
         let started = Arc::new(tokio::sync::Notify::new());
-        let agenkit = runtime();
+        let snout = runtime();
         let gate_started = started.clone();
-        let session = AgentSession::builder(&agenkit)
+        let session = AgentSession::builder(&snout)
             .config(AgentConfig::new().tools(["echo"]))
             .before_tool_call(move |_| {
                 gate_started.notify_one();
@@ -3283,13 +3276,13 @@ mod tests {
                 &self,
                 input: EchoIn,
                 _c: AiToolContext,
-            ) -> BoxFuture<'_, AgenkitResult<EchoOut>> {
+            ) -> BoxFuture<'_, SnoutResult<EchoOut>> {
                 self.0.lock().unwrap().push(format!("tool {}", input.text));
                 Box::pin(async move { Ok(EchoOut { echoed: input.text }) })
             }
         }
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let agenkit = Agenkit::builder()
+        let snout = Snout::builder()
             .provider(
                 MockProvider::new("local")
                     .on_prompt_tool("go", "logged", serde_json::json!({ "text": "second" }))
@@ -3302,7 +3295,7 @@ mod tests {
             .build()
             .unwrap();
         let heard = log.clone();
-        let session = AgentSession::builder(&agenkit)
+        let session = AgentSession::builder(&snout)
             .config(AgentConfig::new().tools(["logged"]))
             .after_tool_batch(move |ended| {
                 let heard = heard.clone();
@@ -3355,13 +3348,13 @@ mod tests {
                 &self,
                 input: EchoIn,
                 _c: AiToolContext,
-            ) -> BoxFuture<'_, AgenkitResult<EchoOut>> {
+            ) -> BoxFuture<'_, SnoutResult<EchoOut>> {
                 self.0.store(true, Ordering::Relaxed);
                 Box::pin(async move { Ok(EchoOut { echoed: input.text }) })
             }
         }
         let ran = Arc::new(AtomicBool::new(false));
-        let agenkit = Agenkit::builder()
+        let snout = Snout::builder()
             .provider(
                 MockProvider::new("local")
                     .on_prompt_tool("go", "recorder", serde_json::json!({ "text": "x" }))
@@ -3372,7 +3365,7 @@ mod tests {
             .build()
             .unwrap();
         let loop_ = AgentLoop::new(
-            agenkit.inner.clone(),
+            snout.inner.clone(),
             Principal::anonymous(),
             AgentConfig::new().tools(["recorder"]),
         );
@@ -3430,8 +3423,8 @@ mod tests {
 
     #[tokio::test]
     async fn steered_follow_up_continues_the_same_turn() {
-        let agenkit = chat("answer");
-        let session = AgentSession::builder(&agenkit).open(None).await.unwrap();
+        let snout = chat("answer");
+        let session = AgentSession::builder(&snout).open(None).await.unwrap();
         // Queue a follow-up *before* prompting: when the model answers the first
         // prompt and would go idle, the steered message continues the turn.
         session.steer("and another thing");
@@ -3445,10 +3438,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_goal_that_does_not_hold_yet_carries_the_turn_on() {
-        let agenkit = chat("answer");
+        let snout = chat("answer");
         let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = checks.clone();
-        let session = AgentSession::builder(&agenkit)
+        let session = AgentSession::builder(&snout)
             .goal_check(move |messages: &[Message]| {
                 let round = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let last = messages.last().map(|m| m.content.as_text());
@@ -3501,10 +3494,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_goal_check_that_fails_ends_the_turn() {
-        let agenkit = chat("answer");
-        let session = AgentSession::builder(&agenkit)
+        let snout = chat("answer");
+        let session = AgentSession::builder(&snout)
             .goal_check(|_: &[Message]| {
-                Box::pin(async { Err(AgenkitError::config("no checker model")) })
+                Box::pin(async { Err(SnoutError::config("no checker model")) })
             })
             .open(None)
             .await
@@ -3530,7 +3523,7 @@ mod tests {
         fn descriptor() -> Td {
             Td::new("steerer", "Steers the turn while it runs")
         }
-        fn call(&self, input: EchoIn, _c: AiToolContext) -> BoxFuture<'_, AgenkitResult<EchoOut>> {
+        fn call(&self, input: EchoIn, _c: AiToolContext) -> BoxFuture<'_, SnoutResult<EchoOut>> {
             if let Ok(mut queue) = self.controls.queue.lock() {
                 queue.push_back("also check b.rs".to_string());
                 queue.push_back("and c.rs".to_string());
@@ -3544,7 +3537,7 @@ mod tests {
 
     async fn steered_mid_batch(abort: bool) -> (StopReason, Vec<Message>, Vec<AgentEvent>) {
         let controls = TurnControls::default();
-        let agenkit = Agenkit::builder()
+        let snout = Snout::builder()
             .provider(
                 MockProvider::new("local")
                     .on_prompt_tool("go", "steerer", serde_json::json!({ "text": "a.rs" }))
@@ -3561,7 +3554,7 @@ mod tests {
             .build()
             .unwrap();
         let loop_ = AgentLoop::new(
-            agenkit.inner.clone(),
+            snout.inner.clone(),
             Principal::anonymous(),
             AgentConfig::new().tools(["steerer"]),
         );
@@ -3633,8 +3626,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_steer_that_continues_an_answered_turn_is_reported() {
-        let agenkit = chat("answer");
-        let session = AgentSession::builder(&agenkit).open(None).await.unwrap();
+        let snout = chat("answer");
+        let session = AgentSession::builder(&snout).open(None).await.unwrap();
         session.steer("and another thing");
         let events: Vec<AgentEvent> = session.prompt("first").collect().await;
         assert!(
@@ -3661,7 +3654,7 @@ mod tests {
             &'a self,
             request: crate::server::GenerateRequest,
             _cx: &'a crate::server::ProviderContext,
-        ) -> BoxFuture<'a, AgenkitResult<crate::server::GenerateResponse>> {
+        ) -> BoxFuture<'a, SnoutResult<crate::server::GenerateResponse>> {
             use crate::server::GenerateResponse;
             use snout_core::{Content, ContentPart, ToolCall};
             let compacting = request
@@ -3721,7 +3714,7 @@ mod tests {
         fn descriptor() -> Td {
             Td::new("loud", "Prints a lot")
         }
-        fn call(&self, input: EchoIn, _c: AiToolContext) -> BoxFuture<'_, AgenkitResult<EchoOut>> {
+        fn call(&self, input: EchoIn, _c: AiToolContext) -> BoxFuture<'_, SnoutResult<EchoOut>> {
             let echoed = format!("{} {}", input.text, "x".repeat(self.0));
             Box::pin(async move { Ok(EchoOut { echoed }) })
         }
@@ -3773,7 +3766,7 @@ mod tests {
     ) {
         let registry = fixture_registry(crate::server::Model::new(window, size, 1_000));
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let agenkit = Agenkit::builder()
+        let snout = Snout::builder()
             .model_registry(registry)
             .provider(Reader {
                 last: parts,
@@ -3783,7 +3776,7 @@ mod tests {
             .tool(Loud(chars))
             .build()
             .unwrap();
-        let session = AgentSession::builder(&agenkit)
+        let session = AgentSession::builder(&snout)
             .config(
                 AgentConfig::new()
                     .tools(["loud"])
@@ -3886,7 +3879,7 @@ mod tests {
     async fn a_prompt_larger_than_the_window_ends_context_full() {
         let registry = fixture_registry(crate::server::Model::new("local/too-small", 1_000, 100));
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let agenkit = Agenkit::builder()
+        let snout = Snout::builder()
             .model_registry(registry)
             .provider(Reader {
                 last: 1,
@@ -3895,7 +3888,7 @@ mod tests {
             .default_model(ModelRef::new("local/too-small"))
             .build()
             .unwrap();
-        let session = AgentSession::builder(&agenkit).open(None).await.unwrap();
+        let session = AgentSession::builder(&snout).open(None).await.unwrap();
         let events: Vec<AgentEvent> = session.prompt("y".repeat(8_000)).collect().await;
         // Nothing to fold, so the turn ends without a model call.
         assert!(
@@ -3919,7 +3912,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_model_nobody_sized_never_stops_for_context() {
-        let agenkit = Agenkit::builder()
+        let snout = Snout::builder()
             .provider(
                 MockProvider::new("local")
                     .on_prompt_tool(
@@ -3934,7 +3927,7 @@ mod tests {
             .build()
             .unwrap();
         let loop_ = AgentLoop::new(
-            agenkit.inner.clone(),
+            snout.inner.clone(),
             Principal::anonymous(),
             AgentConfig::new().tools(["echo"]),
         );
@@ -3953,8 +3946,8 @@ mod tests {
     async fn a_concurrent_prompt_is_rejected_not_run() {
         // current-thread runtime: the two prompt() calls run synchronously before
         // either spawned turn does, so the second sees the turn lock held.
-        let agenkit = chat("ok");
-        let session = AgentSession::builder(&agenkit).open(None).await.unwrap();
+        let snout = chat("ok");
+        let session = AgentSession::builder(&snout).open(None).await.unwrap();
         let a = session.prompt("A"); // claims the turn lock (sync), spawns the turn
         let b: Vec<AgentEvent> = session.prompt("B").collect().await; // rejected
         assert!(
@@ -3990,18 +3983,18 @@ mod tests {
                 &'a self,
                 _request: crate::server::GenerateRequest,
                 _cx: &'a crate::server::ProviderContext,
-            ) -> crate::server::BoxFuture<'a, AgenkitResult<crate::server::GenerateResponse>>
+            ) -> crate::server::BoxFuture<'a, SnoutResult<crate::server::GenerateResponse>>
             {
-                Box::pin(async { Err(snout_core::AgenkitError::internal("provider exploded")) })
+                Box::pin(async { Err(snout_core::SnoutError::internal("provider exploded")) })
             }
         }
 
-        let agenkit = Agenkit::builder()
+        let snout = Snout::builder()
             .provider(Broken)
             .default_model(ModelRef::new("local/default"))
             .build()
             .unwrap();
-        let session = AgentSession::builder(&agenkit).open(None).await.unwrap();
+        let session = AgentSession::builder(&snout).open(None).await.unwrap();
         let events: Vec<AgentEvent> = session.prompt("go").collect().await;
         assert!(
             matches!(events.last(), Some(AgentEvent::Failed { .. })),
@@ -4015,7 +4008,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_tool_using_turn_persists_the_full_transcript() {
-        let agenkit = Agenkit::builder()
+        let snout = Snout::builder()
             .provider(
                 MockProvider::new("local")
                     .on_prompt_tool("weather", "echo", serde_json::json!({ "text": "x" }))
@@ -4025,7 +4018,7 @@ mod tests {
             .tool(Echo)
             .build()
             .unwrap();
-        let session = AgentSession::builder(&agenkit)
+        let session = AgentSession::builder(&snout)
             .config(AgentConfig::new().tools(["echo"]))
             .open(None)
             .await
@@ -4061,7 +4054,7 @@ mod tests {
     }
     impl<F> crate::server::Provider for ToolThen<F>
     where
-        F: Fn() -> BoxFuture<'static, AgenkitResult<crate::server::GenerateResponse>>
+        F: Fn() -> BoxFuture<'static, SnoutResult<crate::server::GenerateResponse>>
             + Send
             + Sync
             + 'static,
@@ -4073,7 +4066,7 @@ mod tests {
             &'a self,
             _request: crate::server::GenerateRequest,
             _cx: &'a crate::server::ProviderContext,
-        ) -> BoxFuture<'a, AgenkitResult<crate::server::GenerateResponse>> {
+        ) -> BoxFuture<'a, SnoutResult<crate::server::GenerateResponse>> {
             match self.calls.fetch_add(1, Ordering::SeqCst) {
                 0 => Box::pin(async {
                     Ok(crate::server::GenerateResponse {
@@ -4093,14 +4086,14 @@ mod tests {
         }
     }
 
-    fn tool_then<F>(second: F) -> Agenkit
+    fn tool_then<F>(second: F) -> Snout
     where
-        F: Fn() -> BoxFuture<'static, AgenkitResult<crate::server::GenerateResponse>>
+        F: Fn() -> BoxFuture<'static, SnoutResult<crate::server::GenerateResponse>>
             + Send
             + Sync
             + 'static,
     {
-        Agenkit::builder()
+        Snout::builder()
             .provider(ToolThen {
                 calls: std::sync::atomic::AtomicUsize::new(0),
                 second,
@@ -4117,14 +4110,14 @@ mod tests {
         // history is read: the finished tool step is already stored.
         let started = Arc::new(tokio::sync::Notify::new());
         let notify = started.clone();
-        let agenkit = tool_then(move || {
+        let snout = tool_then(move || {
             let notify = notify.clone();
             Box::pin(async move {
                 notify.notify_one();
                 std::future::pending().await
             })
         });
-        let session = AgentSession::builder(&agenkit)
+        let session = AgentSession::builder(&snout)
             .config(AgentConfig::new().tools(["echo"]))
             .open(None)
             .await
@@ -4168,10 +4161,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_turn_keeps_the_steps_it_finished() {
-        let agenkit = tool_then(|| {
-            Box::pin(async { Err(snout_core::AgenkitError::internal("provider exploded")) })
+        let snout = tool_then(|| {
+            Box::pin(async { Err(snout_core::SnoutError::internal("provider exploded")) })
         });
-        let session = AgentSession::builder(&agenkit)
+        let session = AgentSession::builder(&snout)
             .config(AgentConfig::new().tools(["echo"]))
             .open(None)
             .await
@@ -4191,7 +4184,7 @@ mod tests {
         assert_eq!(history[2].content.as_text(), "{\"echoed\":\"x\"}");
 
         // A resumed session replays it and goes on.
-        let resumed = AgentSession::builder(&agenkit)
+        let resumed = AgentSession::builder(&snout)
             .config(AgentConfig::new().tools(["echo"]))
             .open(Some(session.id().clone()))
             .await
@@ -4207,7 +4200,7 @@ mod tests {
         // P4 end-to-end: persist a tool turn, reopen the session by id over the
         // same store, and confirm the resumed history replays the tool call +
         // result linkage — the agent remembers it used a tool.
-        let agenkit = Agenkit::builder()
+        let snout = Snout::builder()
             .provider(
                 MockProvider::new("local")
                     .on_prompt_tool("weather", "echo", serde_json::json!({ "text": "x" }))
@@ -4218,7 +4211,7 @@ mod tests {
             .build()
             .unwrap();
         let id = {
-            let s = AgentSession::builder(&agenkit)
+            let s = AgentSession::builder(&snout)
                 .config(AgentConfig::new().tools(["echo"]))
                 .open(None)
                 .await
@@ -4228,7 +4221,7 @@ mod tests {
         };
 
         // Reopen by id over the same (shared) store → the tool transcript replays.
-        let resumed = AgentSession::builder(&agenkit)
+        let resumed = AgentSession::builder(&snout)
             .config(AgentConfig::new().tools(["echo"]))
             .open(Some(id))
             .await
@@ -4248,7 +4241,7 @@ mod tests {
     async fn turn_usage_and_cost_are_recorded_as_provenance() {
         // P5: each turn writes a usage `StateChange`; `usage()`/`cost()` aggregate
         // them from the durable log (a registry model so cost is resolvable).
-        let agenkit = Agenkit::builder()
+        let snout = Snout::builder()
             .model_registry(priced_fixture("anthropic/claude-sonnet-4-6", 100000))
             .provider(
                 MockProvider::new("anthropic")
@@ -4258,7 +4251,7 @@ mod tests {
             .default_model(ModelRef::new("anthropic/claude-sonnet-4-6"))
             .build()
             .unwrap();
-        let session = AgentSession::builder(&agenkit).open(None).await.unwrap();
+        let session = AgentSession::builder(&snout).open(None).await.unwrap();
         let _ = session.prompt("first").collect::<Vec<_>>().await;
         let _ = session.prompt("second").collect::<Vec<_>>().await;
 
@@ -4282,7 +4275,7 @@ mod tests {
         // A fork inherits the parent's MESSAGES for replay, but usage()/cost()
         // report only this thread's OWN turns — so summing across the tree never
         // double-counts the shared prefix (review #5).
-        let agenkit = Agenkit::builder()
+        let snout = Snout::builder()
             .provider(
                 MockProvider::new("anthropic")
                     .default_text("hi")
@@ -4291,7 +4284,7 @@ mod tests {
             .default_model(ModelRef::new("anthropic/claude-sonnet-4-6"))
             .build()
             .unwrap();
-        let session = AgentSession::builder(&agenkit).open(None).await.unwrap();
+        let session = AgentSession::builder(&snout).open(None).await.unwrap();
         let _ = session.prompt("first").collect::<Vec<_>>().await; // parent: 1 turn
 
         let forked = session.fork().await.unwrap().expect("store can branch");
@@ -4318,7 +4311,7 @@ mod tests {
         // Two 40k-char turns overflow gpt-3.5-turbo's 16385-token window and reach
         // the four-message floor, so exactly one compaction fires.
         let huge = "y".repeat(40_000);
-        let agenkit = Agenkit::builder()
+        let snout = Snout::builder()
             .model_registry(priced_fixture("openai/gpt-3.5-turbo", 16385))
             .provider(
                 MockProvider::new("openai")
@@ -4328,7 +4321,7 @@ mod tests {
             .default_model(ModelRef::new("openai/gpt-3.5-turbo"))
             .build()
             .unwrap();
-        let session = AgentSession::builder(&agenkit).open(None).await.unwrap();
+        let session = AgentSession::builder(&snout).open(None).await.unwrap();
         let _ = session.prompt("first").collect::<Vec<_>>().await;
         let _ = session.prompt("second").collect::<Vec<_>>().await;
 
@@ -4350,7 +4343,7 @@ mod tests {
         assert_eq!(snapshot.compaction, use_per_call);
         assert!(snapshot.context.unwrap().size.is_some_and(|size| size > 0));
         assert_eq!(snapshot.cost, session.cost().await.unwrap());
-        let reopened = AgentSession::builder(&agenkit)
+        let reopened = AgentSession::builder(&snout)
             .open_existing(session.id().clone())
             .await
             .unwrap();
@@ -4387,13 +4380,13 @@ mod tests {
             16_000,
             4_000,
         ));
-        let agenkit = Agenkit::builder()
+        let snout = Snout::builder()
             .model_registry(registry)
             .provider(MockProvider::new("gateway").default_text("y".repeat(40_000)))
             .default_model(ModelRef::new("gateway/registered-small"))
             .build()
             .unwrap();
-        let session = AgentSession::builder(&agenkit).open(None).await.unwrap();
+        let session = AgentSession::builder(&snout).open(None).await.unwrap();
         let _ = session.prompt("first").collect::<Vec<_>>().await;
         let events: Vec<AgentEvent> = session.prompt("second").collect().await;
         assert!(
@@ -4409,7 +4402,7 @@ mod tests {
         // P5b §D10 knob: a tool's args + result carry a secret. Under
         // `RedactToolPayloads` the transcript STRUCTURE persists (so resume stays
         // coherent) but the secret never reaches disk.
-        let agenkit = Agenkit::builder()
+        let snout = Snout::builder()
             .provider(
                 MockProvider::new("local")
                     .on_prompt_tool("weather", "echo", serde_json::json!({ "text": "key-123" }))
@@ -4419,7 +4412,7 @@ mod tests {
             .tool(Echo)
             .build()
             .unwrap();
-        let session = AgentSession::builder(&agenkit)
+        let session = AgentSession::builder(&snout)
             .config(AgentConfig::new().tools(["echo"]))
             .capture_policy(CapturePolicy::RedactToolPayloads)
             .open(None)
@@ -4505,11 +4498,11 @@ mod tests {
     async fn spawned_session_starts_empty_but_records_its_parent() {
         // The delegation shape: a child session with its own fresh context and a
         // walkable edge back to the session that spawned it.
-        let agenkit = chat("child answer");
-        let parent = AgentSession::builder(&agenkit).open(None).await.unwrap();
+        let snout = chat("child answer");
+        let parent = AgentSession::builder(&snout).open(None).await.unwrap();
         let _ = parent.prompt("parent work").collect::<Vec<_>>().await;
 
-        let child = AgentSession::builder(&agenkit)
+        let child = AgentSession::builder(&snout)
             .agent_id("researcher")
             .parent(parent.id().clone())
             .open(None)
@@ -4525,7 +4518,7 @@ mod tests {
         assert_eq!(parent.history().await.unwrap().len(), 2);
 
         // The edge is recorded where the tree walk can see it.
-        let store = agenkit.inner.thread_store.clone();
+        let store = snout.inner.thread_store.clone();
         let listed = store.list(ThreadOwner::anonymous()).await.unwrap();
         let child_meta = listed.iter().find(|m| &m.id == child.id()).unwrap();
         assert_eq!(child_meta.parent.as_ref(), Some(parent.id()));
@@ -4534,13 +4527,13 @@ mod tests {
 
     #[tokio::test]
     async fn parent_on_a_resumed_session_is_an_error_not_a_silent_drop() {
-        let agenkit = chat("hi");
-        let existing = AgentSession::builder(&agenkit).open(None).await.unwrap();
-        let other = AgentSession::builder(&agenkit).open(None).await.unwrap();
+        let snout = chat("hi");
+        let existing = AgentSession::builder(&snout).open(None).await.unwrap();
+        let other = AgentSession::builder(&snout).open(None).await.unwrap();
 
         // Resuming a thread whose lineage is already fixed, while also asking for
         // a new parent, is contradictory — it must not silently pick one.
-        let opened = AgentSession::builder(&agenkit)
+        let opened = AgentSession::builder(&snout)
             .parent(other.id().clone())
             .open(Some(existing.id().clone()))
             .await;
@@ -4548,7 +4541,7 @@ mod tests {
         assert_eq!(err.kind(), "config");
 
         // Without the parent, the same resume works.
-        let resumed = AgentSession::builder(&agenkit)
+        let resumed = AgentSession::builder(&snout)
             .open(Some(existing.id().clone()))
             .await
             .unwrap();
@@ -4557,13 +4550,13 @@ mod tests {
 
     #[tokio::test]
     async fn open_with_an_unknown_id_is_not_found_and_creates_no_thread() {
-        let agenkit = chat("hi");
-        let store = agenkit.inner.thread_store.clone();
+        let snout = chat("hi");
+        let store = snout.inner.thread_store.clone();
         let before = store.list(ThreadOwner::anonymous()).await.unwrap().len();
 
         // A host that kept a thread id must not be handed a different, empty
         // conversation when that id is gone.
-        let opened = AgentSession::builder(&agenkit)
+        let opened = AgentSession::builder(&snout)
             .open(Some(AgentThreadId::new("th-missing")))
             .await;
         let err = opened.err().expect("an unknown id must not open a thread");
@@ -4576,14 +4569,14 @@ mod tests {
     #[tokio::test]
     async fn open_with_another_principals_id_is_not_found() {
         use crate::server::AuthUser;
-        let agenkit = chat("hi");
-        let alice = AgentSession::builder(&agenkit)
+        let snout = chat("hi");
+        let alice = AgentSession::builder(&snout)
             .principal(Principal::from_user(AuthUser::new("alice")))
             .open(None)
             .await
             .unwrap();
 
-        let opened = AgentSession::builder(&agenkit)
+        let opened = AgentSession::builder(&snout)
             .principal(Principal::from_user(AuthUser::new("bob")))
             .open(Some(alice.id().clone()))
             .await;
@@ -4594,8 +4587,8 @@ mod tests {
     #[tokio::test]
     async fn fork_as_carries_history_into_a_differently_configured_agent() {
         // The other delegation shape: inherited knowledge, own identity.
-        let agenkit = chat("ok");
-        let parent = AgentSession::builder(&agenkit)
+        let snout = chat("ok");
+        let parent = AgentSession::builder(&snout)
             .agent_id("planner")
             .config(AgentConfig::new().system("plan carefully").tools(["echo"]))
             .open(None)
@@ -4632,7 +4625,7 @@ mod tests {
         // A delegated child must run fail-closed. It inherits the parent's hook,
         // so without a way to swap it an autonomous child would be stuck with
         // the parent's (possibly interactive) gate.
-        let agenkit = Agenkit::builder()
+        let snout = Snout::builder()
             .provider(
                 MockProvider::new("local")
                     .on_prompt_tool("go", "echo", serde_json::json!({ "text": "hi" }))
@@ -4643,7 +4636,7 @@ mod tests {
             .build()
             .unwrap();
 
-        let parent = AgentSession::builder(&agenkit)
+        let parent = AgentSession::builder(&snout)
             .config(AgentConfig::new().tools(["echo"]))
             .before_tool_call(|_| Box::pin(async { ToolDecision::Proceed }))
             .open(None)

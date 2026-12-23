@@ -9,7 +9,7 @@ use snout_agent::{
     SessionArtifactLink, SessionCheckpoint, SessionClosure, SessionConfiguration, SessionEvent,
     SessionIdentity, SessionNote, SessionSourceRef, SessionStoreKind, SessionSummary,
 };
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 use snout_primitives::sha256_hex;
 
 use super::common::{
@@ -65,7 +65,7 @@ enum LocalMetadataRecord {
 }
 
 impl LocalJsonlSessionMetadataStore {
-    pub fn open(root: impl AsRef<Path>) -> AgenkitResult<Self> {
+    pub fn open(root: impl AsRef<Path>) -> SnoutResult<Self> {
         let root = root.as_ref();
         fs::create_dir_all(root).map_err(io_err)?;
         let root = fs::canonicalize(root).map_err(io_err)?;
@@ -74,7 +74,7 @@ impl LocalJsonlSessionMetadataStore {
             .file_type()
             .is_symlink()
         {
-            return Err(AgenkitError::tool_policy(format!(
+            return Err(SnoutError::tool_policy(format!(
                 "session metadata root `{}` is a symlink",
                 root.display()
             )));
@@ -94,7 +94,7 @@ impl LocalJsonlSessionMetadataStore {
         &self,
         identity: SessionIdentity,
         configuration: Option<SessionConfiguration>,
-    ) -> AgenkitResult<SessionIdentity> {
+    ) -> SnoutResult<SessionIdentity> {
         self.with_loaded_session_mut(&identity.thread_id, |_| {
             Ok((
                 identity.clone(),
@@ -106,7 +106,7 @@ impl LocalJsonlSessionMetadataStore {
         })
     }
 
-    fn load_session(&self, thread_id: &str) -> AgenkitResult<Option<StoredSession>> {
+    fn load_session(&self, thread_id: &str) -> SnoutResult<Option<StoredSession>> {
         let path = self.log_path(thread_id)?;
         self.load_session_path(&path)
     }
@@ -115,7 +115,7 @@ impl LocalJsonlSessionMetadataStore {
         &self,
         thread_id: &str,
         f: impl FnOnce(Option<&StoredSession>) -> T,
-    ) -> AgenkitResult<T> {
+    ) -> SnoutResult<T> {
         let _io_lock = self.io_lock.lock().map_err(lock_err)?;
         let mut sessions = self.sessions.lock().map_err(lock_err)?;
         let loaded = self.load_session(thread_id)?;
@@ -130,7 +130,7 @@ impl LocalJsonlSessionMetadataStore {
         Ok(f(sessions.get(thread_id)))
     }
 
-    fn load_all_sessions(&self) -> AgenkitResult<()> {
+    fn load_all_sessions(&self) -> SnoutResult<()> {
         let _io_lock = self.io_lock.lock().map_err(lock_err)?;
         let mut thread_ids = Vec::new();
         for entry in fs::read_dir(&self.root).map_err(io_err)? {
@@ -138,7 +138,7 @@ impl LocalJsonlSessionMetadataStore {
             let path = entry.path();
             let metadata = fs::symlink_metadata(&path).map_err(io_err)?;
             if metadata.file_type().is_symlink() {
-                return Err(AgenkitError::tool_policy(format!(
+                return Err(SnoutError::tool_policy(format!(
                     "session metadata log `{}` is a symlink",
                     path.display()
                 )));
@@ -172,8 +172,8 @@ impl LocalJsonlSessionMetadataStore {
     fn with_loaded_session_mut<T>(
         &self,
         thread_id: &str,
-        f: impl FnOnce(&mut StoredSession) -> AgenkitResult<(T, LocalMetadataRecord)>,
-    ) -> AgenkitResult<T> {
+        f: impl FnOnce(&mut StoredSession) -> SnoutResult<(T, LocalMetadataRecord)>,
+    ) -> SnoutResult<T> {
         let _io_lock = self.io_lock.lock().map_err(lock_err)?;
         let mut sessions = self.sessions.lock().map_err(lock_err)?;
         let loaded = self.load_session(thread_id)?.unwrap_or_default();
@@ -187,11 +187,11 @@ impl LocalJsonlSessionMetadataStore {
         Ok(value)
     }
 
-    fn append_record(&self, thread_id: &str, record: &LocalMetadataRecord) -> AgenkitResult<()> {
+    fn append_record(&self, thread_id: &str, record: &LocalMetadataRecord) -> SnoutResult<()> {
         let path = self.log_path(thread_id)?;
         match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(AgenkitError::tool_policy(format!(
+                return Err(SnoutError::tool_policy(format!(
                     "session metadata log `{}` is a symlink",
                     path.display()
                 )));
@@ -214,9 +214,9 @@ impl LocalJsonlSessionMetadataStore {
         Ok(())
     }
 
-    fn log_path(&self, thread_id: &str) -> AgenkitResult<PathBuf> {
+    fn log_path(&self, thread_id: &str) -> SnoutResult<PathBuf> {
         if thread_id.is_empty() {
-            return Err(AgenkitError::validation("empty session thread id"));
+            return Err(SnoutError::validation("empty session thread id"));
         }
         let stem = log_stem(thread_id);
         let path = self.root.join(format!("{stem}.jsonl"));
@@ -224,10 +224,10 @@ impl LocalJsonlSessionMetadataStore {
         Ok(path)
     }
 
-    fn load_session_path(&self, path: &Path) -> AgenkitResult<Option<StoredSession>> {
+    fn load_session_path(&self, path: &Path) -> SnoutResult<Option<StoredSession>> {
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(AgenkitError::tool_policy(format!(
+                return Err(SnoutError::tool_policy(format!(
                     "session metadata log `{}` is a symlink",
                     path.display()
                 )));
@@ -249,7 +249,7 @@ impl LocalJsonlSessionMetadataStore {
                 Ok(record) => record,
                 Err(_) if !ended_with_newline && index + 1 == lines.len() => break,
                 Err(err) => {
-                    return Err(AgenkitError::Json {
+                    return Err(SnoutError::Json {
                         message: format!(
                             "session metadata log `{}` line {} is corrupt: {err}",
                             path.display(),
@@ -420,7 +420,7 @@ impl SessionMetadataStore for LocalJsonlSessionMetadataStore {
                     note.id = format!("note-{}", session.notes.len().saturating_add(1));
                 }
                 if session.notes.iter().any(|existing| existing.id == note.id) {
-                    return Err(AgenkitError::validation(format!(
+                    return Err(SnoutError::validation(format!(
                         "session note `{}` already exists",
                         note.id
                     )));
@@ -689,7 +689,7 @@ fn ensure_thread_ref(thread_id: &str, refs: &mut Vec<SessionSourceRef>) {
     }
 }
 
-fn root_lock(root: &Path) -> AgenkitResult<Arc<Mutex<()>>> {
+fn root_lock(root: &Path) -> SnoutResult<Arc<Mutex<()>>> {
     static ROOT_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
 
     let locks = ROOT_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -716,10 +716,10 @@ fn is_safe_log_filename(stem: &str) -> bool {
     })
 }
 
-fn ensure_under_root(root: &Path, path: &Path) -> AgenkitResult<()> {
+fn ensure_under_root(root: &Path, path: &Path) -> SnoutResult<()> {
     let parent = path
         .parent()
-        .ok_or_else(|| AgenkitError::validation("session metadata path has no parent"))?;
+        .ok_or_else(|| SnoutError::validation("session metadata path has no parent"))?;
     let parent = if parent.exists() {
         fs::canonicalize(parent).map_err(io_err)?
     } else {
@@ -728,7 +728,7 @@ fn ensure_under_root(root: &Path, path: &Path) -> AgenkitResult<()> {
     if parent == root {
         Ok(())
     } else {
-        Err(AgenkitError::tool_policy(format!(
+        Err(SnoutError::tool_policy(format!(
             "session metadata path `{}` escapes `{}`",
             path.display(),
             root.display()
@@ -736,18 +736,18 @@ fn ensure_under_root(root: &Path, path: &Path) -> AgenkitResult<()> {
     }
 }
 
-fn io_err(err: std::io::Error) -> AgenkitError {
-    AgenkitError::internal(err.to_string())
+fn io_err(err: std::io::Error) -> SnoutError {
+    SnoutError::internal(err.to_string())
 }
 
-fn json_err(err: serde_json::Error) -> AgenkitError {
-    AgenkitError::Json {
+fn json_err(err: serde_json::Error) -> SnoutError {
+    SnoutError::Json {
         message: err.to_string(),
     }
 }
 
-fn lock_err<T>(_: std::sync::PoisonError<T>) -> AgenkitError {
-    AgenkitError::internal("session metadata store lock poisoned")
+fn lock_err<T>(_: std::sync::PoisonError<T>) -> SnoutError {
+    SnoutError::internal("session metadata store lock poisoned")
 }
 
 #[cfg(test)]

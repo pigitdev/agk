@@ -5,7 +5,7 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use snout::server::{AiTool, AiToolContext, BoxFuture};
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 
 use super::common::{MemoryEntryView, MemoryKind, MemoryPatch, MemoryRetention, MemoryRuntime};
 
@@ -21,7 +21,7 @@ impl MemoryUpdateTool {
         Self { runtime }
     }
 
-    pub async fn run(&self, input: MemoryUpdateInput) -> AgenkitResult<MemoryEntryView> {
+    pub async fn run(&self, input: MemoryUpdateInput) -> SnoutResult<MemoryEntryView> {
         let context = self
             .runtime
             .take_context(input.context_token.as_deref().unwrap_or(""))?;
@@ -32,7 +32,7 @@ impl MemoryUpdateTool {
             .filter(|entry| context.can_access(entry.scope, &entry.namespace))
             .is_some();
         if !accessible {
-            return Err(AgenkitError::not_found(format!(
+            return Err(SnoutError::not_found(format!(
                 "memory entry `{}` not found",
                 input.id
             )));
@@ -54,7 +54,7 @@ impl MemoryUpdateTool {
             .await?;
 
         tracing::info!(
-            target: "agk.log",
+            target: "snout.log",
             tool = MEMORY_UPDATE_TOOL_ID,
             id = %updated.id,
             scope = updated.scope.as_str(),
@@ -85,7 +85,7 @@ impl AiTool for MemoryUpdateTool {
         &self,
         input: Self::Input,
         _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { self.run(input).await })
     }
 }

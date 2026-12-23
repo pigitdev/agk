@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use nix::sys::signal::Signal;
 use snout::server::SecretString;
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::task::JoinHandle;
@@ -56,12 +56,12 @@ const CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// wired a stdio server runs with no network.
 ///
 /// [`NetworkCapability`]: crate::tools::mcp::config::NetworkCapability
-pub(crate) fn sandbox_for(config: &McpServerConfig, root: &Path) -> AgenkitResult<SandboxPolicy> {
+pub(crate) fn sandbox_for(config: &McpServerConfig, root: &Path) -> SnoutResult<SandboxPolicy> {
     let policy = SandboxPolicy::workspace(root.to_path_buf());
     if let Some(network) = &config.capabilities.network
         && (!network.allow_hosts.is_empty() || !network.deny_hosts.is_empty())
     {
-        return Err(AgenkitError::tool_policy(format!(
+        return Err(SnoutError::tool_policy(format!(
             "stdio mcp server `{}` declares a network host allow/deny list, which the \
              stdio sandbox cannot enforce (seccomp gates INET on/off but cannot filter \
              hosts, and no egress proxy is wired for the stdio transport in v1); refusing \
@@ -145,17 +145,17 @@ pub(crate) fn spawn_stdio_server(
     root: &Path,
     default_path: &str,
     secrets: &BTreeMap<String, SecretString>,
-) -> AgenkitResult<SpawnedStdio> {
+) -> SnoutResult<SpawnedStdio> {
     let McpTransportConfig::Stdio {
         command, args, cwd, ..
     } = &config.transport
     else {
-        return Err(AgenkitError::config(
+        return Err(SnoutError::config(
             "spawn_stdio_server called with a non-stdio transport",
         ));
     };
     if command.trim().is_empty() {
-        return Err(AgenkitError::validation(
+        return Err(SnoutError::validation(
             "mcp stdio server command must not be empty",
         ));
     }
@@ -187,25 +187,25 @@ pub(crate) fn spawn_stdio_server(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = cmd.spawn().map_err(|err| {
-        AgenkitError::config(format!("spawn mcp server `{}`: {err}", config.name))
-    })?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| SnoutError::config(format!("spawn mcp server `{}`: {err}", config.name)))?;
     let pid = child
         .id()
-        .ok_or_else(|| AgenkitError::internal("mcp server exited before registration"))?;
+        .ok_or_else(|| SnoutError::internal("mcp server exited before registration"))?;
 
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| AgenkitError::internal("mcp server stdout was not piped"))?;
+        .ok_or_else(|| SnoutError::internal("mcp server stdout was not piped"))?;
     let stdin = child
         .stdin
         .take()
-        .ok_or_else(|| AgenkitError::internal("mcp server stdin was not piped"))?;
+        .ok_or_else(|| SnoutError::internal("mcp server stdin was not piped"))?;
     let stderr_pipe = child
         .stderr
         .take()
-        .ok_or_else(|| AgenkitError::internal("mcp server stderr was not piped"))?;
+        .ok_or_else(|| SnoutError::internal("mcp server stderr was not piped"))?;
 
     let sink = Arc::new(Mutex::new(StderrSink {
         buf: Vec::new(),
@@ -250,7 +250,7 @@ where
                 }
             }
         }
-        tracing::debug!(target: "agk.log", server = server.as_str(), "mcp server stderr closed");
+        tracing::debug!(target: "snout.log", server = server.as_str(), "mcp server stderr closed");
     })
 }
 
@@ -289,11 +289,11 @@ impl StdioChild {
     /// failure, protocol-version rejection, discovery error) calls this *before*
     /// returning, so the child is reaped synchronously rather than being left as a
     /// zombie for a best-effort background reaper (H5).
-    pub(crate) async fn shutdown(&mut self) -> AgenkitResult<()> {
+    pub(crate) async fn shutdown(&mut self) -> SnoutResult<()> {
         if let Some(mut child) = self.child.take() {
             shutdown_child(&mut child, Some(self.pid), CLOSE_GRACE)
                 .await
-                .map_err(|err| AgenkitError::internal(format!("reap mcp server: {err}")))?;
+                .map_err(|err| SnoutError::internal(format!("reap mcp server: {err}")))?;
         }
         self.stderr.abort();
         Ok(())

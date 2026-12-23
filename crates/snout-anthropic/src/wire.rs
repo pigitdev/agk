@@ -1,4 +1,4 @@
-//! Anthropic Messages API wire types and the mapping to/from Agenkit's neutral
+//! Anthropic Messages API wire types and the mapping to/from Snout's neutral
 //! request/response.
 //!
 //! The Messages API differs from OpenAI Chat Completions in three ways this
@@ -18,8 +18,8 @@
 use serde::{Deserialize, Serialize, Serializer};
 use snout::server::{FinishReason, GenerateRequest, GenerateResponse};
 use snout_core::{
-    AgenkitError, AgenkitResult, Content, ContentPart, Message, ProviderFailure, Role,
-    ThinkingLevel, ToolCall, ToolDescriptor, ToolNameMap, Usage,
+    Content, ContentPart, Message, ProviderFailure, Role, SnoutError, SnoutResult, ThinkingLevel,
+    ToolCall, ToolDescriptor, ToolNameMap, Usage,
 };
 
 use crate::PromptCaching;
@@ -184,12 +184,12 @@ impl MessagesRequest {
     /// — see [`GenerateRequest::ensure_media_support`] — instead of silently
     /// dropping an attachment.
     #[cfg(test)]
-    pub(crate) fn from_agenkit(
+    pub(crate) fn from_snout(
         request: &GenerateRequest,
         stream: bool,
         default_max_tokens: u32,
-    ) -> AgenkitResult<Self> {
-        Self::from_agenkit_with_binding(
+    ) -> SnoutResult<Self> {
+        Self::from_snout_with_binding(
             request,
             stream,
             default_max_tokens,
@@ -198,13 +198,13 @@ impl MessagesRequest {
         )
     }
 
-    pub(crate) fn from_agenkit_with_binding(
+    pub(crate) fn from_snout_with_binding(
         request: &GenerateRequest,
         stream: bool,
         default_max_tokens: u32,
         binding: Option<crate::PrefixMismatch>,
         refused: Refused,
-    ) -> AgenkitResult<Self> {
+    ) -> SnoutResult<Self> {
         request.ensure_media_support()?;
         request.ensure_tool_support()?;
         // The Messages API has no system role: hoist `request.system` plus any
@@ -875,7 +875,7 @@ pub(crate) enum ResponseBlock {
 }
 
 impl MessagesResponse {
-    pub(crate) fn into_agenkit(self, names: &ToolNameMap) -> GenerateResponse {
+    pub(crate) fn into_snout(self, names: &ToolNameMap) -> GenerateResponse {
         let mut text = String::new();
         let mut tool_calls = Vec::new();
         let mut structured: Option<serde_json::Value> = None;
@@ -997,10 +997,10 @@ pub(crate) struct StopDetails {
 /// The error for a refused response. A safety classifier stopped the model
 /// (the 5 generation, Fable and Mythos have them), so whatever came before is
 /// not an answer, and an empty one would read as the model's.
-pub(crate) fn refusal(details: Option<&StopDetails>) -> AgenkitError {
+pub(crate) fn refusal(details: Option<&StopDetails>) -> SnoutError {
     let category = details.and_then(|d| d.category.as_deref());
     let explanation = details.and_then(|d| d.explanation.as_deref());
-    AgenkitError::classified_provider(
+    SnoutError::classified_provider(
         ProviderFailure::Refused,
         match (category, explanation) {
             (Some(c), Some(e)) => format!("the model refused the request ({c}): {e}"),
@@ -1144,7 +1144,7 @@ mod tests {
             ],
             ..GenerateRequest::default()
         };
-        let wire = MessagesRequest::from_agenkit(&request, false, 4096).unwrap();
+        let wire = MessagesRequest::from_snout(&request, false, 4096).unwrap();
         assert_eq!(
             wire.system.as_ref().map(|s| s.text.as_str()),
             Some("be brief\nalso be kind")
@@ -1174,7 +1174,7 @@ mod tests {
             json_schema: Some(serde_json::json!({"type": "object", "properties": {}})),
             ..GenerateRequest::default()
         };
-        let wire = MessagesRequest::from_agenkit(&request, false, 4096).unwrap();
+        let wire = MessagesRequest::from_snout(&request, false, 4096).unwrap();
         let value = to_value(&wire);
         assert!(value.get("tool_choice").is_none() || value["tool_choice"].is_null());
         assert!(
@@ -1213,7 +1213,7 @@ mod tests {
             )],
             ..GenerateRequest::default()
         };
-        let value = to_value(&MessagesRequest::from_agenkit(&request, false, 4096).unwrap());
+        let value = to_value(&MessagesRequest::from_snout(&request, false, 4096).unwrap());
         let content = &value["messages"][0]["content"];
         assert_eq!(content[0]["type"], "text");
         assert_eq!(content[0]["text"], "describe this");
@@ -1236,7 +1236,7 @@ mod tests {
             "metadata".to_string(),
             serde_json::json!({"user_id": "u-1"}),
         );
-        let value = to_value(&MessagesRequest::from_agenkit(&request, false, 4096).unwrap());
+        let value = to_value(&MessagesRequest::from_snout(&request, false, 4096).unwrap());
         assert_eq!(value["metadata"]["user_id"], "u-1");
         // Typed fields are unaffected.
         assert_eq!(value["max_tokens"], 4096);
@@ -1251,7 +1251,7 @@ mod tests {
             json_schema: Some(serde_json::json!({"type": "object", "properties": {}})),
             ..GenerateRequest::default()
         };
-        let value = to_value(&MessagesRequest::from_agenkit(&request, false, 4096).unwrap());
+        let value = to_value(&MessagesRequest::from_snout(&request, false, 4096).unwrap());
         assert_eq!(value["tool_choice"]["type"], "tool");
         assert_eq!(value["tool_choice"]["name"], STRUCTURED_TOOL_NAME);
         assert_eq!(value["tools"][0]["name"], STRUCTURED_TOOL_NAME);
@@ -1266,7 +1266,7 @@ mod tests {
             json_schema: Some(serde_json::json!({"type": "object"})),
             ..GenerateRequest::default()
         };
-        let wire = MessagesRequest::from_agenkit(&request, false, 4096).unwrap();
+        let wire = MessagesRequest::from_snout(&request, false, 4096).unwrap();
         let value = to_value(&wire);
         assert!(value.get("tool_choice").is_none() || value["tool_choice"].is_null());
         assert_eq!(value["tools"][0]["name"], "search");
@@ -1297,7 +1297,7 @@ mod tests {
             "type": "object",
             "properties": {"rank": {"type": "integer", "format": "uint32", "minimum": 0.0}}
         }));
-        let wire = MessagesRequest::from_agenkit(&request, false, 4096).unwrap();
+        let wire = MessagesRequest::from_snout(&request, false, 4096).unwrap();
         let value = to_value(&wire);
         assert_eq!(value["output_config"]["effort"], "high");
         assert_eq!(
@@ -1327,7 +1327,7 @@ mod tests {
             json_schema: Some(serde_json::json!({"type": "object", "properties": {}})),
             ..GenerateRequest::default()
         };
-        let wire = MessagesRequest::from_agenkit(&request, false, 4096).unwrap();
+        let wire = MessagesRequest::from_snout(&request, false, 4096).unwrap();
         let value = to_value(&wire);
         assert_eq!(value["tools"][0]["name"], "search");
         assert_eq!(value["tools"].as_array().unwrap().len(), 1);
@@ -1346,7 +1346,7 @@ mod tests {
             "output_config".to_string(),
             serde_json::json!({"effort": "low"}),
         );
-        let wire = MessagesRequest::from_agenkit(&request, false, 4096).unwrap();
+        let wire = MessagesRequest::from_snout(&request, false, 4096).unwrap();
         let body = serde_json::to_string(&wire).unwrap();
         assert_eq!(body.matches("\"output_config\"").count(), 1);
         let value = to_value(&wire);
@@ -1373,7 +1373,7 @@ mod tests {
                 json_schema: Some(serde_json::json!({"type": "object"})),
                 ..GenerateRequest::default()
             };
-            let wire = MessagesRequest::from_agenkit(&request, false, 4096).unwrap();
+            let wire = MessagesRequest::from_snout(&request, false, 4096).unwrap();
             let body = to_value(&wire);
             assert_eq!(
                 body["output_config"]["format"]["type"] == "json_schema",
@@ -1395,7 +1395,7 @@ mod tests {
             ],
             ..GenerateRequest::default()
         };
-        let value = to_value(&MessagesRequest::from_agenkit(&request, false, 4096).unwrap());
+        let value = to_value(&MessagesRequest::from_snout(&request, false, 4096).unwrap());
         let names: Vec<&str> = value["tools"]
             .as_array()
             .unwrap()
@@ -1421,7 +1421,7 @@ mod tests {
             }],
             ..GenerateRequest::default()
         };
-        let value = to_value(&MessagesRequest::from_agenkit(&request, false, 4096).unwrap());
+        let value = to_value(&MessagesRequest::from_snout(&request, false, 4096).unwrap());
         let messages = value["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 1, "the turn must not be dropped");
         assert_eq!(messages[0]["role"], "user");
@@ -1454,7 +1454,7 @@ mod tests {
             ],
             ..GenerateRequest::default()
         };
-        let value = to_value(&MessagesRequest::from_agenkit(&request, false, 4096).unwrap());
+        let value = to_value(&MessagesRequest::from_snout(&request, false, 4096).unwrap());
         let messages = value["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[1]["role"], "assistant");
@@ -1474,7 +1474,7 @@ mod tests {
             "usage": {"input_tokens": 5, "output_tokens": 3}
         }))
         .unwrap();
-        let mapped = resp.into_agenkit(&names);
+        let mapped = resp.into_snout(&names);
         assert_eq!(mapped.tool_calls.len(), 1);
         assert_eq!(mapped.tool_calls[0].tool_id, "weather.lookup");
 
@@ -1484,7 +1484,7 @@ mod tests {
             "stop_reason": "tool_use"
         }))
         .unwrap();
-        let mapped = resp.into_agenkit(&ToolNameMap::default());
+        let mapped = resp.into_snout(&ToolNameMap::default());
         assert!(mapped.tool_calls.is_empty());
         assert_eq!(
             mapped.structured_value(),
@@ -1495,7 +1495,7 @@ mod tests {
     #[test]
     fn an_adaptive_model_gets_adaptive_thinking_and_an_effort() {
         let value = to_value(
-            &MessagesRequest::from_agenkit(
+            &MessagesRequest::from_snout(
                 &thinking_request("anthropic/claude-opus-4-8", ThinkingLevel::High),
                 false,
                 4096,
@@ -1521,7 +1521,7 @@ mod tests {
             ..Refused::default()
         };
         let value = to_value(
-            &MessagesRequest::from_agenkit_with_binding(&request, false, 4096, None, refused)
+            &MessagesRequest::from_snout_with_binding(&request, false, 4096, None, refused)
                 .unwrap(),
         );
         assert_eq!(value["thinking"], serde_json::json!({"type": "adaptive"}));
@@ -1531,7 +1531,7 @@ mod tests {
     #[test]
     fn a_refusal_names_the_part_to_leave_out_once() {
         let request = thinking_request("anthropic/claude-opus-4-5", ThinkingLevel::High);
-        let wire = MessagesRequest::from_agenkit(&request, false, 4096).unwrap();
+        let wire = MessagesRequest::from_snout(&request, false, 4096).unwrap();
         // Unknown to the model list: asked adaptively first.
         assert_eq!(wire.thinking.as_ref().unwrap().kind, "adaptive");
         let refused = wire
@@ -1541,8 +1541,8 @@ mod tests {
             )
             .unwrap();
         assert!(refused.adaptive);
-        let wire = MessagesRequest::from_agenkit_with_binding(&request, false, 4096, None, refused)
-            .unwrap();
+        let wire =
+            MessagesRequest::from_snout_with_binding(&request, false, 4096, None, refused).unwrap();
         let value = to_value(&wire);
         assert_eq!(value["thinking"]["type"], "enabled");
         assert_eq!(value["thinking"]["budget_tokens"], 1_024);
@@ -1556,7 +1556,7 @@ mod tests {
         assert_eq!(wire.adapt(refused, "messages: roles must alternate"), None);
 
         let effort = thinking_request("anthropic/claude-sonnet-4-5", ThinkingLevel::High);
-        let wire = MessagesRequest::from_agenkit(&effort, false, 4096).unwrap();
+        let wire = MessagesRequest::from_snout(&effort, false, 4096).unwrap();
         let refused = wire
             .adapt(
                 Refused::default(),
@@ -1565,8 +1565,7 @@ mod tests {
             .unwrap();
         assert!(refused.effort && !refused.adaptive);
         let value = to_value(
-            &MessagesRequest::from_agenkit_with_binding(&effort, false, 4096, None, refused)
-                .unwrap(),
+            &MessagesRequest::from_snout_with_binding(&effort, false, 4096, None, refused).unwrap(),
         );
         assert!(value.get("output_config").is_none());
     }
@@ -1578,7 +1577,7 @@ mod tests {
         let mut request = thinking_request("anthropic/claude-opus-5", ThinkingLevel::Off);
         request.model_info = structured_model(&request.model, true);
         request.json_schema = Some(serde_json::json!({"type": "object"}));
-        let wire = MessagesRequest::from_agenkit(&request, false, 4096).unwrap();
+        let wire = MessagesRequest::from_snout(&request, false, 4096).unwrap();
         let value = to_value(&wire);
         assert!(value.get("thinking").is_none());
         assert!(value["output_config"].get("effort").is_none());
@@ -1593,7 +1592,7 @@ mod tests {
             "type": "object",
             "additionalProperties": {"type": "string"}
         }));
-        let wire = MessagesRequest::from_agenkit(&request, false, 4096).unwrap();
+        let wire = MessagesRequest::from_snout(&request, false, 4096).unwrap();
         let value = to_value(&wire);
         assert!(value.get("output_config").is_none());
         assert!(value.get("tool_choice").is_none());
@@ -1603,7 +1602,7 @@ mod tests {
         // forced tool.
         let mut request = thinking_request("anthropic/claude-opus-4-1", ThinkingLevel::Off);
         request.json_schema = Some(serde_json::json!({"type": "object"}));
-        let value = to_value(&MessagesRequest::from_agenkit(&request, false, 4096).unwrap());
+        let value = to_value(&MessagesRequest::from_snout(&request, false, 4096).unwrap());
         assert_eq!(value["tool_choice"]["name"], STRUCTURED_TOOL_NAME);
         assert_eq!(value["max_tokens"], 4096);
     }
@@ -1615,10 +1614,10 @@ mod tests {
             "output_config".to_string(),
             serde_json::json!({"effort": "xhigh"}),
         );
-        let value = to_value(&MessagesRequest::from_agenkit(&request, false, 4096).unwrap());
+        let value = to_value(&MessagesRequest::from_snout(&request, false, 4096).unwrap());
         // Only the caller's object reaches the wire, not a second key.
         let body =
-            serde_json::to_string(&MessagesRequest::from_agenkit(&request, false, 4096).unwrap())
+            serde_json::to_string(&MessagesRequest::from_snout(&request, false, 4096).unwrap())
                 .unwrap();
         assert_eq!(body.matches("\"output_config\"").count(), 1);
         assert_eq!(value["output_config"]["effort"], "xhigh");
@@ -1663,7 +1662,7 @@ mod tests {
 
     fn cached(request: &GenerateRequest, caching: PromptCaching) -> serde_json::Value {
         to_value(
-            &MessagesRequest::from_agenkit(request, false, 4096)
+            &MessagesRequest::from_snout(request, false, 4096)
                 .unwrap()
                 .with_cache(caching),
         )

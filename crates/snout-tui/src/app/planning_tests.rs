@@ -205,7 +205,7 @@ fn starting_a_larger_draft_hands_its_goal_to_the_plan() {
 }
 
 #[test]
-fn planning_that_agk_refuses_says_why_and_the_lamp_goes_out() {
+fn planning_that_snout_refuses_says_why_and_the_lamp_goes_out() {
     let dir = tempfile::tempdir().expect("a temporary folder");
     let mut app = app_in(dir.path());
     if let Some(client) = app.client.as_mut() {

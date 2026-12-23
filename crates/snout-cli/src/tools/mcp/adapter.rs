@@ -3,7 +3,7 @@
 //! The adapter is the bridge from a discovered remote tool to the registry. It
 //! is **dynamic** — its id and input schema are known only at runtime — so it
 //! implements the erased [`DynTool`] directly (rather than the typed [`AiTool`])
-//! and is registered through [`AgenkitBuilder::tool_dyn`]. The adapter owns its
+//! and is registered through [`SnoutBuilder::tool_dyn`]. The adapter owns its
 //! id for as long as it is registered.
 //!
 //! Behaviour:
@@ -26,14 +26,14 @@
 //!   **redacted** with the resolved principal's own secret values before it
 //!   crosses to the model or the trace (D9).
 //!
-//! [`AgenkitBuilder::tool_dyn`]: snout::server::AgenkitBuilder::tool_dyn
+//! [`SnoutBuilder::tool_dyn`]: snout::server::SnoutBuilder::tool_dyn
 //! [`AiTool`]: snout::server::AiTool
 
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use snout::server::{AiToolContext, BoxFuture, DynTool, Principal, SecretString};
-use snout_core::{AgenkitError, AgenkitResult, SchemaRef, ToolDescriptor};
+use snout_core::{SchemaRef, SnoutError, SnoutResult, ToolDescriptor};
 
 use crate::policy::ToolMode;
 
@@ -100,7 +100,7 @@ impl McpToolAdapter {
         mode: ToolMode,
         pins: Arc<PinStore>,
         observer: Arc<McpObserver>,
-    ) -> AgenkitResult<Self> {
+    ) -> SnoutResult<Self> {
         let id = id.into();
         validate_object_schema(&id, &tool.input_schema)?;
         Ok(Self {
@@ -135,7 +135,7 @@ impl McpToolAdapter {
     /// Brackets the call with framework events + audit (Phase 7): a `ToolStarted`
     /// up front, then `ToolCompleted` on success, `ToolBlocked` on a policy
     /// refusal (`tool_policy`), or `ToolFailed` on any other error.
-    pub async fn invoke(&self, args: Value, principal: &Principal) -> AgenkitResult<Value> {
+    pub async fn invoke(&self, args: Value, principal: &Principal) -> SnoutResult<Value> {
         self.invoke_call(args, principal, None).await
     }
 
@@ -144,7 +144,7 @@ impl McpToolAdapter {
         args: Value,
         principal: &Principal,
         call_id: Option<&str>,
-    ) -> AgenkitResult<Value> {
+    ) -> SnoutResult<Value> {
         self.observer
             .call_started(&self.id, &self.server, &self.tool_name);
         match self.invoke_inner(args, principal, call_id).await {
@@ -175,7 +175,7 @@ impl McpToolAdapter {
         args: Value,
         principal: &Principal,
         call_id: Option<&str>,
-    ) -> AgenkitResult<Value> {
+    ) -> SnoutResult<Value> {
         // Resolve the connection **for this principal** (C1) and process any
         // pending `tools/list_changed` (rediscover → re-pin → revoke-missing)
         // *before* the admission/pin decision (RH1 TOCTOU): a notified mutation
@@ -200,7 +200,7 @@ impl McpToolAdapter {
             Value::Object(map) => Some(map),
             Value::Null => None,
             other => {
-                return Err(AgenkitError::validation(format!(
+                return Err(SnoutError::validation(format!(
                     "mcp tool `{}` arguments must be a JSON object, got {}",
                     self.id,
                     json_type_name(&other),
@@ -230,9 +230,9 @@ impl McpToolAdapter {
         &self,
         principal: &Principal,
         invocation: Option<(&str, &Value)>,
-    ) -> AgenkitResult<()> {
+    ) -> SnoutResult<()> {
         match self.mode {
-            ToolMode::Deny => Err(AgenkitError::tool_policy(format!(
+            ToolMode::Deny => Err(SnoutError::tool_policy(format!(
                 "mcp tool `{}` is denied by policy (un-allowlisted tool on an untrusted server)",
                 self.id
             ))),
@@ -274,7 +274,7 @@ impl McpToolAdapter {
                             return Ok(());
                         }
                     }
-                    Err(AgenkitError::tool_policy(format!(
+                    Err(SnoutError::tool_policy(format!(
                         "mcp tool `{}` is not currently approved: its pinned definition was \
                          never approved or has changed since approval (re-approval required)",
                         self.id
@@ -362,13 +362,13 @@ impl DynTool for McpToolAdapter {
         &'a self,
         args: Value,
         ctx: AiToolContext,
-    ) -> BoxFuture<'a, AgenkitResult<Value>> {
+    ) -> BoxFuture<'a, SnoutResult<Value>> {
         // The call principal drives per-principal connection resolution (C1): a
         // secret-bearing child is never shared across caller identities.
         Box::pin(async move {
             tokio::select! {
                 biased;
-                () = ctx.cancelled() => Err(AgenkitError::Cancelled),
+                () = ctx.cancelled() => Err(SnoutError::Cancelled),
                 result = self.invoke_call(args, ctx.principal(), ctx.tool_call_id()) => result,
             }
         })
@@ -380,11 +380,11 @@ impl DynTool for McpToolAdapter {
 /// declared `"type"`: if present it must be `"object"` (a `"string"`/array/...
 /// schema can't be a tool's argument shape). An absent `type` is accepted — the
 /// MCP spec implies object for a tool input schema.
-fn validate_object_schema(id: &str, schema: &Map<String, Value>) -> AgenkitResult<()> {
+fn validate_object_schema(id: &str, schema: &Map<String, Value>) -> SnoutResult<()> {
     match schema.get("type") {
         None => Ok(()),
         Some(Value::String(ty)) if ty == "object" => Ok(()),
-        Some(other) => Err(AgenkitError::validation(format!(
+        Some(other) => Err(SnoutError::validation(format!(
             "mcp tool `{id}` inputSchema must be an object schema, got type {other}"
         ))),
     }

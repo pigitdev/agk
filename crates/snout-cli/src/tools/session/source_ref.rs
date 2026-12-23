@@ -1,7 +1,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use snout_agent::{SessionEventRange, SessionSourceRef};
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -142,9 +142,9 @@ impl From<SessionSourceRef> for SessionSourceRefSpec {
 pub(super) fn validate_source_refs(
     tool_id: &str,
     refs: Vec<SessionSourceRefSpec>,
-) -> AgenkitResult<Vec<SessionSourceRef>> {
+) -> SnoutResult<Vec<SessionSourceRef>> {
     if refs.is_empty() {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "{tool_id} source_refs must contain at least one source reference"
         )));
     }
@@ -160,21 +160,21 @@ pub(super) fn validate_event_range(
     tool_id: &str,
     field: &str,
     range: SessionEventRangeSpec,
-) -> AgenkitResult<SessionEventRange> {
+) -> SnoutResult<SessionEventRange> {
     if range.start_seq == 0 || range.end_seq == 0 {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "{tool_id} {field} start_seq and end_seq must be greater than 0"
         )));
     }
     if range.start_seq > range.end_seq {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "{tool_id} {field} start_seq must be <= end_seq"
         )));
     }
     Ok(range.into())
 }
 
-fn validate_source_ref(tool_id: &str, source_ref: &SessionSourceRefSpec) -> AgenkitResult<()> {
+fn validate_source_ref(tool_id: &str, source_ref: &SessionSourceRefSpec) -> SnoutResult<()> {
     match source_ref {
         SessionSourceRefSpec::Thread { thread_id } => {
             non_empty_ref(tool_id, "thread_id", thread_id)
@@ -219,29 +219,29 @@ fn validate_source_ref(tool_id: &str, source_ref: &SessionSourceRefSpec) -> Agen
     }
 }
 
-fn non_empty_ref(tool_id: &str, field: &str, value: &str) -> AgenkitResult<()> {
+fn non_empty_ref(tool_id: &str, field: &str, value: &str) -> SnoutResult<()> {
     if value.trim().is_empty() {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "{tool_id} source ref {field} is required"
         )));
     }
     Ok(())
 }
 
-fn non_zero_seq(tool_id: &str, field: &str, value: u64) -> AgenkitResult<()> {
+fn non_zero_seq(tool_id: &str, field: &str, value: u64) -> SnoutResult<()> {
     if value == 0 {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "{tool_id} source ref {field} must be greater than 0"
         )));
     }
     Ok(())
 }
 
-fn valid_range(tool_id: &str, start_seq: u64, end_seq: u64) -> AgenkitResult<()> {
+fn valid_range(tool_id: &str, start_seq: u64, end_seq: u64) -> SnoutResult<()> {
     non_zero_seq(tool_id, "start_seq", start_seq)?;
     non_zero_seq(tool_id, "end_seq", end_seq)?;
     if start_seq > end_seq {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "{tool_id} source ref start_seq must be <= end_seq"
         )));
     }

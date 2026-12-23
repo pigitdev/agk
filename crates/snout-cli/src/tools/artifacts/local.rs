@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 
 use super::common::{
     ArtifactContentWindow, ArtifactDraft, ArtifactFuture, ArtifactMetadata, ArtifactScope,
@@ -63,7 +63,7 @@ pub struct LocalArtifactStore {
 impl LocalArtifactStore {
     /// Open (creating if needed) an artifact store under `root`. Replays the
     /// existing log into the in-process index.
-    pub fn open(root: impl AsRef<Path>) -> AgenkitResult<Self> {
+    pub fn open(root: impl AsRef<Path>) -> SnoutResult<Self> {
         let root = root.as_ref();
         // Reject a symlinked root before following it (same rationale as the
         // memory store: a checked-out symlink could redirect the log/blobs
@@ -72,7 +72,7 @@ impl LocalArtifactStore {
         if let Ok(metadata) = fs::symlink_metadata(root)
             && metadata.file_type().is_symlink()
         {
-            return Err(AgenkitError::tool_policy(format!(
+            return Err(SnoutError::tool_policy(format!(
                 "artifact store root `{}` is a symlink",
                 root.display()
             )));
@@ -87,7 +87,7 @@ impl LocalArtifactStore {
         if let Ok(metadata) = fs::symlink_metadata(&blobs_dir)
             && metadata.file_type().is_symlink()
         {
-            return Err(AgenkitError::tool_policy(format!(
+            return Err(SnoutError::tool_policy(format!(
                 "artifact blobs dir `{}` is a symlink",
                 blobs_dir.display()
             )));
@@ -143,9 +143,9 @@ impl LocalArtifactStore {
     /// The on-disk path for a blob, validating the hash is a single 64-hex
     /// component first (defense-in-depth beside the replay-time check) so a
     /// tampered `sha256` can never escape `blobs_dir`.
-    fn blob_path(&self, sha256: &str) -> AgenkitResult<PathBuf> {
+    fn blob_path(&self, sha256: &str) -> SnoutResult<PathBuf> {
         if !valid_blob_hash(sha256) {
-            return Err(AgenkitError::tool_policy(
+            return Err(SnoutError::tool_policy(
                 "artifact blob hash is not a valid 64-hex digest".to_string(),
             ));
         }
@@ -153,7 +153,7 @@ impl LocalArtifactStore {
         // The join must land directly inside blobs_dir (belt-and-suspenders:
         // valid_blob_hash already precludes separators).
         if path.parent() != Some(self.blobs_dir.as_path()) {
-            return Err(AgenkitError::tool_policy(
+            return Err(SnoutError::tool_policy(
                 "artifact blob path escapes the store".to_string(),
             ));
         }
@@ -170,11 +170,11 @@ impl LocalArtifactStore {
     /// actually hash to `sha256`; a substituted or corrupted file at that path
     /// (untrusted checkout, manual edit) is overwritten with the correct bytes
     /// rather than silently served for the new artifact.
-    fn persist_blob(&self, sha256: &str, contents: &[u8]) -> AgenkitResult<()> {
+    fn persist_blob(&self, sha256: &str, contents: &[u8]) -> SnoutResult<()> {
         let blob = self.blob_path(sha256)?;
         match fs::symlink_metadata(&blob) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(AgenkitError::tool_policy(format!(
+                return Err(SnoutError::tool_policy(format!(
                     "artifact blob `{sha256}` is a symlink"
                 )));
             }
@@ -191,7 +191,7 @@ impl LocalArtifactStore {
                 }
             }
             Ok(_) => {
-                return Err(AgenkitError::internal(format!(
+                return Err(SnoutError::internal(format!(
                     "artifact blob `{sha256}` is not a regular file"
                 )));
             }
@@ -226,17 +226,17 @@ impl LocalArtifactStore {
     /// never be served under a citable id whose recorded hash no longer
     /// matches (content-addressed integrity, the read-side of `persist_blob`'s
     /// dedupe check).
-    fn read_blob(&self, id: &str, sha256: &str) -> AgenkitResult<Vec<u8>> {
+    fn read_blob(&self, id: &str, sha256: &str) -> SnoutResult<Vec<u8>> {
         let blob = self.blob_path(sha256)?;
         match fs::symlink_metadata(&blob) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(AgenkitError::tool_policy(format!(
+                return Err(SnoutError::tool_policy(format!(
                     "artifact blob for `{id}` is a symlink"
                 )));
             }
             Ok(_) => {}
             Err(err) => {
-                return Err(AgenkitError::internal(format!(
+                return Err(SnoutError::internal(format!(
                     "stat artifact blob `{id}`: {err}"
                 )));
             }
@@ -244,12 +244,12 @@ impl LocalArtifactStore {
         // Capped read: a corrupt/oversized blob (bigger than any valid
         // artifact) can't exhaust memory before the hash check rejects it.
         let Some(bytes) = read_capped(&blob, MAX_CONTENT_BYTES)? else {
-            return Err(AgenkitError::tool_policy(format!(
+            return Err(SnoutError::tool_policy(format!(
                 "artifact `{id}` blob failed its integrity check (larger than the artifact cap)"
             )));
         };
         if content_hash(&bytes) != sha256 {
-            return Err(AgenkitError::tool_policy(format!(
+            return Err(SnoutError::tool_policy(format!(
                 "artifact `{id}` blob failed its integrity check (contents no longer match the \
                  recorded hash)"
             )));
@@ -258,10 +258,10 @@ impl LocalArtifactStore {
     }
 
     /// Append one record to the log, refusing to follow a symlinked log file.
-    fn persist(&self, record: &ArtifactRecord) -> AgenkitResult<()> {
+    fn persist(&self, record: &ArtifactRecord) -> SnoutResult<()> {
         match fs::symlink_metadata(&self.log_path) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(AgenkitError::tool_policy(format!(
+                return Err(SnoutError::tool_policy(format!(
                     "artifact log `{}` is a symlink",
                     self.log_path.display()
                 )));
@@ -440,7 +440,7 @@ fn find<'r>(
     records: &'r [ArtifactMetadata],
     id: &str,
     accessible: &[(ArtifactScope, String)],
-) -> AgenkitResult<&'r ArtifactMetadata> {
+) -> SnoutResult<&'r ArtifactMetadata> {
     records
         .iter()
         .find(|metadata| metadata.id == id && is_accessible(metadata, accessible))
@@ -465,12 +465,12 @@ enum LogRepair {
 /// A non-newline-terminated final line always needs repair (append a newline
 /// if it parsed, truncate if it didn't) so a later append cannot glue two
 /// records onto one line. Corruption before the final line is a hard error.
-fn replay_into(log_path: &Path, state: &mut LocalState) -> AgenkitResult<LogRepair> {
+fn replay_into(log_path: &Path, state: &mut LocalState) -> SnoutResult<LogRepair> {
     // Same no-follow guard as `persist`: replay must not read through a
     // planted symlink either.
     match fs::symlink_metadata(log_path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(AgenkitError::tool_policy(format!(
+            return Err(SnoutError::tool_policy(format!(
                 "artifact log `{}` is a symlink",
                 log_path.display()
             )));
@@ -505,7 +505,7 @@ fn replay_into(log_path: &Path, state: &mut LocalState) -> AgenkitResult<LogRepa
                 return Ok(LogRepair::Truncate(valid_len));
             }
             Err(err) => {
-                return Err(AgenkitError::internal(format!(
+                return Err(SnoutError::internal(format!(
                     "artifact log `{}` line {} is corrupt: {err}",
                     log_path.display(),
                     index + 1
@@ -522,7 +522,7 @@ fn apply_record(
     record: ArtifactRecord,
     log_path: &Path,
     index: usize,
-) -> AgenkitResult<()> {
+) -> SnoutResult<()> {
     match record {
         ArtifactRecord::Written { metadata } => {
             // A replayed hash is disk-sourced and agent-writable — validate it
@@ -530,7 +530,7 @@ fn apply_record(
             // record (e.g. a `../`-laden hash aiming a later delete/read at a
             // host file outside the store) fails the open closed.
             if !valid_blob_hash(&metadata.sha256) {
-                return Err(AgenkitError::tool_policy(format!(
+                return Err(SnoutError::tool_policy(format!(
                     "artifact log `{}` record {} has an invalid blob hash",
                     log_path.display(),
                     index + 1
@@ -557,7 +557,7 @@ fn apply_record(
 /// Read at most `cap` bytes from a regular file. Returns `None` when the file
 /// holds more than `cap` bytes (so a corrupt/oversized blob is rejected
 /// without loading it into memory), `Some(bytes)` otherwise.
-fn read_capped(path: &Path, cap: usize) -> AgenkitResult<Option<Vec<u8>>> {
+fn read_capped(path: &Path, cap: usize) -> SnoutResult<Option<Vec<u8>>> {
     use std::io::Read;
     let file = fs::File::open(path).map_err(io_err)?;
     let mut bytes = Vec::new();
@@ -570,16 +570,16 @@ fn read_capped(path: &Path, cap: usize) -> AgenkitResult<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-fn io_err(err: std::io::Error) -> AgenkitError {
-    AgenkitError::internal(format!("artifact store io: {err}"))
+fn io_err(err: std::io::Error) -> SnoutError {
+    SnoutError::internal(format!("artifact store io: {err}"))
 }
 
-fn json_err(err: serde_json::Error) -> AgenkitError {
-    AgenkitError::internal(format!("artifact store encode: {err}"))
+fn json_err(err: serde_json::Error) -> SnoutError {
+    SnoutError::internal(format!("artifact store encode: {err}"))
 }
 
-fn lock_err<T>(_err: std::sync::PoisonError<T>) -> AgenkitError {
-    AgenkitError::internal("artifact store lock poisoned")
+fn lock_err<T>(_err: std::sync::PoisonError<T>) -> SnoutError {
+    SnoutError::internal("artifact store lock poisoned")
 }
 
 #[cfg(test)]

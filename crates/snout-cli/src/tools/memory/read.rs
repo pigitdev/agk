@@ -5,7 +5,7 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use snout::server::{AiTool, AiToolContext, BoxFuture};
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 
 use super::common::{MemoryEntryView, MemoryRuntime};
 
@@ -21,7 +21,7 @@ impl MemoryReadTool {
         Self { runtime }
     }
 
-    pub async fn run(&self, input: MemoryReadInput) -> AgenkitResult<MemoryEntryView> {
+    pub async fn run(&self, input: MemoryReadInput) -> SnoutResult<MemoryEntryView> {
         let context = self
             .runtime
             .take_context(input.context_token.as_deref().unwrap_or(""))?;
@@ -30,7 +30,7 @@ impl MemoryReadTool {
         // the caller cannot probe another owner's namespace by guessing ids.
         match entry {
             Some(entry) if context.can_access(entry.scope, &entry.namespace) => Ok(entry.into()),
-            _ => Err(AgenkitError::not_found(format!(
+            _ => Err(SnoutError::not_found(format!(
                 "memory entry `{}` not found",
                 input.id
             ))),
@@ -55,7 +55,7 @@ impl AiTool for MemoryReadTool {
         &self,
         input: Self::Input,
         _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { self.run(input).await })
     }
 }

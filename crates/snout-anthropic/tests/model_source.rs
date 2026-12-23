@@ -13,7 +13,7 @@ use axum::{
     routing::{get, post},
 };
 use serde_json::{Value, json};
-use snout::server::{Agenkit, ModelRegistry, ModelSource, ThinkingStyle};
+use snout::server::{ModelRegistry, ModelSource, Snout, ThinkingStyle};
 use snout_anthropic::AnthropicProvider;
 use snout_core::ThinkingLevel;
 
@@ -164,7 +164,7 @@ async fn native_listing_drives_adaptive_thinking_and_keeps_good_data_on_failures
             .model_source(source.clone())
             .build(),
     );
-    let runtime = Agenkit::builder()
+    let runtime = Snout::builder()
         .provider(provider)
         .model_registry(registry.clone())
         .default_model("anthropic/moon-model")

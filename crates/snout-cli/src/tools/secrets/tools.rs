@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use snout::server::{AgenkitBuilder, AiTool, AiToolContext, BoxFuture, Principal};
-use snout_core::{AgenkitResult, ToolDescriptor};
+use snout::server::{AiTool, AiToolContext, BoxFuture, Principal, SnoutBuilder};
+use snout_core::{SnoutResult, ToolDescriptor};
 
 use super::runtime::SecretRuntime;
 use super::types::{SecretGrant, SecretMetadata};
@@ -40,7 +40,7 @@ impl SecretListTool {
         &self,
         input: SecretListInput,
         principal: &Principal,
-    ) -> AgenkitResult<SecretListOutput> {
+    ) -> SnoutResult<SecretListOutput> {
         let mut secrets = self.runtime.list(principal).await?;
         if let Some(target) = input.target_tool.as_deref() {
             secrets.retain(|secret| {
@@ -73,7 +73,7 @@ impl AiTool for SecretListTool {
         &self,
         input: Self::Input,
         ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         let principal = ctx.principal().clone();
         Box::pin(async move { self.run(input, &principal).await })
     }
@@ -111,7 +111,7 @@ impl SecretRequestTool {
         &self,
         input: SecretRequestInput,
         principal: &Principal,
-    ) -> AgenkitResult<SecretRequestOutput> {
+    ) -> SnoutResult<SecretRequestOutput> {
         Ok(SecretRequestOutput {
             grant: self.runtime.request(input, principal).await?,
         })
@@ -135,7 +135,7 @@ impl AiTool for SecretRequestTool {
         &self,
         input: Self::Input,
         ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         let principal = ctx.principal().clone();
         Box::pin(async move { self.run(input, &principal).await })
     }
@@ -168,7 +168,7 @@ impl SecretUseTool {
         &self,
         input: SecretUseInput,
         principal: &Principal,
-    ) -> AgenkitResult<SecretUseOutput> {
+    ) -> SnoutResult<SecretUseOutput> {
         Ok(SecretUseOutput {
             grant: self.runtime.validate_use(
                 &input.handle_id,
@@ -196,7 +196,7 @@ impl AiTool for SecretUseTool {
         &self,
         input: Self::Input,
         ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         let principal = ctx.principal().clone();
         Box::pin(async move { self.run(input, &principal) })
     }
@@ -227,7 +227,7 @@ impl SecretRevokeTool {
         &self,
         input: SecretRevokeInput,
         principal: &Principal,
-    ) -> AgenkitResult<SecretRevokeOutput> {
+    ) -> SnoutResult<SecretRevokeOutput> {
         let revoked = self.runtime.revoke(&input.handle_id, principal)?;
         Ok(SecretRevokeOutput {
             handle_id: input.handle_id,
@@ -253,16 +253,16 @@ impl AiTool for SecretRevokeTool {
         &self,
         input: Self::Input,
         ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         let principal = ctx.principal().clone();
         Box::pin(async move { self.run(input, &principal) })
     }
 }
 
 pub fn register_secret_tools(
-    builder: AgenkitBuilder,
+    builder: SnoutBuilder,
     runtime: Arc<SecretRuntime>,
-) -> AgenkitResult<AgenkitBuilder> {
+) -> SnoutResult<SnoutBuilder> {
     Ok(builder
         .tool(SecretListTool::new(runtime.clone()))
         .tool(SecretRequestTool::new(runtime.clone()))

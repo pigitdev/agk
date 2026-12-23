@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
-use snout_core::{AgenkitError, AgenkitResult, EmbedderDescriptor, EmbeddingBatch};
+use snout_core::{EmbedderDescriptor, EmbeddingBatch, SnoutError, SnoutResult};
 
 use super::context::EmbedContext;
 use super::provider::BoxFuture;
@@ -30,7 +30,7 @@ pub trait AiEmbedder: Send + Sync + 'static {
         &self,
         input: Self::Input,
         ctx: EmbedContext,
-    ) -> BoxFuture<'_, AgenkitResult<EmbeddingBatch>>;
+    ) -> BoxFuture<'_, SnoutResult<EmbeddingBatch>>;
 }
 
 /// Object-safe erased embedder. Stored as `Arc<dyn DynEmbedder>`.
@@ -44,7 +44,7 @@ pub trait DynEmbedder: Send + Sync + 'static {
         &'a self,
         input: serde_json::Value,
         ctx: EmbedContext,
-    ) -> BoxFuture<'a, AgenkitResult<EmbeddingBatch>>;
+    ) -> BoxFuture<'a, SnoutResult<EmbeddingBatch>>;
 }
 
 impl<E: AiEmbedder> DynEmbedder for E {
@@ -60,10 +60,10 @@ impl<E: AiEmbedder> DynEmbedder for E {
         &'a self,
         input: serde_json::Value,
         ctx: EmbedContext,
-    ) -> BoxFuture<'a, AgenkitResult<EmbeddingBatch>> {
+    ) -> BoxFuture<'a, SnoutResult<EmbeddingBatch>> {
         Box::pin(async move {
             let input: E::Input = serde_json::from_value(input).map_err(|err| {
-                AgenkitError::validation(format!("embedder `{}` input: {err}", E::ID))
+                SnoutError::validation(format!("embedder `{}` input: {err}", E::ID))
             })?;
             E::embed(self, input, ctx).await
         })
@@ -124,7 +124,7 @@ mod tests {
             &self,
             input: EmbedInput,
             _ctx: EmbedContext,
-        ) -> BoxFuture<'_, AgenkitResult<EmbeddingBatch>> {
+        ) -> BoxFuture<'_, SnoutResult<EmbeddingBatch>> {
             Box::pin(async move {
                 let value = input.text.len() as f32;
                 Ok(EmbeddingBatch::new(

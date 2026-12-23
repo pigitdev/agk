@@ -1,16 +1,16 @@
 //! OpenAI-compatible provider for Snout.
 //!
-//! Implements the Agenkit `Provider` trait against any
+//! Implements the Snout `Provider` trait against any
 //! `/v1/chat/completions` endpoint — OpenAI itself, or compatible gateways
 //! (OpenRouter, Together, Groq, Fireworks, Ollama, vLLM, LM Studio, ...) — by
 //! pointing [`OpenAiProvider::with_base_url`] at the target.
 //!
 //! ```no_run
-//! use snout::server::{Agenkit};
+//! use snout::server::{Snout};
 //! use snout_oai::OpenAiProvider;
 //! use snout_core::ModelRef;
 //!
-//! let agenkit = Agenkit::builder()
+//! let snout = Snout::builder()
 //!     // Credentials are read from OPENAI_API_KEY — server-only (§D10).
 //!     .provider(OpenAiProvider::from_env("openai").expect("OPENAI_API_KEY"))
 //!     .default_model("openai/gpt-4o-mini")
@@ -18,10 +18,10 @@
 //!     //   .default_model(ModelRef::new("openrouter/qwen/qwen3"))
 //!     .build()
 //!     .unwrap();
-//! # let _ = (agenkit, ModelRef::new("x/y"));
+//! # let _ = (snout, ModelRef::new("x/y"));
 //! ```
 //!
-//! Supports the full Agenkit contract: text + native **SSE streaming**,
+//! Supports the full Snout contract: text + native **SSE streaming**,
 //! schema-constrained **structured output** (strict `json_schema`), function
 //! tools, and usage. Provider credentials live only in the `Authorization`
 //! header and are never echoed in errors (§D10).
@@ -42,7 +42,7 @@ use snout::server::{
     BoxFuture, BoxStream, GenerateRequest, GenerateResponse, Provider, ProviderCapabilities,
     ProviderContext, ProviderCredential, StreamChunk,
 };
-use snout_core::{AgenkitError, AgenkitResult, ModelRef, ProviderFailure, SseFraming, ToolNameMap};
+use snout_core::{ModelRef, ProviderFailure, SnoutError, SnoutResult, SseFraming, ToolNameMap};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
@@ -168,9 +168,9 @@ impl OpenAiProvider {
 
     /// Build from the environment: `OPENAI_API_KEY` (required) and optionally
     /// `OPENAI_BASE_URL`. Credentials never enter app code or client bundles.
-    pub fn from_env(alias: impl Into<String>) -> AgenkitResult<Self> {
+    pub fn from_env(alias: impl Into<String>) -> SnoutResult<Self> {
         let api_key = std::env::var("OPENAI_API_KEY")
-            .map_err(|_| AgenkitError::config("OPENAI_API_KEY is not set"))?;
+            .map_err(|_| SnoutError::config("OPENAI_API_KEY is not set"))?;
         let mut provider = Self::new(alias, api_key);
         if let Ok(base_url) = std::env::var("OPENAI_BASE_URL") {
             provider.base_url = base_url;
@@ -320,7 +320,7 @@ impl OpenAiProvider {
         &self,
         wire: &ChatRequest,
         timeout: Option<Duration>,
-    ) -> AgenkitResult<reqwest::Response> {
+    ) -> SnoutResult<reqwest::Response> {
         let mut attempt: u32 = 0;
         loop {
             match self.post(wire, timeout).send().await {
@@ -334,7 +334,7 @@ impl OpenAiProvider {
                         continue;
                     }
                     let body = response.text().await.unwrap_or_default();
-                    return Err(AgenkitError::classified_provider(
+                    return Err(SnoutError::classified_provider(
                         ProviderFailure::from_http_status(status),
                         openai_error_message(status, &body),
                     ));
@@ -353,16 +353,16 @@ impl OpenAiProvider {
                         tokio::time::sleep(delay).await;
                         continue;
                     }
-                    return Err(AgenkitError::provider_failure(failure));
+                    return Err(SnoutError::provider_failure(failure));
                 }
             }
         }
     }
 
-    async fn chat(&self, request: GenerateRequest) -> AgenkitResult<GenerateResponse> {
+    async fn chat(&self, request: GenerateRequest) -> SnoutResult<GenerateResponse> {
         let names = ToolNameMap::from_descriptors(&request.tools);
         let scope = self.tool_replay_scope(&request.model);
-        let wire = ChatRequest::from_agenkit(
+        let wire = ChatRequest::from_snout(
             &request,
             false,
             self.strict_schema,
@@ -371,12 +371,13 @@ impl OpenAiProvider {
             scope.as_deref(),
         )?;
         let response = self.send_with_retry(&wire, self.request_timeout).await?;
-        let body = response.text().await.map_err(|err| {
-            AgenkitError::provider(format!("reading response body failed: {err}"))
-        })?;
+        let body = response
+            .text()
+            .await
+            .map_err(|err| SnoutError::provider(format!("reading response body failed: {err}")))?;
         serde_json::from_str::<ChatResponse>(&body)
-            .map_err(|err| AgenkitError::provider(format!("invalid response shape: {err}")))?
-            .into_agenkit(&names, scope.as_deref())
+            .map_err(|err| SnoutError::provider(format!("invalid response shape: {err}")))?
+            .into_snout(&names, scope.as_deref())
     }
 
     /// Read the SSE stream into `tx`, forwarding text deltas and accumulating
@@ -384,11 +385,11 @@ impl OpenAiProvider {
     async fn stream_into(
         &self,
         request: GenerateRequest,
-        tx: UnboundedSender<AgenkitResult<StreamChunk>>,
-    ) -> AgenkitResult<()> {
+        tx: UnboundedSender<SnoutResult<StreamChunk>>,
+    ) -> SnoutResult<()> {
         let names = ToolNameMap::from_descriptors(&request.tools);
         let scope = self.tool_replay_scope(&request.model);
-        let wire = ChatRequest::from_agenkit(
+        let wire = ChatRequest::from_snout(
             &request,
             true,
             self.strict_schema,
@@ -403,7 +404,7 @@ impl OpenAiProvider {
         let response = match self.request_timeout {
             Some(timeout) => tokio::time::timeout(timeout, opening)
                 .await
-                .map_err(|_| AgenkitError::provider_failure(ProviderFailure::RequestTimedOut))??,
+                .map_err(|_| SnoutError::provider_failure(ProviderFailure::RequestTimedOut))??,
             None => opening.await?,
         };
         let thought_summaries = self.gemini_compatibility()
@@ -431,7 +432,7 @@ impl OpenAiProvider {
 
         while let Some(chunk) = bytes.next().await {
             let chunk = chunk
-                .map_err(|_| AgenkitError::provider_failure(ProviderFailure::StreamInterrupted))?;
+                .map_err(|_| SnoutError::provider_failure(ProviderFailure::StreamInterrupted))?;
             for data in framing.push(&chunk) {
                 if handle_event(&data, &mut state, &tx)? {
                     return state.finish(&tx, &names, scope.as_deref());
@@ -460,12 +461,12 @@ struct StreamState {
 impl StreamState {
     fn finish(
         mut self,
-        tx: &UnboundedSender<AgenkitResult<StreamChunk>>,
+        tx: &UnboundedSender<SnoutResult<StreamChunk>>,
         names: &ToolNameMap,
         scope: Option<&str>,
-    ) -> AgenkitResult<()> {
+    ) -> SnoutResult<()> {
         if !self.finished {
-            return Err(AgenkitError::provider_failure(
+            return Err(SnoutError::provider_failure(
                 ProviderFailure::StreamInterrupted,
             ));
         }
@@ -482,8 +483,8 @@ impl StreamState {
 fn handle_event(
     data: &str,
     state: &mut StreamState,
-    tx: &UnboundedSender<AgenkitResult<StreamChunk>>,
-) -> AgenkitResult<bool> {
+    tx: &UnboundedSender<SnoutResult<StreamChunk>>,
+) -> SnoutResult<bool> {
     let data = data.trim();
     if data == "[DONE]" {
         state.finished = true;
@@ -491,9 +492,9 @@ fn handle_event(
     }
     if !data.is_empty() && data != "ping" {
         let event = serde_json::from_str::<StreamEvent>(data)
-            .map_err(|_| AgenkitError::provider_failure(ProviderFailure::InvalidResponse))?;
+            .map_err(|_| SnoutError::provider_failure(ProviderFailure::InvalidResponse))?;
         if let Some(error) = event.error {
-            return Err(AgenkitError::provider_failure(
+            return Err(SnoutError::provider_failure(
                 ProviderFailure::from_stream_error(&error.kind),
             ));
         }
@@ -507,15 +508,15 @@ fn handle_event(
 fn apply_event(
     event: StreamEvent,
     state: &mut StreamState,
-    tx: &UnboundedSender<AgenkitResult<StreamChunk>>,
-) -> AgenkitResult<()> {
+    tx: &UnboundedSender<SnoutResult<StreamChunk>>,
+) -> SnoutResult<()> {
     // Single completion only: the runtime never requests `n > 1`, and the neutral
     // `StreamChunk` model has no choice dimension. Process only the first choice —
     // iterating all of them would mix unrelated text and tool-call fragments.
     if let Some(choice) = event.choices.into_iter().next() {
         wire::validate_stream_finish(choice.finish_reason.as_deref())?;
         if state.finished && !choice.delta.tool_calls.is_empty() {
-            return Err(AgenkitError::provider_failure(
+            return Err(SnoutError::provider_failure(
                 ProviderFailure::InvalidResponse,
             ));
         }
@@ -617,7 +618,7 @@ impl Provider for OpenAiProvider {
         &'a self,
         request: GenerateRequest,
         cx: &'a ProviderContext,
-    ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>> {
+    ) -> BoxFuture<'a, SnoutResult<GenerateResponse>> {
         let provider = self.effective(cx);
         Box::pin(async move { provider.chat(request).await })
     }
@@ -626,7 +627,7 @@ impl Provider for OpenAiProvider {
         &'a self,
         request: &'a snout_core::DecisionRequest,
         cx: &'a ProviderContext,
-    ) -> BoxFuture<'a, AgenkitResult<snout_core::DecisionResponse>> {
+    ) -> BoxFuture<'a, SnoutResult<snout_core::DecisionResponse>> {
         let provider = self.effective(cx);
         Box::pin(async move { provider.request_decision(request).await })
     }
@@ -635,7 +636,7 @@ impl Provider for OpenAiProvider {
         &'a self,
         request: GenerateRequest,
         cx: &'a ProviderContext,
-    ) -> BoxStream<'a, AgenkitResult<StreamChunk>> {
+    ) -> BoxStream<'a, SnoutResult<StreamChunk>> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let provider = self.effective(cx);
         let forward = tx.clone();
@@ -661,7 +662,7 @@ struct ToolAccumulator {
 fn accumulate_tool_call(
     tools: &mut Vec<ToolAccumulator>,
     delta: wire::StreamToolCallDelta,
-) -> AgenkitResult<&mut ToolAccumulator> {
+) -> SnoutResult<&mut ToolAccumulator> {
     let id = delta.id.filter(|id| !id.is_empty());
     let by_id = id
         .as_deref()
@@ -677,7 +678,7 @@ fn accumulate_tool_call(
             .filter(|(_, call)| call.index == Some(index) && (id.is_none() || call.id.is_empty()));
         let slot = matches.next().map(|(slot, _)| slot);
         if matches.next().is_some() {
-            return Err(AgenkitError::classified_provider(
+            return Err(SnoutError::classified_provider(
                 ProviderFailure::InvalidResponse,
                 "OpenAI-compatible endpoint returned an ambiguous tool-call index",
             ));
@@ -686,7 +687,7 @@ fn accumulate_tool_call(
     } else if id.is_some() {
         None
     } else {
-        return Err(AgenkitError::classified_provider(
+        return Err(SnoutError::classified_provider(
             ProviderFailure::InvalidResponse,
             "OpenAI-compatible endpoint returned a tool call without an index or id",
         ));
@@ -698,7 +699,7 @@ fn accumulate_tool_call(
     });
     let call = &mut tools[slot];
     if matches!((call.index, delta.index), (Some(previous), Some(index)) if previous != index) {
-        return Err(AgenkitError::provider_failure(
+        return Err(SnoutError::provider_failure(
             ProviderFailure::InvalidResponse,
         ));
     }
@@ -713,7 +714,7 @@ fn accumulate_tool_call(
         // Some gateways emit empty ids and names on continuation fragments.
         if let Some(name) = function.name.filter(|name| !name.is_empty()) {
             if !call.name.is_empty() && call.name != name {
-                return Err(AgenkitError::provider_failure(
+                return Err(SnoutError::provider_failure(
                     ProviderFailure::InvalidResponse,
                 ));
             }
@@ -726,7 +727,7 @@ fn accumulate_tool_call(
     Ok(call)
 }
 
-fn emit_thinking(thinking: String, tx: &UnboundedSender<AgenkitResult<StreamChunk>>) {
+fn emit_thinking(thinking: String, tx: &UnboundedSender<SnoutResult<StreamChunk>>) {
     if !thinking.is_empty() {
         let _ = tx.send(Ok(StreamChunk::Thinking {
             text: thinking,
@@ -737,7 +738,7 @@ fn emit_thinking(thinking: String, tx: &UnboundedSender<AgenkitResult<StreamChun
 
 fn finish_thought_summary(
     summaries: &mut Option<thought_summary::Summary>,
-    tx: &UnboundedSender<AgenkitResult<StreamChunk>>,
+    tx: &UnboundedSender<SnoutResult<StreamChunk>>,
 ) {
     if let Some(summary) = summaries
         .as_mut()
@@ -749,10 +750,10 @@ fn finish_thought_summary(
 
 fn emit_tool_calls(
     mut tools: Vec<ToolAccumulator>,
-    tx: &UnboundedSender<AgenkitResult<StreamChunk>>,
+    tx: &UnboundedSender<SnoutResult<StreamChunk>>,
     names: &ToolNameMap,
     scope: Option<&str>,
-) -> AgenkitResult<()> {
+) -> SnoutResult<()> {
     if tools.iter().all(|call| call.index.is_some()) {
         tools.sort_by_key(|call| call.index);
     }
@@ -760,14 +761,14 @@ fn emit_tool_calls(
         .into_iter()
         .map(|call| {
             if call.name.is_empty() || call.id.is_empty() {
-                return Err(AgenkitError::provider_failure(
+                return Err(SnoutError::provider_failure(
                     ProviderFailure::InvalidResponse,
                 ));
             }
             let tool = wire::tool_call(call.id, names.resolve(&call.name), &call.arguments);
             Ok(wire::with_tool_signature(tool, scope, call.signature))
         })
-        .collect::<AgenkitResult<Vec<_>>>()?;
+        .collect::<SnoutResult<Vec<_>>>()?;
     for call in calls {
         let _ = tx.send(Ok(StreamChunk::ToolCall(call)));
     }
@@ -810,7 +811,7 @@ mod tests {
     }
 
     fn drain_text(
-        rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgenkitResult<StreamChunk>>,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<SnoutResult<StreamChunk>>,
     ) -> String {
         let mut text = String::new();
         while let Ok(Ok(StreamChunk::Text(fragment))) = rx.try_recv() {

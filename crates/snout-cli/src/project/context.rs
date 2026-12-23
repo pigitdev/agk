@@ -2,13 +2,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use snout_agent::config::AgenkittyConfig;
+use snout_agent::config::SnoutConfig;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProjectContext {
     pub root: PathBuf,
     pub agents_md: Option<PathBuf>,
-    pub agenkitty_instructions: Option<PathBuf>,
+    pub snout_instructions: Option<PathBuf>,
 }
 
 /// Load the project's `.agenkitty/config.toml`. An absent file is the
@@ -18,12 +18,12 @@ pub struct ProjectContext {
 /// different policy than it asked for, so only a genuine `NotFound` defaults
 /// (`Path::exists()` would swallow `PermissionDenied` and the like as
 /// "absent").
-pub fn load_project_config(root: &Path) -> Result<AgenkittyConfig> {
+pub fn load_project_config(root: &Path) -> Result<SnoutConfig> {
     let path = root.join(".agenkitty").join("config.toml");
     let raw = match fs::read_to_string(&path) {
         Ok(raw) => raw,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(AgenkittyConfig::default());
+            return Ok(SnoutConfig::default());
         }
         Err(err) => {
             return Err(err).with_context(|| format!("read project config `{}`", path.display()));
@@ -41,7 +41,7 @@ impl ProjectContext {
         Ok(Self {
             root,
             agents_md: agents.exists().then_some(agents),
-            agenkitty_instructions: instructions.exists().then_some(instructions),
+            snout_instructions: instructions.exists().then_some(instructions),
         })
     }
 
@@ -51,7 +51,7 @@ impl ProjectContext {
         if let Some(path) = &self.agents_md {
             parts.push(read_instruction_file(path)?);
         }
-        if let Some(path) = &self.agenkitty_instructions {
+        if let Some(path) = &self.snout_instructions {
             parts.push(read_instruction_file(path)?);
         }
         Ok(parts.join("\n\n"))
@@ -79,7 +79,7 @@ mod tests {
     fn absent_config_file_loads_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let config = load_project_config(dir.path()).unwrap();
-        assert_eq!(config, AgenkittyConfig::default());
+        assert_eq!(config, SnoutConfig::default());
     }
 
     #[test]

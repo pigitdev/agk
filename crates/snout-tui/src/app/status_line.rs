@@ -731,7 +731,7 @@ mod tests {
     #[test]
     fn the_workspace_gives_way_before_the_model() {
         let client = Client::detached("qwen/glm-5.4");
-        let place = ("~/RustProjects/agk", Some("main"));
+        let place = ("~/RustProjects/snout", Some("main"));
         let line = |cells| {
             let line = standard(
                 &client,
@@ -748,12 +748,12 @@ mod tests {
         let wide = line(120);
         assert!(wide.contains("Qwen Personal · glm-5.4"), "{wide}");
         assert!(
-            wide.contains("~/RustProjects/agk · main   context"),
+            wide.contains("~/RustProjects/snout · main   context"),
             "{wide}"
         );
         let middle = line(86);
         assert!(middle.contains("glm-5.4"), "{middle}");
-        assert!(middle.contains("/agk · main"), "{middle}");
+        assert!(middle.contains("/snout · main"), "{middle}");
         assert!(!middle.contains("~/RustProjects"), "{middle}");
         let narrow = line(60);
         assert!(narrow.contains("glm-5.4"), "{narrow}");

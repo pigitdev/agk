@@ -47,12 +47,12 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use snout::server::{
-    Agenkit, AgentConfig, AgentEvent, AgentSession, AiTool, AiToolContext, BoxFuture,
-    GenerateRequest, Provider, ProviderContext, StopReason, StreamChunk,
+    AgentConfig, AgentEvent, AgentSession, AiTool, AiToolContext, BoxFuture, GenerateRequest,
+    Provider, ProviderContext, Snout, StopReason, StreamChunk,
 };
 use snout::server::{ModelInfo, ModelRegistry, ThinkingStyle};
 use snout_anthropic::{AnthropicProvider, PromptCaching};
-use snout_core::{AgenkitResult, Message, ModelRef, ThinkingLevel, ToolDescriptor};
+use snout_core::{Message, ModelRef, SnoutResult, ThinkingLevel, ToolDescriptor};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -589,7 +589,7 @@ impl AiTool for ReadPart {
         )
     }
 
-    fn call(&self, input: PartIn, _ctx: AiToolContext) -> BoxFuture<'_, AgenkitResult<PartOut>> {
+    fn call(&self, input: PartIn, _ctx: AiToolContext) -> BoxFuture<'_, SnoutResult<PartOut>> {
         Box::pin(async move {
             tokio::time::sleep(Duration::from_millis(1500)).await;
             let n = input.part;
@@ -627,7 +627,7 @@ async fn steered_and_compacted(model: &str, level: ThinkingLevel) -> bool {
             ..ModelInfo::new(model)
         })
         .unwrap();
-    let agenkit = Agenkit::builder()
+    let snout = Snout::builder()
         .model_registry(registry)
         .provider(live.provider(PromptCaching::FiveMinutes))
         .default_model(ModelRef::new(model))
@@ -641,7 +641,7 @@ async fn steered_and_compacted(model: &str, level: ThinkingLevel) -> bool {
         .max_tokens(2048)
         .max_steps_per_turn(10)
         .thinking(level);
-    let session = AgentSession::builder(&agenkit)
+    let session = AgentSession::builder(&snout)
         .config(config)
         .open(None)
         .await

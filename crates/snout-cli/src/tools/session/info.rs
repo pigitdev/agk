@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use snout::server::{AiTool, AiToolContext, BoxFuture};
 use snout_agent::SessionStoreKind;
-use snout_core::{AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutResult, ToolDescriptor};
 
 use super::common::SessionRuntime;
 
@@ -20,7 +20,7 @@ impl SessionInfoTool {
         Self { runtime }
     }
 
-    pub async fn run(&self, input: SessionInfoInput) -> AgenkitResult<SessionInfoOutput> {
+    pub async fn run(&self, input: SessionInfoInput) -> SnoutResult<SessionInfoOutput> {
         let context = self
             .runtime
             .take_context(input.context_token.as_deref().unwrap_or(""))?;
@@ -76,7 +76,7 @@ impl AiTool for SessionInfoTool {
         &self,
         input: Self::Input,
         _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { self.run(input).await })
     }
 }

@@ -1,5 +1,5 @@
 #![cfg(not(target_arch = "wasm32"))]
-//! The agenkit OAuth *adapter* (W6.3): `OAuthCredentials` resolves a principal's
+//! The snout OAuth *adapter* (W6.3): `OAuthCredentials` resolves a principal's
 //! stored token to a `Bearer`, refreshing on expiry. The neutral flow itself
 //! (code exchange / refresh / PKCE) is tested in `oauth_flow.rs`; here we
 //! test the bridge — principal → subject, refresh-and-persist, anonymous → none.

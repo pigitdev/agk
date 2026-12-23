@@ -6,36 +6,36 @@ use serde::{Deserialize, Serialize};
 pub const PLANS_DIR: &str = ".agenkitty/plans";
 
 /// ACP extension method for drafting a plan through the session's agent loop.
-pub const PLAN_DRAFT_REQUEST: &str = "_agk/plan/draft";
+pub const PLAN_DRAFT_REQUEST: &str = "_snout/plan/draft";
 
 /// ACP extension notification for a plan draft's state: drafting, drafted or
 /// failed. A draft runs apart from the session that asked for it, so its
 /// outcome arrives here rather than as the answer to its request.
-pub const PLAN_DRAFT_STATUS_EVENT: &str = "_agk/plan/draft_status";
+pub const PLAN_DRAFT_STATUS_EVENT: &str = "_snout/plan/draft_status";
 
 /// ACP extension method to run a failed plan draft again.
-pub const PLAN_DRAFT_RETRY_REQUEST: &str = "_agk/plan/draft_retry";
+pub const PLAN_DRAFT_RETRY_REQUEST: &str = "_snout/plan/draft_retry";
 
 /// ACP extension method to let go of a failed plan draft.
-pub const PLAN_DRAFT_DISMISS_REQUEST: &str = "_agk/plan/draft_dismiss";
+pub const PLAN_DRAFT_DISMISS_REQUEST: &str = "_snout/plan/draft_dismiss";
 
 /// ACP extension method to start a plan, or carry on a paused or stopped one.
-pub const PLAN_RUN_REQUEST: &str = "_agk/plan/run";
+pub const PLAN_RUN_REQUEST: &str = "_snout/plan/run";
 
 /// ACP extension method to put a session into planning or take it out:
 /// `sessionId` and `on`. The answer gives `planning` and `draft`, the name of
 /// the session's draft when it has one (RFC-123).
-pub const PLAN_PLANNING_REQUEST: &str = "_agk/plan/planning";
+pub const PLAN_PLANNING_REQUEST: &str = "_snout/plan/planning";
 
 /// A planning session, in its open result's `_meta`: `{"draft": <slug or
 /// null>}`, absent when the session isn't planning.
-pub const PLAN_PLANNING_META: &str = "agk/planning";
+pub const PLAN_PLANNING_META: &str = "snout/planning";
 
 /// ACP extension method to kick off the goal of a session's draft:
 /// `sessionId`, and `slug` for a draft other than its newest. A draft of one
 /// task becomes the session's goal (`mode: "here"`, with the task's `brief`);
 /// a larger one starts as a plan that carries the goal (`mode: "plan"`).
-pub const PLAN_START_REQUEST: &str = "_agk/plan/start";
+pub const PLAN_START_REQUEST: &str = "_snout/plan/start";
 
 /// The tool a planning session writes its draft with.
 pub const PLAN_WRITE_TOOL: &str = "plan.write";
@@ -45,44 +45,44 @@ pub const PLAN_WRITE_TOOL: &str = "plan.write";
 pub const GOAL_PLAN_TOOL: &str = "goal.plan";
 
 /// A plan started without a request: a goal handed to a plan whose draft
-/// fits the `[plan]` defaults. Its params are what `_agk/plan/start`
+/// fits the `[plan]` defaults. Its params are what `_snout/plan/start`
 /// answers, with `sessionId`.
-pub const PLAN_STARTED_EVENT: &str = "_agk/plan/started";
+pub const PLAN_STARTED_EVENT: &str = "_snout/plan/started";
 
 /// ACP extension method to answer a running plan's card with a choice.
-pub const PLAN_RUN_ANSWER_REQUEST: &str = "_agk/plan/run_answer";
+pub const PLAN_RUN_ANSWER_REQUEST: &str = "_snout/plan/run_answer";
 
 /// ACP extension method to pause a running plan, or resume a paused one.
-pub const PLAN_RUN_PAUSE_REQUEST: &str = "_agk/plan/run_pause";
+pub const PLAN_RUN_PAUSE_REQUEST: &str = "_snout/plan/run_pause";
 
 /// ACP extension method to read the transcript of one of a running plan's
 /// agents, as the frames loading its thread would replay.
-pub const PLAN_RUN_TRANSCRIPT_REQUEST: &str = "_agk/plan/run_transcript";
+pub const PLAN_RUN_TRANSCRIPT_REQUEST: &str = "_snout/plan/run_transcript";
 
 /// ACP extension method asking whether a plan is trusted to run as it
 /// stands: Snout drafted it here, or the person started it after reading it.
-pub const PLAN_TRUST_REQUEST: &str = "_agk/plan/trust";
+pub const PLAN_TRUST_REQUEST: &str = "_snout/plan/trust";
 
 /// ACP extension method to stop a running plan now: its agents stop where
 /// they are, and the plan can carry on later.
-pub const PLAN_RUN_STOP_REQUEST: &str = "_agk/plan/run_stop";
+pub const PLAN_RUN_STOP_REQUEST: &str = "_snout/plan/run_stop";
 
 /// ACP extension method to have a moved task wait for the machine its
 /// script names, or a waiting one run where it can: `sessionId`, `slug` and `task`.
-pub const PLAN_RUN_SEND_BACK_REQUEST: &str = "_agk/plan/run_send_back";
+pub const PLAN_RUN_SEND_BACK_REQUEST: &str = "_snout/plan/run_send_back";
 /// Has the coordinator draft one more task for a plan, in the person's words.
-pub const PLAN_RUN_ADD_TASK_REQUEST: &str = "_agk/plan/run_add_task";
+pub const PLAN_RUN_ADD_TASK_REQUEST: &str = "_snout/plan/run_add_task";
 
 /// ACP extension method to delete a plan that isn't running: its files and
 /// worktrees go, and its branches stay where they hold work.
-pub const PLAN_DELETE_REQUEST: &str = "_agk/plan/delete";
+pub const PLAN_DELETE_REQUEST: &str = "_snout/plan/delete";
 
 /// The JSON-RPC error code of a start refused because the plan came from
 /// elsewhere. Starting it again with `"trust": true` trusts it.
 pub const PLAN_UNTRUSTED_ERROR: i32 = -32011;
 
 /// ACP extension notification carrying a plan run's whole state.
-pub const PLAN_RUN_STATUS_EVENT: &str = "_agk/plan/run_status";
+pub const PLAN_RUN_STATUS_EVENT: &str = "_snout/plan/run_status";
 
 /// Return the repository-relative path of a plan's Markdown document.
 pub fn plan_markdown_rel_path(slug: &str) -> String {

@@ -25,7 +25,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use snout::server::{AiTool, AiToolContext, BoxFuture, Principal};
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 
 use super::adapter::shape_call_result;
 use super::admission::{AdmissionDecision, admit};
@@ -72,7 +72,7 @@ impl McpCallTool {
         &self,
         input: McpCallInput,
         principal: &Principal,
-    ) -> AgenkitResult<McpCallOutput> {
+    ) -> SnoutResult<McpCallOutput> {
         let observer = self.runtime.observer();
         observer.call_started(MCP_CALL_TOOL_ID, &input.server, &input.tool);
         match self.run_inner(input.clone(), principal).await {
@@ -100,9 +100,9 @@ impl McpCallTool {
         &self,
         input: McpCallInput,
         principal: &Principal,
-    ) -> AgenkitResult<McpCallOutput> {
+    ) -> SnoutResult<McpCallOutput> {
         let config = self.runtime.server(&input.server).cloned().ok_or_else(|| {
-            AgenkitError::not_found(format!("unknown mcp server `{}`", input.server))
+            SnoutError::not_found(format!("unknown mcp server `{}`", input.server))
         })?;
 
         // Resolve the connection for **this principal** (C1) and re-discover +
@@ -121,7 +121,7 @@ impl McpCallTool {
             .find(|t| t.name == input.tool)
             .cloned()
             .ok_or_else(|| {
-                AgenkitError::not_found(format!(
+                SnoutError::not_found(format!(
                     "mcp server `{}` does not expose a tool named `{}`",
                     input.server, input.tool
                 ))
@@ -142,7 +142,7 @@ impl McpCallTool {
         );
         match decision {
             AdmissionDecision::Deny { reason } => {
-                return Err(AgenkitError::tool_policy(format!("mcp.call: {reason}")));
+                return Err(SnoutError::tool_policy(format!("mcp.call: {reason}")));
             }
             AdmissionDecision::Allow | AdmissionDecision::Ask(_) => {
                 if !self
@@ -172,7 +172,7 @@ impl McpCallTool {
                         _ => false,
                     };
                     if !approved {
-                        return Err(AgenkitError::tool_policy(format!(
+                        return Err(SnoutError::tool_policy(format!(
                             "mcp.call: tool `{}` on server `{}` is not currently approved: its \
                              definition was never approved or has changed since approval \
                              (re-approval required)",
@@ -208,7 +208,7 @@ impl AiTool for McpCallTool {
         &self,
         input: Self::Input,
         ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         let principal = ctx.principal().clone();
         Box::pin(async move { self.run(input, &principal).await })
     }

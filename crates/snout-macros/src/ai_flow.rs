@@ -105,7 +105,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
         ));
     };
     // The flow's typed input/output, lifted onto the marker's `FlowDef` so
-    // `agenkit.flow(Marker).input(..).run()` is type-checked and schema-derivable.
+    // `snout.flow(Marker).input(..).run()` is type-checked and schema-derivable.
     let input_ty = &input_pat.ty;
     let output_ty = util::result_ok_type(&func.sig.output)?;
 
@@ -151,9 +151,9 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             type Call = ::snout::server::TypedFlowCall<Self>;
             fn into_call(
                 self,
-                agenkit: ::snout::server::Agenkit,
+                snout: ::snout::server::Snout,
             ) -> Self::Call {
-                ::snout::server::TypedFlowCall::from_handle(agenkit)
+                ::snout::server::TypedFlowCall::from_handle(snout)
             }
         }
 
@@ -184,16 +184,16 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 ctx: ::snout::server::AiFlowContext,
             ) -> ::snout::server::BoxFuture<
                 'flow,
-                ::snout::prelude::AgenkitResult<::snout::serde_json::Value>,
+                ::snout::prelude::SnoutResult<::snout::serde_json::Value>,
             > {
                 ::std::boxed::Box::pin(async move {
                     let input: #input_ty = ::snout::serde_json::from_value(input)
-                        .map_err(|err| ::snout::prelude::AgenkitError::validation(
+                        .map_err(|err| ::snout::prelude::SnoutError::validation(
                             ::std::format!("flow `{}` input: {err}", #id),
                         ))?;
                     let output: #output_ty = #impl_ident(input, ctx).await?;
                     ::snout::serde_json::to_value(output)
-                        .map_err(|err| ::snout::prelude::AgenkitError::validation(
+                        .map_err(|err| ::snout::prelude::SnoutError::validation(
                             ::std::format!("flow `{}` output: {err}", #id),
                         ))
                 })

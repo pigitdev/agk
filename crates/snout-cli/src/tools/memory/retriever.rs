@@ -14,7 +14,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use snout::server::{AiRetriever, BoxFuture, DynTool, RetrievalContext, retriever_as_tool};
 use snout_core::{
-    AgenkitResult, Content, RetrievalHit, RetrievalSet, RetrieverDescriptor, SourceRef,
+    Content, RetrievalHit, RetrievalSet, RetrieverDescriptor, SnoutResult, SourceRef,
 };
 
 use super::common::{CurrentMemoryContext, MemoryKind, MemoryRuntime, MemoryScope, MemoryStore};
@@ -45,10 +45,10 @@ impl MemoryRetriever {
         retriever_as_tool(Arc::new(self))
     }
 
-    /// Run the retrieval without an Agenkit `RetrievalContext`. This is the real
+    /// Run the retrieval without a Snout `RetrievalContext`. This is the real
     /// work; the `AiRetriever::retrieve` impl delegates here. Useful for flows
     /// holding a retriever directly.
-    pub async fn search(&self, query: MemoryRetrieveQuery) -> AgenkitResult<RetrievalSet> {
+    pub async fn search(&self, query: MemoryRetrieveQuery) -> SnoutResult<RetrievalSet> {
         let hits = search_caller_namespaces(
             self.store.as_ref(),
             &self.context,
@@ -100,7 +100,7 @@ impl AiRetriever for MemoryRetriever {
         &self,
         query: Self::Query,
         _ctx: RetrievalContext,
-    ) -> BoxFuture<'_, AgenkitResult<RetrievalSet>> {
+    ) -> BoxFuture<'_, SnoutResult<RetrievalSet>> {
         Box::pin(async move { self.search(query).await })
     }
 }

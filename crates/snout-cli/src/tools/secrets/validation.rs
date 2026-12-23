@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, HashSet};
 
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 
 /// Validate a model-requested environment variable name used as a destination
 /// for a secret handle. Dynamic-loader variables and `PATH` can subvert command
 /// execution, so they are never valid secret env destinations.
-pub fn validate_secret_env_name(name: &str) -> AgenkitResult<()> {
+pub fn validate_secret_env_name(name: &str) -> SnoutResult<()> {
     if name.is_empty()
         || name == "PATH"
         || name.starts_with("LD_")
@@ -15,7 +15,7 @@ pub fn validate_secret_env_name(name: &str) -> AgenkitResult<()> {
             .all(|ch| ch == '_' || ch.is_ascii_uppercase() || ch.is_ascii_digit())
         || name.as_bytes().first().is_some_and(u8::is_ascii_digit)
     {
-        return Err(AgenkitError::tool_policy(format!(
+        return Err(SnoutError::tool_policy(format!(
             "invalid secret env destination `{name}`"
         )));
     }
@@ -24,15 +24,15 @@ pub fn validate_secret_env_name(name: &str) -> AgenkitResult<()> {
 
 pub fn resolve_secret_headers(
     headers: &BTreeMap<String, String>,
-) -> AgenkitResult<Vec<(reqwest::header::HeaderName, String)>> {
+) -> SnoutResult<Vec<(reqwest::header::HeaderName, String)>> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for (name, handle) in headers {
         let header = reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
-            AgenkitError::validation(format!("invalid secret header `{name}`: {err}"))
+            SnoutError::validation(format!("invalid secret header `{name}`: {err}"))
         })?;
         if !seen.insert(header.clone()) {
-            return Err(AgenkitError::validation(format!(
+            return Err(SnoutError::validation(format!(
                 "duplicate secret header `{name}`"
             )));
         }

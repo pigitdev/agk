@@ -33,7 +33,7 @@ Register the family against a workspace root (secure defaults):
 ```rust
 use snout_cli::tools::register_process_tools;
 
-let agenkit = register_process_tools(Agenkit::builder().provider(p), &root)?
+let snout = register_process_tools(Snout::builder().provider(p), &root)?
     .build()?;
 ```
 
@@ -49,7 +49,7 @@ let config = ProcessToolConfig {
     extra_writable_roots: vec![],       // beyond the workspace root + /tmp
     use_bubblewrap: false,              // namespace backend instead of in-process LSM
 };
-let agenkit = register_process_tools_with(builder, &root, &config)?.build()?;
+let snout = register_process_tools_with(builder, &root, &config)?.build()?;
 ```
 
 The `snout` CLI builds this config from the project's
@@ -179,7 +179,7 @@ a colliding request env key and never lands on `bwrap`'s argv.
 
 ## Observability
 
-Each verb emits one `tracing` event (`target: "agk.log"`, per RFC-069) with
+Each verb emits one `tracing` event (`target: "snout.log"`, per RFC-069) with
 the **program name + outcome only** — exit code, signal, `timed_out`, duration,
 handle id. Never arguments or output (which can carry sensitive data); in shell
 mode the program is logged as `/bin/sh`, not the script.

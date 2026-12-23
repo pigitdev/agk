@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -135,6 +135,35 @@ async fn a_slot_moves_only_the_changed_files_and_keeps_its_setup_and_build_folde
     assert!(fs::metadata(slot.join("state"))?.modified()? > newer);
     assert_eq!(git(&r.repo, &["rev-parse", "HEAD"]).await?, tip);
     assert!(git(&r.repo, &["status", "--porcelain"]).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_slot_from_when_snout_was_agk_isnt_set_up_again() -> Result<()> {
+    let r = Repo::new().await?;
+    let mut settings = r.settings();
+    settings.setup = Some(r#"echo "$PWD" >> "$OUT/setups""#.into());
+    let service = r.open(settings.clone())?;
+    let first = r
+        .job("one", &["read value < state; test $value = one"])
+        .await?;
+    assert_eq!(run(&service, first).await?, Outcome::Passed);
+    service.close().await;
+    let setups = fs::read_to_string(r.folder.join("setups"))?;
+    let git_dir = super::checkout::git_folder(Path::new(setups.trim_end()));
+    for name in ["source", "ready"] {
+        fs::rename(
+            git_dir.join(format!("snout-{name}")),
+            git_dir.join(format!("agk-{name}")),
+        )?;
+    }
+
+    let service = r.open(settings)?;
+    let second = r
+        .job("two", &["read value < state; test $value = two"])
+        .await?;
+    assert_eq!(run(&service, second).await?, Outcome::Passed);
+    assert_eq!(fs::read_to_string(r.folder.join("setups"))?, setups);
     Ok(())
 }
 
@@ -447,8 +476,8 @@ async fn a_job_keeps_running_without_a_waiter_and_a_queued_copy_takes_its_pass()
 }
 
 pub(super) fn cut(step: &str) {
-    if std::env::var("AGK_EVAL_CUT").as_deref() == Ok(step) {
-        let file = PathBuf::from(std::env::var_os("AGK_EVAL_TEST").unwrap()).join("ready");
+    if std::env::var("SNOUT_EVAL_CUT").as_deref() == Ok(step) {
+        let file = PathBuf::from(std::env::var_os("SNOUT_EVAL_TEST").unwrap()).join("ready");
         fs::write(file, step).unwrap();
         loop {
             std::thread::park();
@@ -458,7 +487,7 @@ pub(super) fn cut(step: &str) {
 
 #[tokio::test]
 async fn the_eval_process_stops_at_the_requested_step() -> Result<()> {
-    let Some(root) = std::env::var_os("AGK_EVAL_TEST") else {
+    let Some(root) = std::env::var_os("SNOUT_EVAL_TEST") else {
         return Ok(());
     };
     let root = PathBuf::from(root);
@@ -484,8 +513,8 @@ async fn killing_an_eval_repeats_only_work_without_a_receipt() -> Result<()> {
                 "--exact",
                 "evals::tests::the_eval_process_stops_at_the_requested_step",
             ])
-            .env("AGK_EVAL_TEST", root)
-            .env("AGK_EVAL_CUT", step)
+            .env("SNOUT_EVAL_TEST", root)
+            .env("SNOUT_EVAL_CUT", step)
             .stdout(std::process::Stdio::null())
             .spawn()?;
         let start = std::time::Instant::now();
@@ -530,7 +559,7 @@ async fn two_copies_of_the_same_eval_share_even_a_failure() -> Result<()> {
 struct Shell(&'static str);
 
 impl crate::Checker for Shell {
-    fn identity(&self, _: &std::path::Path) -> Result<String> {
+    fn identity(&self, _: &Path) -> Result<String> {
         Ok(self.0.to_owned())
     }
 

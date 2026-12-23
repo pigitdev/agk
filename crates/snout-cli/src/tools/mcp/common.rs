@@ -1,5 +1,5 @@
 //! Shared MCP-tool helpers: the `mcp.<server>.<tool>` namespacing function, the
-//! agent-facing verb ids, and the rmcp-error → [`AgenkitError`] mapping.
+//! agent-facing verb ids, and the rmcp-error → [`SnoutError`] mapping.
 //!
 //! The namespacing helper sanitizes each segment to the tool-id charset, caps
 //! the total length, and appends a short stable hash suffix on overflow or
@@ -13,7 +13,7 @@ use rmcp::ServiceError;
 use rmcp::model::ErrorCode;
 use serde_json::{Map, Value};
 use snout::server::SecretString;
-use snout_core::AgenkitError;
+use snout_core::SnoutError;
 use snout_primitives::sha256_hex;
 
 /// Marker substituted for a redacted secret value.
@@ -478,12 +478,12 @@ pub(crate) fn validate_tool_name(name: &str, secrets: &[SecretString]) -> Result
     Ok(())
 }
 
-/// Map an rmcp [`ServiceError`] to an [`AgenkitError`], matching the kind
+/// Map an rmcp [`ServiceError`] to a [`SnoutError`], matching the kind
 /// taxonomy used across `fs/` (`validation` / `tool_policy` / `not_found` /
 /// `config` / `internal`). Tool *execution* errors (`CallToolResult.is_error`)
 /// are deliberately **not** routed here — they are recoverable results surfaced
 /// to the model (Phase 2, SEP-1303), not protocol failures.
-pub fn map_service_error(err: ServiceError) -> AgenkitError {
+pub fn map_service_error(err: ServiceError) -> SnoutError {
     match err {
         ServiceError::McpError(data) => map_error_code(data.code, &data.message),
         // Transport / framing faults and unexpected responses are connection
@@ -491,26 +491,26 @@ pub fn map_service_error(err: ServiceError) -> AgenkitError {
         ServiceError::TransportSend(_)
         | ServiceError::TransportClosed
         | ServiceError::UnexpectedResponse => {
-            AgenkitError::config(format!("mcp transport error: {err}"))
+            SnoutError::config(format!("mcp transport error: {err}"))
         }
         ServiceError::Cancelled { .. } | ServiceError::Timeout { .. } => {
-            AgenkitError::internal(format!("mcp request error: {err}"))
+            SnoutError::internal(format!("mcp request error: {err}"))
         }
         // `ServiceError` is `#[non_exhaustive]`: unknown future variants are
         // treated as internal faults.
-        other => AgenkitError::internal(format!("mcp service error: {other}")),
+        other => SnoutError::internal(format!("mcp service error: {other}")),
     }
 }
 
-fn map_error_code(code: ErrorCode, message: &str) -> AgenkitError {
+fn map_error_code(code: ErrorCode, message: &str) -> SnoutError {
     match code {
         ErrorCode::INVALID_PARAMS | ErrorCode::INVALID_REQUEST => {
-            AgenkitError::validation(format!("mcp protocol error: {message}"))
+            SnoutError::validation(format!("mcp protocol error: {message}"))
         }
         ErrorCode::METHOD_NOT_FOUND | ErrorCode::RESOURCE_NOT_FOUND => {
-            AgenkitError::not_found(format!("mcp protocol error: {message}"))
+            SnoutError::not_found(format!("mcp protocol error: {message}"))
         }
-        _ => AgenkitError::internal(format!("mcp protocol error ({}): {message}", code.0)),
+        _ => SnoutError::internal(format!("mcp protocol error ({}): {message}", code.0)),
     }
 }
 

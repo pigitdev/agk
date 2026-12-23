@@ -11,10 +11,10 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get};
 use serde_json::json;
 use snout::server::{
-    Agenkit, FilePrices, MockProvider, Model, ModelInfo, ModelRegistry, ModelSource, ModelsDev,
-    OpenAiModelSource, OpenRouterModelSource, PriceTier, Pricing, SecretString, async_trait,
+    FilePrices, MockProvider, Model, ModelInfo, ModelRegistry, ModelSource, ModelsDev,
+    OpenAiModelSource, OpenRouterModelSource, PriceTier, Pricing, SecretString, Snout, async_trait,
 };
-use snout_core::{AgenkitResult, Content, ContentPart, MediaPart, Message, ModelRef, Role, Usage};
+use snout_core::{Content, ContentPart, MediaPart, Message, ModelRef, Role, SnoutResult, Usage};
 
 #[derive(Clone)]
 struct Feed {
@@ -228,7 +228,7 @@ impl ModelSource for Listing {
         self.fallback
     }
 
-    async fn list(&self) -> AgenkitResult<Vec<ModelInfo>> {
+    async fn list(&self) -> SnoutResult<Vec<ModelInfo>> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         tokio::time::sleep(self.delay).await;
         Ok(self.entries.clone())
@@ -506,7 +506,7 @@ async fn runtime_rejects_pdf_for_a_registered_model_in_both_generate_paths() {
             ..ModelInfo::new("local/text")
         })
         .unwrap();
-    let runtime = Agenkit::builder()
+    let runtime = Snout::builder()
         .model_registry(registry)
         .provider(MockProvider::new("local").default_text("fixture"))
         .default_model("local/text")

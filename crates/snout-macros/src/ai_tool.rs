@@ -104,7 +104,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 #ctx_arg,
             ) -> ::snout::server::BoxFuture<
                 '_,
-                ::snout::prelude::AgenkitResult<#output_ty>,
+                ::snout::prelude::SnoutResult<#output_ty>,
             > {
                 ::std::boxed::Box::pin(async move #body)
             }

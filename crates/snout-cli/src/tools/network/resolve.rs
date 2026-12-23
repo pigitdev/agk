@@ -13,7 +13,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use snout::server::{AiTool, AiToolContext, BoxFuture};
-use snout_core::{AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutResult, ToolDescriptor};
 use std::sync::Arc;
 
 use super::error::NetResult;
@@ -55,7 +55,7 @@ impl NetResolveTool {
             .collect();
         // Host + count only (never the full URL — a query can carry secrets).
         tracing::info!(
-            target: "agk.log",
+            target: "snout.log",
             tool = NET_RESOLVE_TOOL_ID,
             host = %target.host(),
             addresses = addresses.len(),
@@ -108,7 +108,7 @@ impl AiTool for NetResolveTool {
         &self,
         input: Self::Input,
         _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { self.resolve(input).await.map_err(Into::into) })
     }
 }

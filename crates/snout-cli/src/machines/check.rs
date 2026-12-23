@@ -14,8 +14,8 @@ use snout_agent::{
 
 use super::ssh::{SSH_FAILED, SshErrorKind, SshRunner, classify_ssh_error, shell_quote};
 
-const BEGIN_MARKER: &str = "AGK_CHECK_BEGIN";
-const END_MARKER: &str = "AGK_CHECK_END";
+const BEGIN_MARKER: &str = "SNOUT_CHECK_BEGIN";
+const END_MARKER: &str = "SNOUT_CHECK_END";
 
 /// Tools checked by default when adding or testing a machine in `/machines`.
 pub const DEFAULT_PROBE_TOOLS: &[&str] =
@@ -98,7 +98,7 @@ pub fn build_check_script(request: &CheckRequest) -> String {
     let folder_quoted = shell_quote(&request.folder);
     let mut script = String::new();
     script.push_str("set +e\n");
-    script.push_str("printf 'AGK_CHECK_BEGIN\\n'\n");
+    script.push_str("printf 'SNOUT_CHECK_BEGIN\\n'\n");
     // OS pretty name and uname -sr
     script.push_str(
         "UNAME_OUT=$(uname -sr 2>/dev/null || printf 'unknown')\n\
@@ -180,7 +180,8 @@ pub fn build_check_script(request: &CheckRequest) -> String {
     );
     // Plans with a command running under TARGET (read-only). Each command
     // leaves a file named by its process, so one left by a crash counts for
-    // nothing once that process is gone.
+    // nothing once that process is gone. The older name is from when Snout was
+    // called AGK.
     let own_plan = shell_quote(request.own_plan.as_deref().unwrap_or_default());
     script.push_str(&format!(
         "ACTIVE_PLANS=0\n\
@@ -189,7 +190,7 @@ pub fn build_check_script(request: &CheckRequest) -> String {
            for d in \"$TARGET\"/*/; do\n\
              d=${{d%/}}\n\
              [ \"${{d##*/}}\" != \"$OWN_PLAN\" ] || continue\n\
-             for f in \"$d\"/.agk-plan-active.*; do\n\
+             for f in \"$d\"/.snout-plan-active.* \"$d\"/.agk-plan-active.*; do\n\
                if [ -e \"$f\" ] && kill -0 \"${{f##*.}}\" 2>/dev/null; then\n\
                  ACTIVE_PLANS=$((ACTIVE_PLANS + 1))\n\
                  break\n\
@@ -245,7 +246,7 @@ pub fn build_check_script(request: &CheckRequest) -> String {
            printf 'SUDO=no\\n'\n\
          fi\n",
     );
-    script.push_str("printf 'AGK_CHECK_END\\n'\n");
+    script.push_str("printf 'SNOUT_CHECK_END\\n'\n");
     script
 }
 
@@ -324,7 +325,7 @@ pub async fn check_machine(
 
 /// Strictly parse the stdout of [`build_check_script`].
 ///
-/// Any login banner/MOTD before `AGK_CHECK_BEGIN` is ignored; missing markers
+/// Any login banner/MOTD before `SNOUT_CHECK_BEGIN` is ignored; missing markers
 /// or malformed required fields return an error rather than guessing.
 pub fn parse_check_output(stdout: &str, elapsed: Duration) -> Result<MachineCheck, String> {
     let mut in_block = false;
@@ -467,10 +468,10 @@ pub fn parse_check_output(stdout: &str, elapsed: Duration) -> Result<MachineChec
     }
 
     if !in_block {
-        return Err("missing AGK_CHECK_BEGIN marker in SSH output".to_owned());
+        return Err("missing SNOUT_CHECK_BEGIN marker in SSH output".to_owned());
     }
     if !saw_end {
-        return Err("truncated SSH check output (missing AGK_CHECK_END)".to_owned());
+        return Err("truncated SSH check output (missing SNOUT_CHECK_END)".to_owned());
     }
 
     let uname = uname.ok_or_else(|| "missing UNAME field in check output".to_owned())?;
@@ -593,7 +594,7 @@ mod tests {
     const UBUNTU_BUILD_BOX: &str = "\
 Welcome to Ubuntu 24.04.1 LTS (GNU/Linux 6.8.0-45-generic x86_64)
 Last login: Tue Dec 12 08:00:00 2026 from 10.0.0.2
-AGK_CHECK_BEGIN
+SNOUT_CHECK_BEGIN
 OS=Ubuntu 24.04.1 LTS
 UNAME=Linux 6.8.0-45-generic
 CORES=16
@@ -611,11 +612,11 @@ TOOL=ast-grep|missing|
 TOOL=sh|found|
 REMOTE=github.com|no
 SUDO=no
-AGK_CHECK_END
+SNOUT_CHECK_END
 ";
 
     const GPU_BOX_OUTPUT: &str = "\
-AGK_CHECK_BEGIN
+SNOUT_CHECK_BEGIN
 OS=Ubuntu 24.04.1 LTS
 UNAME=Linux 6.8.0
 CORES=8
@@ -629,7 +630,7 @@ TOOL=rsync|found|
 TOOL=sh|found|
 REMOTE=github.com|ok
 SUDO=ok
-AGK_CHECK_END
+SNOUT_CHECK_END
 ";
 
     #[test]
@@ -686,31 +687,31 @@ AGK_CHECK_END
         // Missing markers altogether.
         assert!(parse_check_output("hello world\n", Duration::ZERO).is_err());
 
-        // Truncated before AGK_CHECK_END.
-        let truncated = "AGK_CHECK_BEGIN\nUNAME=Linux 6.8\nCORES=8\n";
+        // Truncated before SNOUT_CHECK_END.
+        let truncated = "SNOUT_CHECK_BEGIN\nUNAME=Linux 6.8\nCORES=8\n";
         assert!(parse_check_output(truncated, Duration::ZERO).is_err());
 
         // Bad numeric field.
         let bad_load = "\
-AGK_CHECK_BEGIN
+SNOUT_CHECK_BEGIN
 UNAME=Linux 6.8
 CORES=8
 MEM_BYTES=1024
 DISK_FREE_BYTES=1024
 LOAD_1M=NaN
-AGK_CHECK_END
+SNOUT_CHECK_END
 ";
         assert!(parse_check_output(bad_load, Duration::ZERO).is_err());
 
         // Zero cores.
         let zero_cores = "\
-AGK_CHECK_BEGIN
+SNOUT_CHECK_BEGIN
 UNAME=Linux 6.8
 CORES=0
 MEM_BYTES=1024
 DISK_FREE_BYTES=1024
 LOAD_1M=0.1
-AGK_CHECK_END
+SNOUT_CHECK_END
 ";
         assert!(parse_check_output(zero_cores, Duration::ZERO).is_err());
     }

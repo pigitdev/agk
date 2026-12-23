@@ -7,8 +7,8 @@
 //! so they are not part of any default tool set. `net.download` additionally
 //! needs an [`ArtifactRuntime`] to store into.
 
-use snout::server::AgenkitBuilder;
-use snout_core::AgenkitResult;
+use snout::server::SnoutBuilder;
+use snout_core::SnoutResult;
 use std::sync::Arc;
 
 use super::download::{NET_DOWNLOAD_TOOL_ID, NetDownloadTool};
@@ -20,19 +20,19 @@ use crate::tools::secrets::SecretRuntime;
 
 /// Register `net.fetch` + the `net.resolve` pre-flight, bound to `policy`.
 pub fn register_network_tools(
-    builder: AgenkitBuilder,
+    builder: SnoutBuilder,
     policy: NetPolicy,
-) -> AgenkitResult<AgenkitBuilder> {
+) -> SnoutResult<SnoutBuilder> {
     let fetch = NetFetchTool::new(policy.clone())?;
     let resolve = NetResolveTool::new(policy)?;
     Ok(builder.tool(fetch).tool(resolve))
 }
 
 pub fn register_network_tools_with_secrets(
-    builder: AgenkitBuilder,
+    builder: SnoutBuilder,
     policy: NetPolicy,
     secret_runtime: Arc<SecretRuntime>,
-) -> AgenkitResult<AgenkitBuilder> {
+) -> SnoutResult<SnoutBuilder> {
     let fetch = NetFetchTool::new(policy.clone())?.with_secret_runtime(secret_runtime);
     let resolve = NetResolveTool::new(policy)?;
     Ok(builder.tool(fetch).tool(resolve))
@@ -42,11 +42,11 @@ pub fn register_network_tools_with_secrets(
 /// `net.download` storing into `artifacts`. `secret_runtime`, when provided,
 /// backs secret-handle request headers on both tools.
 pub fn register_network_tools_with_artifacts(
-    builder: AgenkitBuilder,
+    builder: SnoutBuilder,
     policy: NetPolicy,
     artifacts: Arc<ArtifactRuntime>,
     secret_runtime: Option<Arc<SecretRuntime>>,
-) -> AgenkitResult<AgenkitBuilder> {
+) -> SnoutResult<SnoutBuilder> {
     let mut fetch = NetFetchTool::new(policy.clone())?;
     let resolve = NetResolveTool::new(policy.clone())?;
     let mut download = NetDownloadTool::new(policy, artifacts)?;

@@ -26,14 +26,14 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::server::Principal;
 use snout_core::{
-    AgenkitError, AgenkitResult, AgentThreadId, ArtifactRef, MAX_APPEND_CHUNK_BYTES,
-    MAX_PREVIEW_CHUNK_BYTES, MediaGroupRef, WireArtifactOrigin, WireMediaMode,
+    AgentThreadId, ArtifactRef, MAX_APPEND_CHUNK_BYTES, MAX_PREVIEW_CHUNK_BYTES, MediaGroupRef,
+    SnoutError, SnoutResult, WireArtifactOrigin, WireMediaMode,
 };
 
 use super::session::BlobStore;
 
 /// The boxed future all [`ArtifactSink`] methods return.
-pub type ArtifactFuture<'a, T> = Pin<Box<dyn Future<Output = AgenkitResult<T>> + Send + 'a>>;
+pub type ArtifactFuture<'a, T> = Pin<Box<dyn Future<Output = SnoutResult<T>> + Send + 'a>>;
 
 /// AI-produced bytes to capture (RFC-122 §1).
 #[derive(Clone, Debug)]
@@ -119,11 +119,11 @@ pub trait ArtifactSink: Send + Sync {
 
 /// Reject `artifact` if it exceeds `max_bytes` — the shared enforcement the
 /// shipped sinks use so a declared capability is honored, not advisory.
-fn check_max_bytes(artifact: &NewArtifact, max_bytes: Option<u64>) -> AgenkitResult<()> {
+fn check_max_bytes(artifact: &NewArtifact, max_bytes: Option<u64>) -> SnoutResult<()> {
     if let Some(max) = max_bytes
         && artifact.bytes.len() as u64 > max
     {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "artifact `{}` is {} bytes, over the sink's {} byte cap",
             artifact.name.as_deref().unwrap_or(&artifact.media_type),
             artifact.bytes.len(),
@@ -200,7 +200,7 @@ impl ArtifactSink for MemoryArtifactSink {
             let reference = content_addressed_ref(&artifact);
             self.artifacts
                 .lock()
-                .map_err(|_| AgenkitError::internal("artifact sink mutex poisoned"))?
+                .map_err(|_| SnoutError::internal("artifact sink mutex poisoned"))?
                 .insert(reference.id.clone(), artifact.bytes);
             Ok(reference)
         });
@@ -250,7 +250,7 @@ impl ArtifactSink for BlobArtifactSink {
             self.blobs
                 .put(&reference.sha256, artifact.bytes)
                 .await
-                .map_err(|e| AgenkitError::internal(format!("artifact blob store: {e}")))?;
+                .map_err(|e| SnoutError::internal(format!("artifact blob store: {e}")))?;
             Ok(reference)
         })
     }
@@ -426,7 +426,7 @@ impl Artifacts {
     /// Capture `artifact` through the implementor's sink and emit
     /// `ArtifactProduced`. Returns the minted reference — embed it (or its
     /// `uri`) in the tool's ordinary JSON output.
-    pub async fn put(&self, artifact: NewArtifact) -> AgenkitResult<ArtifactRef> {
+    pub async fn put(&self, artifact: NewArtifact) -> SnoutResult<ArtifactRef> {
         self.put_with(artifact, None, None).await
     }
 
@@ -456,7 +456,7 @@ impl Artifacts {
         artifact: NewArtifact,
         stream_id: Option<&str>,
         group: Option<&MediaGroupRef>,
-    ) -> AgenkitResult<ArtifactRef> {
+    ) -> SnoutResult<ArtifactRef> {
         let ordinal = self.inner.ordinal.fetch_add(1, Ordering::Relaxed);
         self.capture(artifact, ordinal, stream_id, group).await
     }
@@ -469,7 +469,7 @@ impl Artifacts {
         ordinal: u32,
         stream_id: Option<&str>,
         group: Option<&MediaGroupRef>,
-    ) -> AgenkitResult<ArtifactRef> {
+    ) -> SnoutResult<ArtifactRef> {
         let cx = ArtifactCx {
             principal: self.inner.principal.clone(),
             thread: self.inner.thread.clone(),
@@ -530,7 +530,7 @@ impl ArtifactGroup {
     }
 
     /// Capture one grouped output (see [`Artifacts::put`]).
-    pub async fn put(&self, artifact: NewArtifact) -> AgenkitResult<ArtifactRef> {
+    pub async fn put(&self, artifact: NewArtifact) -> SnoutResult<ArtifactRef> {
         let group = self.next_ref();
         self.artifacts.put_with(artifact, None, Some(&group)).await
     }
@@ -585,7 +585,7 @@ impl MediaStream {
         };
         if !within {
             tracing::warn!(
-                target: "agk.log",
+                target: "snout.log",
                 stream_id = %self.stream_id,
                 chunk_bytes = encoded.len(),
                 mode = ?self.spec.mode,
@@ -605,15 +605,15 @@ impl MediaStream {
     /// Capture explicit authoritative bytes through the sink and emit
     /// `ArtifactProduced`. Valid in both modes; required in `Preview`
     /// (previews are never the artifact).
-    pub async fn finish_with(self, bytes: Vec<u8>) -> AgenkitResult<ArtifactRef> {
+    pub async fn finish_with(self, bytes: Vec<u8>) -> SnoutResult<ArtifactRef> {
         self.capture(bytes).await
     }
 
     /// `Append` mode only: capture the concatenation of the appended chunks
     /// as the final bytes. Errors in `Preview` mode.
-    pub async fn finish(mut self) -> AgenkitResult<ArtifactRef> {
+    pub async fn finish(mut self) -> SnoutResult<ArtifactRef> {
         if self.spec.mode != MediaStreamMode::Append {
-            return Err(AgenkitError::validation(format!(
+            return Err(SnoutError::validation(format!(
                 "media stream `{}` is Preview-mode: previews are never the \
                  authoritative bytes — pass them to finish_with",
                 self.stream_id
@@ -628,7 +628,7 @@ impl MediaStream {
     /// `ArtifactProduced`.
     pub fn abort(self) {}
 
-    async fn capture(self, bytes: Vec<u8>) -> AgenkitResult<ArtifactRef> {
+    async fn capture(self, bytes: Vec<u8>) -> SnoutResult<ArtifactRef> {
         let artifact = NewArtifact {
             media_type: self.spec.media_type.clone(),
             name: self.spec.name.clone(),
@@ -655,7 +655,7 @@ pub(crate) async fn capture_response_media(
     content: &mut snout_core::Content,
     dispatch: Option<&ArtifactDispatch>,
     principal: &Principal,
-) -> AgenkitResult<()> {
+) -> SnoutResult<()> {
     use snout_core::{ContentPart, MediaPart};
 
     for part in &mut content.parts {
@@ -666,14 +666,14 @@ pub(crate) async fn capture_response_media(
             continue;
         };
         let Some(dispatch) = dispatch else {
-            return Err(AgenkitError::config(format!(
+            return Err(SnoutError::config(format!(
                 "model returned inline `{}` output but no artifact sink is \
-                 configured; wire one with Agenkit::builder().artifact_sink(...)",
+                 configured; wire one with Snout::builder().artifact_sink(...)",
                 media.media_type
             )));
         };
         let bytes = snout_primitives::base64_decode(data)
-            .map_err(|e| AgenkitError::provider(format!("model media payload: {e}")))?;
+            .map_err(|e| SnoutError::provider(format!("model media payload: {e}")))?;
         let cx = ArtifactCx {
             principal: principal.clone(),
             thread: dispatch.thread.clone(),
@@ -717,7 +717,7 @@ pub(crate) async fn capture_response_media(
 ///
 /// A missing `uri` is legal (headless sink) but logged as a warning, since
 /// every wire consumer then needs an out-of-band id-resolution story.
-pub async fn verify_artifact_sink(sink: &dyn ArtifactSink) -> AgenkitResult<()> {
+pub async fn verify_artifact_sink(sink: &dyn ArtifactSink) -> SnoutResult<()> {
     let cx = ArtifactCx {
         principal: Principal::anonymous(),
         thread: None,
@@ -738,13 +738,13 @@ pub async fn verify_artifact_sink(sink: &dyn ArtifactSink) -> AgenkitResult<()> 
     let reference = sink.put(&cx, artifact.clone()).await?;
     let expected_sha = snout_primitives::sha256_hex(&bytes);
     if reference.sha256 != expected_sha {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "sink violates digest honesty: returned sha256 {} for bytes hashing to {}",
             reference.sha256, expected_sha
         )));
     }
     if reference.len != bytes.len() as u64 {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "sink violates length honesty: returned len {} for {} bytes",
             reference.len,
             bytes.len()
@@ -752,7 +752,7 @@ pub async fn verify_artifact_sink(sink: &dyn ArtifactSink) -> AgenkitResult<()> 
     }
     if reference.uri.is_none() {
         tracing::warn!(
-            target: "agk.log",
+            target: "snout.log",
             artifact_id = %reference.id,
             "artifact sink mints no uri; wire consumers must resolve by id out of band"
         );
@@ -762,9 +762,9 @@ pub async fn verify_artifact_sink(sink: &dyn ArtifactSink) -> AgenkitResult<()> 
     let again = sink
         .put(&cx, artifact)
         .await
-        .map_err(|e| AgenkitError::validation(format!("sink rejects an identical re-put: {e}")))?;
+        .map_err(|e| SnoutError::validation(format!("sink rejects an identical re-put: {e}")))?;
     if again.sha256 != expected_sha {
-        return Err(AgenkitError::validation(
+        return Err(SnoutError::validation(
             "sink re-put returned a ref for different bytes",
         ));
     }
@@ -778,7 +778,7 @@ pub async fn verify_artifact_sink(sink: &dyn ArtifactSink) -> AgenkitResult<()> 
             derived_from: Vec::new(),
         };
         if sink.put(&cx, over).await.is_ok() {
-            return Err(AgenkitError::validation(format!(
+            return Err(SnoutError::validation(format!(
                 "sink declares max_bytes = {max} but accepted a larger artifact"
             )));
         }

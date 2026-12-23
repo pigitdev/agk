@@ -265,7 +265,7 @@ async fn a_moved_base_is_merged_in_and_a_changed_remote_stops_it() -> Result<()>
 }
 
 #[tokio::test]
-async fn a_paused_ship_carries_on_in_the_next_agk() -> Result<()> {
+async fn a_paused_ship_carries_on_in_the_next_snout() -> Result<()> {
     let repo = Fixture::new().await?;
     let mut heard = repo.ships.listen();
     repo.ship(&[], quiet()).await?;

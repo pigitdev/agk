@@ -4,7 +4,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use snout::server::AgentSession;
 use snout_agent::sessions::*;
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 
 use crate::tools::session::{
     SessionEventFilter, SessionMetadataStore, current_time_ms, redact_artifact_link,
@@ -12,6 +12,8 @@ use crate::tools::session::{
 };
 
 pub const DEFAULT_SESSION_EXPORT_EVENT_LIMIT: usize = 1_000;
+/// Who owns the sessions of this computer. It is saved with each one and
+/// checked when one is opened, so it keeps the name it had before Snout.
 pub(crate) const LOCAL_PRINCIPAL: &str = "local:agenkitty";
 
 #[derive(Clone)]
@@ -125,7 +127,7 @@ impl SessionHost {
         &self.store
     }
 
-    pub async fn list(&self, filter: SessionListFilter) -> AgenkitResult<Vec<SessionListEntry>> {
+    pub async fn list(&self, filter: SessionListFilter) -> SnoutResult<Vec<SessionListEntry>> {
         let identities = self.list_identities(filter).await?;
         let mut entries = Vec::with_capacity(identities.len());
         for identity in identities {
@@ -143,14 +145,14 @@ impl SessionHost {
     pub(crate) async fn list_identities(
         &self,
         filter: SessionListFilter,
-    ) -> AgenkitResult<Vec<SessionIdentity>> {
+    ) -> SnoutResult<Vec<SessionIdentity>> {
         let mut identities = self.store.list_identities().await?;
         identities.retain(|identity| filter.matches(identity));
         identities.sort_by(|left, right| left.thread_id.cmp(&right.thread_id));
         Ok(identities)
     }
 
-    pub async fn open(&self, thread_id: &str) -> AgenkitResult<Option<SessionIdentity>> {
+    pub async fn open(&self, thread_id: &str) -> SnoutResult<Option<SessionIdentity>> {
         self.store.identity(thread_id).await
     }
 
@@ -158,7 +160,7 @@ impl SessionHost {
         &self,
         thread_id: &str,
         project_id: Option<&str>,
-    ) -> AgenkitResult<Option<(SessionIdentity, Option<SessionConfiguration>)>> {
+    ) -> SnoutResult<Option<(SessionIdentity, Option<SessionConfiguration>)>> {
         Ok(self
             .local_configured_record(thread_id, project_id)
             .await?
@@ -169,7 +171,7 @@ impl SessionHost {
         &self,
         thread_id: &str,
         project_id: Option<&str>,
-    ) -> AgenkitResult<Option<(SessionIdentity, Option<SessionConfiguration>)>> {
+    ) -> SnoutResult<Option<(SessionIdentity, Option<SessionConfiguration>)>> {
         Ok(self
             .store
             .configured_identity(thread_id)
@@ -184,16 +186,16 @@ impl SessionHost {
         &self,
         thread_id: &str,
         options: SessionExportOptions,
-    ) -> AgenkitResult<SessionExport> {
+    ) -> SnoutResult<SessionExport> {
         if options.max_events == 0 {
-            return Err(AgenkitError::validation(
+            return Err(SnoutError::validation(
                 "session export max_events must be greater than zero",
             ));
         }
         let identity = self
             .open(thread_id)
             .await?
-            .ok_or_else(|| AgenkitError::not_found(format!("session `{thread_id}` not found")))?;
+            .ok_or_else(|| SnoutError::not_found(format!("session `{thread_id}` not found")))?;
         let total_events = self.store.event_count(thread_id).await?;
         let limit = options.max_events.min(self.max_export_events);
         let start_seq = if total_events > limit as u64 {
@@ -253,10 +255,10 @@ impl SessionHost {
         thread_id: &str,
         reason: Option<String>,
         source_refs: Vec<SessionSourceRef>,
-    ) -> AgenkitResult<SessionCloseResult> {
+    ) -> SnoutResult<SessionCloseResult> {
         self.open(thread_id)
             .await?
-            .ok_or_else(|| AgenkitError::not_found(format!("session `{thread_id}` not found")))?;
+            .ok_or_else(|| SnoutError::not_found(format!("session `{thread_id}` not found")))?;
         let closed = self
             .store
             .close_session(
@@ -278,7 +280,7 @@ impl SessionHost {
         &self,
         session: &AgentSession,
         source_identity: &SessionIdentity,
-    ) -> AgenkitResult<Option<SessionIdentity>> {
+    ) -> SnoutResult<Option<SessionIdentity>> {
         let Some(forked) = session.fork().await? else {
             return Ok(None);
         };
@@ -344,7 +346,7 @@ mod tests {
     use super::*;
     use crate::tools::session::InMemorySessionMetadataStore;
     use futures::StreamExt;
-    use snout::prelude::{Agenkit, ModelRef};
+    use snout::prelude::{ModelRef, Snout};
     use snout::server::{AgentConfig, AuthUser, MockProvider, Principal};
     use snout_agent::SessionArtifactLink;
 
@@ -579,12 +581,12 @@ mod tests {
 
     #[tokio::test]
     async fn host_fork_live_session_creates_child_metadata() {
-        let agenkit = Agenkit::builder()
+        let snout = Snout::builder()
             .provider(MockProvider::new("local").default_text("hello"))
             .default_model(ModelRef::new("local/default"))
             .build()
             .unwrap();
-        let session = AgentSession::builder(&agenkit)
+        let session = AgentSession::builder(&snout)
             .agent_id("agent")
             .principal(Principal::from_user(AuthUser::new("alice")))
             .config(

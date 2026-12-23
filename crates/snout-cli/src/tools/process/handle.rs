@@ -9,7 +9,7 @@ use nix::sys::signal::Signal;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use snout::server::{AiTool, AiToolContext, BoxFuture, Principal, SecretString};
-use snout_core::{AgenkitError, AgenkitResult, AgentThreadId, ToolDescriptor};
+use snout_core::{AgentThreadId, SnoutError, SnoutResult, ToolDescriptor};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin};
 use tokio::task::JoinHandle;
@@ -185,7 +185,7 @@ pub struct ProcessSpawnTool {
 }
 
 impl ProcessSpawnTool {
-    pub fn new(root: impl AsRef<Path>, table: ProcessTable) -> AgenkitResult<Self> {
+    pub fn new(root: impl AsRef<Path>, table: ProcessTable) -> SnoutResult<Self> {
         let root = canonical_root(root.as_ref())?;
         Ok(Self {
             sandbox: SandboxPolicy::workspace(root.clone()),
@@ -245,7 +245,7 @@ impl ProcessSpawnTool {
         &self,
         input: ProcessSpawnInput,
         owner: Principal,
-    ) -> AgenkitResult<ProcessSpawnOutput> {
+    ) -> SnoutResult<ProcessSpawnOutput> {
         self.run_in_thread(input, owner, None).await
     }
 
@@ -254,7 +254,7 @@ impl ProcessSpawnTool {
         input: ProcessSpawnInput,
         owner: Principal,
         thread_id: Option<AgentThreadId>,
-    ) -> AgenkitResult<ProcessSpawnOutput> {
+    ) -> SnoutResult<ProcessSpawnOutput> {
         let shell = input.shell.unwrap_or(false);
         if !shell {
             check_allowed_prefixes(&self.allowed_prefixes, &input.command)?;
@@ -285,11 +285,11 @@ impl ProcessSpawnTool {
         let cgroup = CgroupGuard::create(self.limits.memory_bytes, self.limits.max_processes);
 
         let mut child = cmd.spawn().map_err(|err| {
-            AgenkitError::not_found(format!("spawn `{}`: {err}", input.command.join(" ")))
+            SnoutError::not_found(format!("spawn `{}`: {err}", input.command.join(" ")))
         })?;
         let pid = child
             .id()
-            .ok_or_else(|| AgenkitError::internal("spawned process exited before registration"))?;
+            .ok_or_else(|| SnoutError::internal("spawned process exited before registration"))?;
         if let Some(cgroup) = cgroup.as_ref() {
             cgroup.add_pid(pid);
         }
@@ -332,7 +332,7 @@ impl ProcessSpawnTool {
         };
 
         tracing::info!(
-            target: "agk.log",
+            target: "snout.log",
             tool = PROCESS_SPAWN_TOOL_ID,
             handle_id = handle_id.as_str(),
             pid,
@@ -356,13 +356,13 @@ impl ProcessSpawnTool {
         &self,
         requested: &BTreeMap<String, String>,
         owner: &Principal,
-    ) -> AgenkitResult<BTreeMap<String, SecretString>> {
+    ) -> SnoutResult<BTreeMap<String, SecretString>> {
         let mut secrets = (*self.secrets).clone();
         if requested.is_empty() {
             return Ok(secrets);
         }
         let runtime = self.secret_runtime.as_ref().ok_or_else(|| {
-            AgenkitError::tool_policy("process secret handles are not configured for this runtime")
+            SnoutError::tool_policy("process secret handles are not configured for this runtime")
         })?;
         for (env_name, handle_id) in requested {
             validate_secret_env_name(env_name)?;
@@ -420,12 +420,12 @@ impl AiTool for ProcessSpawnTool {
         &self,
         input: Self::Input,
         ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         let owner = ctx.principal().clone();
         Box::pin(async move {
             tokio::select! {
                 biased;
-                () = ctx.cancelled() => Err(AgenkitError::Cancelled),
+                () = ctx.cancelled() => Err(SnoutError::Cancelled),
                 result = self.run_in_thread(input, owner, ctx.thread_id().cloned()) => result,
             }
         })
@@ -451,7 +451,7 @@ impl ProcessReadTool {
         &self,
         input: ProcessReadInput,
         caller: &Principal,
-    ) -> AgenkitResult<ProcessReadOutput> {
+    ) -> SnoutResult<ProcessReadOutput> {
         self.run_in_thread(input, caller, None)
     }
 
@@ -460,10 +460,10 @@ impl ProcessReadTool {
         input: ProcessReadInput,
         caller: &Principal,
         thread_id: Option<&AgentThreadId>,
-    ) -> AgenkitResult<ProcessReadOutput> {
+    ) -> SnoutResult<ProcessReadOutput> {
         let mut table = self.table.inner.lock().expect("process table poisoned");
         if table.owned(&input.handle_id, caller, thread_id).is_none() {
-            return Err(AgenkitError::not_found(format!(
+            return Err(SnoutError::not_found(format!(
                 "unknown process `{}`",
                 input.handle_id
             )));
@@ -479,7 +479,7 @@ impl ProcessReadTool {
         let status = entry
             .child
             .try_wait()
-            .map_err(|err| AgenkitError::internal(format!("poll `{}`: {err}", input.handle_id)))?;
+            .map_err(|err| SnoutError::internal(format!("poll `{}`: {err}", input.handle_id)))?;
         let running = status.is_none();
         let (exit_code, signal) = match status.as_ref() {
             Some(status) => exit_fields(status),
@@ -544,7 +544,7 @@ impl AiTool for ProcessReadTool {
         &self,
         input: Self::Input,
         ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { self.run_in_thread(input, ctx.principal(), ctx.thread_id()) })
     }
 }
@@ -568,7 +568,7 @@ impl ProcessWriteTool {
         &self,
         input: ProcessWriteInput,
         caller: &Principal,
-    ) -> AgenkitResult<ProcessWriteOutput> {
+    ) -> SnoutResult<ProcessWriteOutput> {
         self.run_in_thread(input, caller, None).await
     }
 
@@ -577,13 +577,13 @@ impl ProcessWriteTool {
         input: ProcessWriteInput,
         caller: &Principal,
         thread_id: Option<&AgentThreadId>,
-    ) -> AgenkitResult<ProcessWriteOutput> {
+    ) -> SnoutResult<ProcessWriteOutput> {
         let stdin = {
             let table = self.table.inner.lock().expect("process table poisoned");
             let entry = table
                 .owned(&input.handle_id, caller, thread_id)
                 .ok_or_else(|| {
-                    AgenkitError::not_found(format!("unknown process `{}`", input.handle_id))
+                    SnoutError::not_found(format!("unknown process `{}`", input.handle_id))
                 })?;
             Arc::clone(&entry.stdin)
         };
@@ -596,14 +596,14 @@ impl ProcessWriteTool {
 
         let mut guard = stdin.lock().await;
         let pipe = guard.as_mut().ok_or_else(|| {
-            AgenkitError::validation(format!("process `{}` has no open stdin", input.handle_id))
+            SnoutError::validation(format!("process `{}` has no open stdin", input.handle_id))
         })?;
         pipe.write_all(&data)
             .await
-            .map_err(|err| AgenkitError::internal(format!("write stdin: {err}")))?;
+            .map_err(|err| SnoutError::internal(format!("write stdin: {err}")))?;
         pipe.flush()
             .await
-            .map_err(|err| AgenkitError::internal(format!("flush stdin: {err}")))?;
+            .map_err(|err| SnoutError::internal(format!("flush stdin: {err}")))?;
 
         Ok(ProcessWriteOutput {
             handle_id: input.handle_id,
@@ -644,11 +644,11 @@ impl AiTool for ProcessWriteTool {
         &self,
         input: Self::Input,
         ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move {
             tokio::select! {
                 biased;
-                () = ctx.cancelled() => Err(AgenkitError::Cancelled),
+                () = ctx.cancelled() => Err(SnoutError::Cancelled),
                 result = self.run_in_thread(input, ctx.principal(), ctx.thread_id()) => result,
             }
         })
@@ -674,7 +674,7 @@ impl ProcessKillTool {
         &self,
         input: ProcessKillInput,
         caller: &Principal,
-    ) -> AgenkitResult<ProcessKillOutput> {
+    ) -> SnoutResult<ProcessKillOutput> {
         self.run_in_thread(input, caller, None).await
     }
 
@@ -683,11 +683,11 @@ impl ProcessKillTool {
         input: ProcessKillInput,
         caller: &Principal,
         thread_id: Option<&AgentThreadId>,
-    ) -> AgenkitResult<ProcessKillOutput> {
+    ) -> SnoutResult<ProcessKillOutput> {
         let mut entry = {
             let mut table = self.table.inner.lock().expect("process table poisoned");
             if table.owned(&input.handle_id, caller, thread_id).is_none() {
-                return Err(AgenkitError::not_found(format!(
+                return Err(SnoutError::not_found(format!(
                     "unknown process `{}`",
                     input.handle_id
                 )));
@@ -700,7 +700,7 @@ impl ProcessKillTool {
 
         let status = shutdown_child(&mut entry.child, Some(entry.pid), KILL_GRACE)
             .await
-            .map_err(|err| AgenkitError::internal(format!("kill `{}`: {err}", input.handle_id)))?;
+            .map_err(|err| SnoutError::internal(format!("kill `{}`: {err}", input.handle_id)))?;
         let (exit_code, signal) = exit_fields(&status);
 
         // The child is reaped and its group killed, so the pipes are closing.
@@ -718,7 +718,7 @@ impl ProcessKillTool {
         let (stderr, _) = drain_stream(&entry.stderr, READ_MAX_BYTES, &entry.redact_secrets);
 
         tracing::info!(
-            target: "agk.log",
+            target: "snout.log",
             tool = PROCESS_KILL_TOOL_ID,
             handle_id = input.handle_id.as_str(),
             exit_code = ?exit_code,
@@ -772,7 +772,7 @@ impl AiTool for ProcessKillTool {
         &self,
         input: Self::Input,
         ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move {
             self.run_in_thread(input, ctx.principal(), ctx.thread_id())
                 .await

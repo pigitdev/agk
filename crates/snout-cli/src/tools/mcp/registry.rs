@@ -9,8 +9,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use snout::server::AgenkitBuilder;
-use snout_core::AgenkitResult;
+use snout::server::SnoutBuilder;
+use snout_core::SnoutResult;
 
 use crate::policy::ToolMode;
 
@@ -32,7 +32,7 @@ use super::verbs::{McpServersTool, McpToolsTool};
 /// [`McpRuntime::connect_all`](super::runtime::McpRuntime::connect_all) first):
 /// - each discovered remote tool as a namespaced `mcp.<server>.<tool>`
 ///   [`McpToolAdapter`] (an erased [`DynTool`](snout::server::DynTool)
-///   registered via [`AgenkitBuilder::tool_dyn`]); and
+///   registered via [`SnoutBuilder::tool_dyn`]); and
 /// - the agent-facing `mcp.servers` / `mcp.tools` discovery verbs.
 ///
 /// Ids are minted once here (the single point holding the `taken` collision
@@ -47,18 +47,18 @@ use super::verbs::{McpServersTool, McpToolsTool};
 /// so a secret-bearing child is never shared across identities and the redaction
 /// set is always the caller's own resolved secrets.
 pub fn register_mcp_tools(
-    builder: AgenkitBuilder,
+    builder: SnoutBuilder,
     runtime: Arc<McpRuntime>,
-) -> AgenkitResult<AgenkitBuilder> {
+) -> SnoutResult<SnoutBuilder> {
     register_with_ids(builder, runtime, |server, tool, taken| {
         Some(namespaced_tool_id(server, tool, taken))
     })
 }
 
 pub(crate) fn register_session_mcp_tools(
-    builder: AgenkitBuilder,
+    builder: SnoutBuilder,
     runtime: Arc<McpRuntime>,
-) -> AgenkitResult<AgenkitBuilder> {
+) -> SnoutResult<SnoutBuilder> {
     register_with_ids(builder, runtime, |server, tool, taken| {
         let id = session_tool_id(server, tool);
         (!taken.contains(&id)).then_some(id)
@@ -84,10 +84,10 @@ fn session_tool_id(server: &str, tool: &str) -> String {
 }
 
 fn register_with_ids(
-    mut builder: AgenkitBuilder,
+    mut builder: SnoutBuilder,
     runtime: Arc<McpRuntime>,
     tool_id: impl Fn(&str, &str, &HashSet<String>) -> Option<String>,
-) -> AgenkitResult<AgenkitBuilder> {
+) -> SnoutResult<SnoutBuilder> {
     let mut taken: HashSet<String> = HashSet::new();
     let mut index: Vec<McpToolEntry> = Vec::new();
     let mut seen_servers: HashSet<String> = HashSet::new();
@@ -117,7 +117,7 @@ fn register_with_ids(
             // surfaced to the model (capability pre-filter, D5/D12).
             if mode == ToolMode::Deny {
                 tracing::debug!(
-                    target: "agk.log",
+                    target: "snout.log",
                     server = server.as_str(),
                     tool = tool.name.as_str(),
                     "mcp tool denied by capability admission; not registered"
@@ -138,7 +138,7 @@ fn register_with_ids(
             if mode == ToolMode::Allow {
                 if status == PinStatus::Changed {
                     tracing::warn!(
-                        target: "agk.log",
+                        target: "snout.log",
                         server = server.as_str(),
                         tool = tool.name.as_str(),
                         "allowlisted mcp tool definition changed since a prior sighting; \
@@ -180,7 +180,7 @@ fn register_with_ids(
                     });
                 }
                 Err(err) => tracing::warn!(
-                    target: "agk.log",
+                    target: "snout.log",
                     server = server.as_str(),
                     tool = tool.name.as_str(),
                     error = %err,
@@ -247,7 +247,7 @@ mod tests {
     fn register_with_no_servers_registers_only_the_verbs() {
         // With no connected servers there are no adapters to register; the two
         // discovery verbs are still wired and the published index is empty.
-        let builder = AgenkitBuilder::default();
+        let builder = SnoutBuilder::default();
         let runtime = Arc::new(McpRuntime::empty());
         assert!(register_mcp_tools(builder, runtime.clone()).is_ok());
         assert!(runtime.tool_index().is_empty());

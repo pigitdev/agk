@@ -13,12 +13,12 @@ use tokio::io::{
 };
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
-const USAGE_CAPABILITY: &str = "io.github.pigitdev.agk/usage";
-const USAGE_NOTIFICATION: &str = "_io.github.pigitdev.agk/session/usage";
-const CATALOG_REQUEST: &str = "_io.github.pigitdev.agk/session/catalog";
-const STEER_CAPABILITY: &str = "io.github.pigitdev.agk/steering";
-const STEER_REQUEST: &str = "_io.github.pigitdev.agk/session/steer";
-pub(crate) const STEER_NOTIFICATION: &str = "_io.github.pigitdev.agk/session/steered";
+const USAGE_CAPABILITY: &str = "io.github.pigitdev.snout/usage";
+const USAGE_NOTIFICATION: &str = "_io.github.pigitdev.snout/session/usage";
+const CATALOG_REQUEST: &str = "_io.github.pigitdev.snout/session/catalog";
+const STEER_CAPABILITY: &str = "io.github.pigitdev.snout/steering";
+const STEER_REQUEST: &str = "_io.github.pigitdev.snout/session/steer";
+pub(crate) const STEER_NOTIFICATION: &str = "_io.github.pigitdev.snout/session/steered";
 
 pub(crate) struct Client {
     reader: BufReader<ReadHalf<DuplexStream>>,
@@ -331,7 +331,10 @@ impl Client {
         }
         tokio::time::timeout(OPEN_TIMEOUT, async {
             let id = self
-                .request(&format!("_io.github.pigitdev.agk/session/{action}"), params)
+                .request(
+                    &format!("_io.github.pigitdev.snout/session/{action}"),
+                    params,
+                )
                 .await?;
             self.result(id, |_| {}).await
         })

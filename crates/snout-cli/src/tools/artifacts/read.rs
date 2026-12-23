@@ -5,7 +5,7 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use snout::server::{AiTool, AiToolContext, BoxFuture};
-use snout_core::{AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutResult, ToolDescriptor};
 
 use super::common::{
     ArtifactContentWindow, ArtifactMetadata, ArtifactRuntime, ArtifactScope, MAX_READ_WINDOW_BYTES,
@@ -23,7 +23,7 @@ impl ArtifactReadTool {
         Self { runtime }
     }
 
-    pub async fn run(&self, input: ArtifactReadInput) -> AgenkitResult<ArtifactReadOutput> {
+    pub async fn run(&self, input: ArtifactReadInput) -> SnoutResult<ArtifactReadOutput> {
         let context = self
             .runtime
             .take_context(input.context_token.as_deref().unwrap_or(""))?;
@@ -66,7 +66,7 @@ impl AiTool for ArtifactReadTool {
         &self,
         input: Self::Input,
         _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { self.run(input).await })
     }
 }

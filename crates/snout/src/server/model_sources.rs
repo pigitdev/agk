@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use reqwest::{Client, Url, header::HeaderValue};
 use serde::Deserialize;
 use serde_json::Value;
-use snout_core::{AgenkitError, AgenkitResult, ModelRef, ProviderFailure};
+use snout_core::{ModelRef, ProviderFailure, SnoutError, SnoutResult};
 
 use super::catalogue_cache::{CONNECT_TIMEOUT, IDLE_TIMEOUT};
 use super::{ModelInfo, ModelSource, PriceSource, PriceTier, Pricing, SecretString, ThinkingStyle};
@@ -20,7 +20,7 @@ pub struct ModelDiscoveryHttp {
 }
 
 impl ModelDiscoveryHttp {
-    pub fn new(base: &str, append_models: bool) -> AgenkitResult<Self> {
+    pub fn new(base: &str, append_models: bool) -> SnoutResult<Self> {
         let mut endpoint = Url::parse(base).map_err(|_| error("invalid endpoint"))?;
         if !matches!(endpoint.scheme(), "http" | "https")
             || !endpoint.username().is_empty()
@@ -50,7 +50,7 @@ impl ModelDiscoveryHttp {
         mut self,
         connect: std::time::Duration,
         idle: std::time::Duration,
-    ) -> AgenkitResult<Self> {
+    ) -> SnoutResult<Self> {
         self.client = discovery_client(connect, idle)?;
         Ok(self)
     }
@@ -68,7 +68,7 @@ impl ModelDiscoveryHttp {
         query: &[(&str, &str)],
         key: Option<(&str, &SecretString)>,
         version: Option<&str>,
-    ) -> AgenkitResult<Value> {
+    ) -> SnoutResult<Value> {
         let mut url = self.endpoint.clone();
         if let Some(id) = id {
             if matches!(id, "." | "..") || id.is_empty() {
@@ -96,7 +96,7 @@ impl ModelDiscoveryHttp {
         if !response.status().is_success() {
             let status = response.status().as_u16();
             if matches!(status, 408 | 504) {
-                return Err(AgenkitError::provider_failure(
+                return Err(SnoutError::provider_failure(
                     ProviderFailure::RequestTimedOut,
                 ));
             }
@@ -126,7 +126,7 @@ impl ModelDiscoveryHttp {
 fn discovery_client(
     connect: std::time::Duration,
     idle: std::time::Duration,
-) -> AgenkitResult<Client> {
+) -> SnoutResult<Client> {
     super::http_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(connect)
@@ -146,20 +146,20 @@ fn contains_secret(value: &Value, secret: &str) -> bool {
     }
 }
 
-fn discovery_http_error(error: reqwest::Error) -> AgenkitError {
+fn discovery_http_error(error: reqwest::Error) -> SnoutError {
     if error.is_timeout() {
-        AgenkitError::provider_failure(ProviderFailure::RequestTimedOut)
+        SnoutError::provider_failure(ProviderFailure::RequestTimedOut)
     } else {
-        AgenkitError::provider("model discovery: request failed")
+        SnoutError::provider("model discovery: request failed")
     }
 }
 
-fn error(message: impl std::fmt::Display) -> AgenkitError {
-    AgenkitError::provider(format!("model discovery: {message}"))
+fn error(message: impl std::fmt::Display) -> SnoutError {
+    SnoutError::provider(format!("model discovery: {message}"))
 }
 
 #[doc(hidden)]
-pub fn model_rows<'a>(document: &'a Value, field: &str) -> AgenkitResult<&'a [Value]> {
+pub fn model_rows<'a>(document: &'a Value, field: &str) -> SnoutResult<&'a [Value]> {
     document[field]
         .as_array()
         .map(Vec::as_slice)
@@ -200,7 +200,7 @@ impl OpenAiModelSource {
         provider: impl Into<String>,
         base: &str,
         key: Option<SecretString>,
-    ) -> AgenkitResult<Self> {
+    ) -> SnoutResult<Self> {
         Ok(Self {
             provider: provider.into(),
             http: ModelDiscoveryHttp::new(base, true)?,
@@ -215,7 +215,7 @@ impl OpenAiModelSource {
         mut self,
         connect: std::time::Duration,
         idle: std::time::Duration,
-    ) -> AgenkitResult<Self> {
+    ) -> SnoutResult<Self> {
         self.http = self.http.with_timeouts(connect, idle)?;
         Ok(self)
     }
@@ -226,7 +226,7 @@ impl ModelSource for OpenAiModelSource {
     fn provider(&self) -> &str {
         &self.provider
     }
-    async fn list(&self) -> AgenkitResult<Vec<ModelInfo>> {
+    async fn list(&self) -> SnoutResult<Vec<ModelInfo>> {
         let doc = self
             .http
             .get(
@@ -267,7 +267,7 @@ pub struct OpenRouterModelSource {
 }
 
 impl OpenRouterModelSource {
-    pub fn new(base: &str, key: Option<SecretString>) -> AgenkitResult<Self> {
+    pub fn new(base: &str, key: Option<SecretString>) -> SnoutResult<Self> {
         Ok(Self {
             http: ModelDiscoveryHttp::new(base, true)?,
             key,
@@ -281,12 +281,12 @@ impl OpenRouterModelSource {
         mut self,
         connect: std::time::Duration,
         idle: std::time::Duration,
-    ) -> AgenkitResult<Self> {
+    ) -> SnoutResult<Self> {
         self.http = self.http.with_timeouts(connect, idle)?;
         Ok(self)
     }
 
-    async fn rows(&self) -> AgenkitResult<Vec<Value>> {
+    async fn rows(&self) -> SnoutResult<Vec<Value>> {
         let mut rows = Vec::new();
         loop {
             let offset = rows.len().to_string();
@@ -345,7 +345,7 @@ impl ModelSource for OpenRouterModelSource {
     fn provider(&self) -> &str {
         "openrouter"
     }
-    async fn list(&self) -> AgenkitResult<Vec<ModelInfo>> {
+    async fn list(&self) -> SnoutResult<Vec<ModelInfo>> {
         Ok(self
             .rows()
             .await?
@@ -393,7 +393,7 @@ impl PriceSource for OpenRouterModelSource {
         Some("openrouter")
     }
 
-    async fn prices(&self) -> AgenkitResult<Vec<(ModelRef, Pricing)>> {
+    async fn prices(&self) -> SnoutResult<Vec<(ModelRef, Pricing)>> {
         Ok(self
             .rows()
             .await?
@@ -438,11 +438,11 @@ pub struct ModelsDev {
 pub const MODELS_DEV_URL: &str = "https://models.dev/api.json";
 
 impl ModelsDev {
-    pub fn new() -> AgenkitResult<Self> {
+    pub fn new() -> SnoutResult<Self> {
         Self::with_url(MODELS_DEV_URL)
     }
 
-    pub fn with_url(url: &str) -> AgenkitResult<Self> {
+    pub fn with_url(url: &str) -> SnoutResult<Self> {
         Ok(Self {
             catalogue: super::catalogue_cache::CatalogueCache::new(url)?,
             providers: None,
@@ -457,7 +457,7 @@ impl ModelsDev {
         url: &str,
         connect: std::time::Duration,
         idle: std::time::Duration,
-    ) -> AgenkitResult<Self> {
+    ) -> SnoutResult<Self> {
         Ok(Self {
             catalogue: super::catalogue_cache::CatalogueCache::with_timeouts(url, connect, idle)?,
             providers: None,
@@ -491,7 +491,7 @@ impl ModelsDev {
         self
     }
 
-    async fn rows(&self) -> AgenkitResult<Vec<(String, Value)>> {
+    async fn rows(&self) -> SnoutResult<Vec<(String, Value)>> {
         let doc = self.catalogue.document().await?;
         let providers = doc
             .as_object()
@@ -532,7 +532,7 @@ impl ModelSource for ModelsDev {
         true
     }
 
-    async fn list(&self) -> AgenkitResult<Vec<ModelInfo>> {
+    async fn list(&self) -> SnoutResult<Vec<ModelInfo>> {
         Ok(self
             .rows()
             .await?
@@ -598,7 +598,7 @@ impl PriceSource for ModelsDev {
     fn fallback(&self) -> bool {
         true
     }
-    async fn prices(&self) -> AgenkitResult<Vec<(ModelRef, Pricing)>> {
+    async fn prices(&self) -> SnoutResult<Vec<(ModelRef, Pricing)>> {
         Ok(self
             .rows()
             .await?
@@ -669,7 +669,7 @@ impl FilePrices {
         self
     }
 
-    fn read(&self) -> AgenkitResult<Vec<(ModelRef, Pricing)>> {
+    fn read(&self) -> SnoutResult<Vec<(ModelRef, Pricing)>> {
         let file =
             std::fs::File::open(&self.path).map_err(|_| error("could not open price file"))?;
         let mut bytes = Vec::new();
@@ -699,7 +699,7 @@ struct PriceFile {
 
 #[async_trait]
 impl PriceSource for FilePrices {
-    fn initial_prices(&self) -> Option<AgenkitResult<Vec<(ModelRef, Pricing)>>> {
+    fn initial_prices(&self) -> Option<SnoutResult<Vec<(ModelRef, Pricing)>>> {
         self.live_only.then(|| self.read())
     }
 
@@ -707,7 +707,7 @@ impl PriceSource for FilePrices {
         !self.live_only
     }
 
-    async fn prices(&self) -> AgenkitResult<Vec<(ModelRef, Pricing)>> {
+    async fn prices(&self) -> SnoutResult<Vec<(ModelRef, Pricing)>> {
         let prices = Self::new(&self.path);
         tokio::task::spawn_blocking(move || prices.read())
             .await

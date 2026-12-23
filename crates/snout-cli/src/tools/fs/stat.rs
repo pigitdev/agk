@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use snout::server::{AiTool, AiToolContext, BoxFuture};
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 
 use super::common::{FsPathKind, canonical_existing_path, canonical_root, metadata_kind};
 
@@ -16,16 +16,16 @@ pub struct FsStatTool {
 }
 
 impl FsStatTool {
-    pub fn new(root: impl AsRef<Path>) -> AgenkitResult<Self> {
+    pub fn new(root: impl AsRef<Path>) -> SnoutResult<Self> {
         Ok(Self {
             root: canonical_root(root.as_ref())?,
         })
     }
 
-    pub fn run(&self, input: FsStatInput) -> AgenkitResult<FsStatOutput> {
+    pub fn run(&self, input: FsStatInput) -> SnoutResult<FsStatOutput> {
         let canonical = canonical_existing_path(&self.root, &input.path, FS_STAT_TOOL_ID)?;
         let metadata = fs::metadata(&canonical).map_err(|err| {
-            AgenkitError::internal(format!("read metadata `{}`: {err}", input.path))
+            SnoutError::internal(format!("read metadata `{}`: {err}", input.path))
         })?;
 
         Ok(FsStatOutput {
@@ -53,7 +53,7 @@ impl AiTool for FsStatTool {
         &self,
         input: Self::Input,
         _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { self.run(input) })
     }
 }

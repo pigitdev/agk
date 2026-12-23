@@ -5,7 +5,7 @@ description: "Declare every resource a flow uses in its context manifest, route 
 
 # Traceable flow design
 
-Agenkit's value — one correlated trace tree, principal-scoped access, redacted
+Snout's value — one correlated trace tree, principal-scoped access, redacted
 streams — holds only if a flow does its work **through `ctx`** and **declares**
 what it touches. This page is the contract (§D6).
 
@@ -43,7 +43,7 @@ With the macro, declare in the attribute:
     retrievers("project_docs"),
     state("rate_limiter"),
 )]
-async fn answer(input: Question, ctx: AiFlowContext) -> AgenkitResult<Answer> { … }
+async fn answer(input: Question, ctx: AiFlowContext) -> SnoutResult<Answer> { … }
 ```
 
 Hand-written, the same declarations are builder calls:
@@ -109,7 +109,7 @@ transforming retrieved hits — goes in a named step so it appears in the tree:
 ```rust
 let context = ctx
     .step("assemble_context", async move {
-        Ok::<_, AgenkitError>(docs.hits.iter().map(|h| h.content.as_text()).collect::<Vec<_>>().join("\n"))
+        Ok::<_, SnoutError>(docs.hits.iter().map(|h| h.content.as_text()).collect::<Vec<_>>().join("\n"))
     })
     .await?;
 ```

@@ -10,7 +10,7 @@
 //! tool *outputs* are already bounded + secret-scrubbed by the adapter
 //! ([`shape_call_result`](super::adapter::shape_call_result)) before they reach
 //! the model or any event, and the only free-form text the observer records is an
-//! [`AgenkitError`] message (our own diagnostic text), which is additionally run
+//! [`SnoutError`] message (our own diagnostic text), which is additionally run
 //! through [`redact_text`] (the same heuristic redaction the session
 //! event mapper uses) and byte-bounded. No event or audit row carries a server
 //! body, a header, an env value, or argument payloads.
@@ -23,7 +23,7 @@
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use snout_core::AgenkitError;
+use snout_core::SnoutError;
 
 use crate::events::FrameworkEvent;
 
@@ -172,7 +172,7 @@ impl McpObserver {
             tool: None,
             detail: None,
         });
-        tracing::debug!(target: "agk.log", server, "mcp connect started");
+        tracing::debug!(target: "snout.log", server, "mcp connect started");
     }
 
     /// Record a successful connect.
@@ -196,7 +196,7 @@ impl McpObserver {
             )),
         });
         tracing::info!(
-            target: "agk.log",
+            target: "snout.log",
             server,
             transport,
             protocol_version,
@@ -206,7 +206,7 @@ impl McpObserver {
     }
 
     /// Record a failed connect (the error message is bounded + redacted).
-    pub fn connect_failed(&self, server: &str, error: &AgenkitError) {
+    pub fn connect_failed(&self, server: &str, error: &SnoutError) {
         let detail = detail_from_error(error);
         self.push_event(FrameworkEvent::tool_failed(
             format!("{CONNECT_TOOL_PREFIX}.{server}"),
@@ -219,7 +219,7 @@ impl McpObserver {
             tool: None,
             detail: Some(detail),
         });
-        tracing::warn!(target: "agk.log", server, kind = error.kind(), "mcp connect failed");
+        tracing::warn!(target: "snout.log", server, kind = error.kind(), "mcp connect failed");
     }
 
     // --- call --------------------------------------------------------------
@@ -234,7 +234,7 @@ impl McpObserver {
             tool: Some(tool.to_string()),
             detail: None,
         });
-        tracing::debug!(target: "agk.log", tool_id = id, server, tool, "mcp call started");
+        tracing::debug!(target: "snout.log", tool_id = id, server, tool, "mcp call started");
     }
 
     /// Record a completed call.
@@ -247,11 +247,11 @@ impl McpObserver {
             tool: Some(tool.to_string()),
             detail: None,
         });
-        tracing::debug!(target: "agk.log", tool_id = id, server, tool, "mcp call completed");
+        tracing::debug!(target: "snout.log", tool_id = id, server, tool, "mcp call completed");
     }
 
     /// Record a failed call (the error message is bounded + redacted).
-    pub fn call_failed(&self, id: &str, server: &str, tool: &str, error: &AgenkitError) {
+    pub fn call_failed(&self, id: &str, server: &str, tool: &str, error: &SnoutError) {
         let detail = detail_from_error(error);
         self.push_event(FrameworkEvent::tool_failed(id.to_string(), detail.clone()));
         self.push_audit(McpAuditEntry {
@@ -262,7 +262,7 @@ impl McpObserver {
             detail: Some(detail),
         });
         tracing::warn!(
-            target: "agk.log",
+            target: "snout.log",
             tool_id = id,
             server,
             tool,
@@ -283,7 +283,7 @@ impl McpObserver {
             tool: Some(tool.to_string()),
             detail: Some(detail),
         });
-        tracing::warn!(target: "agk.log", tool_id = id, server, tool, "mcp call blocked by policy");
+        tracing::warn!(target: "snout.log", tool_id = id, server, tool, "mcp call blocked by policy");
     }
 
     // --- approval / hash change -------------------------------------------
@@ -304,7 +304,7 @@ impl McpObserver {
             detail: Some(detail),
         });
         tracing::info!(
-            target: "agk.log",
+            target: "snout.log",
             server,
             tool,
             "mcp tool dispatched while unapproved; approval requested (awaiting host decision)"
@@ -320,7 +320,7 @@ impl McpObserver {
             tool: Some(tool.to_string()),
             detail: None,
         });
-        tracing::info!(target: "agk.log", server, tool, "mcp tool definition approved");
+        tracing::info!(target: "snout.log", server, tool, "mcp tool definition approved");
     }
 
     /// Record a pin observation on re-discovery (`tools/list_changed`): a
@@ -341,8 +341,8 @@ impl McpObserver {
     }
 }
 
-/// Bound + redact an [`AgenkitError`] into a recordable detail string.
-fn detail_from_error(error: &AgenkitError) -> String {
+/// Bound + redact a [`SnoutError`] into a recordable detail string.
+fn detail_from_error(error: &SnoutError) -> String {
     redact_detail(&error.to_string())
 }
 
@@ -419,7 +419,7 @@ mod tests {
         let obs = McpObserver::new();
         obs.call_started("mcp.s.t", "s", "t");
         obs.call_completed("mcp.s.t", "s", "t");
-        obs.call_failed("mcp.s.t", "s", "t", &AgenkitError::internal("boom"));
+        obs.call_failed("mcp.s.t", "s", "t", &SnoutError::internal("boom"));
         obs.call_blocked("mcp.s.t", "s", "t", "denied by policy");
 
         let kinds: Vec<_> = obs.events().into_iter().map(|e| e.kind).collect();
@@ -456,7 +456,7 @@ mod tests {
             "mcp.s.t",
             "s",
             "t",
-            &AgenkitError::internal("api_key=sk-supersecret-value"),
+            &SnoutError::internal("api_key=sk-supersecret-value"),
         );
         let serialized = serde_json::to_string(&obs.audit()).unwrap();
         assert!(!serialized.contains("sk-supersecret-value"));

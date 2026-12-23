@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use snout_agent::SessionSourceRef;
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 
 use crate::tools::memory::{
     MemoryEntry, MemoryEntryView, MemoryKind, MemoryRelationKind, MemoryRetention, MemoryScope,
@@ -39,9 +39,9 @@ impl MemoryHost {
         to_scope: MemoryScope,
         to_namespace: impl Into<String>,
         reason: impl Into<String>,
-    ) -> AgenkitResult<MemoryEntryView> {
+    ) -> SnoutResult<MemoryEntryView> {
         let source = self.store.read(source_id, None).await?.ok_or_else(|| {
-            AgenkitError::not_found(format!("memory entry `{source_id}` not found"))
+            SnoutError::not_found(format!("memory entry `{source_id}` not found"))
         })?;
         let entry = MemoryEntry::draft(
             to_scope,
@@ -72,7 +72,7 @@ impl MemoryHost {
         body: impl Into<String>,
         source_refs: Vec<SessionSourceRef>,
         reason: impl Into<String>,
-    ) -> AgenkitResult<MemoryEntryView> {
+    ) -> SnoutResult<MemoryEntryView> {
         let entry = MemoryEntry::draft(
             scope,
             namespace,
@@ -99,7 +99,7 @@ impl MemoryHost {
         scope: MemoryScope,
         namespace: impl Into<String>,
         byte_budget: usize,
-    ) -> AgenkitResult<String> {
+    ) -> SnoutResult<String> {
         let hits = self
             .store
             .search(MemorySearchFilter {

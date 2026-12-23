@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use snout::server::{AiTool, AiToolContext, BoxFuture};
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 
 use super::changes::FileSnapshots;
 use super::common::{
@@ -36,7 +36,7 @@ macro_rules! impl_tool {
                 &self,
                 input: Self::Input,
                 ctx: AiToolContext,
-            ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+            ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
                 Box::pin(async move {
                     let snapshots = capture_snapshots!(&ctx, &self.root, $id, input; $($capture)*);
                     let output = self.run(input)?;
@@ -81,23 +81,23 @@ pub struct FsWriteTool {
 }
 
 impl FsWriteTool {
-    pub fn new(root: impl AsRef<Path>) -> AgenkitResult<Self> {
+    pub fn new(root: impl AsRef<Path>) -> SnoutResult<Self> {
         Ok(Self {
             root: canonical_root(root.as_ref())?,
         })
     }
 
-    pub fn run(&self, input: FsWriteInput) -> AgenkitResult<FsMutationOutput> {
+    pub fn run(&self, input: FsWriteInput) -> SnoutResult<FsMutationOutput> {
         let target = checked_target_path(&self.root, &input.path, FS_WRITE_TOOL_ID)?;
         if target.is_dir() {
-            return Err(AgenkitError::validation(format!(
+            return Err(SnoutError::validation(format!(
                 "fs.write path `{}` is a directory",
                 input.path
             )));
         }
         let bytes = input.content.len() as u64;
         fs::write(&target, input.content)
-            .map_err(|err| AgenkitError::internal(format!("write `{}`: {err}", input.path)))?;
+            .map_err(|err| SnoutError::internal(format!("write `{}`: {err}", input.path)))?;
         Ok(mutation(
             input.path,
             FsMutationOperation::Write,
@@ -127,16 +127,16 @@ pub struct FsAppendTool {
 }
 
 impl FsAppendTool {
-    pub fn new(root: impl AsRef<Path>) -> AgenkitResult<Self> {
+    pub fn new(root: impl AsRef<Path>) -> SnoutResult<Self> {
         Ok(Self {
             root: canonical_root(root.as_ref())?,
         })
     }
 
-    pub fn run(&self, input: FsAppendInput) -> AgenkitResult<FsMutationOutput> {
+    pub fn run(&self, input: FsAppendInput) -> SnoutResult<FsMutationOutput> {
         let target = checked_target_path(&self.root, &input.path, FS_APPEND_TOOL_ID)?;
         if target.is_dir() {
-            return Err(AgenkitError::validation(format!(
+            return Err(SnoutError::validation(format!(
                 "fs.append path `{}` is a directory",
                 input.path
             )));
@@ -147,9 +147,9 @@ impl FsAppendTool {
             .create(true)
             .append(true)
             .open(&target)
-            .map_err(|err| AgenkitError::internal(format!("open `{}`: {err}", input.path)))?;
+            .map_err(|err| SnoutError::internal(format!("open `{}`: {err}", input.path)))?;
         file.write_all(input.content.as_bytes())
-            .map_err(|err| AgenkitError::internal(format!("append `{}`: {err}", input.path)))?;
+            .map_err(|err| SnoutError::internal(format!("append `{}`: {err}", input.path)))?;
         Ok(mutation(
             input.path,
             FsMutationOperation::Append,
@@ -179,17 +179,17 @@ pub struct FsMkdirTool {
 }
 
 impl FsMkdirTool {
-    pub fn new(root: impl AsRef<Path>) -> AgenkitResult<Self> {
+    pub fn new(root: impl AsRef<Path>) -> SnoutResult<Self> {
         Ok(Self {
             root: canonical_root(root.as_ref())?,
         })
     }
 
-    pub fn run(&self, input: FsMkdirInput) -> AgenkitResult<FsMutationOutput> {
+    pub fn run(&self, input: FsMkdirInput) -> SnoutResult<FsMutationOutput> {
         let target = checked_descendant_target_path(&self.root, &input.path, FS_MKDIR_TOOL_ID)?;
         let changed = !target.exists();
         fs::create_dir_all(&target)
-            .map_err(|err| AgenkitError::internal(format!("mkdir `{}`: {err}", input.path)))?;
+            .map_err(|err| SnoutError::internal(format!("mkdir `{}`: {err}", input.path)))?;
         Ok(FsMutationOutput {
             path: input.path,
             operation: FsMutationOperation::Mkdir,
@@ -219,24 +219,24 @@ pub struct FsCopyTool {
 }
 
 impl FsCopyTool {
-    pub fn new(root: impl AsRef<Path>) -> AgenkitResult<Self> {
+    pub fn new(root: impl AsRef<Path>) -> SnoutResult<Self> {
         Ok(Self {
             root: canonical_root(root.as_ref())?,
         })
     }
 
-    pub fn run(&self, input: FsCopyInput) -> AgenkitResult<FsMutationOutput> {
+    pub fn run(&self, input: FsCopyInput) -> SnoutResult<FsMutationOutput> {
         let source = canonical_existing_path(&self.root, &input.source, FS_COPY_TOOL_ID)?;
         let destination = checked_target_path(&self.root, &input.destination, FS_COPY_TOOL_ID)?;
         if destination.exists() {
-            return Err(AgenkitError::validation(format!(
+            return Err(SnoutError::validation(format!(
                 "fs.copy destination `{}` already exists",
                 input.destination
             )));
         }
         if source.is_dir() {
             if !input.recursive.unwrap_or(false) {
-                return Err(AgenkitError::validation(format!(
+                return Err(SnoutError::validation(format!(
                     "fs.copy source `{}` is a directory; pass `recursive: true` to copy the tree",
                     input.source
                 )));
@@ -250,7 +250,7 @@ impl FsCopyTool {
                 && let Ok(parent) = parent.canonicalize()
                 && parent.starts_with(&source)
             {
-                return Err(AgenkitError::validation(format!(
+                return Err(SnoutError::validation(format!(
                     "fs.copy destination `{}` is inside the source directory `{}`",
                     input.destination, input.source
                 )));
@@ -271,13 +271,13 @@ impl FsCopyTool {
             ));
         }
         if !source.is_file() {
-            return Err(AgenkitError::validation(format!(
+            return Err(SnoutError::validation(format!(
                 "fs.copy source `{}` is not a regular file or directory",
                 input.source
             )));
         }
         let bytes = fs::copy(&source, &destination).map_err(|err| {
-            AgenkitError::internal(format!(
+            SnoutError::internal(format!(
                 "copy `{}` to `{}`: {err}",
                 input.source, input.destination
             ))
@@ -314,23 +314,23 @@ pub struct FsMoveTool {
 }
 
 impl FsMoveTool {
-    pub fn new(root: impl AsRef<Path>) -> AgenkitResult<Self> {
+    pub fn new(root: impl AsRef<Path>) -> SnoutResult<Self> {
         Ok(Self {
             root: canonical_root(root.as_ref())?,
         })
     }
 
-    pub fn run(&self, input: FsMoveInput) -> AgenkitResult<FsMutationOutput> {
+    pub fn run(&self, input: FsMoveInput) -> SnoutResult<FsMutationOutput> {
         let source = checked_existing_entry_path(&self.root, &input.source, FS_MOVE_TOOL_ID, true)?;
         let destination = checked_target_path(&self.root, &input.destination, FS_MOVE_TOOL_ID)?;
         if destination.exists() {
-            return Err(AgenkitError::validation(format!(
+            return Err(SnoutError::validation(format!(
                 "fs.move destination `{}` already exists",
                 input.destination
             )));
         }
         fs::rename(&source, &destination).map_err(|err| {
-            AgenkitError::internal(format!(
+            SnoutError::internal(format!(
                 "move `{}` to `{}`: {err}",
                 input.source, input.destination
             ))
@@ -360,23 +360,23 @@ pub struct FsRemoveTool {
 }
 
 impl FsRemoveTool {
-    pub fn new(root: impl AsRef<Path>) -> AgenkitResult<Self> {
+    pub fn new(root: impl AsRef<Path>) -> SnoutResult<Self> {
         Ok(Self {
             root: canonical_root(root.as_ref())?,
         })
     }
 
-    pub fn run(&self, input: FsRemoveInput) -> AgenkitResult<FsMutationOutput> {
+    pub fn run(&self, input: FsRemoveInput) -> SnoutResult<FsMutationOutput> {
         let target = checked_existing_entry_path(&self.root, &input.path, FS_REMOVE_TOOL_ID, true)?;
         let metadata = fs::symlink_metadata(&target)
-            .map_err(|err| AgenkitError::not_found(format!("metadata `{}`: {err}", input.path)))?;
+            .map_err(|err| SnoutError::not_found(format!("metadata `{}`: {err}", input.path)))?;
         if metadata.is_dir() {
             if input.recursive.unwrap_or(false) {
                 // `remove_dir_all` removes symlinks as links (it does not follow
                 // them out of the tree). `target` is already confined under the
                 // workspace root by `checked_existing_entry_path`.
                 fs::remove_dir_all(&target).map_err(|err| {
-                    AgenkitError::internal(format!(
+                    SnoutError::internal(format!(
                         "recursively remove directory `{}`: {err}",
                         input.path
                     ))
@@ -390,19 +390,19 @@ impl FsRemoveTool {
                     .map(|mut entries| entries.next().is_some())
                     .unwrap_or(false);
                 if non_empty {
-                    return Err(AgenkitError::validation(format!(
+                    return Err(SnoutError::validation(format!(
                         "fs.remove directory `{}` is not empty; pass `recursive: true` to remove \
                          the tree",
                         input.path
                     )));
                 }
                 fs::remove_dir(&target).map_err(|err| {
-                    AgenkitError::internal(format!("remove directory `{}`: {err}", input.path))
+                    SnoutError::internal(format!("remove directory `{}`: {err}", input.path))
                 })?;
             }
         } else {
             fs::remove_file(&target)
-                .map_err(|err| AgenkitError::internal(format!("remove `{}`: {err}", input.path)))?;
+                .map_err(|err| SnoutError::internal(format!("remove `{}`: {err}", input.path)))?;
         }
         Ok(mutation(input.path, FsMutationOperation::Remove, None))
     }
@@ -442,9 +442,9 @@ impl_tool!(
 /// and then acts on the path, so a *concurrent* adversarial swap of an entry
 /// mid-walk is a known TOCTOU limitation. Descriptor-relative (`openat2`)
 /// hardening is trigger-gated in the roadmap, not part of today's threat model.
-fn copy_tree(source: &Path, destination: &Path, root: &Path) -> AgenkitResult<u64> {
-    fn io<E: std::fmt::Display>(context: &str, err: E) -> AgenkitError {
-        AgenkitError::internal(format!("{context}: {err}"))
+fn copy_tree(source: &Path, destination: &Path, root: &Path) -> SnoutResult<u64> {
+    fn io<E: std::fmt::Display>(context: &str, err: E) -> SnoutError {
+        SnoutError::internal(format!("{context}: {err}"))
     }
     fs::create_dir(destination).map_err(|err| io("create directory", err))?;
     let mut total = 0u64;
@@ -468,7 +468,7 @@ fn copy_tree(source: &Path, destination: &Path, root: &Path) -> AgenkitResult<u6
             std::os::unix::fs::symlink(&link_target, &dst)
                 .map_err(|err| io("create symlink", err))?;
             #[cfg(not(unix))]
-            return Err(AgenkitError::internal(
+            return Err(SnoutError::internal(
                 "symlink copy is unsupported on this platform",
             ));
         } else if file_type.is_dir() {
@@ -480,7 +480,7 @@ fn copy_tree(source: &Path, destination: &Path, root: &Path) -> AgenkitResult<u6
             // BLOCK waiting for a writer; on others it is meaningless. Refuse
             // rather than hang or copy garbage — the single-file fs.copy path
             // rejects non-regular sources for the same reason.
-            return Err(AgenkitError::validation(format!(
+            return Err(SnoutError::validation(format!(
                 "fs.copy cannot copy special file `{}` (not a regular file, directory, or symlink)",
                 entry.file_name().to_string_lossy()
             )));

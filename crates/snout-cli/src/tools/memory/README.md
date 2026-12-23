@@ -11,7 +11,7 @@ downstream product concerns and do not live in this public crate.
 
 ## Relation to the session framework
 
-Agenkit owns the conversation **transcript** (`SessionStore`, a branchable
+Snout owns the conversation **transcript** (`SessionStore`, a branchable
 single-writer thread log) and the active **thread history/checkpoints**
 (`AgentThreadStore`). The Snout `session` tool stores bounded session
 **metadata** (notes, summaries, checkpoints) beside that transcript.
@@ -90,7 +90,7 @@ are deferred adapters.
 
 ## Observability
 
-Each mutating verb emits one `tracing` event (`target: "agk.log"`, per
+Each mutating verb emits one `tracing` event (`target: "snout.log"`, per
 RFC-069) carrying **id / scope / kind / version / outcome only** — never the
 title, body, tags, or reason.
 
@@ -109,7 +109,7 @@ title, body, tags, or reason.
   session records), `promote` (copy to a wider scope, recording a `derived_from`
   relation), and `bootstrap_index` (a byte-budgeted always-on index). Entries
   carry optional relation edges (`derived_from`/`supersedes`/`contradicts`/…).
-  Contradiction-repair policy and Agenkit checkpoint cross-referencing remain
+  Contradiction-repair policy and Snout checkpoint cross-referencing remain
   deferred.
 - **Shared secret classification** is **done** (F3): the content classifier is
   `snout_agent::looks_like_secret` — one predicate that memory and artifacts

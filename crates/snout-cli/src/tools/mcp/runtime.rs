@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use http::HeaderName;
 use snout::server::{Principal, SecretString};
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 use url::Url;
 
 use crate::policy::{ApprovalDecision, ApprovalRequest, ToolApprover, ToolMode};
@@ -185,16 +185,16 @@ impl McpRuntime {
     /// root defaults to the current directory; set it with [`with_root`].
     ///
     /// [`with_root`]: McpRuntime::with_root
-    pub fn new(servers: Vec<McpServerConfig>) -> AgenkitResult<Self> {
+    pub fn new(servers: Vec<McpServerConfig>) -> SnoutResult<Self> {
         for (index, server) in servers.iter().enumerate() {
             if server.name.trim().is_empty() {
-                return Err(AgenkitError::config("mcp server name must not be empty"));
+                return Err(SnoutError::config("mcp server name must not be empty"));
             }
             if servers[..index]
                 .iter()
                 .any(|other| other.name == server.name)
             {
-                return Err(AgenkitError::config(format!(
+                return Err(SnoutError::config(format!(
                     "duplicate mcp server name `{}`",
                     server.name
                 )));
@@ -309,7 +309,7 @@ impl McpRuntime {
         // the runtime's), so the approval audit lands where that path records.
         observer: &McpObserver,
         invocation: Option<(&str, &serde_json::Value)>,
-    ) -> AgenkitResult<bool> {
+    ) -> SnoutResult<bool> {
         // The prompt carries the server + server-local tool name — the pin-store
         // key and audit subject — so they aren't passed separately.
         let (server, tool_name) = (prompt.server.as_str(), prompt.tool.as_str());
@@ -345,7 +345,7 @@ impl McpRuntime {
                     Ok(false)
                 }
             }
-            ApprovalDecision::Denied { reason } => Err(AgenkitError::tool_policy(format!(
+            ApprovalDecision::Denied { reason } => Err(SnoutError::tool_policy(format!(
                 "mcp tool `{tool_name}` on server `{server}` was denied by the operator: {reason}"
             ))),
         }
@@ -353,12 +353,12 @@ impl McpRuntime {
 
     /// The DNS resolver for remote endpoints, building the production hickory
     /// resolver on first use when none was injected.
-    fn http_resolver(&self) -> AgenkitResult<Arc<dyn Resolve>> {
+    fn http_resolver(&self) -> SnoutResult<Arc<dyn Resolve>> {
         if let Some(resolver) = &self.inner.http_resolver {
             return Ok(resolver.clone());
         }
         let resolver = HickoryResolver::new().map_err(|err| {
-            AgenkitError::config(format!("mcp http DNS resolver init failed: {err}"))
+            SnoutError::config(format!("mcp http DNS resolver init failed: {err}"))
         })?;
         Ok(Arc::new(resolver))
     }
@@ -366,7 +366,7 @@ impl McpRuntime {
     /// Build a runtime from a `.agenkitty/mcp.json` (`mcpServers` shape) under
     /// `dir`. A missing file yields an empty runtime (MCP is opt-in); a present
     /// but malformed file is a `config` error. The sandbox root is set to `dir`.
-    pub fn from_config_dir(dir: impl Into<PathBuf>) -> AgenkitResult<Self> {
+    pub fn from_config_dir(dir: impl Into<PathBuf>) -> SnoutResult<Self> {
         let dir = dir.into();
         let servers = load_mcp_config(&dir)?;
         Ok(Self::new(servers)?.with_root(dir))
@@ -374,7 +374,7 @@ impl McpRuntime {
 
     /// Build a runtime from an in-memory `mcpServers` JSON document (the builder
     /// API counterpart to [`from_config_dir`](Self::from_config_dir)).
-    pub fn from_mcp_servers_json(json: &str) -> AgenkitResult<Self> {
+    pub fn from_mcp_servers_json(json: &str) -> SnoutResult<Self> {
         let servers = super::loader::McpServersFile::from_json_str(json)?.into_configs()?;
         Self::new(servers)
     }
@@ -423,7 +423,7 @@ impl McpRuntime {
     ///
     /// A live connection pool (per-server lock, scope-aware teardown) lands in
     /// Phase 6; Phase 1 connects on demand and hands the connection back.
-    pub async fn connect(&self, name: &str) -> AgenkitResult<McpConnection> {
+    pub async fn connect(&self, name: &str) -> SnoutResult<McpConnection> {
         self.connect_as(name, &Principal::anonymous()).await
     }
 
@@ -434,10 +434,10 @@ impl McpRuntime {
         &self,
         name: &str,
         principal: &Principal,
-    ) -> AgenkitResult<McpConnection> {
+    ) -> SnoutResult<McpConnection> {
         let config = self
             .server(name)
-            .ok_or_else(|| AgenkitError::not_found(format!("unknown mcp server `{name}`")))?
+            .ok_or_else(|| SnoutError::not_found(format!("unknown mcp server `{name}`")))?
             .clone();
         let observer = self.observer();
         observer.connect_started(name);
@@ -464,7 +464,7 @@ impl McpRuntime {
         &self,
         config: &McpServerConfig,
         principal: &Principal,
-    ) -> AgenkitResult<McpConnection> {
+    ) -> SnoutResult<McpConnection> {
         // The server-wide generation counter is shared with every per-principal
         // connection to this server (RH2b-gen): a `tools/list_changed` on one
         // connection bumps the generation for all principals, and each catches up
@@ -502,7 +502,7 @@ impl McpRuntime {
         &self,
         config: &McpServerConfig,
         principal: &Principal,
-    ) -> AgenkitResult<Vec<(HeaderName, SecretString)>> {
+    ) -> SnoutResult<Vec<(HeaderName, SecretString)>> {
         let McpTransportConfig::Http { url, headers } = &config.transport else {
             return Ok(Vec::new());
         };
@@ -510,7 +510,7 @@ impl McpRuntime {
             return Ok(Vec::new());
         }
         let runtime = self.inner.secret_runtime.as_ref().ok_or_else(|| {
-            AgenkitError::tool_policy(format!(
+            SnoutError::tool_policy(format!(
                 "mcp server `{}` declares secret headers but no SecretRuntime is configured",
                 config.name
             ))
@@ -539,7 +539,7 @@ impl McpRuntime {
         &self,
         config: &McpServerConfig,
         principal: &Principal,
-    ) -> AgenkitResult<BTreeMap<String, SecretString>> {
+    ) -> SnoutResult<BTreeMap<String, SecretString>> {
         let McpTransportConfig::Stdio { env, .. } = &config.transport else {
             return Ok(BTreeMap::new());
         };
@@ -547,7 +547,7 @@ impl McpRuntime {
             return Ok(BTreeMap::new());
         }
         let runtime = self.inner.secret_runtime.as_ref().ok_or_else(|| {
-            AgenkitError::tool_policy(format!(
+            SnoutError::tool_policy(format!(
                 "mcp server `{}` declares secret env but no SecretRuntime is configured",
                 config.name
             ))
@@ -566,7 +566,7 @@ impl McpRuntime {
 
     /// Connect to a configured server (if not already pooled), store the live
     /// connection in the runtime pool, and return a shared handle.
-    pub async fn ensure_connected(&self, name: &str) -> AgenkitResult<Arc<McpConnection>> {
+    pub async fn ensure_connected(&self, name: &str) -> SnoutResult<Arc<McpConnection>> {
         self.ensure_connected_as(name, &Principal::anonymous())
             .await
     }
@@ -584,7 +584,7 @@ impl McpRuntime {
         &self,
         name: &str,
         principal: &Principal,
-    ) -> AgenkitResult<Arc<McpConnection>> {
+    ) -> SnoutResult<Arc<McpConnection>> {
         if let Some(existing) = self.connection_as(name, principal) {
             return Ok(existing);
         }
@@ -618,7 +618,7 @@ impl McpRuntime {
         &self,
         name: &str,
         principal: &Principal,
-    ) -> AgenkitResult<Arc<McpConnection>> {
+    ) -> SnoutResult<Arc<McpConnection>> {
         let connection = self.ensure_connected_as(name, principal).await?;
         // Serialize the rediscovery **per server** (across all principals) and hold
         // the gate across the whole repin/check-and-rediscover (RH2/RH2b-gen): the
@@ -674,7 +674,7 @@ impl McpRuntime {
             }
             attempts += 1;
             if attempts > MAX_REDISCOVER_ATTEMPTS {
-                return Err(AgenkitError::tool_policy(format!(
+                return Err(SnoutError::tool_policy(format!(
                     "mcp server `{name}` repeatedly signalled tools/list_changed; refusing to \
                      dispatch under an unconverged tool set (re-approval required)"
                 )));
@@ -739,7 +739,7 @@ impl McpRuntime {
             if status == PinStatus::Changed {
                 self.state.observer.hash_change(name, &tool.name, status);
                 tracing::warn!(
-                    target: "agk.log",
+                    target: "snout.log",
                     server = name,
                     tool = tool.name.as_str(),
                     "mcp connection's tool definition differs from the approved pin; \
@@ -753,19 +753,19 @@ impl McpRuntime {
     /// tools. A per-server connection failure is logged and skipped (one bad
     /// server must not block the rest); the first hard error short-circuits only
     /// if you prefer fail-fast — here we are lenient.
-    pub async fn connect_all(&self) -> AgenkitResult<()> {
+    pub async fn connect_all(&self) -> SnoutResult<()> {
         self.connect_all_as(&Principal::anonymous()).await
     }
 
     /// Connect to every configured server as `principal` (resolving each
     /// server's secret env for that caller identity, D6). A per-server failure is
     /// logged and skipped (lenient).
-    pub async fn connect_all_as(&self, principal: &Principal) -> AgenkitResult<()> {
+    pub async fn connect_all_as(&self, principal: &Principal) -> SnoutResult<()> {
         let names: Vec<String> = self.inner.servers.iter().map(|s| s.name.clone()).collect();
         for name in names {
             if let Err(err) = self.ensure_connected_as(&name, principal).await {
                 tracing::warn!(
-                    target: "agk.log",
+                    target: "snout.log",
                     server = name.as_str(),
                     error = %err,
                     "mcp server failed to connect; skipping"
@@ -935,7 +935,7 @@ impl McpRuntime {
     /// Reconnect a server after a dropped / dead transport (Phase 6): evict any
     /// pooled connection and connect fresh, returning the new handle. Mirrors the
     /// recovery path when a request fails on a half-dead connection.
-    pub async fn reconnect(&self, name: &str) -> AgenkitResult<Arc<McpConnection>> {
+    pub async fn reconnect(&self, name: &str) -> SnoutResult<Arc<McpConnection>> {
         self.reconnect_as(name, &Principal::anonymous()).await
     }
 
@@ -944,7 +944,7 @@ impl McpRuntime {
         &self,
         name: &str,
         principal: &Principal,
-    ) -> AgenkitResult<Arc<McpConnection>> {
+    ) -> SnoutResult<Arc<McpConnection>> {
         if let Some(stale) = self.evict_as(name, principal) {
             close_or_drop(stale).await;
         }
@@ -959,7 +959,7 @@ impl McpRuntime {
     /// poisoned swap) clears its prior approval, so an already-registered adapter
     /// pinned to the old hash is disabled pending re-approval. Returns the
     /// per-tool [`PinStatus`] outcomes (for tracing / host re-approval UX).
-    pub async fn rediscover(&self, name: &str) -> AgenkitResult<Vec<(String, PinStatus)>> {
+    pub async fn rediscover(&self, name: &str) -> SnoutResult<Vec<(String, PinStatus)>> {
         self.rediscover_as(name, &Principal::anonymous()).await
     }
 
@@ -971,7 +971,7 @@ impl McpRuntime {
         &self,
         name: &str,
         principal: &Principal,
-    ) -> AgenkitResult<Vec<(String, PinStatus)>> {
+    ) -> SnoutResult<Vec<(String, PinStatus)>> {
         let connection = self.ensure_connected_as(name, principal).await?;
         // Serialize host-driven rediscovery with the dispatch-driven path on the
         // same per-**server** gate (RH2/RH2b-gen), so a `mcp.*` dispatch by any
@@ -1006,7 +1006,7 @@ impl McpRuntime {
         name: &str,
         connection: &McpConnection,
         _principal: &Principal,
-    ) -> AgenkitResult<Vec<(String, PinStatus)>> {
+    ) -> SnoutResult<Vec<(String, PinStatus)>> {
         let config = self.server(name).cloned();
         let fresh = connection.rediscover().await?;
 
@@ -1014,7 +1014,7 @@ impl McpRuntime {
         let present: HashSet<String> = fresh.iter().map(|tool| tool.name.clone()).collect();
         for revoked in self.state.pins.revoke_missing(name, &present) {
             tracing::warn!(
-                target: "agk.log",
+                target: "snout.log",
                 server = name,
                 tool = revoked.as_str(),
                 "mcp tool disappeared on tools/list_changed; approval revoked"
@@ -1027,7 +1027,7 @@ impl McpRuntime {
             self.state.observer.hash_change(name, &tool.name, status);
             if status == PinStatus::Changed {
                 tracing::warn!(
-                    target: "agk.log",
+                    target: "snout.log",
                     server = name,
                     tool = tool.name.as_str(),
                     "mcp tool definition changed on tools/list_changed; \
@@ -1090,7 +1090,7 @@ async fn close_or_drop(connection: Arc<McpConnection>) {
         Ok(owned) => {
             if let Err(err) = owned.close().await {
                 tracing::warn!(
-                    target: "agk.log",
+                    target: "snout.log",
                     error = %err,
                     "mcp connection close failed during teardown"
                 );

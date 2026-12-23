@@ -26,7 +26,7 @@ use crate::ui::{
     table::{cell, choice, right},
 };
 
-pub(crate) const USAGE_SUMMARY_REQUEST: &str = "_io.github.pigitdev.agk/usage/summary";
+pub(crate) const USAGE_SUMMARY_REQUEST: &str = "_io.github.pigitdev.snout/usage/summary";
 
 /// The days the Analytics tab adds up.
 /// Whose sessions the Analytics tab reads.
@@ -1022,7 +1022,10 @@ mod tests {
             model: model.to_owned(),
             last_active_at_ms: 20_430 * 86_400_000,
             currency: Some("USD".to_owned()),
-            cwd: Some(format!("/work/{}", if id == "b" { "site" } else { "agk" })),
+            cwd: Some(format!(
+                "/work/{}",
+                if id == "b" { "site" } else { "snout" }
+            )),
             days,
         };
         Summary {

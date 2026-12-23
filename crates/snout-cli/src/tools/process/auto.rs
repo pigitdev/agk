@@ -3,7 +3,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
-use snout_core::{AgenkitError, AgenkitResult, ToolCall};
+use snout_core::{SnoutError, SnoutResult, ToolCall};
 
 use super::{
     PROCESS_RUN_TOOL_ID, PROCESS_SPAWN_TOOL_ID, PROCESS_WRITE_TOOL_ID, ProcessRunInput,
@@ -14,7 +14,7 @@ use crate::tools::fs::common::{canonical_existing_path, is_protected_path};
 // The hook uses this marker to request a tighter sandbox. Supplying it without
 // the hook can only request the same restrictions and goes through the same
 // classifier and argv policy.
-const READ_ONLY_ENV: &str = "AGK_PROCESS_READ_ONLY";
+const READ_ONLY_ENV: &str = "SNOUT_PROCESS_READ_ONLY";
 
 pub(super) struct ReadOnlyCommand {
     pub argv: Vec<String>,
@@ -66,18 +66,16 @@ pub(crate) fn auto_runs_script(script: &str) -> bool {
 }
 
 impl ReadOnlyCommand {
-    pub fn from_input(root: &Path, input: &mut ProcessRunInput) -> AgenkitResult<Option<Self>> {
+    pub fn from_input(root: &Path, input: &mut ProcessRunInput) -> SnoutResult<Option<Self>> {
         let Some(marker) = input.env.as_mut().and_then(|env| env.remove(READ_ONLY_ENV)) else {
             return Ok(None);
         };
         if marker != "1" {
-            return Err(AgenkitError::tool_policy(
-                "invalid read-only command marker",
-            ));
+            return Err(SnoutError::tool_policy("invalid read-only command marker"));
         }
         classify(root, input)
             .map(Some)
-            .ok_or_else(|| AgenkitError::tool_policy("command failed read-only validation"))
+            .ok_or_else(|| SnoutError::tool_policy("command failed read-only validation"))
     }
 }
 

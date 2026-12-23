@@ -18,7 +18,7 @@ use super::rpc::{
 use super::turn::goal_frame;
 
 /// The name a client gave an attached image, kept in a block's `_meta`.
-pub(super) const ATTACHMENT_NAME_META: &str = "io.github.pigitdev.agk/attachmentName";
+pub(super) const ATTACHMENT_NAME_META: &str = "io.github.pigitdev.snout/attachmentName";
 
 /// Replay transcript text and tool events in each recorded turn's order.
 pub(super) async fn write_replay(
@@ -272,9 +272,15 @@ async fn write_text(
     Ok(true)
 }
 
+/// Whether Snout gave a tool call its id. Sessions saved while Snout was
+/// called AGK have the older prefix.
+fn is_our_call(call_id: &str) -> bool {
+    call_id.starts_with("snout-") || call_id.starts_with("agk-")
+}
+
 fn replay_tool(event: &SessionEvent, calls: &mut HashSet<String>) -> Option<Value> {
     let (id, title) = event.source_refs.iter().find_map(|source| match source {
-        SessionSourceRef::ToolCall { call_id, tool_id } if call_id.starts_with("agk-") => {
+        SessionSourceRef::ToolCall { call_id, tool_id } if is_our_call(call_id) => {
             Some((call_id, tool_id))
         }
         _ => None,
@@ -355,4 +361,25 @@ async fn write_legacy(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_calls_replay_under_the_ids_of_both_names() {
+        let replayed = |call_id: &str| {
+            let mut event = SessionEvent::new(SessionEventKind::ToolCompleted, 1);
+            event.source_refs = vec![SessionSourceRef::ToolCall {
+                call_id: call_id.to_owned(),
+                tool_id: "fs.read".to_owned(),
+            }];
+            replay_tool(&event, &mut HashSet::new())
+        };
+        for ours in ["snout-1", "agk-1"] {
+            assert_eq!(replayed(ours).unwrap()["toolCallId"], ours);
+        }
+        assert!(replayed("call_1").is_none());
+    }
 }

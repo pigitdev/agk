@@ -173,7 +173,7 @@ impl EgressProxy {
             Ok(target) => target,
             Err(err) => {
                 tracing::warn!(
-                    target: "agk.log",
+                    target: "snout.log",
                     proxy = "egress",
                     host = %host,
                     port,
@@ -204,7 +204,7 @@ impl EgressProxy {
         };
 
         tracing::info!(
-            target: "agk.log",
+            target: "snout.log",
             proxy = "egress",
             host = %host,
             port,

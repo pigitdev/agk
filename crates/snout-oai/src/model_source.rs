@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use snout::server::{
     ModelDiscoveryHttp, ModelInfo, ModelSource, SecretString, async_trait, model_limit, model_rows,
 };
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 
 /// Native Gemini model discovery, independent of the Chat Completions transport.
 pub struct GeminiModelSource {
@@ -12,11 +12,11 @@ pub struct GeminiModelSource {
 }
 
 impl GeminiModelSource {
-    pub fn new(key: SecretString) -> AgenkitResult<Self> {
+    pub fn new(key: SecretString) -> SnoutResult<Self> {
         Self::with_base_url("https://generativelanguage.googleapis.com/v1beta", key)
     }
 
-    pub fn with_base_url(base: &str, key: SecretString) -> AgenkitResult<Self> {
+    pub fn with_base_url(base: &str, key: SecretString) -> SnoutResult<Self> {
         let base = base.trim_end_matches('/');
         let base = base.strip_suffix("/openai").unwrap_or(base);
         Ok(Self {
@@ -32,7 +32,7 @@ impl GeminiModelSource {
         mut self,
         connect: std::time::Duration,
         idle: std::time::Duration,
-    ) -> AgenkitResult<Self> {
+    ) -> SnoutResult<Self> {
         self.http = self.http.with_timeouts(connect, idle)?;
         Ok(self)
     }
@@ -44,7 +44,7 @@ impl ModelSource for GeminiModelSource {
         "gemini"
     }
 
-    async fn list(&self) -> AgenkitResult<Vec<ModelInfo>> {
+    async fn list(&self) -> SnoutResult<Vec<ModelInfo>> {
         let mut models = Vec::new();
         let mut seen = HashSet::new();
         let mut cursor = None::<String>;
@@ -78,7 +78,7 @@ impl ModelSource for GeminiModelSource {
                 return Ok(models);
             };
             if !seen.insert(token.to_owned()) {
-                return Err(AgenkitError::provider("invalid Gemini model pagination"));
+                return Err(SnoutError::provider("invalid Gemini model pagination"));
             }
             cursor = Some(token.to_owned());
         }

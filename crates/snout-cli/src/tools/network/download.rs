@@ -14,7 +14,7 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use snout::server::{AiTool, AiToolContext, BoxFuture, Principal};
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 
 use super::http::GuardedHttp;
 use super::policy::NetPolicy;
@@ -66,7 +66,7 @@ impl NetDownloadTool {
         &self,
         input: NetDownloadInput,
         principal: &Principal,
-    ) -> AgenkitResult<NetDownloadOutput> {
+    ) -> SnoutResult<NetDownloadOutput> {
         // Resolve the caller's artifact context (namespace) from the
         // runtime-injected token — never from the model.
         let context = self
@@ -74,7 +74,7 @@ impl NetDownloadTool {
             .take_context(input.context_token.as_deref().unwrap_or(""))?;
         let scope = input.scope.unwrap_or(ArtifactScope::Session);
         let namespace = context.namespace_for(scope).ok_or_else(|| {
-            AgenkitError::tool_policy(format!(
+            SnoutError::tool_policy(format!(
                 "artifact scope `{}` is not available in this run",
                 scope.as_str()
             ))
@@ -101,7 +101,7 @@ impl NetDownloadTool {
             )
             .await?;
         if response.truncated {
-            return Err(AgenkitError::validation(format!(
+            return Err(SnoutError::validation(format!(
                 "download exceeded the {cap} byte cap"
             )));
         }
@@ -152,10 +152,10 @@ impl NetDownloadTool {
             )
             .await?;
 
-        // RFC-069 `agk.log`: outcome only — never the full URL (queries
+        // RFC-069 `snout.log`: outcome only — never the full URL (queries
         // can carry secrets), headers, or bytes.
         tracing::info!(
-            target: "agk.log",
+            target: "snout.log",
             tool = NET_DOWNLOAD_TOOL_ID,
             host = %response.origin_host,
             status = response.status.as_u16(),
@@ -201,7 +201,7 @@ impl AiTool for NetDownloadTool {
         &self,
         input: Self::Input,
         ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         let principal = ctx.principal().clone();
         Box::pin(async move { self.download(input, &principal).await })
     }

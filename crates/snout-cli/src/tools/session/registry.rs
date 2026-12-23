@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use snout::server::AgenkitBuilder;
+use snout::server::SnoutBuilder;
 
 use super::checkpoint::{SESSION_CHECKPOINT_TOOL_ID, SessionCheckpointTool};
 use super::common::SessionRuntime;
@@ -10,10 +10,7 @@ use super::note::{SESSION_NOTE_TOOL_ID, SessionNoteTool};
 use super::search::{SESSION_SEARCH_TOOL_ID, SessionSearchTool};
 use super::summary::{SESSION_SUMMARY_TOOL_ID, SessionSummaryTool};
 
-pub fn register_session_tools(
-    builder: AgenkitBuilder,
-    runtime: Arc<SessionRuntime>,
-) -> AgenkitBuilder {
+pub fn register_session_tools(builder: SnoutBuilder, runtime: Arc<SessionRuntime>) -> SnoutBuilder {
     builder
         .tool(SessionInfoTool::new(runtime.clone()))
         .tool(SessionEventsTool::new(runtime.clone()))

@@ -5,12 +5,12 @@
 use futures::StreamExt;
 use serde_json::json;
 use snout::server::{
-    Agenkit, AiFlowContext, AuthUser, BoxFuture, Flow, GenerateRequest, Principal, Provider,
-    ProviderContext, ProviderCredential, ProviderCredentials, StreamChunk, with_principal,
+    AiFlowContext, AuthUser, BoxFuture, Flow, GenerateRequest, Principal, Provider,
+    ProviderContext, ProviderCredential, ProviderCredentials, Snout, StreamChunk, with_principal,
 };
 use snout_anthropic::{AnthropicProvider, PromptCaching};
 use snout_core::{
-    AgenkitResult, Content, ContentPart, FlowStreamEvent, Message, StreamMode, ThinkingLevel,
+    Content, ContentPart, FlowStreamEvent, Message, SnoutResult, StreamMode, ThinkingLevel,
     ToolDescriptor,
 };
 use wiremock::matchers::{header, method, path};
@@ -516,7 +516,7 @@ async fn streams_structured_object_deltas_via_forced_tool() {
         .mount(&server)
         .await;
 
-    async fn summarize(_input: (), ctx: AiFlowContext) -> AgenkitResult<Summary> {
+    async fn summarize(_input: (), ctx: AiFlowContext) -> SnoutResult<Summary> {
         ctx.ai()
             .prompt("summarize")
             .schema::<Summary>()
@@ -524,7 +524,7 @@ async fn streams_structured_object_deltas_via_forced_tool() {
             .await
     }
 
-    let agenkit = Agenkit::builder()
+    let snout = Snout::builder()
         .provider(provider(&server))
         .default_model("anthropic/claude-opus-4-8")
         .flow(Flow::new("summarize", summarize).public())
@@ -532,7 +532,7 @@ async fn streams_structured_object_deltas_via_forced_tool() {
         .unwrap();
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let value = agenkit
+    let value = snout
         .flow("summarize")
         .input(serde_json::Value::Null)
         .stream_into(tx)
@@ -903,14 +903,14 @@ async fn mount_thinking_then_answer(server: &MockServer) {
         .await;
 }
 
-async fn answer(_input: (), ctx: AiFlowContext) -> AgenkitResult<String> {
+async fn answer(_input: (), ctx: AiFlowContext) -> SnoutResult<String> {
     ctx.ai().prompt("q").stream_text().await
 }
 
 /// Collect every client event a `.stream()` on the `answer` flow produces.
 /// `request_reasoning` is the caller half of the reasoning gate.
-async fn client_events(agenkit: &Agenkit, request_reasoning: bool) -> Vec<FlowStreamEvent> {
-    agenkit
+async fn client_events(snout: &Snout, request_reasoning: bool) -> Vec<FlowStreamEvent> {
+    snout
         .flow("answer")
         .input(serde_json::Value::Null)
         .request_reasoning(request_reasoning)
@@ -928,7 +928,7 @@ async fn streamed_thinking_text_stays_server_side_by_default() {
     let server = MockServer::start().await;
     mount_thinking_then_answer(&server).await;
 
-    let agenkit = Agenkit::builder()
+    let snout = Snout::builder()
         .provider(provider(&server))
         .default_model("anthropic/claude-opus-4-8")
         // public, default mode, NO `.expose_reasoning()`.
@@ -936,7 +936,7 @@ async fn streamed_thinking_text_stays_server_side_by_default() {
         .build()
         .unwrap();
 
-    let events = client_events(&agenkit, true).await;
+    let events = client_events(&snout, true).await;
     for event in &events {
         let json = serde_json::to_string(event).unwrap();
         assert!(
@@ -954,7 +954,7 @@ async fn thinking_activity_crosses_as_a_redacted_count_at_progress() {
     let server = MockServer::start().await;
     mount_thinking_then_answer(&server).await;
 
-    let agenkit = Agenkit::builder()
+    let snout = Snout::builder()
         .provider(provider(&server))
         .default_model("anthropic/claude-opus-4-8")
         .flow(
@@ -965,7 +965,7 @@ async fn thinking_activity_crosses_as_a_redacted_count_at_progress() {
         .build()
         .unwrap();
 
-    let events = client_events(&agenkit, true).await;
+    let events = client_events(&snout, true).await;
 
     // The thinking block crosses as a count == len("SECRET REASONING"), no text.
     let thinking: Vec<(u32, Option<String>)> = events
@@ -1005,7 +1005,7 @@ async fn opted_in_flow_streams_the_reasoning_text_to_the_client() {
     let server = MockServer::start().await;
     mount_thinking_then_answer(&server).await;
 
-    let agenkit = Agenkit::builder()
+    let snout = Snout::builder()
         .provider(provider(&server))
         .default_model("anthropic/claude-opus-4-8")
         .flow(
@@ -1017,7 +1017,7 @@ async fn opted_in_flow_streams_the_reasoning_text_to_the_client() {
         .build()
         .unwrap();
 
-    let events = client_events(&agenkit, true).await;
+    let events = client_events(&snout, true).await;
 
     // The reasoning text crosses verbatim now that the author opted in.
     let thinking: Vec<(u32, Option<String>)> = events
@@ -1054,7 +1054,7 @@ impl ProviderCredentials for PerUserKeys {
         &'a self,
         _provider: &'a str,
         principal: &'a Principal,
-    ) -> BoxFuture<'a, AgenkitResult<Option<ProviderCredential>>> {
+    ) -> BoxFuture<'a, SnoutResult<Option<ProviderCredential>>> {
         // Each user's key is `key-<id>`; an anonymous caller gets nothing (→ the
         // provider's built-in credential).
         let credential = principal
@@ -1088,7 +1088,7 @@ async fn byok_resolves_a_per_principal_key_to_the_wire() {
         .mount(&server)
         .await;
 
-    let agenkit = Agenkit::builder()
+    let snout = Snout::builder()
         // The provider is built with a baked "test-key"; the store overrides it
         // per principal, so "test-key" must never reach the wire here.
         .provider(provider(&server))
@@ -1100,7 +1100,7 @@ async fn byok_resolves_a_per_principal_key_to_the_wire() {
     // Alice's request authenticates with her key...
     let alice = with_principal(
         Principal::from_user(AuthUser::new("alice")),
-        agenkit.ai().prompt("hi").generate_text(),
+        snout.ai().prompt("hi").generate_text(),
     )
     .await
     .unwrap();
@@ -1109,7 +1109,7 @@ async fn byok_resolves_a_per_principal_key_to_the_wire() {
     // ...and Bob's with his — a distinct credential on the same provider.
     let bob = with_principal(
         Principal::from_user(AuthUser::new("bob")),
-        agenkit.ai().prompt("hi").generate_text(),
+        snout.ai().prompt("hi").generate_text(),
     )
     .await
     .unwrap();
@@ -1139,7 +1139,7 @@ async fn no_store_match_falls_back_to_the_provider_credential() {
         .mount(&server)
         .await;
 
-    let agenkit = Agenkit::builder()
+    let snout = Snout::builder()
         .provider(provider(&server))
         .credentials(std::sync::Arc::new(PerUserKeys))
         .default_model("anthropic/claude-opus-4-8")
@@ -1147,7 +1147,7 @@ async fn no_store_match_falls_back_to_the_provider_credential() {
         .unwrap();
 
     // No principal in scope → anonymous → store None → baked "test-key".
-    let answer = agenkit.ai().prompt("hi").generate_text().await.unwrap();
+    let answer = snout.ai().prompt("hi").generate_text().await.unwrap();
     assert_eq!(answer, "test-key");
 }
 

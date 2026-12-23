@@ -4,7 +4,7 @@
 //! between the runtime facade (`snout`), generated clients,
 //! tests, and future tooling: model/provider refs, content/messages,
 //! tool/retriever/embedder descriptors, flow + orchestration types,
-//! trace/stream payloads, usage/cost metadata, and `AgenkitError`.
+//! trace/stream payloads, usage/cost metadata, and `SnoutError`.
 //!
 //! Design rules (RFC-093 §D2, §D10, §D12):
 //!
@@ -68,7 +68,7 @@ pub use enums::{
     BranchFailurePolicy, ParallelJoin, ReducerKind, ResourceKind, Role, StepKind, StepStatus,
     StreamMode, ThinkingLevel, ThreadRetention, ToolSideEffectPolicy,
 };
-pub use error::{AgenkitError, AgenkitResult, ProviderFailure};
+pub use error::{ProviderFailure, SnoutError, SnoutResult};
 pub use flow::{FlowDescriptor, FlowInputSchema, FlowOutputSchema};
 pub use id::{
     AgentThreadId, ModelRef, ParallelGroupId, ProviderRef, RunId, SessionId, StepId, TraceId,

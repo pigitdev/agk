@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use snout_agent::looks_like_secret;
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 
 use super::common::{
     CurrentMemoryContext, DEFAULT_SEARCH_LIMIT, MAX_BODY_BYTES, MAX_REASON_BYTES, MAX_SEARCH_LIMIT,
@@ -69,9 +69,9 @@ impl MemoryState {
     pub(super) fn plan_append(
         &self,
         entry: MemoryEntry,
-    ) -> AgenkitResult<(MemoryEntry, MemoryRecord)> {
+    ) -> SnoutResult<(MemoryEntry, MemoryRecord)> {
         if !entry.id.is_empty() {
-            return Err(AgenkitError::validation(
+            return Err(SnoutError::validation(
                 "memory append requires an empty id; the store assigns it",
             ));
         }
@@ -90,9 +90,9 @@ impl MemoryState {
         id: &str,
         expected_version: u64,
         patch: MemoryPatch,
-    ) -> AgenkitResult<(MemoryEntry, MemoryRecord)> {
+    ) -> SnoutResult<(MemoryEntry, MemoryRecord)> {
         if patch.reason.trim().is_empty() {
-            return Err(AgenkitError::validation("memory update reason is required"));
+            return Err(SnoutError::validation("memory update reason is required"));
         }
         let current = self.require_live(id)?;
         if current.version != expected_version {
@@ -102,10 +102,10 @@ impl MemoryState {
         if let Some(title) = patch.title {
             let title = title.trim().to_string();
             if title.is_empty() {
-                return Err(AgenkitError::validation("memory update title is empty"));
+                return Err(SnoutError::validation("memory update title is empty"));
             }
             if looks_like_secret(&title) {
-                return Err(AgenkitError::tool_policy(
+                return Err(SnoutError::tool_policy(
                     "memory update title looks like a secret",
                 ));
             }
@@ -114,10 +114,10 @@ impl MemoryState {
         if let Some(body) = patch.body {
             let body = body.trim().to_string();
             if body.is_empty() {
-                return Err(AgenkitError::validation("memory update body is empty"));
+                return Err(SnoutError::validation("memory update body is empty"));
             }
             if looks_like_secret(&body) {
-                return Err(AgenkitError::tool_policy(
+                return Err(SnoutError::tool_policy(
                     "memory update body looks like a secret",
                 ));
             }
@@ -147,9 +147,9 @@ impl MemoryState {
         id: &str,
         expected_version: u64,
         reason: String,
-    ) -> AgenkitResult<(MemoryTombstone, MemoryRecord)> {
+    ) -> SnoutResult<(MemoryTombstone, MemoryRecord)> {
         if reason.trim().is_empty() {
-            return Err(AgenkitError::validation("memory forget reason is required"));
+            return Err(SnoutError::validation("memory forget reason is required"));
         }
         let current = self.require_live(id)?;
         if current.version != expected_version {
@@ -171,9 +171,9 @@ impl MemoryState {
     pub(super) fn plan_compact(
         &self,
         request: MemoryCompactionRequest,
-    ) -> AgenkitResult<(MemoryCompactionReport, Vec<MemoryRecord>)> {
+    ) -> SnoutResult<(MemoryCompactionReport, Vec<MemoryRecord>)> {
         if request.ids.len() < 2 {
-            return Err(AgenkitError::validation(
+            return Err(SnoutError::validation(
                 "memory compaction needs at least two source ids",
             ));
         }
@@ -194,7 +194,7 @@ impl MemoryState {
         for id in &request.ids {
             let current = self.require_live(id)?;
             if current.scope != request.scope || current.namespace != request.namespace {
-                return Err(AgenkitError::validation(format!(
+                return Err(SnoutError::validation(format!(
                     "memory entry `{id}` is not in scope {}/{}",
                     request.scope.as_str(),
                     request.namespace
@@ -297,18 +297,18 @@ impl MemoryState {
         hits
     }
 
-    fn require_live(&self, id: &str) -> AgenkitResult<&MemoryEntry> {
+    fn require_live(&self, id: &str) -> SnoutResult<&MemoryEntry> {
         let slot = self
             .entries
             .get(id)
-            .ok_or_else(|| AgenkitError::not_found(format!("memory entry `{id}` not found")))?;
+            .ok_or_else(|| SnoutError::not_found(format!("memory entry `{id}` not found")))?;
         if slot.tombstone.is_some() {
-            return Err(AgenkitError::not_found(format!(
+            return Err(SnoutError::not_found(format!(
                 "memory entry `{id}` was forgotten"
             )));
         }
         slot.current()
-            .ok_or_else(|| AgenkitError::internal("memory entry has no revisions"))
+            .ok_or_else(|| SnoutError::internal("memory entry has no revisions"))
     }
 
     fn bump_seq_from_id(&mut self, id: &str) {
@@ -321,8 +321,8 @@ impl MemoryState {
     }
 }
 
-fn stale_version(id: &str, expected: u64, found: u64) -> AgenkitError {
-    AgenkitError::validation(format!(
+fn stale_version(id: &str, expected: u64, found: u64) -> SnoutError {
+    SnoutError::validation(format!(
         "memory entry `{id}` expected version {expected} but found {found}"
     ))
 }
@@ -487,9 +487,9 @@ fn score_entry(entry: &MemoryEntry, tokens: &[String]) -> f32 {
 pub fn namespace_for_write(
     context: &CurrentMemoryContext,
     scope: MemoryScope,
-) -> AgenkitResult<String> {
+) -> SnoutResult<String> {
     context.namespace_for(scope).ok_or_else(|| {
-        AgenkitError::tool_policy(format!(
+        SnoutError::tool_policy(format!(
             "memory scope {} is host-owned and not configured",
             scope.as_str()
         ))
@@ -509,7 +509,7 @@ pub(super) async fn search_caller_namespaces(
     tags: &[String],
     updated_after_ms: Option<u64>,
     limit: usize,
-) -> AgenkitResult<Vec<MemorySearchHit>> {
+) -> SnoutResult<Vec<MemorySearchHit>> {
     let limit = if limit == 0 {
         DEFAULT_SEARCH_LIMIT
     } else {

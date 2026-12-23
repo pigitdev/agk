@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use snout::server::{Agenkit, BoxFuture, Principal, ProviderCredential, ProviderCredentials};
-use snout_core::{AgenkitResult, DecisionRequest, ModelRef};
+use snout::server::{BoxFuture, Principal, ProviderCredential, ProviderCredentials, Snout};
+use snout_core::{DecisionRequest, ModelRef, SnoutResult};
 use snout_oai::{DecisionFormat, OpenAiProvider};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -16,7 +16,7 @@ impl ProviderCredentials for FixtureCredentials {
         &'a self,
         _provider: &'a str,
         _principal: &'a Principal,
-    ) -> BoxFuture<'a, AgenkitResult<Option<ProviderCredential>>> {
+    ) -> BoxFuture<'a, SnoutResult<Option<ProviderCredential>>> {
         Box::pin(async { Ok(Some(ProviderCredential::api_key("fixture-key"))) })
     }
 }
@@ -98,7 +98,7 @@ async fn normalizes_each_documented_decision_wire_format() {
             .await;
         let provider = OpenAiProvider::new(alias, "unused-key")
             .with_decisions_endpoint(format!("{}{path_suffix}", server.uri()), format);
-        let runtime = Agenkit::builder()
+        let runtime = Snout::builder()
             .provider(provider)
             .credentials(Arc::new(FixtureCredentials))
             .build()
@@ -140,7 +140,7 @@ async fn validates_questions_and_answers_at_the_runtime_boundary() {
     let server = MockServer::start().await;
     let provider =
         OpenAiProvider::new("fixture", "fixture-key").with_base_url(format!("{}/v1", server.uri()));
-    let runtime = Agenkit::builder()
+    let runtime = Snout::builder()
         .provider(provider)
         .allow_models(["fixture/decider"])
         .build()

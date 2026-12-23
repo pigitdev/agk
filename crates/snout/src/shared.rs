@@ -7,4 +7,4 @@
 //! this module is the curated subset the facade itself trades across the
 //! client/server boundary.
 
-pub use snout_core::{AgenkitError, AgenkitResult, FlowStreamEvent, RunId, StreamMode, TraceId};
+pub use snout_core::{FlowStreamEvent, RunId, SnoutError, SnoutResult, StreamMode, TraceId};

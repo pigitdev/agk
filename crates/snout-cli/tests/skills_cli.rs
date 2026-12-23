@@ -88,7 +88,7 @@ fn list_and_inspect_json_envelopes() {
     let list = run(&["list", "--root", root.to_str().unwrap(), "--json"]);
     assert_eq!(list.status.code(), Some(0));
     let value: serde_json::Value = serde_json::from_str(&stdout(&list)).expect("valid JSON");
-    assert_eq!(value["schema"], "agenkitty-skills/v1");
+    assert_eq!(value["schema"], "snout-skills/v1");
     assert_eq!(value["command"], "list");
     let names: Vec<&str> = value["skills"]
         .as_array()
@@ -107,7 +107,7 @@ fn list_and_inspect_json_envelopes() {
     ]);
     assert_eq!(inspect.status.code(), Some(0));
     let value: serde_json::Value = serde_json::from_str(&stdout(&inspect)).expect("valid JSON");
-    assert_eq!(value["schema"], "agenkitty-skills/v1");
+    assert_eq!(value["schema"], "snout-skills/v1");
     assert_eq!(value["skill"]["name"], "alpha");
     assert!(
         value["skill"]["raw"].is_object(),

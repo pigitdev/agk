@@ -6,14 +6,14 @@
 
 use std::sync::Arc;
 
-use snout::server::AgenkitBuilder;
+use snout::server::SnoutBuilder;
 
 use super::common::SkillRuntime;
 use super::read::{SKILL_READ_TOOL_ID, SkillReadTool};
 use super::use_skill::{SKILL_USE_TOOL_ID, SkillUseTool};
 
 /// Register both model-facing skill tools against one runtime.
-pub fn register_skill_tools(builder: AgenkitBuilder, runtime: Arc<SkillRuntime>) -> AgenkitBuilder {
+pub fn register_skill_tools(builder: SnoutBuilder, runtime: Arc<SkillRuntime>) -> SnoutBuilder {
     builder
         .tool(SkillUseTool::new(runtime.clone()))
         .tool(SkillReadTool::new(runtime))

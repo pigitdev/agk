@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use snout::server::{AiTool, AiToolContext, BoxFuture};
 use snout_agent::SessionSourceRef;
-use snout_core::{AgenkitError, AgenkitResult, ToolDescriptor};
+use snout_core::{SnoutError, SnoutResult, ToolDescriptor};
 
 use super::common::{
     ArtifactDraft, ArtifactRuntime, ArtifactScope, current_time_ms, validate_artifact_name,
@@ -27,12 +27,12 @@ impl ArtifactLinkTool {
         Self { runtime }
     }
 
-    pub async fn run(&self, input: ArtifactLinkInput) -> AgenkitResult<ArtifactLinkOutput> {
+    pub async fn run(&self, input: ArtifactLinkInput) -> SnoutResult<ArtifactLinkOutput> {
         let context = self
             .runtime
             .take_context(input.context_token.as_deref().unwrap_or(""))?;
         let namespace = context.namespace_for(input.scope).ok_or_else(|| {
-            AgenkitError::tool_policy(format!(
+            SnoutError::tool_policy(format!(
                 "artifact scope `{}` is not available in this run",
                 input.scope.as_str()
             ))
@@ -86,7 +86,7 @@ impl ArtifactLinkTool {
             .await?;
 
         tracing::info!(
-            target: "agk.log",
+            target: "snout.log",
             tool = ARTIFACT_LINK_TOOL_ID,
             id = %stored.id,
             scope = stored.scope.as_str(),
@@ -123,7 +123,7 @@ impl AiTool for ArtifactLinkTool {
         &self,
         input: Self::Input,
         _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<Self::Output>> {
+    ) -> BoxFuture<'_, SnoutResult<Self::Output>> {
         Box::pin(async move { self.run(input).await })
     }
 }

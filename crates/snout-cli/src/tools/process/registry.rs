@@ -2,8 +2,8 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use snout::server::AgenkitBuilder;
-use snout_core::AgenkitResult;
+use snout::server::SnoutBuilder;
+use snout_core::SnoutResult;
 
 use super::common::canonical_root;
 use super::handle::{
@@ -53,27 +53,27 @@ pub struct ProcessToolConfig {
 /// session-scoped [`ProcessTable`]; dropping the built runtime SIGKILLs every
 /// still-running process group.
 pub fn register_process_tools(
-    builder: AgenkitBuilder,
+    builder: SnoutBuilder,
     root: impl AsRef<Path>,
-) -> AgenkitResult<AgenkitBuilder> {
+) -> SnoutResult<SnoutBuilder> {
     register_process_tools_with(builder, root, &ProcessToolConfig::default())
 }
 
 /// Register the process tool family with an explicit [`ProcessToolConfig`].
 pub fn register_process_tools_with(
-    builder: AgenkitBuilder,
+    builder: SnoutBuilder,
     root: impl AsRef<Path>,
     config: &ProcessToolConfig,
-) -> AgenkitResult<AgenkitBuilder> {
+) -> SnoutResult<SnoutBuilder> {
     register_process_tools_in(builder, root, config, ProcessTable::new())
 }
 
 pub(crate) fn register_process_tools_in(
-    builder: AgenkitBuilder,
+    builder: SnoutBuilder,
     root: impl AsRef<Path>,
     config: &ProcessToolConfig,
     table: ProcessTable,
-) -> AgenkitResult<AgenkitBuilder> {
+) -> SnoutResult<SnoutBuilder> {
     let root = canonical_root(root.as_ref())?;
 
     let mut sandbox = SandboxPolicy::workspace(&root);

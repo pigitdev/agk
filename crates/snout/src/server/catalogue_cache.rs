@@ -10,7 +10,7 @@ use std::time::Duration;
 use reqwest::header::{ETAG, IF_NONE_MATCH};
 use reqwest::{Client, StatusCode, Url};
 use serde_json::Value;
-use snout_core::{AgenkitError, AgenkitResult, ProviderFailure};
+use snout_core::{ProviderFailure, SnoutError, SnoutResult};
 
 /// Time to open a connection: a liveness check, not a limit on the download.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -40,15 +40,11 @@ enum Fetched {
 }
 
 impl CatalogueCache {
-    pub(crate) fn new(url: &str) -> AgenkitResult<Self> {
+    pub(crate) fn new(url: &str) -> SnoutResult<Self> {
         Self::with_timeouts(url, CONNECT_TIMEOUT, IDLE_TIMEOUT)
     }
 
-    pub(crate) fn with_timeouts(
-        url: &str,
-        connect: Duration,
-        idle: Duration,
-    ) -> AgenkitResult<Self> {
+    pub(crate) fn with_timeouts(url: &str, connect: Duration, idle: Duration) -> SnoutResult<Self> {
         let endpoint = Url::parse(url).map_err(|_| error("invalid catalogue URL"))?;
         if !matches!(endpoint.scheme(), "http" | "https")
             || !endpoint.username().is_empty()
@@ -92,7 +88,7 @@ impl CatalogueCache {
     /// Processes sharing the cache file take turns through a lock file beside
     /// it. One that waited while another stored a new copy reads that copy
     /// instead of asking again.
-    pub(crate) async fn document(&self) -> AgenkitResult<Arc<Value>> {
+    pub(crate) async fn document(&self) -> SnoutResult<Arc<Value>> {
         let served = self.served.load(Ordering::Acquire);
         let _turn = self.turn.lock().await;
         if self.served.load(Ordering::Acquire) != served
@@ -151,7 +147,7 @@ impl CatalogueCache {
             .map(|(_, document)| Arc::clone(document))
     }
 
-    async fn fetch(&self, etag: Option<&str>) -> AgenkitResult<Fetched> {
+    async fn fetch(&self, etag: Option<&str>) -> SnoutResult<Fetched> {
         let mut request = self.client.get(self.endpoint.clone());
         if let Some(etag) = etag {
             request = request.header(IF_NONE_MATCH, etag);
@@ -184,7 +180,7 @@ impl CatalogueCache {
 
     /// The parsed copy for `etag`: reused from memory when it is the one last
     /// parsed, otherwise read from the file.
-    fn cached(&self, etag: Option<String>) -> AgenkitResult<Arc<Value>> {
+    fn cached(&self, etag: Option<String>) -> SnoutResult<Arc<Value>> {
         {
             let parsed = self.parsed.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some((seen, document)) = parsed.as_ref()
@@ -223,7 +219,7 @@ fn read_etag(file: &Path) -> Option<String> {
     (!etag.is_empty() && !etag.contains(['\r', '\n'])).then(|| etag.to_owned())
 }
 
-fn read_limited(file: &Path, limit: Option<usize>) -> AgenkitResult<Vec<u8>> {
+fn read_limited(file: &Path, limit: Option<usize>) -> SnoutResult<Vec<u8>> {
     let bytes = std::fs::read(file).map_err(|_| error("could not read cached catalogue"))?;
     if limit.is_some_and(|limit| bytes.len() > limit) {
         return Err(error("cached catalogue exceeds byte limit"));
@@ -305,14 +301,14 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
-fn http_error(error: reqwest::Error) -> AgenkitError {
+fn http_error(error: reqwest::Error) -> SnoutError {
     if error.is_timeout() {
-        AgenkitError::provider_failure(ProviderFailure::RequestTimedOut)
+        SnoutError::provider_failure(ProviderFailure::RequestTimedOut)
     } else {
-        AgenkitError::provider("model catalogue: request failed")
+        SnoutError::provider("model catalogue: request failed")
     }
 }
 
-fn error(message: impl std::fmt::Display) -> AgenkitError {
-    AgenkitError::provider(format!("model catalogue: {message}"))
+fn error(message: impl std::fmt::Display) -> SnoutError {
+    SnoutError::provider(format!("model catalogue: {message}"))
 }

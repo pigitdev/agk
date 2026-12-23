@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use snout_core::{AgenkitError, AgenkitResult};
+use snout_core::{SnoutError, SnoutResult};
 
 use crate::tools::fs::common::{
     canonical_existing_path, is_ordinary_edit_target, normalize_slashes, reject_secret_path,
@@ -184,7 +184,7 @@ pub(crate) fn prepare_patch(
     root: &Path,
     patch: &str,
     tool_id: &str,
-) -> AgenkitResult<Vec<PreparedChange>> {
+) -> SnoutResult<Vec<PreparedChange>> {
     let parsed = parse_patch(patch, tool_id)?;
     let mut seen_paths = HashSet::new();
     let mut changes = Vec::with_capacity(parsed.len());
@@ -201,7 +201,7 @@ pub(crate) fn prepare_patch(
     Ok(changes)
 }
 
-pub(crate) fn apply_prepared(changes: &[PreparedChange]) -> AgenkitResult<()> {
+pub(crate) fn apply_prepared(changes: &[PreparedChange]) -> SnoutResult<()> {
     let staged = stage_changes(changes)?;
     let mut applied = Vec::new();
 
@@ -224,7 +224,7 @@ struct StagedChange<'a> {
     backup: Option<PathBuf>,
 }
 
-fn stage_changes(changes: &[PreparedChange]) -> AgenkitResult<Vec<StagedChange<'_>>> {
+fn stage_changes(changes: &[PreparedChange]) -> SnoutResult<Vec<StagedChange<'_>>> {
     let mut staged = Vec::with_capacity(changes.len());
     for (index, change) in changes.iter().enumerate() {
         match stage_change(index, change) {
@@ -238,15 +238,16 @@ fn stage_changes(changes: &[PreparedChange]) -> AgenkitResult<Vec<StagedChange<'
     Ok(staged)
 }
 
-fn stage_change(index: usize, change: &PreparedChange) -> AgenkitResult<StagedChange<'_>> {
+fn stage_change(index: usize, change: &PreparedChange) -> SnoutResult<StagedChange<'_>> {
     let backup = match change.summary.operation {
         PatchOperation::Update | PatchOperation::Delete | PatchOperation::Move => {
-            let source = change.source.as_ref().ok_or_else(|| {
-                AgenkitError::internal("patch source missing for backup operation")
-            })?;
+            let source = change
+                .source
+                .as_ref()
+                .ok_or_else(|| SnoutError::internal("patch source missing for backup operation"))?;
             let backup = sibling_stage_path(source, index, "backup");
             copy_to_new(source, &backup).map_err(|err| {
-                AgenkitError::internal(format!(
+                SnoutError::internal(format!(
                     "backup `{}` to `{}`: {err}",
                     source.display(),
                     backup.display()
@@ -259,7 +260,7 @@ fn stage_change(index: usize, change: &PreparedChange) -> AgenkitResult<StagedCh
     let temp = match change.summary.operation {
         PatchOperation::Add | PatchOperation::Update | PatchOperation::Move => {
             let destination = change.destination.as_ref().ok_or_else(|| {
-                AgenkitError::internal("patch destination missing for staged write")
+                SnoutError::internal("patch destination missing for staged write")
             })?;
             let temp = sibling_stage_path(destination, index, "write");
             if let Err(err) =
@@ -281,18 +282,18 @@ fn stage_change(index: usize, change: &PreparedChange) -> AgenkitResult<StagedCh
     })
 }
 
-fn commit_staged_change(staged: &StagedChange<'_>) -> AgenkitResult<()> {
+fn commit_staged_change(staged: &StagedChange<'_>) -> SnoutResult<()> {
     match staged.change.summary.operation {
         PatchOperation::Add | PatchOperation::Update => {
             let temp = staged
                 .temp
                 .as_ref()
-                .ok_or_else(|| AgenkitError::internal("patch staged write missing temp file"))?;
+                .ok_or_else(|| SnoutError::internal("patch staged write missing temp file"))?;
             let destination = staged.change.destination.as_ref().ok_or_else(|| {
-                AgenkitError::internal("patch destination missing for write operation")
+                SnoutError::internal("patch destination missing for write operation")
             })?;
             fs::rename(temp, destination).map_err(|err| {
-                AgenkitError::internal(format!(
+                SnoutError::internal(format!(
                     "replace `{}` with `{}`: {err}",
                     destination.display(),
                     temp.display()
@@ -300,34 +301,35 @@ fn commit_staged_change(staged: &StagedChange<'_>) -> AgenkitResult<()> {
             })
         }
         PatchOperation::Delete => {
-            let source = staged.change.source.as_ref().ok_or_else(|| {
-                AgenkitError::internal("patch source missing for delete operation")
-            })?;
+            let source =
+                staged.change.source.as_ref().ok_or_else(|| {
+                    SnoutError::internal("patch source missing for delete operation")
+                })?;
             fs::remove_file(source).map_err(|err| {
-                AgenkitError::internal(format!("delete `{}`: {err}", source.display()))
+                SnoutError::internal(format!("delete `{}`: {err}", source.display()))
             })
         }
         PatchOperation::Move => {
             let temp = staged
                 .temp
                 .as_ref()
-                .ok_or_else(|| AgenkitError::internal("patch staged move missing temp file"))?;
+                .ok_or_else(|| SnoutError::internal("patch staged move missing temp file"))?;
             let source =
                 staged.change.source.as_ref().ok_or_else(|| {
-                    AgenkitError::internal("patch source missing for move operation")
+                    SnoutError::internal("patch source missing for move operation")
                 })?;
             let destination = staged.change.destination.as_ref().ok_or_else(|| {
-                AgenkitError::internal("patch destination missing for move operation")
+                SnoutError::internal("patch destination missing for move operation")
             })?;
             fs::rename(temp, destination).map_err(|err| {
-                AgenkitError::internal(format!(
+                SnoutError::internal(format!(
                     "move staged `{}` to `{}`: {err}",
                     temp.display(),
                     destination.display()
                 ))
             })?;
             fs::remove_file(source).map_err(|err| {
-                AgenkitError::internal(format!("remove moved source `{}`: {err}", source.display()))
+                SnoutError::internal(format!("remove moved source `{}`: {err}", source.display()))
             })
         }
     }
@@ -376,7 +378,7 @@ fn cleanup_staged_changes(staged: Vec<StagedChange<'_>>) {
 fn sibling_stage_path(path: &Path, index: usize, kind: &str) -> PathBuf {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     parent.join(format!(
-        ".agenkitty-patch-{}-{index}-{kind}",
+        ".snout-patch-{}-{index}-{kind}",
         std::process::id()
     ))
 }
@@ -527,9 +529,9 @@ impl DiffBuilder {
     }
 }
 
-fn parse_patch(patch: &str, tool_id: &str) -> AgenkitResult<Vec<ParsedOperation>> {
+fn parse_patch(patch: &str, tool_id: &str) -> SnoutResult<Vec<ParsedOperation>> {
     if patch.len() > MAX_PATCH_BYTES {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "{tool_id} patch is larger than {MAX_PATCH_BYTES} bytes"
         )));
     }
@@ -537,7 +539,7 @@ fn parse_patch(patch: &str, tool_id: &str) -> AgenkitResult<Vec<ParsedOperation>
     let normalized = patch.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = normalized.lines().collect();
     if lines.first() != Some(&BEGIN_MARKER) || lines.last() != Some(&END_MARKER) {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "{tool_id} patch must start with `{BEGIN_MARKER}` and end with `{END_MARKER}`"
         )));
     }
@@ -560,20 +562,20 @@ fn parse_patch(patch: &str, tool_id: &str) -> AgenkitResult<Vec<ParsedOperation>
             });
             index += 1;
         } else {
-            return Err(AgenkitError::validation(format!(
+            return Err(SnoutError::validation(format!(
                 "{tool_id} unexpected patch line `{line}`"
             )));
         }
 
         if operations.len() > MAX_FILES {
-            return Err(AgenkitError::validation(format!(
+            return Err(SnoutError::validation(format!(
                 "{tool_id} patch touches more than {MAX_FILES} files"
             )));
         }
     }
 
     if operations.is_empty() {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "{tool_id} patch must contain at least one file operation"
         )));
     }
@@ -585,14 +587,14 @@ fn parse_add(
     lines: &[&str],
     mut index: usize,
     tool_id: &str,
-) -> AgenkitResult<(ParsedOperation, usize)> {
+) -> SnoutResult<(ParsedOperation, usize)> {
     let path = validate_patch_path(path, tool_id)?;
     let mut added = Vec::new();
 
     while index < lines.len() && !is_operation_or_end(lines[index]) {
         let line = lines[index];
         let Some(content) = line.strip_prefix('+') else {
-            return Err(AgenkitError::validation(format!(
+            return Err(SnoutError::validation(format!(
                 "{tool_id} add file `{path}` contains a non-add line"
             )));
         };
@@ -601,7 +603,7 @@ fn parse_add(
     }
 
     if added.is_empty() {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "{tool_id} add file `{path}` must contain at least one line"
         )));
     }
@@ -614,7 +616,7 @@ fn parse_update(
     lines: &[&str],
     mut index: usize,
     tool_id: &str,
-) -> AgenkitResult<(ParsedOperation, usize)> {
+) -> SnoutResult<(ParsedOperation, usize)> {
     let path = validate_patch_path(path, tool_id)?;
     let mut move_to = None;
     if index < lines.len()
@@ -652,7 +654,7 @@ fn parse_update(
             continue;
         }
         let Some(prefix) = line.as_bytes().first().copied() else {
-            return Err(AgenkitError::validation(format!(
+            return Err(SnoutError::validation(format!(
                 "{tool_id} update file `{path}` contains an empty patch line"
             )));
         };
@@ -663,7 +665,7 @@ fn parse_update(
             b'+' => current.lines.push(PatchLine::Add(line[1..].to_string())),
             b'-' => current.lines.push(PatchLine::Remove(line[1..].to_string())),
             _ => {
-                return Err(AgenkitError::validation(format!(
+                return Err(SnoutError::validation(format!(
                     "{tool_id} update file `{path}` contains an invalid line `{line}`"
                 )));
             }
@@ -675,12 +677,12 @@ fn parse_update(
     }
 
     if hunks.len() > MAX_HUNKS {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "{tool_id} patch contains more than {MAX_HUNKS} hunks"
         )));
     }
     if hunks.is_empty() && move_to.is_none() {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "{tool_id} update file `{path}` has no hunks or move target"
         )));
     }
@@ -722,12 +724,12 @@ fn prepare_operation(
     root: &Path,
     operation: ParsedOperation,
     tool_id: &str,
-) -> AgenkitResult<PreparedChange> {
+) -> SnoutResult<PreparedChange> {
     match operation {
         ParsedOperation::Add { path, lines } => {
             let destination = checked_patch_target_path(root, &path, tool_id)?;
             if destination.exists() {
-                return Err(AgenkitError::validation(format!(
+                return Err(SnoutError::validation(format!(
                     "{tool_id} add file `{path}` already exists"
                 )));
             }
@@ -752,7 +754,7 @@ fn prepare_operation(
         ParsedOperation::Delete { path } => {
             let source = canonical_patch_source_path(root, &path, tool_id)?;
             if !source.is_file() {
-                return Err(AgenkitError::validation(format!(
+                return Err(SnoutError::validation(format!(
                     "{tool_id} delete path `{path}` is not a file"
                 )));
             }
@@ -781,7 +783,7 @@ fn prepare_operation(
         } => {
             let source = canonical_patch_source_path(root, &path, tool_id)?;
             if !source.is_file() {
-                return Err(AgenkitError::validation(format!(
+                return Err(SnoutError::validation(format!(
                     "{tool_id} update path `{path}` is not a file"
                 )));
             }
@@ -792,7 +794,7 @@ fn prepare_operation(
             let (operation, destination) = if let Some(destination_path) = move_to {
                 let destination = checked_patch_target_path(root, &destination_path, tool_id)?;
                 if destination.exists() {
-                    return Err(AgenkitError::validation(format!(
+                    return Err(SnoutError::validation(format!(
                         "{tool_id} move destination `{destination_path}` already exists"
                     )));
                 }
@@ -837,7 +839,7 @@ fn apply_hunks(
     hunks: &[ParsedHunk],
     path: &str,
     tool_id: &str,
-) -> AgenkitResult<(String, Vec<PatchHunkSummary>)> {
+) -> SnoutResult<(String, Vec<PatchHunkSummary>)> {
     let source_lines = split_lines_preserve(old_content);
     let line_ending = preferred_line_ending(old_content);
     let mut output = Vec::new();
@@ -847,13 +849,13 @@ fn apply_hunks(
     for hunk in hunks {
         let pattern = hunk_pattern(hunk);
         if pattern.is_empty() {
-            return Err(AgenkitError::validation(format!(
+            return Err(SnoutError::validation(format!(
                 "{tool_id} update hunk for `{path}` must include context or removed lines"
             )));
         }
         let start = find_hunk_start(&source_lines, cursor, &pattern, hunk.header.as_ref())
             .map_err(|reason| {
-                AgenkitError::validation(format!(
+                SnoutError::validation(format!(
                     "{tool_id} {reason} while applying patch to `{path}`; missing context: {}",
                     format_missing_context(&pattern)
                 ))
@@ -1018,12 +1020,12 @@ fn count_lines(content: &str) -> usize {
     }
 }
 
-fn validate_patch_path(path: &str, tool_id: &str) -> AgenkitResult<String> {
+fn validate_patch_path(path: &str, tool_id: &str) -> SnoutResult<String> {
     let relative = validate_relative_path(path, tool_id)?;
     reject_secret_path(relative, tool_id)?;
     let normalized = normalized_relative_path(relative);
     if normalized.is_empty() {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "{tool_id} path `{path}` must name a file below the project root"
         )));
     }
@@ -1040,60 +1042,60 @@ fn normalized_relative_path(path: &Path) -> String {
     parts.join("/")
 }
 
-fn checked_patch_target_path(root: &Path, path: &str, tool_id: &str) -> AgenkitResult<PathBuf> {
+fn checked_patch_target_path(root: &Path, path: &str, tool_id: &str) -> SnoutResult<PathBuf> {
     let relative = validate_relative_path(path, tool_id)?;
     reject_secret_path(relative, tool_id)?;
     let target = root.join(relative);
     match fs::symlink_metadata(&target) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(AgenkitError::tool_policy(format!(
+            return Err(SnoutError::tool_policy(format!(
                 "{tool_id} path `{}` is a symlink and cannot be used as a patch target",
                 normalize_slashes(path)
             )));
         }
         Ok(_) => {
-            let canonical = target.canonicalize().map_err(|err| {
-                AgenkitError::not_found(format!("{tool_id} path `{path}`: {err}"))
-            })?;
+            let canonical = target
+                .canonicalize()
+                .map_err(|err| SnoutError::not_found(format!("{tool_id} path `{path}`: {err}")))?;
             ensure_inside_root(root, &canonical, path, tool_id)?;
             return Ok(target);
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Err(err) => {
-            return Err(AgenkitError::not_found(format!(
+            return Err(SnoutError::not_found(format!(
                 "{tool_id} path `{path}`: {err}"
             )));
         }
     }
 
-    let mut ancestor = target.parent().ok_or_else(|| {
-        AgenkitError::validation(format!("{tool_id} path `{path}` has no parent"))
-    })?;
+    let mut ancestor = target
+        .parent()
+        .ok_or_else(|| SnoutError::validation(format!("{tool_id} path `{path}` has no parent")))?;
     loop {
         match fs::symlink_metadata(ancestor) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(AgenkitError::tool_policy(format!(
+                return Err(SnoutError::tool_policy(format!(
                     "{tool_id} parent for `{}` is a symlink and cannot be used as a patch target",
                     normalize_slashes(path)
                 )));
             }
             Ok(_) => {
                 let canonical_ancestor = ancestor.canonicalize().map_err(|err| {
-                    AgenkitError::not_found(format!("{tool_id} parent for `{path}`: {err}"))
+                    SnoutError::not_found(format!("{tool_id} parent for `{path}`: {err}"))
                 })?;
                 ensure_inside_root(root, &canonical_ancestor, path, tool_id)?;
                 return Ok(target);
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 ancestor = ancestor.parent().ok_or_else(|| {
-                    AgenkitError::not_found(format!(
+                    SnoutError::not_found(format!(
                         "{tool_id} no existing parent for `{}`",
                         normalize_slashes(path)
                     ))
                 })?;
             }
             Err(err) => {
-                return Err(AgenkitError::not_found(format!(
+                return Err(SnoutError::not_found(format!(
                     "{tool_id} parent for `{path}`: {err}"
                 )));
             }
@@ -1101,14 +1103,14 @@ fn checked_patch_target_path(root: &Path, path: &str, tool_id: &str) -> AgenkitR
     }
 }
 
-fn canonical_patch_source_path(root: &Path, path: &str, tool_id: &str) -> AgenkitResult<PathBuf> {
+fn canonical_patch_source_path(root: &Path, path: &str, tool_id: &str) -> SnoutResult<PathBuf> {
     let relative = validate_relative_path(path, tool_id)?;
     reject_secret_path(relative, tool_id)?;
     let raw_path = root.join(relative);
     let metadata = fs::symlink_metadata(&raw_path)
-        .map_err(|err| AgenkitError::not_found(format!("{tool_id} path `{path}`: {err}")))?;
+        .map_err(|err| SnoutError::not_found(format!("{tool_id} path `{path}`: {err}")))?;
     if metadata.file_type().is_symlink() {
-        return Err(AgenkitError::tool_policy(format!(
+        return Err(SnoutError::tool_policy(format!(
             "{tool_id} path `{}` is a symlink and cannot be patched",
             normalize_slashes(path)
         )));
@@ -1121,9 +1123,9 @@ fn ensure_inside_root(
     canonical: &Path,
     original: &str,
     tool_id: &str,
-) -> AgenkitResult<()> {
+) -> SnoutResult<()> {
     if !canonical.starts_with(root) {
-        return Err(AgenkitError::tool_policy(format!(
+        return Err(SnoutError::tool_policy(format!(
             "{tool_id} path `{}` escapes the project root",
             normalize_slashes(original)
         )));
@@ -1131,22 +1133,22 @@ fn ensure_inside_root(
     Ok(())
 }
 
-fn read_text_file(path: &Path, display_path: &str, tool_id: &str) -> AgenkitResult<String> {
+fn read_text_file(path: &Path, display_path: &str, tool_id: &str) -> SnoutResult<String> {
     fs::read_to_string(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::InvalidData {
-            AgenkitError::validation(format!(
+            SnoutError::validation(format!(
                 "{tool_id} path `{display_path}` is not valid UTF-8 text"
             ))
         } else {
-            AgenkitError::not_found(format!("{tool_id} read `{display_path}`: {err}"))
+            SnoutError::not_found(format!("{tool_id} read `{display_path}`: {err}"))
         }
     })
 }
 
-fn write_text_create_new(path: &Path, content: &str) -> AgenkitResult<()> {
+fn write_text_create_new(path: &Path, content: &str) -> SnoutResult<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| {
-            AgenkitError::internal(format!("create parent `{}`: {err}", parent.display()))
+            SnoutError::internal(format!("create parent `{}`: {err}", parent.display()))
         })?;
     }
     use std::io::Write;
@@ -1154,9 +1156,9 @@ fn write_text_create_new(path: &Path, content: &str) -> AgenkitResult<()> {
         .write(true)
         .create_new(true)
         .open(path)
-        .map_err(|err| AgenkitError::internal(format!("create `{}`: {err}", path.display())))?;
+        .map_err(|err| SnoutError::internal(format!("create `{}`: {err}", path.display())))?;
     file.write_all(content.as_bytes())
-        .map_err(|err| AgenkitError::internal(format!("write `{}`: {err}", path.display())))
+        .map_err(|err| SnoutError::internal(format!("write `{}`: {err}", path.display())))
 }
 
 fn is_operation_or_end(line: &str) -> bool {
@@ -1170,9 +1172,9 @@ fn remember_unique_path(
     seen_paths: &mut HashSet<String>,
     path: &str,
     tool_id: &str,
-) -> AgenkitResult<()> {
+) -> SnoutResult<()> {
     if !seen_paths.insert(path.to_string()) {
-        return Err(AgenkitError::validation(format!(
+        return Err(SnoutError::validation(format!(
             "{tool_id} patch edits `{path}` more than once"
         )));
     }

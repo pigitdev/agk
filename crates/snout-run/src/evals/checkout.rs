@@ -60,6 +60,17 @@ async fn slot_git(slot: &Path, args: &[&str]) -> Result<String> {
     git(slot, &all).await
 }
 
+/// A file of ours in a slot's Git folder. A slot made while Snout was called
+/// AGK keeps the name it has there, so it isn't cloned and set up again.
+pub(super) fn own_file(git_dir: &Path, name: &str) -> Result<PathBuf> {
+    let before = git_dir.join(format!("agk-{name}"));
+    Ok(if before.try_exists()? {
+        before
+    } else {
+        git_dir.join(format!("snout-{name}"))
+    })
+}
+
 /// Take away whatever is at `path`, without following a link.
 pub(super) fn remove(path: &Path) -> Result<()> {
     match path.symlink_metadata() {
@@ -80,7 +91,7 @@ pub(super) async fn checkout(
     kept: &[String],
 ) -> Result<()> {
     let git_dir = git_folder(slot);
-    let source = git_dir.join("agk-source");
+    let source = own_file(&git_dir, "source")?;
     if !source.try_exists()? {
         // A clone that was cut off. Its Git folder says it was ours.
         if git_dir.try_exists()? {

@@ -5,9 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{
-    AgenkitError, ModelRef, ParallelGroupId, RunId, StepId, StepKind, StepStatus, TraceId,
-};
+use crate::{ModelRef, ParallelGroupId, RunId, SnoutError, StepId, StepKind, StepStatus, TraceId};
 
 /// Token usage for a model call or an aggregate.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -149,7 +147,7 @@ pub struct SessionContextUsage {
 }
 
 /// A single neutral trace event. The facade translates it to an
-/// `ObservedEvent` with the matching event-name constant and `agk.trace`
+/// `ObservedEvent` with the matching event-name constant and `snout.trace`
 /// target.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TraceEvent {
@@ -186,7 +184,7 @@ pub struct TraceEvent {
     pub cost: Option<CostEstimate>,
     /// The error, for failure events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<AgenkitError>,
+    pub error: Option<SnoutError>,
     /// The context-manifest version of the flow, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest_version: Option<String>,
@@ -266,7 +264,7 @@ impl TraceEvent {
     }
 
     /// Attach an error.
-    pub fn with_error(mut self, error: AgenkitError) -> Self {
+    pub fn with_error(mut self, error: SnoutError) -> Self {
         self.error = Some(error);
         self
     }

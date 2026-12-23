@@ -3,7 +3,7 @@
 //! runtime: the generated `AiTool` impl and flow marker (`FlowHandler` +
 //! `FlowDef` + `FlowKey`) must register and run, carry the descriptor metadata
 //! derived from the attribute + doc comment, and drive the typed
-//! `agenkit.flow(Marker)` call (#216).
+//! `snout.flow(Marker)` call (#216).
 
 use serde::{Deserialize, Serialize};
 use snout::prelude::*;
@@ -23,7 +23,7 @@ struct LookupOut {
 
 /// Look up a fact about a term.
 #[ai_tool]
-async fn lookup(input: LookupIn, _ctx: AiToolContext) -> AgenkitResult<LookupOut> {
+async fn lookup(input: LookupIn, _ctx: AiToolContext) -> SnoutResult<LookupOut> {
     Ok(LookupOut {
         fact: format!("{} use presigned URLs", input.term),
     })
@@ -31,7 +31,7 @@ async fn lookup(input: LookupIn, _ctx: AiToolContext) -> AgenkitResult<LookupOut
 
 /// Doc ignored when an explicit description is given.
 #[ai_tool(id = "writer", description = "Write a file", side_effecting)]
-async fn write_file(input: LookupIn, _ctx: AiToolContext) -> AgenkitResult<LookupOut> {
+async fn write_file(input: LookupIn, _ctx: AiToolContext) -> SnoutResult<LookupOut> {
     Ok(LookupOut { fact: input.term })
 }
 
@@ -49,7 +49,7 @@ struct Answer {
 // the marker is the PascalCase of the fn name. The id is pinned to "answer" to
 // show that the marker name and the registered id are independent.
 #[ai_flow(public, id = "answer", tools("lookup"))]
-async fn answer_question(input: Question, ctx: AiFlowContext) -> AgenkitResult<Answer> {
+async fn answer_question(input: Question, ctx: AiFlowContext) -> SnoutResult<Answer> {
     ctx.ai()
         .prompt(input.q)
         .schema::<Answer>()
@@ -57,8 +57,8 @@ async fn answer_question(input: Question, ctx: AiFlowContext) -> AgenkitResult<A
         .await
 }
 
-fn runtime() -> Agenkit {
-    Agenkit::builder()
+fn runtime() -> Snout {
+    Snout::builder()
         .provider(
             MockProvider::new("local").default_structured(serde_json::json!({"answer": "ok"})),
         )
@@ -86,12 +86,12 @@ fn ai_tool_derives_descriptor_from_fn_and_doc() {
 
 #[tokio::test]
 async fn ai_flow_registers_runs_and_is_public() {
-    let agenkit = runtime();
+    let snout = runtime();
     // `#[ai_flow(public)]` emits `.public()` — recorded in the manifest.
-    assert!(agenkit.flow_is_public("answer"));
+    assert!(snout.flow_is_public("answer"));
     // Typed call: `.input(..)` is checked against `Question`, `.run()` infers
     // `Answer` (no turbofish, no string id).
-    let out: Answer = agenkit
+    let out: Answer = snout
         .flow(AnswerQuestion)
         .input(Question {
             q: "hi".to_string(),

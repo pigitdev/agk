@@ -6,7 +6,7 @@ use std::task::{Context as TaskContext, Poll};
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use futures::future::BoxFuture;
-use snout::prelude::{Agenkit, AgenkitBuilder, ModelRef};
+use snout::prelude::{ModelRef, Snout, SnoutBuilder};
 use snout::server::SecretString;
 use snout::server::session::JsonlSessionStore;
 use snout::server::{
@@ -85,7 +85,7 @@ impl Drop for TurnLock {
 
 #[derive(Clone)]
 pub struct FrameworkRunner {
-    agenkit: Agenkit,
+    snout: Snout,
     session_runtime: Arc<SessionRuntime>,
     memory_runtime: Arc<MemoryRuntime>,
     artifact_runtime: Arc<ArtifactRuntime>,
@@ -215,9 +215,9 @@ impl FrameworkRunner {
     pub fn mock() -> Self {
         let session_runtime = Arc::new(SessionRuntime::in_memory());
         let memory_runtime = Arc::new(MemoryRuntime::in_memory());
-        let agenkit = register_memory_tools(
+        let snout = register_memory_tools(
             register_session_tools(
-                Agenkit::builder()
+                Snout::builder()
                     .provider(MockProvider::new("local").default_text("hello from snout mock"))
                     .default_model(ModelRef::new("local/default")),
                 session_runtime.clone(),
@@ -227,7 +227,7 @@ impl FrameworkRunner {
         .build()
         .expect("mock runtime is valid");
         Self {
-            agenkit,
+            snout,
             session_runtime,
             memory_runtime,
             artifact_runtime: Arc::new(ArtifactRuntime::in_memory()),
@@ -294,22 +294,22 @@ impl FrameworkRunner {
     ) -> Result<Self> {
         let provider = OpenAiProvider::new(alias, api_key).with_base_url(base_url);
         Self::from_builder(
-            Agenkit::builder()
+            Snout::builder()
                 .provider(provider)
                 .default_model(ModelRef::new(default_model)),
         )
     }
 
-    fn from_builder(builder: AgenkitBuilder) -> Result<Self> {
+    fn from_builder(builder: SnoutBuilder) -> Result<Self> {
         let session_runtime = Arc::new(SessionRuntime::in_memory());
         let memory_runtime = Arc::new(MemoryRuntime::in_memory());
-        let agenkit = register_memory_tools(
+        let snout = register_memory_tools(
             register_session_tools(builder, session_runtime.clone()),
             memory_runtime.clone(),
         )
         .build()?;
         Ok(Self {
-            agenkit,
+            snout,
             session_runtime,
             memory_runtime,
             artifact_runtime: Arc::new(ArtifactRuntime::in_memory()),
@@ -341,7 +341,7 @@ impl FrameworkRunner {
         root: impl AsRef<Path>,
     ) -> Result<Self> {
         let provider = OpenAiProvider::new(alias, api_key).with_base_url(base_url);
-        let builder = Agenkit::builder()
+        let builder = Snout::builder()
             .provider(provider)
             .default_model(ModelRef::new(default_model));
         Self::from_builder_with_repo_tools(builder, root)
@@ -356,16 +356,13 @@ impl FrameworkRunner {
         session_root: impl AsRef<Path>,
     ) -> Result<Self> {
         let provider = OpenAiProvider::new(alias, api_key).with_base_url(base_url);
-        let builder = Agenkit::builder()
+        let builder = Snout::builder()
             .provider(provider)
             .default_model(ModelRef::new(default_model));
         Self::from_builder_with_repo_tools_and_session_root(builder, root, session_root)
     }
 
-    fn from_builder_with_repo_tools(
-        builder: AgenkitBuilder,
-        root: impl AsRef<Path>,
-    ) -> Result<Self> {
+    fn from_builder_with_repo_tools(builder: SnoutBuilder, root: impl AsRef<Path>) -> Result<Self> {
         let project_id = Some(project_id_from_root(root.as_ref()));
         let config = load_project_config(root.as_ref())?;
         let policy = Arc::new(PolicyEvaluator::new(
@@ -390,7 +387,7 @@ impl FrameworkRunner {
             skill_runtime.clone(),
         )?;
         Ok(Self {
-            agenkit: registration
+            snout: registration
                 .builder
                 .model_silence(model_silence(&config))
                 .build()?,
@@ -421,7 +418,7 @@ impl FrameworkRunner {
     /// [`MockProvider`] in a host's tests) with the project's tools in
     /// `root` and its sessions, memory and artifacts under `session_root`.
     pub fn from_builder_with_repo_tools_and_session_root(
-        builder: AgenkitBuilder,
+        builder: SnoutBuilder,
         root: impl AsRef<Path>,
         session_root: impl AsRef<Path>,
     ) -> Result<Self> {
@@ -436,7 +433,7 @@ impl FrameworkRunner {
 
     #[cfg(unix)]
     pub(crate) async fn with_native_mcp(
-        builder: AgenkitBuilder,
+        builder: SnoutBuilder,
         root: &Path,
         session_root: &Path,
         mut configs: Vec<McpServerConfig>,
@@ -460,7 +457,7 @@ impl FrameworkRunner {
     }
 
     fn build_durable_runner(
-        builder: AgenkitBuilder,
+        builder: SnoutBuilder,
         root: &Path,
         session_root: &Path,
         #[cfg(unix)] mcp: Option<Arc<McpRuntime>>,
@@ -500,7 +497,7 @@ impl FrameworkRunner {
             skill_runtime.clone(),
         )?;
         Ok(Self {
-            agenkit: registration
+            snout: registration
                 .builder
                 .model_silence(model_silence(&config))
                 .build()?,
@@ -666,7 +663,7 @@ impl FrameworkRunner {
     }
 
     pub(crate) fn model_registry(&self) -> &Arc<snout::server::ModelRegistry> {
-        self.agenkit.model_registry()
+        self.snout.model_registry()
     }
 
     pub(crate) fn with_session_settings(mut self, mut settings: SessionSettings) -> Self {
@@ -895,7 +892,7 @@ impl FrameworkRunner {
             .settings
             .as_ref()
             .and_then(|settings| settings.recipe_trust.clone());
-        let builder = AgentSession::builder(&self.agenkit)
+        let builder = AgentSession::builder(&self.snout)
             .agent_id(options.agent_id.clone())
             .principal(local_principal())
             .config(config)
@@ -1072,7 +1069,7 @@ impl FrameworkRunner {
             None => builder,
         };
         let builder = if self.settings.is_some() {
-            builder.tool_invocation_ids(|| format!("agk-{:032x}", rand::random::<u128>()))
+            builder.tool_invocation_ids(|| format!("snout-{:032x}", rand::random::<u128>()))
         } else {
             builder
         };
@@ -1088,7 +1085,7 @@ impl FrameworkRunner {
         let goal = self.turn_goal.clone().or_else(|| session_goal.clone());
         let builder = match goal {
             Some(goal) => {
-                let kit = self.agenkit.clone();
+                let kit = self.snout.clone();
                 let model =
                     snout_run::goal::checker_model(self.goal_model.as_deref(), &options.model);
                 // A goal handed to a plan in this turn isn't the turn's to
@@ -1195,7 +1192,7 @@ impl FrameworkRunner {
             match session.usage_checkpoint().await {
                 Ok(count) => usage_checkpoint = Some(count),
                 Err(error) => {
-                    tracing::warn!(target: "agk.log", error_kind = error.kind(), "session usage checkpoint unavailable");
+                    tracing::warn!(target: "snout.log", error_kind = error.kind(), "session usage checkpoint unavailable");
                 }
             }
         }
@@ -1264,7 +1261,7 @@ impl FrameworkRunner {
                         .await?
                     }
                     Err(error) => {
-                        tracing::warn!(target: "agk.log", error_kind = error.kind(), "session usage snapshot unavailable")
+                        tracing::warn!(target: "snout.log", error_kind = error.kind(), "session usage snapshot unavailable")
                     }
                 }
             }
@@ -1314,7 +1311,7 @@ impl FrameworkRunner {
         // discard the report: log and return it anyway.
         if let Err(err) = self.finalize_run(&thread_id).await {
             tracing::warn!(
-                target: "agk.log",
+                target: "snout.log",
                 thread_id = %thread_id,
                 error = %err,
                 "run-end artifact linking failed; report is still returned"
@@ -1368,7 +1365,7 @@ impl FrameworkRunner {
         } else {
             None
         };
-        let session = AgentSession::builder(&self.agenkit)
+        let session = AgentSession::builder(&self.snout)
             .agent_id(options.agent_id.clone())
             .principal(local_principal())
             .open(None)
@@ -1584,7 +1581,7 @@ impl FrameworkRunner {
     }
 
     async fn open_existing_session(&self, id: &str) -> Result<AgentSession> {
-        let session = AgentSession::builder(&self.agenkit)
+        let session = AgentSession::builder(&self.snout)
             .principal(local_principal())
             .open_existing(AgentThreadId::new(id))
             .await?;
@@ -1842,7 +1839,7 @@ impl FrameworkRunner {
             (Some(model), _) => model.clone(),
             (None, _) => identity.model.clone(),
         };
-        let title = super::session_title::generate(&self.agenkit, &model, prompts).await?;
+        let title = super::session_title::generate(&self.snout, &model, prompts).await?;
         self.rename_session(id, &title, true).await.ok().flatten()
     }
 
@@ -1928,7 +1925,7 @@ impl FrameworkRunner {
             None => (identity.model, identity.tool_ids),
         };
         let system = self.compose_system_prompt(&options.system, &tool_ids);
-        let session = AgentSession::builder(&self.agenkit)
+        let session = AgentSession::builder(&self.snout)
             .principal(local_principal())
             .config(
                 AgentConfig::new()
@@ -1948,7 +1945,7 @@ impl FrameworkRunner {
         let _lock = self.lock_turn(id)?;
         let (identity, options) = self.owned_session_configuration(id).await?;
         let model = options.map_or(identity.model, |options| options.model);
-        let session = AgentSession::builder(&self.agenkit)
+        let session = AgentSession::builder(&self.snout)
             .principal(local_principal())
             .config(AgentConfig::new().model(ModelRef::new(model)))
             .open_existing(AgentThreadId::new(id))
@@ -2167,16 +2164,16 @@ fn local_principal() -> Principal {
     Principal::from_user(AuthUser::new(LOCAL_PRINCIPAL))
 }
 
-pub(crate) fn mock_builder() -> AgenkitBuilder {
-    Agenkit::builder()
+pub(crate) fn mock_builder() -> SnoutBuilder {
+    Snout::builder()
         .provider(MockProvider::new("local").default_text("hello from snout mock"))
         .default_model(ModelRef::new("local/default"))
 }
 
-pub(crate) fn qwen_builder(config: QwenProviderConfig) -> AgenkitBuilder {
+pub(crate) fn qwen_builder(config: QwenProviderConfig) -> SnoutBuilder {
     let provider =
         QwenProvider::new("qwen", config.api_key.expose()).with_base_url(config.base_url);
-    Agenkit::builder()
+    Snout::builder()
         .provider(provider)
         .default_model(ModelRef::new(config.default_model))
 }
@@ -2273,7 +2270,7 @@ fn map_agent_event(event: AgentEvent) -> Option<FrameworkEvent> {
                 None => event,
             }
         }
-        _ => FrameworkEvent::unknown("unknown agenkit event"),
+        _ => FrameworkEvent::unknown("unknown snout event"),
     })
 }
 
@@ -2297,7 +2294,7 @@ fn tool_call_ref(call_id: &str, tool_id: &str) -> SessionSourceRef {
 /// How long the settings let a model send nothing before its request fails:
 /// a provider that stops answering doesn't hold a turn forever. Unset, Snout
 /// waits as long as the model takes.
-fn model_silence(config: &snout_agent::config::AgenkittyConfig) -> Option<std::time::Duration> {
+fn model_silence(config: &snout_agent::config::SnoutConfig) -> Option<std::time::Duration> {
     config
         .agent
         .model_silence_seconds
@@ -2417,7 +2414,7 @@ mod tests {
                 "fs.write",
                 serde_json::json!({"path":"write-only.txt","content":"written"}),
             );
-        let builder = Agenkit::builder()
+        let builder = Snout::builder()
             .provider(provider)
             .default_model(ModelRef::new("local/default"));
         let runner = FrameworkRunner::from_builder_with_repo_tools_and_session_root(
@@ -2511,7 +2508,7 @@ mod tests {
         use snout::server::{
             BoxFuture, GenerateRequest, GenerateResponse, Provider, ProviderContext,
         };
-        use snout_core::{AgenkitResult, ThinkingLevel};
+        use snout_core::{SnoutResult, ThinkingLevel};
 
         struct RecordingProvider(Arc<Mutex<Option<GenerateRequest>>>);
         impl Provider for RecordingProvider {
@@ -2523,7 +2520,7 @@ mod tests {
                 &'a self,
                 request: GenerateRequest,
                 _context: &'a ProviderContext,
-            ) -> BoxFuture<'a, AgenkitResult<GenerateResponse>> {
+            ) -> BoxFuture<'a, SnoutResult<GenerateResponse>> {
                 *self.0.lock().unwrap() = Some(request);
                 Box::pin(async { Ok(GenerateResponse::text("done")) })
             }
@@ -2542,7 +2539,7 @@ mod tests {
                 ..snout::server::ModelInfo::new(chosen_model)
             })
             .unwrap();
-        let builder = Agenkit::builder()
+        let builder = Snout::builder()
             .model_registry(registry)
             .provider(RecordingProvider(last.clone()))
             .default_model(ModelRef::new(default_model));
@@ -2590,7 +2587,7 @@ mod tests {
     async fn cancelling_a_resumed_turn_reaps_the_threads_background_process() {
         let workspace = tempfile::tempdir().unwrap();
         let root = workspace.path();
-        let builder = Agenkit::builder()
+        let builder = Snout::builder()
             .provider(
                 MockProvider::new("local")
                     .on_prompt_tool(
@@ -2652,7 +2649,7 @@ mod tests {
                 serde_json::json!({ "path": "note.txt", "start_line": 1, "max_lines": 1 }),
             )
             .default_text("done");
-        let builder = Agenkit::builder()
+        let builder = Snout::builder()
             .provider(provider)
             .default_model(ModelRef::new("local/default"));
         let runner = FrameworkRunner::from_builder_with_repo_tools(builder, dir.path()).unwrap();
@@ -2757,7 +2754,7 @@ mod tests {
                 serde_json::json!({ "path": "note.txt", "content": "hello" }),
             )
             .default_text("done");
-        let builder = Agenkit::builder()
+        let builder = Snout::builder()
             .provider(provider)
             .default_model(ModelRef::new("local/default"));
         let runner = FrameworkRunner::from_builder_with_repo_tools(builder, dir).unwrap();
@@ -2826,7 +2823,7 @@ mod tests {
                 serde_json::json!({ "path": "note.txt", "content": "hello" }),
             )
             .default_text("done");
-        let builder = Agenkit::builder()
+        let builder = Snout::builder()
             .provider(provider)
             .default_model(ModelRef::new("local/default"));
         let runner = FrameworkRunner::from_builder_with_repo_tools(builder, dir.path())
@@ -2865,7 +2862,7 @@ mod tests {
                 serde_json::json!({ "path": "note.txt", "content": "hello" }),
             )
             .default_text("done");
-        let builder = Agenkit::builder()
+        let builder = Snout::builder()
             .provider(provider)
             .default_model(ModelRef::new("local/default"));
         let runner = FrameworkRunner::from_builder_with_repo_tools(builder, dir.path())
@@ -2928,7 +2925,7 @@ mod tests {
             "[policy]\nwrite_mode = \"yolo\"\n",
         )
         .unwrap();
-        let builder = Agenkit::builder()
+        let builder = Snout::builder()
             .provider(MockProvider::new("local").default_text("hi"))
             .default_model(ModelRef::new("local/default"));
         assert!(FrameworkRunner::from_builder_with_repo_tools(builder, dir.path()).is_err());
@@ -2945,7 +2942,7 @@ mod tests {
                 serde_json::json!({ "path": "note.txt", "start_line": 1, "max_lines": 1 }),
             )
             .default_text("done");
-        let builder = Agenkit::builder()
+        let builder = Snout::builder()
             .provider(provider)
             .default_model(ModelRef::new("local/default"));
         let runner = FrameworkRunner::from_builder_with_repo_tools(builder, dir.path()).unwrap();
@@ -3007,7 +3004,7 @@ mod tests {
                 }),
             )
             .default_text("done");
-        let builder = Agenkit::builder()
+        let builder = Snout::builder()
             .provider(provider)
             .default_model(ModelRef::new("local/default"));
         let runner = FrameworkRunner::from_builder_with_repo_tools(builder, dir.path()).unwrap();
@@ -3088,7 +3085,7 @@ mod tests {
         let provider = MockProvider::new("local")
             .on_prompt_tool("inspect session", "session.info", serde_json::json!({}))
             .default_text("done");
-        let builder = Agenkit::builder()
+        let builder = Snout::builder()
             .provider(provider)
             .default_model(ModelRef::new("local/default"));
         let dir = tempfile::tempdir().unwrap();
@@ -3242,7 +3239,7 @@ mod tests {
                 }),
             )
             .default_text("done");
-        let builder = Agenkit::builder()
+        let builder = Snout::builder()
             .provider(provider)
             .default_model(ModelRef::new("local/default"));
         let runner = FrameworkRunner::from_builder_with_repo_tools(builder, &project_root).unwrap();

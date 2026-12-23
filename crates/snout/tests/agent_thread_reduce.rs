@@ -7,10 +7,10 @@ mod common;
 use common::{block_on, capture};
 use serde::{Deserialize, Serialize};
 use snout::server::{
-    Agenkit, AiAgent, AiAgentBuilder, AiFlowContext, AiTool, AiToolContext, BoxFuture, Flow,
-    MockProvider, Model, ModelRegistry,
+    AiAgent, AiAgentBuilder, AiFlowContext, AiTool, AiToolContext, BoxFuture, Flow, MockProvider,
+    Model, ModelRegistry, Snout,
 };
-use snout_core::{AgenkitResult, ModelRef, Role, ToolDescriptor};
+use snout_core::{ModelRef, Role, SnoutResult, ToolDescriptor};
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct LookupIn {
@@ -33,11 +33,7 @@ impl AiTool for Lookup {
         ToolDescriptor::new("lookup", "Look up a fact about a term")
     }
 
-    fn call(
-        &self,
-        input: LookupIn,
-        _ctx: AiToolContext,
-    ) -> BoxFuture<'_, AgenkitResult<LookupOut>> {
+    fn call(&self, input: LookupIn, _ctx: AiToolContext) -> BoxFuture<'_, SnoutResult<LookupOut>> {
         Box::pin(async move {
             Ok(LookupOut {
                 fact: format!("{} use presigned URLs", input.term),
@@ -71,14 +67,14 @@ impl AiAgent for Researcher {
     }
 }
 
-async fn research_flow(input: Question, ctx: AiFlowContext) -> AgenkitResult<AgentAnswer> {
+async fn research_flow(input: Question, ctx: AiFlowContext) -> SnoutResult<AgentAnswer> {
     ctx.agent::<Researcher>().input(input).run().await
 }
 
 /// Run the tool-using `Researcher` on a thread and return a compact shape of each
 /// persisted record (`role` + tool-call / tool-result marker), so a test can
 /// assert the FULL transcript was stored, not a lossy Q&A.
-async fn threaded_flow(input: Question, ctx: AiFlowContext) -> AgenkitResult<Vec<String>> {
+async fn threaded_flow(input: Question, ctx: AiFlowContext) -> SnoutResult<Vec<String>> {
     let thread = ctx.thread::<Researcher>().create().await?;
     ctx.agent::<Researcher>()
         .thread(thread.clone())
@@ -97,14 +93,14 @@ async fn threaded_flow(input: Question, ctx: AiFlowContext) -> AgenkitResult<Vec
         .collect())
 }
 
-async fn reduce_fold_flow(_input: (), ctx: AiFlowContext) -> AgenkitResult<u32> {
+async fn reduce_fold_flow(_input: (), ctx: AiFlowContext) -> SnoutResult<u32> {
     let candidates = vec![1_u32, 5, 3];
     ctx.reduce("pick_max", candidates)
         .fold(|values| Ok(values.into_iter().max().unwrap_or(0)))
         .await
 }
 
-async fn judge_flow(_input: (), ctx: AiFlowContext) -> AgenkitResult<AgentAnswer> {
+async fn judge_flow(_input: (), ctx: AiFlowContext) -> SnoutResult<AgentAnswer> {
     let candidates = vec!["candidate a".to_string(), "candidate b".to_string()];
     ctx.reduce("judge", candidates)
         .system("Pick the best.")
@@ -112,8 +108,8 @@ async fn judge_flow(_input: (), ctx: AiFlowContext) -> AgenkitResult<AgentAnswer
         .await
 }
 
-fn runtime() -> Agenkit {
-    Agenkit::builder()
+fn runtime() -> Snout {
+    Snout::builder()
         .provider(
             MockProvider::new("local")
                 .on_prompt_structured(
@@ -243,7 +239,7 @@ struct CompactReport {
     full_len: usize,
 }
 
-async fn compaction_flow(input: Question, ctx: AiFlowContext) -> AgenkitResult<CompactReport> {
+async fn compaction_flow(input: Question, ctx: AiFlowContext) -> SnoutResult<CompactReport> {
     let thread = ctx.thread::<Compactor>().create().await?;
     // Two big turns accumulate ≥4 messages and overflow gpt-3.5-turbo's context
     // window, so the second run's post-turn compaction fires.
@@ -269,7 +265,7 @@ async fn compaction_flow(input: Question, ctx: AiFlowContext) -> AgenkitResult<C
     })
 }
 
-fn compaction_runtime() -> Agenkit {
+fn compaction_runtime() -> Snout {
     // A 40k-char answer per turn: two turns (~20k tokens) overflow gpt-3.5-turbo's
     // 16385-token window, tripping post-turn compaction.
     let huge = "x".repeat(40_000);
@@ -277,7 +273,7 @@ fn compaction_runtime() -> Agenkit {
     registry
         .register(Model::new("openai/gpt-3.5-turbo", 16_385, 4_096))
         .unwrap();
-    Agenkit::builder()
+    Snout::builder()
         .model_registry(registry)
         .provider(
             MockProvider::new("openai")

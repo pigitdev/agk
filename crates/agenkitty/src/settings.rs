@@ -342,6 +342,15 @@ mod tests {
             evaluate(&defaults, ToolProfile::Auto, &patch),
             PolicyDecision::Allow
         );
+        // It can't run, so there is nothing to ask about.
+        let unreadable = call(
+            "patch.apply",
+            json!({"patch": "--- a/.agenkitty/config.toml\n+++ b/.agenkitty/config.toml\n"}),
+        );
+        assert_eq!(
+            evaluate(&defaults, ToolProfile::Auto, &unreadable),
+            PolicyDecision::Allow
+        );
         assert!(matches!(
             evaluate(&defaults, ToolProfile::Configured, &write),
             PolicyDecision::Ask { .. }

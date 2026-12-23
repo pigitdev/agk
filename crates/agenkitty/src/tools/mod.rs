@@ -16,6 +16,7 @@ mod registration;
 pub mod secrets;
 mod selection;
 pub mod session;
+mod ship;
 pub mod skills;
 pub mod specs;
 mod test;
@@ -83,6 +84,7 @@ pub use secrets::{
     SecretRevokeOutput, SecretRevokeTool, SecretRuntime, SecretScope, SecretUseInput,
     SecretUseOutput, SecretUseTool, known_secret_tool_ids, register_secret_tools,
 };
+pub(crate) use ship::ShipTool;
 pub use skills::{
     CurrentSkillContext, SKILL_READ_TOOL_ID, SKILL_USE_TOOL_ID, SkillReadInput, SkillReadOutput,
     SkillReadTool, SkillRuntime, SkillUseInput, SkillUseOutput, SkillUseTool, known_skill_tool_ids,

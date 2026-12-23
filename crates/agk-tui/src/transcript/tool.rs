@@ -1,4 +1,5 @@
 use agenkitty_core::recipes::{TEST_TOOL, TestReport};
+use agenkitty_core::ship::{SHIP_REPORT_META, SHIP_TOOL, ShipReport};
 use ratatui::{
     style::{Color, Style},
     text::{Line, Span},
@@ -6,6 +7,7 @@ use ratatui::{
 use serde_json::Value;
 
 use super::fields::{self, ROW_FOLD};
+use super::ship_card::ShipRows;
 use super::test_card::TestCard;
 use super::{shell, wrap_rows};
 use crate::surface;
@@ -29,6 +31,8 @@ pub(super) struct ResultDetails {
     failure_tail: Option<String>,
     /// What a call of `test` ran.
     test: Option<Box<TestReport>>,
+    /// What a call of `ship` did.
+    ship: Option<Box<ShipReport>>,
 }
 
 impl ResultDetails {
@@ -38,12 +42,20 @@ impl ResultDetails {
         }
     }
 
+    pub fn set_ship(&mut self, meta: &Value) {
+        let report = &meta[SHIP_REPORT_META];
+        if report.is_object() {
+            self.ship = serde_json::from_value(report.clone()).ok().map(Box::new);
+        }
+    }
+
     pub fn from_acp(meta: &Value) -> Self {
         Self {
             duration: meta["durationMs"].as_u64().map(Duration::from_millis),
             exit_code: meta["exitCode"].as_i64(),
             failure_tail: meta["failureTail"].as_str().map(safe_text),
             test: None,
+            ship: None,
         }
     }
 
@@ -56,6 +68,7 @@ impl ResultDetails {
         self.duration = update.duration.or(self.duration);
         self.exit_code = update.exit_code.or(self.exit_code);
         self.test = update.test.or(self.test.take());
+        self.ship = update.ship.or(self.ship.take());
         if update.failure_tail.is_some() {
             self.failure_tail = update.failure_tail;
         }
@@ -70,6 +83,18 @@ impl Activity<'_> {
             return TestCard {
                 arguments: self.arguments,
                 report: self.result.test.as_deref(),
+                icon,
+                status,
+                tone,
+                focused,
+                open,
+            }
+            .rows(width);
+        }
+        if self.tool == SHIP_TOOL && (self.result.ship.is_some() || self.text.is_none()) {
+            return ShipRows {
+                arguments: self.arguments,
+                report: self.result.ship.as_deref(),
                 icon,
                 status,
                 tone,

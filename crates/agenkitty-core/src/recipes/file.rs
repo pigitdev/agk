@@ -61,6 +61,17 @@ pub enum PullRequest {
     None,
 }
 
+impl PullRequest {
+    /// As the file writes it.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Ready => "ready",
+            Self::None => "none",
+        }
+    }
+}
+
 /// What is wrong with the file, and where when that is known.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecipeError {

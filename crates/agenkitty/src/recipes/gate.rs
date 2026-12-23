@@ -8,18 +8,18 @@ use serde_json::{Value, json};
 use super::RecipeTrust;
 use super::load::{Loaded, load};
 
-/// What a call of `test` needs before it runs.
+/// What a call of `test` or `ship` needs before it runs.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Gate {
     Block(String),
     /// Run with these arguments.
     Run(Value),
-    /// Ask first, showing `detail`. Allowing trusts `text` as it stands.
+    /// Ask first, showing `detail`. Allowing trusts the recipes in `text`.
     Ask {
         reason: String,
         detail: Value,
         args: Value,
-        text: String,
+        text: Option<String>,
     },
 }
 
@@ -61,8 +61,9 @@ pub(crate) fn gate(
     let project_asks = policy
         .spec(&call.tool_id)
         .is_some_and(|spec| policy.explicit_mode(spec).is_some());
-    let trusted = trust.is_some_and(|trust| trust.is_trusted(workspace, &text).unwrap_or(false));
-    if !project_asks && (trusted || profile == Some(ToolProfile::Auto) && confined(&recipes)) {
+    let trusted = is_trusted(trust, workspace, &text);
+    let auto = profile == Some(ToolProfile::Auto);
+    if !project_asks && (trusted || auto && confined(test_commands(&recipes))) {
         return Gate::Run(args);
     }
     let reason = if trusted {
@@ -78,8 +79,13 @@ pub(crate) fn gate(
             "commands": commands,
         }),
         args,
-        text,
+        text: Some(text),
     }
+}
+
+/// Whether the person lets the recipes in `text` run.
+pub(crate) fn is_trusted(trust: Option<&RecipeTrust>, workspace: &Path, text: &str) -> bool {
+    trust.is_some_and(|trust| trust.is_trusted(workspace, text).unwrap_or(false))
 }
 
 fn test_commands(recipes: &Recipes) -> impl Iterator<Item = &str> {
@@ -91,13 +97,15 @@ fn test_commands(recipes: &Recipes) -> impl Iterator<Item = &str> {
         .map(String::as_str)
 }
 
+/// Whether Auto may run `commands` unasked: the sandbox confines them and
+/// none changes git.
 #[cfg(unix)]
-fn confined(recipes: &Recipes) -> bool {
-    test_commands(recipes).all(crate::tools::process::auto_runs_script)
+pub(crate) fn confined<'a>(mut commands: impl Iterator<Item = &'a str>) -> bool {
+    commands.all(crate::tools::process::auto_runs_script)
 }
 
 #[cfg(not(unix))]
-fn confined(_recipes: &Recipes) -> bool {
+pub(crate) fn confined<'a>(_commands: impl Iterator<Item = &'a str>) -> bool {
     false
 }
 

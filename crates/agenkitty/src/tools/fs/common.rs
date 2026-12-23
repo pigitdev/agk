@@ -374,7 +374,7 @@ pub(crate) fn reject_secret_path(path: &Path, tool_id: &str) -> AgenkitResult<()
     Ok(())
 }
 
-fn is_secret_path(path: &Path) -> bool {
+pub(crate) fn is_secret_path(path: &Path) -> bool {
     let components = path
         .components()
         .filter_map(|component| match component {

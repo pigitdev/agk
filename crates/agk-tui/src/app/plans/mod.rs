@@ -18,6 +18,7 @@ mod recipes;
 mod run_tests;
 mod run_view;
 mod runs;
+mod ships;
 mod state;
 mod store;
 #[cfg(test)]
@@ -34,6 +35,7 @@ pub(crate) use drafting::DraftNews;
 pub(crate) use layout::PaneLayout;
 pub(crate) use recipes::{RecipesFile, shown_line as recipes_shown_line};
 pub(crate) use runs::RunNews;
+pub(crate) use ships::{ShipAct, ShipNews, glyph_style as ship_glyph_style};
 pub(crate) use state::{PlanKeyAction, PlanPane};
 pub(crate) use store::PlanCounts;
 pub(crate) use trust::Trust;

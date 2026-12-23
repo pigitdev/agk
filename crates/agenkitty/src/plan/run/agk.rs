@@ -88,7 +88,11 @@ impl AgentHarness for AgkHarness {
             let tool_ids = if turn.profile == ToolProfile::ReadOnly {
                 default_fs_read_only_tool_ids()
             } else {
+                // Only the person's own conversation ships.
                 base.tool_ids
+                    .into_iter()
+                    .filter(|tool| tool != agenkitty_core::ship::SHIP_TOOL)
+                    .collect()
             };
             let system = match (base.system.trim(), turn.instructions.trim()) {
                 ("", instructions) => instructions.to_owned(),

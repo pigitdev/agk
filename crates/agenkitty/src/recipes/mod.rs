@@ -10,7 +10,7 @@ mod trust;
 
 pub(crate) use counts::counts;
 pub(crate) use edit::{is_recipes_path, recipes_after};
-pub(crate) use gate::{Gate, gate, recipes_hash};
+pub(crate) use gate::{Gate, confined, gate, is_trusted, recipes_hash};
 pub(crate) use load::{choose, load};
-pub(crate) use run::run;
+pub(crate) use run::{Place, run};
 pub use trust::RecipeTrust;

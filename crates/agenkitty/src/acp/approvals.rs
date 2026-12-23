@@ -1,4 +1,4 @@
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use agenkitty_core::{ApprovalDecision, ApprovalRequest};
 use futures::future::BoxFuture;
@@ -66,8 +66,14 @@ impl ToolApprover for ClientApprover {
                 })
             });
             // Allowing a call of `test` trusts the recipes until they
-            // change, and a change to them is asked about each time.
-            let key = (!recipes && request.tool_id != agenkitty_core::recipes::TEST_TOOL)
+            // change, and a change to them is asked about each time, as is
+            // each step of a ship.
+            let asks_each_time = [
+                agenkitty_core::recipes::TEST_TOOL,
+                agenkitty_core::ship::SHIP_TOOL,
+            ]
+            .contains(&request.tool_id.as_str());
+            let key = (!recipes && !asks_each_time)
                 .then(|| remembered_key(&request))
                 .flatten();
             // Serialize approvals within a session so an identical queued call
@@ -104,8 +110,10 @@ impl ToolApprover for ClientApprover {
             {
                 return ApprovalDecision::denied("ACP client disconnected");
             }
-            match tokio::time::timeout(Duration::from_secs(120), receive).await {
-                Ok(Ok(answer)) => {
+            // It waits for as long as the person takes. Ending the turn or
+            // the connection ends the wait.
+            match receive.await {
+                Ok(answer) => {
                     if answer.remember
                         && let Some(key) = key
                     {

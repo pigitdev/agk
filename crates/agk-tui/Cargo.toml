@@ -26,7 +26,7 @@ similar = "3.2"
 syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 tempfile = "3"
 textwrap = { version = "0.16.4", default-features = false, features = ["unicode-width", "unicode-linebreak"] }
-tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["process", "io-util", "macros", "rt", "sync", "time"] }
 unicode-segmentation = "1"
 unicode-width = "0.2"
 url = "2"

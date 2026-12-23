@@ -269,6 +269,7 @@ impl App<'_> {
             PlanKeyAction::LoadTranscript { slug, thread } => {
                 self.load_agent_transcript(&slug, &thread).await?;
             }
+            PlanKeyAction::Ship(id, act) => self.ship_act(id, act).await?,
             PlanKeyAction::Copy(text) => {
                 self.clipboard.copy(text);
                 self.flash("Copied the note".to_owned());

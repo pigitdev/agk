@@ -67,6 +67,7 @@ pub(super) fn is_known_tool_id(id: &str) -> bool {
         || known_skill_tool_ids().contains(&id)
         || is_known_process_tool_id(id)
         || id == agenkitty_core::recipes::TEST_TOOL
+        || id == agenkitty_core::ship::SHIP_TOOL
 }
 
 #[cfg(unix)]

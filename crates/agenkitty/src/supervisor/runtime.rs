@@ -924,17 +924,20 @@ impl FrameworkRunner {
                     let recipes_after = workspace
                         .as_deref()
                         .and_then(|root| crate::recipes::recipes_after(root, call));
-                    if tool == agenkitty_core::recipes::TEST_TOOL
-                        && let Some(workspace) = workspace.as_deref()
-                    {
-                        let trust = recipe_trust.as_ref();
-                        let args = match crate::recipes::gate(
-                            &policy,
-                            tool_profile,
-                            workspace,
-                            trust,
-                            call,
-                        ) {
+                    let trust = recipe_trust.as_ref();
+                    let gated = match (tool, workspace.as_deref()) {
+                        (agenkitty_core::recipes::TEST_TOOL, Some(root)) => Some((
+                            root,
+                            crate::recipes::gate(&policy, tool_profile, root, trust, call),
+                        )),
+                        (agenkitty_core::ship::SHIP_TOOL, Some(root)) => Some((
+                            root,
+                            crate::shipping::gate(&policy, tool_profile, root, trust, call).await,
+                        )),
+                        _ => None,
+                    };
+                    if let Some((workspace, gate)) = gated {
+                        let args = match gate {
                             Gate::Block(reason) => return ToolDecision::Block { reason },
                             Gate::Run(args) => args,
                             Gate::Ask {
@@ -948,7 +951,9 @@ impl FrameworkRunner {
                                 {
                                     return ToolDecision::Block { reason };
                                 }
-                                trust_recipes(trust, workspace, &text);
+                                if let Some(text) = text {
+                                    trust_recipes(trust, workspace, &text);
+                                }
                                 args
                             }
                         };

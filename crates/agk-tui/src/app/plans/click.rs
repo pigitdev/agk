@@ -21,6 +21,10 @@ pub(crate) enum PaneClick {
     Card { card: u64, choice: usize },
     /// Shows this view of the plan.
     View(PlanViewTab),
+    /// Shows this view of the ship.
+    ShipView(super::ships::ShipView),
+    /// Picks a finding of the ship's review, or opens the picked one.
+    Finding(usize),
     /// Moves to the conversation.
     FocusMain,
     /// Opens this task's agent.
@@ -35,8 +39,10 @@ impl PlanPane {
         match click {
             PaneClick::Key(code) => self.key(KeyEvent::new(code, KeyModifiers::NONE), workspace),
             PaneClick::Row(row) => {
-                if let Some(PaneTab::List { selected }) = self.tabs.get_mut(self.active_tab) {
-                    *selected = row.min(self.entries.len());
+                match self.tabs.get_mut(self.active_tab) {
+                    Some(PaneTab::List { selected }) => *selected = row.min(self.entries.len()),
+                    Some(PaneTab::Ships { selected }) => *selected = row,
+                    _ => {}
                 }
                 self.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), workspace)
             }
@@ -47,8 +53,20 @@ impl PlanPane {
                     card,
                     choice,
                 },
+                Some(PaneTab::Ship(tab)) => PlanKeyAction::Ship(
+                    tab.id.clone(),
+                    super::ships::ShipAct::Answer { card, choice },
+                ),
                 _ => PlanKeyAction::None,
             },
+            PaneClick::ShipView(view) => self.show_ship_view(view),
+            PaneClick::Finding(finding) => {
+                if let Some(PaneTab::Ship(tab)) = self.tabs.get_mut(self.active_tab) {
+                    tab.unfolded = tab.picked != Some(finding) || !tab.unfolded;
+                    tab.picked = Some(finding);
+                }
+                PlanKeyAction::None
+            }
             PaneClick::View(wanted) => {
                 if let Some(PaneTab::Plan { view, scroll, .. }) = self.tabs.get_mut(self.active_tab)
                     && *view != wanted

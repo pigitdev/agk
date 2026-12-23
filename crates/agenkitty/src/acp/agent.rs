@@ -39,8 +39,10 @@ use super::plan_runs;
 use super::planning;
 use super::replay;
 use super::rpc::{self, Request, error, success, update, write_frame};
+use super::ships;
 use super::turn::{Turn, Update};
 use super::usage;
+use crate::shipping::ShipSession;
 
 const SESSION_PAGE_SIZE: usize = 50;
 const STEER_CAPABILITY: &str = "io.github.pigitdev.agk/steering";
@@ -357,12 +359,16 @@ async fn serve(
         FuturesUnordered::new();
     let mut compactions: FuturesUnordered<BoxFuture<'static, (String, Value)>> =
         FuturesUnordered::new();
+    // They reach the remote, so nothing else waits for them.
+    let mut ship_requests: FuturesUnordered<BoxFuture<'static, Value>> = FuturesUnordered::new();
     let mut plan_drafts: FuturesUnordered<BoxFuture<'static, (Value, Option<DraftStart>)>> =
         FuturesUnordered::new();
     // Drafts run apart from any connection; each hears how all of them go.
     let mut draft_status = agent.options.plan_drafts().listen();
     // Runs too: each connection hears every run's state.
     let mut run_status = agent.options.plan_runs().listen();
+    // And every ship's.
+    let mut ship_status = agent.options.ships().listen();
     loop {
         tokio::select! {
             ready = rpc::read_frame(&mut input, &mut frame) => {
@@ -399,6 +405,14 @@ async fn serve(
                             {
                                 match agent.prepare_plan_draft(id, &request.params) {
                                     Ok(job) => { plan_drafts.push(job); }
+                                    Err(response) => write_frame(&mut output, &response).await?,
+                                }
+                            } else if agent.initialized
+                                && ships::REQUESTS.contains(&request.method.as_str())
+                                && let Some(id) = request.id.take()
+                            {
+                                match agent.prepare_ship_request(request.method, id, request.params) {
+                                    Ok(job) => { ship_requests.push(job); }
                                     Err(response) => write_frame(&mut output, &response).await?,
                                 }
                             } else if agent.initialized
@@ -454,9 +468,17 @@ async fn serve(
                     plan_drafts::launch(&agent.options, start);
                 }
             }
+            Some(response) = ship_requests.next(), if !ship_requests.is_empty() => {
+                write_frame(&mut output, &response).await?;
+            }
             Some(status) = draft_status.recv() => {
                 if agent.initialized {
                     write_frame(&mut output, &plan_drafts::status_frame(status)).await?;
+                }
+            }
+            Some(status) = ship_status.recv() => {
+                if agent.initialized {
+                    write_frame(&mut output, &ships::status_frame(&status)).await?;
                 }
             }
             Some(status) = run_status.recv() => {
@@ -494,6 +516,9 @@ async fn serve(
                     Update::Event(event) => {
                         if let Some(update) = turn.on_event(event) {
                             write_frame(&mut output, &update).await?;
+                            if let Some(branch) = ships::pushed(&update) {
+                                turn.pushed.push(branch.to_owned());
+                            }
                         }
                     }
                     Update::Permission(approval) => {
@@ -506,9 +531,15 @@ async fn serve(
                     Update::Finished => {
                         let close_requests = std::mem::take(&mut turn.close_requests);
                         let session_id = turn.session_id.clone();
+                        let pushed = std::mem::take(&mut turn.pushed);
                         let title_prompt = turn.title_prompt.take();
                         let response = turn.finish().await;
                         write_frame(&mut output, &response).await?;
+                        // Its fixes reach the checkout, so they wait until
+                        // the agent is done there.
+                        for branch in pushed {
+                            agent.watch_ship(&session_id, &branch).await;
+                        }
                         if response["result"]["stopReason"] == "end_turn"
                             && let Some(started) = agent.start_on_its_own(&session_id).await
                         {
@@ -575,6 +606,52 @@ impl Agent {
             prompt: prompt.to_owned(),
         };
         Ok(plan_drafts::start(&self.options, runner, request, id))
+    }
+
+    fn prepare_ship_request(
+        &self,
+        method: String,
+        id: Value,
+        params: Value,
+    ) -> std::result::Result<BoxFuture<'static, Value>, Value> {
+        let Some(session) = params["sessionId"]
+            .as_str()
+            .and_then(|session| self.sessions.get(session))
+        else {
+            return Err(error(id, -32602, "Create or load the session first"));
+        };
+        let (options, runner) = (self.options.clone(), session.runner.clone());
+        Ok(Box::pin(async move {
+            ships::request(&options, &runner, &method, id, &params).await
+        }))
+    }
+
+    /// Review and watch what `ship` pushed, with the session's own model.
+    async fn watch_ship(&self, session_id: &str, branch: &str) {
+        let Some(session) = self.sessions.get(session_id) else {
+            return;
+        };
+        let (model, effort, _) = session_draft_settings(session);
+        let started = async {
+            let profile = session
+                .runner
+                .session_tool_profile(&session.options)
+                .await?;
+            let ship = ShipSession {
+                id: session_id.to_owned(),
+                model,
+                effort,
+                profile,
+            };
+            ships::start(&self.options, &session.runner, branch, ship)
+        }
+        .await;
+        if let Err(err) = started {
+            tracing::warn!(error = %err, "could not watch what ship pushed");
+            if let Some(workspace) = session.runner.session_workspace() {
+                self.options.ships().refused(workspace, branch, &err);
+            }
+        }
     }
 
     /// A plan that ended as done or stopped clears the goal it carried in
@@ -1048,6 +1125,7 @@ impl Agent {
         // first, so the client knows the session before it hears of them.
         let mut drafts = plan_drafts::resume(&self.options, &runner, &session_id);
         drafts.extend(plan_runs::resume(&self.options, &runner, &session_id));
+        drafts.extend(ships::resume(&self.options, &runner));
         let previous = self.sessions.insert(
             session_id.clone(),
             Session {

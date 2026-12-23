@@ -41,6 +41,8 @@ pub mod sessions;
 #[cfg(not(target_arch = "wasm32"))]
 mod settings;
 #[cfg(not(target_arch = "wasm32"))]
+mod shipping;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod skills;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod supervisor;

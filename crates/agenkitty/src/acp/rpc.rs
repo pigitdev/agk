@@ -213,6 +213,14 @@ pub(super) fn with_tool_result(mut update: Value, tool: &str, output: &Value) ->
             crate::tools::session::redact_json(output);
         return update;
     }
+    if tool == agenkitty_core::ship::SHIP_TOOL && output["action"].is_string() {
+        if output["passed"] == false {
+            update["status"] = json!("failed");
+        }
+        update["_meta"][agenkitty_core::ship::SHIP_REPORT_META] =
+            crate::tools::session::redact_json(output);
+        return update;
+    }
     // The goal is on its way to a plan, and the session plans now.
     if tool == agenkitty_core::plan::GOAL_PLAN_TOOL && output.is_object() {
         update["_meta"][agk_core::stream::GOAL_PLAN_META] = json!({

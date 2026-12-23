@@ -82,28 +82,25 @@ impl PlanPane {
     /// The line takes every key while it is open.
     pub(super) fn add_key(&mut self, key: KeyEvent) -> Option<PlanKeyAction> {
         self.shown_add()?;
-        let typed = matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT);
         let line = self.add.as_mut()?;
-        match key.code {
-            KeyCode::Esc => self.add = None,
-            KeyCode::Enter if line.words.trim().is_empty() => {
+        match line_key(&mut line.words, key) {
+            LineKey::Close => self.add = None,
+            LineKey::Send if line.words.trim().is_empty() => {
                 return Some(PlanKeyAction::Flash(
                     "Say what the task is to do".to_owned(),
                 ));
             }
-            KeyCode::Enter => return self.add.take().map(Box::new).map(PlanKeyAction::AddTask),
-            KeyCode::Backspace => {
-                line.words.pop();
-            }
-            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => line.words.clear(),
-            KeyCode::Char(char) if typed && !char.is_control() => line.words.push(char),
-            _ => {}
+            LineKey::Send => return self.add.take().map(Box::new).map(PlanKeyAction::AddTask),
+            LineKey::Typed => {}
         }
         Some(PlanKeyAction::None)
     }
 
     /// Text pasted into the line, as one line. `false` when it isn't open.
     pub(crate) fn paste(&mut self, text: &str) -> bool {
+        if self.focused && self.paste_reply(text) {
+            return true;
+        }
         if !self.focused || self.shown_add().is_none() {
             return false;
         }
@@ -157,6 +154,28 @@ impl PlanPane {
     }
 }
 
+/// What a key does to a line being written at the foot of the pane.
+pub(super) enum LineKey {
+    Close,
+    Send,
+    Typed,
+}
+
+pub(super) fn line_key(words: &mut String, key: KeyEvent) -> LineKey {
+    let typed = matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT);
+    match key.code {
+        KeyCode::Esc => return LineKey::Close,
+        KeyCode::Enter => return LineKey::Send,
+        KeyCode::Backspace => {
+            words.pop();
+        }
+        KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => words.clear(),
+        KeyCode::Char(char) if typed && !char.is_control() => words.push(char),
+        _ => {}
+    }
+    LineKey::Typed
+}
+
 /// The rows the open line takes at the foot of the pane.
 pub(super) const ADD_ROWS: u16 = 2;
 
@@ -165,6 +184,11 @@ pub(super) fn render_add(frame: &mut Frame<'_>, add: &AddLine, area: Rect) {
         Some(draft) => format!(" CHANGE TASK {}", draft.number),
         None => " ADD A TASK".to_owned(),
     };
+    render_line(frame, label, &add.words, area);
+}
+
+/// A label, and under it the line the person writes.
+pub(super) fn render_line(frame: &mut Frame<'_>, label: String, words: &str, area: Rect) {
     let rows = [
         Rect::new(area.x, area.y, area.width, 1),
         Rect::new(area.x, area.y + 1, area.width, 1),
@@ -175,7 +199,7 @@ pub(super) fn render_add(frame: &mut Frame<'_>, add: &AddLine, area: Rect) {
     );
     // The end of long words is where the person writes.
     let room = usize::from(area.width).saturating_sub(5);
-    let words = safe_text(&add.words);
+    let words = safe_text(words);
     let mut from = 0;
     while display_width(&words[from..]) > room {
         from += words[from..].chars().next().map_or(1, char::len_utf8);

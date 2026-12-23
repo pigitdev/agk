@@ -14,6 +14,7 @@ pub mod recipes;
 pub mod sandbox_api;
 pub mod secrets;
 pub mod sessions;
+pub mod ship;
 pub mod supervisor;
 pub mod tools;
 

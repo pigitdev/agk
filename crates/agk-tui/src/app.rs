@@ -68,6 +68,7 @@ mod pointer;
 mod search;
 mod selecting;
 pub(crate) mod sessions;
+mod shipping;
 pub(crate) mod status;
 mod status_line;
 mod status_panel;
@@ -417,6 +418,24 @@ async fn run_observed(
                         break;
                     }
                     app.plan_upkeep().await;
+                    if let Some((ship, text)) = app.pending_edit_ship.take() {
+                        let workspace = app.options.workspace.clone();
+                        let draft = text.clone();
+                        drop(input);
+                        screen.relinquish();
+                        let edited = tokio::task::spawn_blocking(move || {
+                            crate::composer::external::edit(&draft, &workspace)
+                        })
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(|result| result);
+                        screen.resume()?;
+                        input = EventStream::new();
+                        match edited {
+                            Ok(after) => app.ship_edited(ship, &text, &after).await?,
+                            Err(error) => app.show_notice(Notice::error(&error.to_string())),
+                        }
+                    }
                     if let Some(path) = app.pending_edit_file.take() {
                         let workspace = app.options.workspace.clone();
                         let recipes = path.ends_with(agenkitty_core::recipes::RECIPES_FILE);
@@ -784,6 +803,9 @@ struct App<'a> {
     divider_area: Rect,
     pane_pointer: pointer::Pointer<plans::PaneClick>,
     pending_edit_file: Option<PathBuf>,
+    /// A pull request to edit in the person's editor: its ship, and its
+    /// title and body.
+    pending_edit_ship: Option<(String, String)>,
     transcript_area: Rect,
     /// The conversation row on the top row of `transcript_area`.
     transcript_first: usize,
@@ -926,6 +948,7 @@ impl<'a> App<'a> {
             divider_area: Rect::ZERO,
             pane_pointer: pointer::Pointer::default(),
             pending_edit_file: None,
+            pending_edit_ship: None,
             transcript_area: Rect::ZERO,
             transcript_first: 0,
             selector: crate::selection::Selector::default(),
@@ -1289,6 +1312,13 @@ impl<'a> App<'a> {
             self.plan_run_status(&frame["params"]);
             return;
         }
+        if frame["method"] == agenkitty_core::ship::SHIP_STATUS_EVENT {
+            self.ship_status(&frame["params"]);
+            return;
+        }
+        if self.ship_answered(frame) {
+            return;
+        }
         if frame["method"] == SESSION_GOAL_EVENT {
             self.goal_checked(&frame["params"]);
             return;
@@ -1366,6 +1396,10 @@ impl<'a> App<'a> {
             // A call may have changed the recipes the side pane shows.
             if update["status"] == "completed" {
                 self.plans.refresh_recipes(&self.options.workspace);
+            }
+            let ship = &update["_meta"][agenkitty_core::ship::SHIP_REPORT_META];
+            if ship["action"] == "push" {
+                self.plans.ships.pushed = ship["branch"].as_str().map(str::to_owned);
             }
             // The goal went to a plan: the session plans it from here.
             if update["_meta"][agk_core::stream::GOAL_PLAN_META].is_object()
@@ -2031,6 +2065,7 @@ impl<'a> App<'a> {
             BuiltIn::Goal => self.goal_command(args).await?,
             BuiltIn::Recipes => self.show_recipes(),
             BuiltIn::Test => self.test_command(args).await?,
+            BuiltIn::Ship => self.ship_command(args).await,
             BuiltIn::Plan if args.eq_ignore_ascii_case("off") => self.leave_planning().await?,
             BuiltIn::Plan => self.plan_words(args).await?,
             BuiltIn::Start => self.start_planned().await?,

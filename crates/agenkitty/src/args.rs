@@ -215,6 +215,9 @@ pub(crate) struct SessionOptions {
     /// This user's trusted recipes, by repository.
     #[arg(skip)]
     recipe_trust: Option<PathBuf>,
+    /// The branches being shipped, across every session.
+    #[arg(skip)]
+    ships: crate::shipping::Ships,
     /// The user's list of machines, for planning to choose from.
     #[arg(skip)]
     machines_file: Option<PathBuf>,
@@ -795,6 +798,9 @@ impl SessionOptions {
             preferences::data_directory().map(|directory| directory.join("plan-trust.json"));
         self.recipe_trust =
             preferences::data_directory().map(|directory| directory.join("recipe-trust.json"));
+        if let Some(directory) = preferences::data_directory() {
+            self.ships.kept_in(directory.join("ships"));
+        }
         self.machines_file =
             preferences::config_directory().map(|directory| directory.join("machines.toml"));
         // The edge of the program: `ssh` gets these variables and no others.
@@ -920,6 +926,19 @@ impl SessionOptions {
         &self.plan_runs
     }
 
+    /// agk's own agents for work beside a session of `workspace`.
+    fn agents(&self, workspace: &Path) -> Arc<dyn agenkitty_run::AgentHarness> {
+        let mut options = self.clone();
+        options.session_root = Some(resolve_session_root(
+            workspace,
+            self.session_root.as_deref(),
+        ));
+        options.interactive_tools = true;
+        Arc::new(crate::plan::run::AgkHarness::new(Arc::new(PlanRunners(
+            options,
+        ))))
+    }
+
     /// What a plan run in `workspace` runs with: agk's own agents, with the
     /// session's provider and tools rooted at each worktree and threads
     /// saved with the workspace's sessions, and agk's command sandbox.
@@ -928,16 +947,8 @@ impl SessionOptions {
         workspace: &Path,
         watcher: Arc<dyn crate::plan::run::RunWatcher>,
     ) -> crate::plan::run::RunHost {
-        let mut options = self.clone();
-        options.session_root = Some(resolve_session_root(
-            workspace,
-            self.session_root.as_deref(),
-        ));
-        options.interactive_tools = true;
         crate::plan::run::RunHost {
-            harness: Arc::new(crate::plan::run::AgkHarness::new(Arc::new(PlanRunners(
-                options,
-            )))),
+            harness: self.agents(workspace),
             checker: Arc::new(crate::plan::run::SandboxChecker),
             watcher,
             workspaces: Arc::new(crate::plan::run::GitWorktrees::new(
@@ -946,6 +957,23 @@ impl SessionOptions {
             trust: self.plan_trust(),
             machines: self.machines.clone(),
         }
+    }
+
+    pub(crate) fn ships(&self) -> &crate::shipping::Ships {
+        &self.ships
+    }
+
+    /// What a ship of `workspace` works with: agk's own agents, as a plan's.
+    pub(crate) fn ship_host(&self, workspace: &Path) -> Result<crate::shipping::ShipHost> {
+        let config = load_project_config(workspace)?.ship;
+        Ok(crate::shipping::ShipHost {
+            harness: self.agents(workspace),
+            checker: Arc::new(crate::plan::run::SandboxChecker),
+            gh: crate::shipping::Gh::from_environment(),
+            reviewer: config.reviewer,
+            check_every: config.check_every,
+            limit: config.limit,
+        })
     }
 
     pub(crate) fn thread_root(&self, workspace: &Path) -> PathBuf {
@@ -1026,6 +1054,11 @@ impl SessionOptions {
             }
             None => builder,
         };
+        let builder = builder.tool(crate::tools::ShipTool::new(
+            &project.root,
+            crate::shipping::Gh::from_environment(),
+            self.ships.clone(),
+        ));
         let build_local = |builder| {
             FrameworkRunner::from_builder_with_repo_tools_and_session_root(
                 builder,
@@ -1082,6 +1115,7 @@ impl SessionOptions {
                 [
                     crate::tools::PROCESS_RUN_TOOL_ID,
                     agenkitty_core::recipes::TEST_TOOL,
+                    agenkitty_core::ship::SHIP_TOOL,
                 ]
                 .map(str::to_owned),
             );

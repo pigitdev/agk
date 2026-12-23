@@ -344,7 +344,7 @@ mod tests {
                 count: 3
             }
         );
-        assert_eq!(menu.summary(), "31 commands · type to filter");
+        assert_eq!(menu.summary(), "32 commands · type to filter");
         assert_eq!(menu.completion(0, "/"), Some("model"));
     }
 

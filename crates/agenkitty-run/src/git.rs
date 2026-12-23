@@ -6,6 +6,7 @@
 //! The few commands agk also needs outside a run, to find a repository and
 //! clear up after a deleted plan, are public.
 
+use std::io::{Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -63,7 +64,7 @@ pub async fn work_base(workspace: &Path) -> Result<(String, bool)> {
     };
     let result = async {
         run(in_index(&["read-tree", &head])).await?;
-        run(in_index(&["add", "--all", "--", ":(top)", OWN, &own_here])).await?;
+        stage(in_index, &[":(top)", OWN, &own_here]).await?;
         let tree = run(in_index(&["write-tree"])).await?;
         if tree == git(&root, &["rev-parse", &format!("{head}^{{tree}}")]).await? {
             return Ok((head.clone(), false));
@@ -130,9 +131,8 @@ pub async fn snapshot(dir: &Path, leave_out: &[PathBuf]) -> Result<String> {
             .iter()
             .map(|path| format!(":(top,exclude,literal){}", path.display())),
     );
-    let mut add = vec!["add", "--all", "--"];
-    add.extend(paths.iter().map(String::as_str));
-    run(in_index(&add)).await?;
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    stage(in_index, &paths).await?;
     // Own files that are tracked are in the index already.
     let mut own = vec!["rm", "-r", "--cached", "--quiet", "--ignore-unmatch", "--"];
     let own_paths: Vec<String> = std::iter::once(":(top).agenkitty".to_owned())
@@ -203,6 +203,22 @@ pub async fn apply_change(dir: &Path, from: &str, to: &str, leave_out: &[PathBuf
     Ok(())
 }
 
+/// Run git in `dir` for a command that reaches a remote, with the person's
+/// own login. Nothing asks for a password on their terminal: a login that
+/// needs one fails.
+pub async fn git_remote(dir: &Path, args: &[&str]) -> Result<String> {
+    let mut with_limits = vec!["-c", "protocol.ext.allow=never"];
+    with_limits.extend(args);
+    let mut command = command(dir, &with_limits);
+    command
+        .env("SSH_ASKPASS", "false")
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .env("GIT_ASKPASS", "false")
+        // Its messages are read, so they stay in English.
+        .env("LC_ALL", "C");
+    run(command).await
+}
+
 /// Run git in `dir` with `ssh`, a shell command, as the way to a remote.
 pub async fn git_over_ssh(
     dir: &Path,
@@ -234,7 +250,7 @@ async fn run(mut command: tokio::process::Command) -> Result<String> {
 }
 
 /// Whether git in `dir` succeeds, for commands that answer by their status.
-async fn git_status(dir: &Path, args: &[&str]) -> Result<bool> {
+pub async fn git_status(dir: &Path, args: &[&str]) -> Result<bool> {
     Ok(command(dir, args)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -275,6 +291,13 @@ pub async fn locate(workspace: &Path) -> Result<(PathBuf, PathBuf)> {
 /// The files of `workspace` that differ from the last commit, new ones
 /// included, from the workspace's own folder. agk's own files don't count.
 pub async fn uncommitted(workspace: &Path) -> Result<Vec<String>> {
+    let mut files = uncommitted_with_own(workspace).await?;
+    files.retain(|file| !Path::new(file).starts_with(".agenkitty"));
+    Ok(files)
+}
+
+/// [`uncommitted`], with agk's own files.
+pub async fn uncommitted_with_own(workspace: &Path) -> Result<Vec<String>> {
     let (_, prefix) = locate(workspace).await?;
     let status = output(
         workspace,
@@ -301,7 +324,6 @@ pub async fn uncommitted(workspace: &Path) -> Result<Vec<String>> {
         let path = std::str::from_utf8(path).context("A changed path isn't UTF-8")?;
         if let Ok(path) = Path::new(path).strip_prefix(&prefix)
             && !path.as_os_str().is_empty()
-            && !path.starts_with(".agenkitty")
         {
             files.push(path.to_string_lossy().into_owned());
         }
@@ -310,13 +332,13 @@ pub async fn uncommitted(workspace: &Path) -> Result<Vec<String>> {
 }
 
 /// The commit `HEAD` names.
-pub(crate) async fn head(dir: &Path) -> Result<String> {
+pub async fn head(dir: &Path) -> Result<String> {
     git(dir, &["rev-parse", "--verify", "HEAD^{commit}"])
         .await
         .context("The repository has no commit to start the plan from")
 }
 
-pub(crate) async fn branch_exists(dir: &Path, branch: &str) -> Result<bool> {
+pub async fn branch_exists(dir: &Path, branch: &str) -> Result<bool> {
     git_status(
         dir,
         &[
@@ -413,7 +435,7 @@ pub(crate) async fn delete_branch(repo: &Path, branch: &str) -> Result<()> {
 
 /// The branch the worktree at `dir` has out, or `None` when its `HEAD` is
 /// detached.
-pub(crate) async fn current_branch(dir: &Path) -> Result<Option<String>> {
+pub async fn current_branch(dir: &Path) -> Result<Option<String>> {
     let mut command = command(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
     command.stderr(Stdio::null());
     let output = command.output().await.context("Could not run git")?;
@@ -425,7 +447,7 @@ pub(crate) async fn current_branch(dir: &Path) -> Result<Option<String>> {
 
 /// The worktree of `repo` that has `branch` out, when one does: the
 /// repository's own folder included.
-pub(crate) async fn checked_out_at(repo: &Path, branch: &str) -> Result<Option<PathBuf>> {
+pub async fn checked_out_at(repo: &Path, branch: &str) -> Result<Option<PathBuf>> {
     let list = git(repo, &["worktree", "list", "--porcelain"]).await?;
     let wanted = format!("branch refs/heads/{branch}");
     let mut tree = None;
@@ -442,7 +464,7 @@ pub(crate) async fn checked_out_at(repo: &Path, branch: &str) -> Result<Option<P
 /// Free the agent's worktree at `dir` from its try: its `HEAD` detached at
 /// `at`, its tracked files as there and its untracked ones gone, ignored
 /// ones kept.
-pub(crate) async fn free_worktree(dir: &Path, at: &str) -> Result<()> {
+pub async fn free_worktree(dir: &Path, at: &str) -> Result<()> {
     git(dir, &["checkout", "--quiet", "--force", "--detach", at]).await?;
     git(dir, &["clean", "--quiet", "--force", "-d"]).await?;
     Ok(())
@@ -450,9 +472,48 @@ pub(crate) async fn free_worktree(dir: &Path, at: &str) -> Result<()> {
 
 /// Commit everything changed in the worktree at `dir` but agk's own files.
 /// Returns the commit, or `None` when nothing changed.
-pub(crate) async fn commit_all(dir: &Path, message: &str) -> Result<Option<String>> {
-    git(dir, &["add", "--all", "--", ".", OWN]).await?;
+pub async fn commit_all(dir: &Path, message: &str) -> Result<Option<String>> {
+    stage(|args: &[&str]| command(dir, args), &[".", OWN]).await?;
     commit_staged(dir, message).await
+}
+
+/// Stage every change in `paths`, new files too, with commands from `git`.
+///
+/// The files are listed first: `git add` with a pathspec that leaves out a
+/// folder git ignores, as many repositories ignore agk's, fails.
+async fn stage(git: impl Fn(&[&str]) -> tokio::process::Command, paths: &[&str]) -> Result<()> {
+    let mut list = vec![
+        "ls-files",
+        "-z",
+        "--modified",
+        "--deleted",
+        "--others",
+        "--exclude-standard",
+        "--",
+    ];
+    list.extend(paths);
+    let listed = git(&list).output().await.context("Could not run git")?;
+    if !listed.status.success() {
+        bail!(
+            "git ls-files failed: {}",
+            String::from_utf8_lossy(&listed.stderr).trim()
+        );
+    }
+    if listed.stdout.is_empty() {
+        return Ok(());
+    }
+    let mut names = tempfile::tempfile().context("Could not make a list of files")?;
+    names.write_all(&listed.stdout)?;
+    names.rewind()?;
+    let mut add = git(&[
+        "--literal-pathspecs",
+        "add",
+        "--all",
+        "--pathspec-from-file=-",
+        "--pathspec-file-nul",
+    ]);
+    add.stdin(Stdio::from(names));
+    run(add).await.map(drop)
 }
 
 async fn commit_staged(dir: &Path, message: &str) -> Result<Option<String>> {

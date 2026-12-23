@@ -191,6 +191,46 @@ pub(crate) fn render(
                 &mut hits,
             );
         }
+        Some(PaneTab::Ships { selected }) => {
+            super::ships::render_ships(frame, &pane.ships, selected, body_area, &mut hits);
+            render_footer(
+                frame,
+                FooterMode::Ship(vec![("↑↓", "choose"), ("⏎", "open"), ("x", "close")]),
+                pane.zoomed,
+                split,
+                main_busy,
+                footer_area,
+                &mut hits,
+            );
+        }
+        Some(PaneTab::Ship(mut tab)) => {
+            let mut body_area = body_area;
+            if let Some(words) = &tab.reply
+                && body_area.height > super::adding::ADD_ROWS
+            {
+                body_area.height -= super::adding::ADD_ROWS;
+                let line = Rect::new(
+                    body_area.x,
+                    body_area.bottom(),
+                    body_area.width,
+                    super::adding::ADD_ROWS,
+                );
+                super::adding::render_line(frame, " SEND IT BACK".to_owned(), words, line);
+            }
+            super::ships::render_ship(frame, &pane.ships, &mut tab, body_area, &mut hits);
+            render_footer(
+                frame,
+                FooterMode::Ship(pane.ship_hints(&tab)),
+                pane.zoomed,
+                split,
+                main_busy,
+                footer_area,
+                &mut hits,
+            );
+            if let Some(PaneTab::Ship(kept)) = pane.tabs.get_mut(pane.active_tab) {
+                kept.scroll = tab.scroll;
+            }
+        }
         Some(PaneTab::Drafting {
             prompt,
             started_at,
@@ -409,16 +449,20 @@ fn render_tab_strip(frame: &mut Frame<'_>, pane: &PlanPane, area: Rect) -> Hits 
     right.push(Span::styled(chevron, surface::quiet()));
     let right_width: usize = right.iter().map(Span::width).sum();
 
-    let glyph = if matches!(pane.active(), Some(PaneTab::Recipes { .. })) {
-        Span::styled("≡", super::recipes::recipes_glyph_style())
-    } else {
-        Span::styled("◇", plan_glyph_style())
+    let glyph = match pane.active() {
+        Some(PaneTab::Recipes { .. }) => Span::styled("≡", super::recipes::recipes_glyph_style()),
+        Some(PaneTab::Ship(_) | PaneTab::Ships { .. }) => {
+            Span::styled("⇡", super::ships::glyph_style())
+        }
+        _ => Span::styled("◇", plan_glyph_style()),
     };
     let mut left = vec![Span::raw(" "), glyph, Span::raw(" ")];
     let title = match pane.active() {
         Some(PaneTab::List { .. }) | None => "Plans".to_owned(),
         Some(PaneTab::Drafting { .. }) => "Drafting plan".to_owned(),
         Some(PaneTab::Recipes { .. }) => super::recipes::TAB_TITLE.to_owned(),
+        Some(PaneTab::Ships { .. }) => "Ships".to_owned(),
+        Some(PaneTab::Ship(tab)) => pane.ship_title(tab),
         Some(PaneTab::Plan { entry, .. }) => safe_text(&entry.title),
     };
     let close_suffix_width = if is_list { 0 } else { 3 };
@@ -1289,6 +1333,8 @@ enum FooterMode {
         /// The keys of the plan's progress notes, when it has some.
         notes: Option<NoteKeys>,
     },
+    /// The keys a ship, or the list of ships, has now.
+    Ship(Vec<(&'static str, &'static str)>),
     /// The line a new task is written on.
     Add,
     Recipes {
@@ -1382,6 +1428,13 @@ fn render_footer(
                 ("z", if zoomed { "back beside" } else { "wide" }),
                 ("^/", switch_label),
             ]);
+            keys
+        }
+        FooterMode::Ship(mut keys) => {
+            if zoomed {
+                keys.push(("z", "back beside"));
+            }
+            keys.push(("^/", switch_label));
             keys
         }
         FooterMode::Add => vec![("⏎", "draft it"), ("esc", "close"), ("^/", switch_label)],

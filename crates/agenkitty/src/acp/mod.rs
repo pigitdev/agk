@@ -9,6 +9,7 @@ mod recipes;
 mod replay;
 mod rpc;
 mod session_list;
+mod ships;
 mod turn;
 mod usage;
 

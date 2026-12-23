@@ -61,6 +61,10 @@ pub(crate) enum PaneTab {
         file: super::recipes::RecipesFile,
         scroll: usize,
     },
+    /// A pushed branch on its way to its merge.
+    Ship(super::ships::ShipTab),
+    /// Every ship of this workspace.
+    Ships { selected: usize },
 }
 
 /// Outcome of handling a key while the side pane has focus.
@@ -106,6 +110,8 @@ pub(crate) enum PlanKeyAction {
         slug: String,
         thread: String,
     },
+    /// Do this to the ship with this id.
+    Ship(String, super::ships::ShipAct),
     /// Copy this text, such as a progress note.
     Copy(String),
 }
@@ -134,6 +140,7 @@ pub(crate) struct PlanPane {
     /// Requests to start, pause, stop or answer a run, whose failure is
     /// shown.
     pub run_requests: Vec<(u64, String)>,
+    pub ships: super::ships::ShipBook,
     /// Requests to delete a plan, by the plan they delete.
     pub delete_requests: Vec<(u64, String)>,
     /// A key that waits to be pressed again.
@@ -230,7 +237,7 @@ impl PlanPane {
                 PaneTab::Recipes { file, .. } => {
                     *file = super::recipes::RecipesFile::load(workspace);
                 }
-                PaneTab::Drafting { .. } => {}
+                PaneTab::Drafting { .. } | PaneTab::Ship(_) | PaneTab::Ships { .. } => {}
             }
         }
     }
@@ -316,7 +323,9 @@ impl PlanPane {
             .and_then(|active| {
                 self.tabs.iter().position(|tab| match (tab, &active) {
                     (PaneTab::List { .. }, PaneTab::List { .. })
-                    | (PaneTab::Recipes { .. }, PaneTab::Recipes { .. }) => true,
+                    | (PaneTab::Recipes { .. }, PaneTab::Recipes { .. })
+                    | (PaneTab::Ships { .. }, PaneTab::Ships { .. }) => true,
+                    (PaneTab::Ship(a), PaneTab::Ship(b)) => a.id == b.id,
                     (PaneTab::Plan { slug: a, .. }, PaneTab::Plan { slug: b, .. }) => a == b,
                     _ => false,
                 })
@@ -350,6 +359,12 @@ impl PlanPane {
     /// Switch focus between the main conversation and the side pane (`^/`).
     pub(crate) fn toggle_focus(&mut self, workspace: &Path) {
         if !self.focused
+            && let Some(id) = self.ships.waiting.take()
+            && self.open_ship(&id)
+        {
+            return;
+        }
+        if !self.focused
             && let Some(slug) = self.waiting.take()
             && self.show_run(workspace, &slug)
         {
@@ -381,8 +396,11 @@ impl PlanPane {
     }
 
     pub(crate) fn scroll_active(&mut self, delta: isize) {
-        if let Some(PaneTab::Plan { scroll, .. } | PaneTab::Recipes { scroll, .. }) =
-            self.tabs.get_mut(self.active_tab)
+        if let Some(
+            PaneTab::Plan { scroll, .. }
+            | PaneTab::Recipes { scroll, .. }
+            | PaneTab::Ship(super::ships::ShipTab { scroll, .. }),
+        ) = self.tabs.get_mut(self.active_tab)
         {
             if delta < 0 {
                 *scroll = scroll.saturating_sub(delta.unsigned_abs());
@@ -413,7 +431,7 @@ impl PlanPane {
             self.zoomed = false;
             return PlanKeyAction::FocusMain;
         }
-        if let Some(action) = self.add_key(key) {
+        if let Some(action) = self.add_key(key).or_else(|| self.reply_key(key)) {
             return action;
         }
         let plain = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
@@ -462,7 +480,11 @@ impl PlanPane {
 
         match self.tabs.get_mut(self.active_tab) {
             Some(PaneTab::Recipes { .. }) if plain => self.recipes_key(key, workspace),
-            Some(PaneTab::Recipes { .. }) => PlanKeyAction::None,
+            Some(PaneTab::Ship(_)) if plain => self.ship_key(key, armed),
+            Some(PaneTab::Ships { .. }) if plain => self.ships_key(key),
+            Some(PaneTab::Recipes { .. } | PaneTab::Ship(_) | PaneTab::Ships { .. }) => {
+                PlanKeyAction::None
+            }
             Some(PaneTab::List { selected }) => match key.code {
                 KeyCode::Up | KeyCode::Char('k') if plain => {
                     *selected = selected.saturating_sub(1);

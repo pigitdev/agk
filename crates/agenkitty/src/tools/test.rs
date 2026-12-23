@@ -80,8 +80,13 @@ impl TestTool {
         let (asked, chosen) =
             crate::recipes::choose(&self.workspace, &loaded.recipes, input.scope.as_deref())
                 .await?;
-        let report =
-            crate::recipes::run(self.checker.as_ref(), &self.workspace, asked, &chosen).await?;
+        let report = crate::recipes::run(
+            self.checker.as_ref(),
+            crate::recipes::Place::here(&self.workspace),
+            asked,
+            &chosen,
+        )
+        .await?;
         Ok(TestOutput(serde_json::to_value(report)?))
     }
 }

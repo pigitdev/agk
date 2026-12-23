@@ -23,7 +23,7 @@ pub(crate) enum RunNews {
     },
 }
 
-fn same_workspace(sent: &str, workspace: &Path) -> bool {
+pub(super) fn same_workspace(sent: &str, workspace: &Path) -> bool {
     let sent = Path::new(sent);
     sent == workspace
         || matches!(
@@ -100,7 +100,7 @@ impl PlanPane {
     /// Whether a running square is on screen, blinking: a plan is at work,
     /// on the status line if nowhere else.
     pub(crate) fn blinking(&self) -> bool {
-        !crate::surface::motion_reduced() && self.working() > 0
+        !crate::surface::motion_reduced() && (self.working() > 0 || self.ships.at_work())
     }
 
     /// Whether the person is in the pane, looking at the Run view of `slug`.

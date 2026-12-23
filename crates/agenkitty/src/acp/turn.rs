@@ -19,6 +19,8 @@ pub(super) struct Turn {
     /// The prompts so far, when this turn should try to name the session.
     pub title_prompt: Option<Vec<String>>,
     pub close_requests: Vec<Value>,
+    /// Branches that `ship` pushed in this turn.
+    pub pushed: Vec<String>,
     run: LiveRun,
     approvals: mpsc::Receiver<Approval>,
     pending: HashMap<String, Approval>,
@@ -59,6 +61,7 @@ impl Turn {
             session_id,
             title_prompt: None,
             close_requests: Vec::new(),
+            pushed: Vec::new(),
             run,
             approvals,
             pending: HashMap::new(),

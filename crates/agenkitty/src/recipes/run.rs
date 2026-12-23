@@ -9,12 +9,34 @@ use agenkitty_run::{CheckJob, Checker};
 use super::counts;
 use crate::tools::session::redact_text;
 
+/// Where commands run.
+#[derive(Clone, Copy)]
+pub(crate) struct Place<'a> {
+    /// The person's checkout, whose settings apply.
+    pub workspace: &'a Path,
+    /// The top of the checkout they run in.
+    pub worktree: &'a Path,
+    /// The workspace's folder in that checkout.
+    pub root: &'a Path,
+}
+
+impl<'a> Place<'a> {
+    /// In the person's own checkout.
+    pub(crate) fn here(workspace: &'a Path) -> Self {
+        Self {
+            workspace,
+            worktree: workspace,
+            root: workspace,
+        }
+    }
+}
+
 /// Run every scope's commands in the command sandbox, one after another and
 /// for as long as they take. A command that fails skips the rest of its
 /// scope, and the other scopes still run.
 pub(crate) async fn run(
     checker: &dyn Checker,
-    workspace: &Path,
+    place: Place<'_>,
     asked: String,
     chosen: &Chosen,
 ) -> Result<TestReport> {
@@ -26,7 +48,7 @@ pub(crate) async fn run(
             let run = if failed {
                 skipped(scope, command)
             } else {
-                run_one(checker, workspace, scope, command).await?
+                run_one(checker, place, scope, command).await?
             };
             failed |= run.outcome == TestOutcome::Failed;
             runs.push(run);
@@ -47,21 +69,21 @@ pub(crate) async fn run(
 
 async fn run_one(
     checker: &dyn Checker,
-    workspace: &Path,
+    place: Place<'_>,
     scope: &ChosenScope,
     command: &str,
 ) -> Result<TestRun> {
     let started = Instant::now();
     let log = tempfile::NamedTempFile::new().context("Could not make a file for the output")?;
     let cwd = match &scope.dir {
-        Some(dir) => workspace.join(dir),
-        None => workspace.to_path_buf(),
+        Some(dir) => place.root.join(dir),
+        None => place.root.to_path_buf(),
     };
     let ended = checker
         .check(CheckJob {
             command,
-            workspace,
-            worktree: workspace,
+            workspace: place.workspace,
+            worktree: place.worktree,
             cwd: &cwd,
             log: log.path(),
         })

@@ -46,6 +46,7 @@ pub(super) enum BuiltIn {
     Machines,
     Recipes,
     Test,
+    Ship,
     Skills,
     Mcp,
     Attach,
@@ -59,7 +60,7 @@ pub(super) enum BuiltIn {
 }
 
 impl BuiltIn {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::Accounts,
         Self::Permissions,
         Self::Effort,
@@ -81,6 +82,7 @@ impl BuiltIn {
         Self::Machines,
         Self::Recipes,
         Self::Test,
+        Self::Ship,
         Self::Skills,
         Self::Mcp,
         Self::Attach,
@@ -116,6 +118,7 @@ impl BuiltIn {
             Self::Machines => "/machines",
             Self::Recipes => "/recipes",
             Self::Test => "/test",
+            Self::Ship => "/ship",
             Self::Skills => "/skills",
             Self::Mcp => "/mcp",
             Self::Attach => "/attach",
@@ -152,6 +155,7 @@ impl BuiltIn {
             Self::Machines => "SSH machines a plan may build or run on",
             Self::Recipes => "Show how this repository tests and ships",
             Self::Test => "Run this repository's tests",
+            Self::Ship => "Commit, push and watch the pull request until it is merged",
             Self::Skills => "Browse skills and add one to your prompt",
             Self::Mcp => "Browse MCP tools available to this session",
             Self::Attach => "Add or remove a workspace image or file",
@@ -166,7 +170,7 @@ impl BuiltIn {
     }
 
     /// Every command in the order the list shows them, section by section.
-    pub const LISTED: [Self; 31] = [
+    pub const LISTED: [Self; 32] = [
         Self::New,
         Self::Plan,
         Self::Start,
@@ -186,6 +190,7 @@ impl BuiltIn {
         Self::Machines,
         Self::Recipes,
         Self::Test,
+        Self::Ship,
         Self::Skills,
         Self::Mcp,
         Self::Attach,
@@ -219,6 +224,7 @@ impl BuiltIn {
             | Self::Machines
             | Self::Recipes
             | Self::Test
+            | Self::Ship
             | Self::Skills
             | Self::Mcp
             | Self::Attach
@@ -290,6 +296,7 @@ impl BuiltIn {
                 | Self::Plan
                 | Self::Goal
                 | Self::Test
+                | Self::Ship
                 | Self::Attach
                 | Self::Rename
                 | Self::Fork

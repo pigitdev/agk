@@ -254,6 +254,12 @@ fn process_tool_specs() -> Vec<ToolSpec> {
             "Run the repository's own tests",
             ToolMode::Ask,
         ),
+        // So does the ship gate, and a push always asks (RFC-131).
+        command(
+            agenkitty_core::ship::SHIP_TOOL,
+            "Commit work and take it out for review",
+            ToolMode::Ask,
+        ),
         command(
             PROCESS_RUN_TOOL_ID,
             "Run a sandboxed command",

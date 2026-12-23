@@ -28,7 +28,13 @@ run = ["pwd"]
     chosen
         .scopes
         .extend(recipes.scope("site").expect("a scope").scopes);
-    let report = run(&SandboxChecker, &root, "all".to_owned(), &chosen).await?;
+    let report = run(
+        &SandboxChecker,
+        Place::here(&root),
+        "all".to_owned(),
+        &chosen,
+    )
+    .await?;
     assert!(!report.passed);
     let outcomes: Vec<_> = report.runs.iter().map(|run| run.outcome).collect();
     assert_eq!(

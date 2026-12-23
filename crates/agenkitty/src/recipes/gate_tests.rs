@@ -43,7 +43,9 @@ fn recipes_the_person_trusts_run_until_they_change() {
     };
     assert_eq!(detail, json!({"scope": "all", "commands": ["just test"]}));
     assert_eq!(Gate::Run(args), run);
-    trust.trust(dir.path(), &text).expect("they are trusted");
+    trust
+        .trust(dir.path(), &text.expect("the recipes"))
+        .expect("they are trusted");
     assert_eq!(decide(), run);
 
     // A project that asks before commands still does.

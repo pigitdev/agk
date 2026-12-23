@@ -10,7 +10,7 @@ mod registry;
 mod search;
 mod stat;
 
-pub(crate) use common::is_auto_edit;
+pub(crate) use common::{is_auto_edit, is_secret_path};
 #[cfg(test)]
 mod tests;
 

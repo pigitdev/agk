@@ -2367,3 +2367,159 @@ async fn replayed_prompt(cwd: &Path, id: &str) -> String {
         .expect("the session's log marks the draft's start")
         .to_owned()
 }
+
+/// A model that commits and pushes with `ship`, and finds nothing when it
+/// reviews.
+#[cfg(unix)]
+async fn shipping_model() -> wiremock::MockServer {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(|request: &Request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let messages = body["messages"].as_array().unwrap();
+            let shipping = messages
+                .iter()
+                .any(|message| message["content"].to_string().contains("Ship it"));
+            let done = messages
+                .iter()
+                .filter(|message| message["role"] == "tool")
+                .count();
+            let call = |arguments: Value| {
+                json!({"tool_calls":[{"index":0,"id":format!("ship-{done}"),"type":"function",
+                    "function":{"name":"ship","arguments":arguments.to_string()}}]})
+            };
+            let delta = match done {
+                _ if !shipping => json!({"content": "[]"}),
+                0 => call(json!({"action":"commit","title":"Add a file","body":"Why.",
+                    "branch":"fix/file","files":["new.txt"]})),
+                1 => call(json!({"action":"push","seal":"made up"})),
+                _ => json!({"content": "Shipped."}),
+            };
+            let event = json!({"choices":[{"delta":delta}]});
+            ResponseTemplate::new(200).set_body_raw(
+                format!("data: {event}\n\ndata: [DONE]\n\n"),
+                "text/event-stream",
+            )
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_push_asks_even_in_auto_and_is_then_reviewed_and_watched() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let cwd = root.join("repo");
+    std::fs::create_dir(&cwd).unwrap();
+    let git = |dir: &Path, args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&root, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+    git(&cwd, &["init", "-q", "-b", "main"]);
+    git(&cwd, &["config", "user.name", "Test"]);
+    git(&cwd, &["config", "user.email", "test@example.invalid"]);
+    git(&cwd, &["config", "commit.gpgsign", "false"]);
+    git(&cwd, &["remote", "add", "origin", "../remote.git"]);
+    git(&cwd, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    git(&cwd, &["push", "-q", "origin", "main"]);
+    std::fs::write(cwd.join("new.txt"), "new\n").unwrap();
+
+    let server = shipping_model().await;
+    // The machine's own `gh`, and its login, stay out of it.
+    let programs = root.join("bin");
+    std::fs::create_dir(&programs).unwrap();
+    std::fs::write(programs.join("gh"), "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(
+        programs.join("gh"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let mut path = vec![programs];
+    path.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let mut command = agk();
+    command
+        .arg("acp")
+        .args(["--provider", "gemini", "--tools", "fs.read,ship"])
+        .args(["--tool-profile", "auto"])
+        .env("PATH", std::env::join_paths(path).unwrap())
+        .env("GEMINI_API_KEY", "fixture-key")
+        .env("GEMINI_MODEL", "gemini-4-hydrogen")
+        .env("GEMINI_BASE_URL", format!("{}/v1beta/openai", server.uri()))
+        .current_dir(&cwd);
+    let mut client = Client::launch_command(command, TIMEOUT).await;
+    let id = client.open(&cwd).await;
+    client
+        .send(
+            json!(2),
+            "session/prompt",
+            json!({"sessionId":id,"prompt":[{"type":"text","text":"Ship it"}]}),
+        )
+        .await;
+    let mut asked = Vec::new();
+    let mut answered = false;
+    let mut ship = Value::Null;
+    while !answered || ship["reader"].is_null() {
+        let message = client.read().await;
+        if message["id"] == 2 {
+            assert_eq!(message["result"]["stopReason"], "end_turn", "{message}");
+            answered = true;
+        } else if message["method"] == "session/request_permission" {
+            // Nothing is out before the person says so.
+            assert_eq!(git(&root.join("remote.git"), &["branch"]), "* main");
+            asked.push(message["params"].clone());
+            let mut frame = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":message["id"],
+                "result":{"outcome":{"outcome":"selected","optionId":"allow-once"}}}))
+            .unwrap();
+            frame.push(b'\n');
+            client.input.write_all(&frame).await.unwrap();
+        } else if message["method"] == "_agk/ship/status" {
+            ship = message["params"].clone();
+            assert_ne!(ship["state"], "failed", "{ship}");
+        }
+    }
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let input = &asked[0]["toolCall"]["rawInput"];
+    assert_eq!(input["branch"], "fix/file");
+    assert!(input.get("seal").is_none(), "{input}");
+    let options = asked[0]["options"].as_array().unwrap();
+    assert!(
+        options
+            .iter()
+            .all(|option| option["kind"] != "allow_always")
+    );
+
+    assert_eq!(
+        git(&root.join("remote.git"), &["show", "fix/file:new.txt"]),
+        "new"
+    );
+    assert_eq!(ship["branch"], "fix/file");
+    assert_eq!(ship["base"], "main");
+
+    let ask = json!({"sessionId": id, "id": ship["id"]});
+    client.send(json!(3), "_agk/ship/diff", ask.clone()).await;
+    client.send(json!(4), "_agk/ship/stop", ask).await;
+    let mut diff = Value::Null;
+    while ship["state"] != "stopped" || diff.is_null() {
+        let message = client.read().await;
+        if message["id"] == 3 {
+            diff = message["result"]["diff"].clone();
+        } else if message["method"] == "_agk/ship/status" {
+            ship = message["params"].clone();
+        }
+    }
+    assert!(diff.as_str().unwrap().contains("+new"), "{diff}");
+}

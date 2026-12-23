@@ -195,6 +195,8 @@ impl Permission {
     fn title(&self) -> &str {
         match self.tool.as_str() {
             "process.run" => "Approve command",
+            "ship" if self.input["action"] == "push" => "Push and open for review",
+            "ship" => "Approve commit",
             tool if tool.starts_with("mcp.") => "Approve MCP tool",
             "web.search" | "research.start" | "research.status" => "Approve provider request",
             tool if tool.starts_with("net.") => "Approve network access",

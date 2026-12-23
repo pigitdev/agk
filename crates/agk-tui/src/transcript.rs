@@ -38,6 +38,7 @@ pub(crate) mod pager;
 mod pager_text;
 mod plan_card;
 mod shell;
+mod ship_card;
 mod test_card;
 mod tool;
 pub(crate) mod viewport;
@@ -220,6 +221,12 @@ enum Entry {
     },
     /// The side pane shows the recipes: what they hold.
     Recipes(String),
+    /// News of a ship: a mark, what happened, and about what.
+    Ship {
+        mark: &'static str,
+        head: String,
+        detail: String,
+    },
     /// A revision of a plan draft, from `plan.write` (board 21).
     PlanCard(Box<PlanCard>),
 }
@@ -269,6 +276,7 @@ impl Transcript {
                 | Entry::Summary(_)
                 | Entry::PlanDrafted { .. }
                 | Entry::Recipes(_)
+                | Entry::Ship { .. }
                 | Entry::PlanCard(_) => {}
             }
         }
@@ -430,6 +438,16 @@ impl Transcript {
         } else {
             self.push(Entry::Recipes(summary));
         }
+    }
+
+    /// One line about a ship.
+    pub fn ship_line(&mut self, mark: &'static str, head: &str, detail: &str) {
+        self.finish();
+        self.push(Entry::Ship {
+            mark,
+            head: safe_text(head),
+            detail: safe_text(detail),
+        });
     }
 
     /// A running plan waits on the person: the one thing a plan writes into
@@ -658,6 +676,7 @@ impl Transcript {
         let title = update["title"].as_str().map(safe_text);
         let mut result =
             tool::ResultDetails::from_acp(&update["_meta"][agk_core::stream::PROCESS_RESULT_META]);
+        result.set_ship(&update["_meta"]);
         result.set_test(&update["_meta"][agenkitty_core::recipes::TEST_REPORT_META]);
         let arguments = update.get("rawInput").filter(|value| {
             !value.is_null() && !value.as_object().is_some_and(serde_json::Map::is_empty)
@@ -1031,6 +1050,9 @@ impl Transcript {
                     )),
                     Entry::Recipes(summary) => {
                         out.push(crate::app::plans::recipes_shown_line(summary, width));
+                    }
+                    Entry::Ship { mark, head, detail } => {
+                        out.push(ship_card::news_line(mark, head, detail, width));
                     }
                     Entry::PlanDrafted {
                         heading,

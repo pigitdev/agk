@@ -103,7 +103,7 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &App<'_>, area: Rect, focused: 
             client,
             account_name(app).as_deref(),
             (&app.workspace_label, app.branch.as_deref()),
-            (plans, goal),
+            (plans, app.plans.ships.chip(), goal),
             flashed,
             focused,
             area.width,
@@ -303,7 +303,7 @@ fn standard(
     client: &Client,
     account: Option<&str>,
     (path, branch): (&str, Option<&str>),
-    (plans, goal): (PlanCounts, Vec<Span<'static>>),
+    (plans, ship, goal): (PlanCounts, Vec<Span<'static>>, Vec<Span<'static>>),
     flashed: bool,
     focused: bool,
     cells: u16,
@@ -312,6 +312,12 @@ fn standard(
     let model = safe_text(model_alias(&client.model));
     let lamp = mode_lamp(client, flashed);
     let mut plan_chip = plan_status_spans(plans);
+    if !ship.is_empty() {
+        if !plan_chip.is_empty() {
+            plan_chip.push(Span::raw("   "));
+        }
+        plan_chip.extend(ship);
+    }
     // A session with a goal keeps working until it holds, or a plan does.
     if !goal.is_empty() {
         if !plan_chip.is_empty() {
@@ -731,7 +737,7 @@ mod tests {
                 &client,
                 Some("Qwen Personal"),
                 place,
-                (PlanCounts::default(), Vec::new()),
+                (PlanCounts::default(), Vec::new(), Vec::new()),
                 false,
                 true,
                 cells,

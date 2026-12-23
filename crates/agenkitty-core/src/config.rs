@@ -31,6 +31,8 @@ pub struct AgenkittyConfig {
     #[serde(default)]
     pub evals: EvalsConfigSection,
     #[serde(default)]
+    pub ship: ShipConfigSection,
+    #[serde(default)]
     pub tui: TuiConfigSection,
 }
 
@@ -185,6 +187,32 @@ pub struct PlanConfigSection {
     /// The machines a plan may use; `[]` keeps it on this one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub machines: Option<Vec<String>>,
+}
+
+/// `[ship]`: how a pushed branch is reviewed and watched (RFC-131).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ShipConfigSection {
+    /// The model that reviews the change. Unset, the session's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<String>,
+    /// How often the pull request is read.
+    #[serde(with = "span")]
+    pub check_every: std::time::Duration,
+    /// How long the watch goes on. Unset, until the pull request is merged
+    /// or closed.
+    #[serde(with = "optional_span", skip_serializing_if = "Option::is_none")]
+    pub limit: Option<std::time::Duration>,
+}
+
+impl Default for ShipConfigSection {
+    fn default() -> Self {
+        Self {
+            reviewer: None,
+            check_every: std::time::Duration::from_secs(60),
+            limit: None,
+        }
+    }
 }
 
 /// `[evals]`: how the commands that judge a plan's tasks run.

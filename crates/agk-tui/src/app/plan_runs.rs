@@ -5,14 +5,14 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use agenkitty_core::plan::{
-    PLAN_DELETE_REQUEST, PLAN_RUN_ANSWER_REQUEST, PLAN_RUN_PAUSE_REQUEST, PLAN_RUN_REQUEST,
-    PLAN_RUN_SEND_BACK_REQUEST, PLAN_RUN_STOP_REQUEST, PLAN_RUN_TRANSCRIPT_REQUEST,
-    PLAN_TRUST_REQUEST, PlanRunStatus,
+    PLAN_DELETE_REQUEST, PLAN_RUN_ADD_TASK_REQUEST, PLAN_RUN_ANSWER_REQUEST,
+    PLAN_RUN_PAUSE_REQUEST, PLAN_RUN_REQUEST, PLAN_RUN_SEND_BACK_REQUEST, PLAN_RUN_STOP_REQUEST,
+    PLAN_RUN_TRANSCRIPT_REQUEST, PLAN_TRUST_REQUEST, PlanRunStatus,
 };
 
 use super::App;
 use super::notice::Notice;
-use super::plans::{RunNews, Trust};
+use super::plans::{AddLine, RunNews, Trust};
 use crate::bindings::Action;
 
 impl App<'_> {
@@ -143,6 +143,23 @@ impl App<'_> {
     pub(super) async fn plan_task_waits(&mut self, slug: &str, task: u32) -> Result<()> {
         self.plan_run_request(PLAN_RUN_SEND_BACK_REQUEST, slug, json!({"task": task}))
             .await
+    }
+
+    /// Have the coordinator draft a task from the words on `line`, which
+    /// come back to the pane if agk can't take them.
+    pub(super) async fn add_plan_task(&mut self, line: AddLine) -> Result<()> {
+        let mut extra = json!({"words": line.words});
+        if let Some(draft) = &line.changes {
+            extra["changes"] = json!(draft);
+        }
+        let asked = self.plans.run_requests.len();
+        self.plan_run_request(PLAN_RUN_ADD_TASK_REQUEST, &line.slug, extra)
+            .await?;
+        match self.plans.run_requests.get(asked) {
+            Some((id, _)) => self.plans.add_sent = Some((*id, line)),
+            None => self.plans.add = Some(line),
+        }
+        Ok(())
     }
 
     pub(super) async fn stop_plan_run(&mut self, slug: &str) -> Result<()> {

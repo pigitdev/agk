@@ -293,7 +293,7 @@ fn verb_style(note: &ProgressNote) -> Style {
         ProgressKind::Learned => surface::secondary(),
         ProgressKind::Taken | ProgressKind::Done => surface::ok(),
         ProgressKind::Failed => surface::fault(),
-        ProgressKind::Asked => surface::accent_plain(),
+        ProgressKind::Asked | ProgressKind::Added => surface::accent_plain(),
         ProgressKind::Checked if note.headline().ends_with("is met") => surface::ok(),
         ProgressKind::Checked => surface::accent_plain(),
     }

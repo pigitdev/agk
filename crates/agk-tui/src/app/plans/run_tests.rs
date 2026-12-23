@@ -2,8 +2,9 @@
 //! what the conversation hears.
 
 use agenkitty_core::plan::{
-    CheckRunState, EvalNow, EvalResult, EvalTry, Moved, PLAN_RUN_STATUS_EVENT, PlanRunStatus,
-    RunCard, RunEval, RunMachine, RunState, RunStep, RunTask, TaskRunState,
+    AddingTask, CheckRunState, EvalNow, EvalResult, EvalTry, Moved, PLAN_RUN_STATUS_EVENT,
+    PlanRunStatus, RunCard, RunEval, RunMachine, RunState, RunStep, RunTask, TaskDraft,
+    TaskRunState,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::json;
@@ -76,6 +77,7 @@ fn run(workspace: &std::path::Path, state: RunState, cards: Vec<RunCard>) -> Pla
         cost: Default::default(),
         budget_micros: None,
         machines: Vec::new(),
+        adding: None,
     }
 }
 
@@ -850,4 +852,98 @@ fn the_doc_shows_every_command_before_the_plan_starts() {
     app.plans.open_plan(dir.path(), "docs-for-plan");
     let screen = render_text(&mut app, 120, 40).0.join("\n");
     assert!(screen.contains("eval just docs"), "{screen}");
+}
+
+#[test]
+fn a_new_task_is_written_in_the_pane_and_its_draft_answered_there() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    write_plan_file(dir.path(), "docs-for-plan.md", PLAIN_PLAN_MD);
+    let mut app = app_in(dir.path());
+    let slug = "docs-for-plan";
+    assert!(app.plans.show_run(dir.path(), slug));
+    let press = |app: &mut crate::app::App<'_>, code| press(&mut app.plans, code, dir.path());
+    // A plan that hasn't started has nothing to add to.
+    let refused = press(&mut app, KeyCode::Char('a'));
+    assert!(matches!(refused, PlanKeyAction::Flash(why) if why.contains("hasn't started")));
+
+    let mut status = run(dir.path(), RunState::Running, Vec::new());
+    app.plans.run_status(dir.path(), status.clone());
+    let (rows, _) = render_text(&mut app, 200, 40);
+    assert!(
+        rows.iter().any(|row| row.contains("a add task")),
+        "{rows:#?}"
+    );
+    press(&mut app, KeyCode::Char('a'));
+    // Keys that do something else in the view are words here.
+    for char in "zap x".chars() {
+        assert_eq!(press(&mut app, KeyCode::Char(char)), PlanKeyAction::None);
+    }
+    assert!(app.plans.paste(" two\nlines "));
+    let (rows, _) = render_text(&mut app, 200, 40);
+    let text = rows.join("\n");
+    assert!(text.contains("ADD A TASK"), "{text}");
+    assert!(text.contains("› zap xtwo lines"), "{text}");
+    assert!(text.contains("⏎ draft it"), "{text}");
+    let PlanKeyAction::AddTask(line) = press(&mut app, KeyCode::Enter) else {
+        panic!("the words go to agk");
+    };
+    assert_eq!(line.words, "zap xtwo lines");
+    // Refused, they come back.
+    app.plans.add_sent = Some((9, *line));
+    app.plans.add_answered(9, true);
+    assert!(app.plans.shown_add().is_some());
+    press(&mut app, KeyCode::Esc);
+    assert!(app.plans.shown_add().is_none());
+
+    let draft = TaskDraft {
+        number: 2,
+        title: "Fold the Merged tab".to_owned(),
+        brief: vec!["Edit only merged.rs.".to_owned()],
+        done_when: "Done when three show as one row.".to_owned(),
+        evals: vec!["cargo test merged".to_owned()],
+        model: "qwen/coder".to_owned(),
+        effort: "low".to_owned(),
+        group: String::new(),
+        runs: "in a new group B, after A is taken".to_owned(),
+        why: "It draws its own rows.".to_owned(),
+    };
+    status.cards = vec![RunCard {
+        id: 4,
+        task: None,
+        title: "New task 2".to_owned(),
+        detail: Some("the draft in words".to_owned()),
+        choices: ["Add it", "Change it", "Drop it"]
+            .map(str::to_owned)
+            .to_vec(),
+    }];
+    status.adding = Some(AddingTask {
+        words: "fold it".to_owned(),
+        draft: Some(draft.clone()),
+        card: Some(4),
+    });
+    app.plans.run_status(dir.path(), status);
+    let (rows, _) = render_text(&mut app, 200, 40);
+    let text = rows.join("\n");
+    for wanted in [
+        "NEW TASK",
+        "2 Fold the Merged tab",
+        "done when  three show as one row.",
+        "eval       cargo test merged",
+        "runs       in a new group B",
+        "on         qwen/coder · low",
+        "1 Add it   2 Change it   3 Drop it",
+    ] {
+        assert!(text.contains(wanted), "{wanted}: {text}");
+    }
+    assert!(!text.contains("NEEDS YOU") && !text.contains("the draft in words"));
+    assert!(matches!(
+        press(&mut app, KeyCode::Char('a')),
+        PlanKeyAction::Flash(_)
+    ));
+    // "Change it" opens the line for the same draft.
+    app.plans.change_task(slug, 4, 1);
+    assert!(app.plans.shown_add().is_none());
+    app.plans.change_task(slug, 4, 2);
+    let line = app.plans.shown_add().expect("the line opens");
+    assert_eq!(line.changes.as_ref(), Some(&draft));
 }

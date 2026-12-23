@@ -252,6 +252,20 @@ pub(crate) fn render(
                 pane.selector.clear();
             }
             let from_elsewhere = pane.came_from_elsewhere(&slug);
+            let add = pane.shown_add().cloned();
+            let mut body_area = body_area;
+            if let Some(add) = &add
+                && body_area.height > super::adding::ADD_ROWS
+            {
+                body_area.height -= super::adding::ADD_ROWS;
+                let line = Rect::new(
+                    body_area.x,
+                    body_area.bottom(),
+                    body_area.width,
+                    super::adding::ADD_ROWS,
+                );
+                super::adding::render_add(frame, add, line);
+            }
             pane.doc = render_doc(
                 frame,
                 &entry,
@@ -292,11 +306,25 @@ pub(crate) fn render(
                 *stored_scroll = scroll;
                 *stored_notes = notes;
             }
+            if add.is_some() {
+                render_footer(
+                    frame,
+                    FooterMode::Add,
+                    pane.zoomed,
+                    split,
+                    main_busy,
+                    footer_area,
+                    &mut hits,
+                );
+                pane.hits = hits;
+                return;
+            }
             render_footer(
                 frame,
                 FooterMode::Plan {
                     view,
                     answers,
+                    adds: view == PlanViewTab::Run && super::adding::offers(run.as_ref()),
                     run: run_key(view, run.as_ref().map(|run| run.state)),
                     wait: run
                         .as_ref()
@@ -1231,6 +1259,8 @@ enum FooterMode {
         agents: bool,
         /// Whether an eval has run, for `o` in Run.
         evals: bool,
+        /// Whether `a` adds a task here.
+        adds: bool,
         /// Whether `S` stops the run here.
         stops: bool,
         /// The plan came from elsewhere, so `s` is held to start it.
@@ -1240,6 +1270,8 @@ enum FooterMode {
         /// The keys of the plan's progress notes, when it has some.
         notes: Option<NoteKeys>,
     },
+    /// The line a new task is written on.
+    Add,
     /// The output of a task's eval, over the Run view.
     Eval,
     /// One of the run's agents, over its Run view.
@@ -1318,6 +1350,7 @@ fn render_footer(
             vec![("r", "retry"), ("x", "let go"), ("^/", switch_label)]
         }
         FooterMode::Drafting { has_error: false } => vec![("^/", switch_label)],
+        FooterMode::Add => vec![("⏎", "draft it"), ("esc", "close"), ("^/", switch_label)],
         FooterMode::Eval => vec![
             ("↑↓", "scroll"),
             ("←→", "try"),
@@ -1340,6 +1373,7 @@ fn render_footer(
             wait,
             agents,
             evals,
+            adds,
             stops,
             from_elsewhere,
             revises,
@@ -1380,6 +1414,9 @@ fn render_footer(
             }
             if evals {
                 keys.push(("o", "output"));
+            }
+            if adds {
+                keys.push(("a", "add task"));
             }
             keys.push(("⇥", "view"));
             if view != PlanViewTab::Run {

@@ -81,6 +81,8 @@ pub(crate) enum PlanKeyAction {
         slug: String,
         task: u32,
     },
+    /// Have the coordinator draft one more task from these words.
+    AddTask(Box<super::adding::AddLine>),
     /// Stop the run now: its agents stop where they are.
     StopRun(String),
     /// Delete the plan, its worktrees and its branches with no work.
@@ -137,6 +139,10 @@ pub(crate) struct PlanPane {
     pub eval: Option<super::eval_view::EvalView>,
     /// The task picked in the Run view with `↑↓`.
     pub pick: super::eval_view::TaskPick,
+    /// The line a new task is written on, over the foot of the Run view.
+    pub add: Option<super::adding::AddLine>,
+    /// The words agk was asked to draft from, until it takes them.
+    pub add_sent: Option<(u64, super::adding::AddLine)>,
     /// Whether each plan runs as it stands, as agk last said.
     pub trust: HashMap<String, super::trust::Trust>,
     /// Plans agk was asked about since their files were last read, with
@@ -392,6 +398,9 @@ impl PlanPane {
             self.focused = false;
             self.zoomed = false;
             return PlanKeyAction::FocusMain;
+        }
+        if let Some(action) = self.add_key(key) {
+            return action;
         }
         let plain = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
         // A key waiting to be pressed again goes with any other key.
@@ -663,6 +672,10 @@ impl PlanPane {
                 KeyCode::Char('o') if plain && *view == PlanViewTab::Run => {
                     let slug = slug.clone();
                     self.open_eval(&slug)
+                }
+                KeyCode::Char('a') if plain && *view == PlanViewTab::Run => {
+                    let slug = slug.clone();
+                    self.open_add(&slug)
                 }
                 KeyCode::Char('w') if plain && *view == PlanViewTab::Run => {
                     let slug = slug.clone();

@@ -264,13 +264,17 @@ pub(super) fn build_run_lines(
         }
     }
     moved_lines(&mut lines, run, w);
-    if !run.cards.is_empty() {
+    // A new task's card is its draft, further down.
+    let new_task = run.adding.as_ref().and_then(|adding| adding.card);
+    let cards = || run.cards.iter().filter(|card| Some(card.id) != new_task);
+    if cards().next().is_some() {
         lines.push(Line::default());
         lines.push(Line::styled("NEEDS YOU", surface::accent_plain()));
-        for card in &run.cards {
+        for card in cards() {
             card_lines(&mut lines, &mut targets, card, w);
         }
     }
+    super::adding::adding_lines(&mut lines, &mut targets, run, w);
     if let Some((at, log)) = failed_log {
         log_lines(&mut lines, &mut targets, at, &log, height, w);
     }
@@ -627,7 +631,7 @@ fn check_lines(
 }
 
 /// A card: what it asks, why, and its numbered choices, each a click.
-fn card_lines(
+pub(super) fn card_lines(
     lines: &mut Vec<Line<'static>>,
     targets: &mut Vec<DocTarget>,
     card: &RunCard,
@@ -656,6 +660,16 @@ fn card_lines(
             }
         }
     }
+    card_choices(lines, targets, card, w);
+}
+
+/// A card's numbered choices, on one line when they fit.
+pub(super) fn card_choices(
+    lines: &mut Vec<Line<'static>>,
+    targets: &mut Vec<DocTarget>,
+    card: &RunCard,
+    w: usize,
+) {
     let choice = |number: usize| PaneClick::Card {
         card: card.id,
         choice: number,

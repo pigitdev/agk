@@ -141,6 +141,11 @@ pub(super) enum RunEvent {
     TaskDropped {
         task: u32,
     },
+    /// The person had a task added, in this group.
+    TaskAdded {
+        task: u32,
+        group: String,
+    },
     /// A task's worker ended its turn with a question.
     TaskAsked {
         task: u32,
@@ -742,7 +747,7 @@ impl Progress {
                 self.checks_failed.push((step, command));
             }
             RunEvent::Asked { card, .. } => self.last_card = self.last_card.max(card),
-            RunEvent::Answered { .. } => {}
+            RunEvent::Answered { .. } | RunEvent::TaskAdded { .. } => {}
             RunEvent::TaskAsked { task, question } => {
                 let task = self.tasks.entry(task).or_default();
                 task.question = Some(question);

@@ -7,7 +7,7 @@
 //! a shape that wouldn't read back.
 
 use super::answer::add_decision;
-use super::model::{Plan, PlanFrontMatter, TaskStatus};
+use super::model::{Plan, PlanFrontMatter, PlanTask, TaskStatus};
 use super::parse;
 
 fn lines_of(source: &str) -> Vec<String> {
@@ -132,6 +132,61 @@ pub fn set_task_mark_in_text(
     Ok(edited)
 }
 
+/// Add `task` as the last of group `letter`. A plan without that group gets
+/// it after the others, and `starts` says when it runs.
+pub fn add_task_in_text(
+    source: &str,
+    letter: char,
+    starts: Option<&str>,
+    task: &PlanTask,
+) -> Result<String, String> {
+    let before = reparse(source)?;
+    let mut lines = lines_of(source);
+    let (tasks, end) = section(&lines, "Tasks").ok_or("The plan has no tasks")?;
+    let mut added = vec![format!(
+        "- [{}] {} {}\n",
+        task.status.mark(),
+        task.number,
+        task.title
+    )];
+    added.extend(task.brief.iter().map(|line| format!("  {line}\n")));
+    let mut headings = (tasks + 1..end).filter(|at| lines[*at].starts_with("### "));
+    let within = match before
+        .groups
+        .iter()
+        .position(|group| group.letter == letter)
+    {
+        Some(group) => {
+            headings
+                .by_ref()
+                .nth(group)
+                .ok_or_else(|| format!("Group {letter} has no heading"))?;
+            headings.next().unwrap_or(end)
+        }
+        None => {
+            let starts = starts.ok_or_else(|| format!("The plan has no group {letter}"))?;
+            added.insert(0, format!("\n### {letter} · {starts}\n"));
+            end
+        }
+    };
+    let last = (tasks..within)
+        .rev()
+        .find(|at| !lines[*at].trim().is_empty())
+        .unwrap_or(tasks);
+    lines.splice(last + 1..last + 1, added);
+    let edited = lines.concat();
+    let after = reparse(&edited)?;
+    let count = |plan: &Plan| -> usize { plan.groups.iter().map(|group| group.tasks.len()).sum() };
+    let there = after
+        .groups
+        .iter()
+        .any(|group| group.letter == letter && group.tasks.last() == Some(task));
+    if !there || count(&after) != count(&before) + 1 {
+        return Err(format!("Task {} couldn't be added safely", task.number));
+    }
+    Ok(edited)
+}
+
 /// Add `note`, a whole progress line such as `- 09:18 Started group A.`, at
 /// the end of `## Progress`, which is made when there is none.
 pub fn add_progress_in_text(source: &str, note: &str) -> Result<String, String> {
@@ -208,6 +263,32 @@ Show a stack as one row.
 ### B · starts when A is taken
 - [ ] 3 Fold a stack
 ";
+
+    #[test]
+    fn a_task_joins_its_group_or_gets_one_after_the_others() {
+        let task = PlanTask {
+            number: 4,
+            status: TaskStatus::Pending,
+            title: "Read the notes".to_owned(),
+            brief: vec![
+                "Edit only `notes.rs`.".to_owned(),
+                "Done when it reads.".to_owned(),
+                "Eval: cargo test notes".to_owned(),
+            ],
+        };
+        let text = "- [ ] 4 Read the notes\n  Edit only `notes.rs`.\n  Done when it reads.\n  Eval: cargo test notes\n";
+        let source = format!("{PLAN}\n## Decisions\n- One\n");
+        let joined = add_task_in_text(&source, 'A', None, &task).unwrap();
+        assert!(joined.contains(&format!("- [ ] 2 Read the row model\n{text}\n### B")));
+        let own = add_task_in_text(&source, 'C', Some("starts when B is taken"), &task).unwrap();
+        assert!(own.contains(&format!(
+            "- [ ] 3 Fold a stack\n\n### C · starts when B is taken\n{text}\n## Decisions"
+        )));
+        assert!(add_task_in_text(&source, 'C', None, &task).is_err());
+        // A number the plan has already can't come twice.
+        let taken = PlanTask { number: 2, ..task };
+        assert!(add_task_in_text(&source, 'B', None, &taken).is_err());
+    }
 
     #[test]
     fn a_field_changes_in_place_and_keeps_its_comment() {

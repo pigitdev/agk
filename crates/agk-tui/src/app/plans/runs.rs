@@ -88,6 +88,7 @@ impl PlanPane {
                 Some(PaneTab::Plan { view: PlanViewTab::Run, slug, .. })
                     if self.runs.get(slug).is_some_and(|run| {
                         run.working() > 0
+                            || run.adding.as_ref().is_some_and(|adding| adding.card.is_none())
                             || run
                                 .tasks
                                 .iter()

@@ -1260,6 +1260,7 @@ impl<'a> App<'a> {
                 .position(|(id, _)| *id == request)
             {
                 let (_, slug) = self.plans.run_requests.remove(index);
+                self.plans.add_answered(request, !frame["error"].is_null());
                 if frame["error"]["code"] == agenkitty_core::plan::PLAN_UNTRUSTED_ERROR {
                     self.plans.refused_from_elsewhere(&slug);
                     self.flash("This plan came from elsewhere · read it, then hold s to start it");

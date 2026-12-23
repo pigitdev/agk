@@ -1,5 +1,6 @@
 //! Plan side pane: layout width rules, `.agenkitty/plans/` store, state, and rendering (RFC-122).
 
+mod adding;
 mod agent_view;
 mod blink;
 mod click;
@@ -24,6 +25,7 @@ mod timeline;
 mod trust;
 mod view;
 
+pub(crate) use adding::AddLine;
 pub(crate) use blink::until_blink;
 pub(crate) use click::PaneClick;
 pub(crate) use divider::DividerEvent;

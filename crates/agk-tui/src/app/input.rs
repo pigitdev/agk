@@ -64,7 +64,9 @@ impl App<'_> {
                 self.quit_deadline = None;
                 self.menu_pointer.reset();
                 if self.permissions.is_empty() {
-                    if matches!(self.panel, Panel::Compose) {
+                    if matches!(self.panel, Panel::Compose) && self.plans.paste(&text) {
+                        // The pane's own line took it.
+                    } else if matches!(self.panel, Panel::Compose) {
                         if !self.paste_attachment(&text) {
                             self.composer.explicit_paste(&text);
                         }
@@ -255,9 +257,11 @@ impl App<'_> {
             PlanKeyAction::WaitForMachine { slug, task } => {
                 self.plan_task_waits(&slug, task).await?;
             }
+            PlanKeyAction::AddTask(line) => self.add_plan_task(*line).await?,
             PlanKeyAction::StopRun(slug) => self.stop_plan_run(&slug).await?,
             PlanKeyAction::DeletePlan(slug) => self.delete_plan(&slug).await?,
             PlanKeyAction::AnswerCard { slug, card, choice } => {
+                self.plans.change_task(&slug, card, choice);
                 self.answer_plan_card(&slug, card, choice).await?;
             }
             PlanKeyAction::LoadTranscript { slug, thread } => {

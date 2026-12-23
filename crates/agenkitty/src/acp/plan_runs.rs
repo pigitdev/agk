@@ -8,7 +8,7 @@ use std::path::Path;
 use agenkitty_core::ToolProfile;
 use agenkitty_core::plan::{
     PLAN_RUN_STATUS_EVENT, PLAN_UNTRUSTED_ERROR, PLANS_DIR, PlanRunStatus, RunState, RunStep,
-    is_valid_slug,
+    TaskDraft, is_valid_slug,
 };
 use agk_core::stream::{SESSION_GOAL_META, SESSION_GOAL_OWNER_META};
 use serde_json::{Value, json};
@@ -159,11 +159,11 @@ pub(super) async fn pause(
         return error(id, -32602, "Running a plan needs an open workspace");
     };
     match options.plan_runs().control(workspace, slug) {
-        Some(control) => {
+        Some(control) if !control.is_idle() => {
             control.pause();
             success(id, json!({"slug":slug,"state":"pausing"}))
         }
-        None => start(options, runner, run_options, session, id, params).await,
+        _ => start(options, runner, run_options, session, id, params).await,
     }
 }
 
@@ -187,6 +187,82 @@ pub(super) fn stop(
             success(id, json!({"slug":slug,"state":"stopping"}))
         }
         None => error(id, -32010, "That plan isn't running"),
+    }
+}
+
+/// Have the coordinator draft one more task for a plan that has started, in
+/// the person's words. The run's status tells the draft, and a card settles
+/// it.
+pub(super) async fn add_task(
+    options: &SessionOptions,
+    runner: &FrameworkRunner,
+    run_options: &AgentRunOptions,
+    session: &str,
+    id: Value,
+    params: &Value,
+) -> Value {
+    let Some(slug) = slug_of(params) else {
+        return error(id, -32602, "A plan name is required");
+    };
+    let Some(words) = params["words"].as_str() else {
+        return error(id, -32602, "Say what the task is to do");
+    };
+    let changes = match &params["changes"] {
+        Value::Null => None,
+        changes => match serde_json::from_value::<TaskDraft>(changes.clone()) {
+            Ok(changes) => Some(changes),
+            Err(_) => return error(id, -32602, "The draft to change doesn't read"),
+        },
+    };
+    let Some(workspace) = runner.session_workspace() else {
+        return error(id, -32602, "Adding a task needs an open workspace");
+    };
+    match idle_status(workspace, slug) {
+        Ok(None) => {
+            return error(
+                id,
+                -32010,
+                "The plan hasn't started; revise its draft instead",
+            );
+        }
+        Ok(Some(status)) if status.state == RunState::Done => {
+            return error(
+                id,
+                -32010,
+                "This plan is done; new work starts with /goal or /plan",
+            );
+        }
+        Ok(Some(_)) => {}
+        Err(err) => return error(id, -32010, &redact_text(&format!("{err:#}"))),
+    }
+    // Its coordinator works from the plan, so a plan from elsewhere is read
+    // and trusted first.
+    if !trusted(options, workspace, slug) {
+        return error(
+            id,
+            PLAN_UNTRUSTED_ERROR,
+            "This plan changed elsewhere. Read it and carry it on saying you trust it first",
+        );
+    }
+    let profile = match runner.session_tool_profile(run_options).await {
+        Ok(profile) => profile,
+        Err(err) => return error(id, -32010, &redact_text(&format!("{err:#}"))),
+    };
+    let request = RunRequest {
+        workspace: workspace.to_path_buf(),
+        slug: slug.to_owned(),
+        session: session.to_owned(),
+        profile,
+    };
+    match options
+        .plan_runs()
+        .add_task(request, words.to_owned(), changes, |watcher| {
+            options.plan_host(workspace, watcher)
+        })
+        .await
+    {
+        Ok(()) => success(id, json!({"slug":slug})),
+        Err(err) => error(id, -32010, &redact_text(&format!("{err:#}"))),
     }
 }
 

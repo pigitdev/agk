@@ -1,6 +1,6 @@
 # RFC-129: evals and added tasks in a plan
 
-**Status:** E1 to E3 are built. E4, adding a task, is not.
+**Status:** Built, E1 to E4.
 **Crates:** `agenkitty-core` (plan file, run status), `agenkitty-run` (`src/evals/`), `agenkitty` (plan engine), `agk-tui` (plan pane)
 **Relates to:** RFC-122 (plans), RFC-123 (goals), RFC-124 (evals)
 **Board:** 22 Evals, in the Paper file "Agk Cli"
@@ -172,7 +172,12 @@ Rules:
   them, it names that task.
 - **One at a time.** `a` is off while a draft is open, and while a replan is
   being written.
-- **When.** Running or paused. A finished plan's goal is met, so new work starts
+- **A replan ends it.** A draft still open when the coordinator starts to rewrite
+  the plan is let go, with a progress note that keeps the person's words.
+- **An edited script.** If the script changed since the run read it, adding is
+  refused until the plan is paused and carried on.
+- **When.** Running or paused. Adding to a paused plan leaves it paused, and
+  carrying it on meanwhile keeps the draft open. A finished plan's goal is met, so new work starts
   with `/goal` or `/plan`.
 
 ## What the TUI shows
@@ -200,7 +205,8 @@ One line per task, as now. The right-hand end says where it stands:
 
 `RunTask` gains `eval` and `TaskRunState` gains `Checking`. Logs from before
 this RFC still read, and their tasks show no eval. The request to add a task is
-`_agk/plan/run_add_task`.
+`_agk/plan/run_add_task`, with the person's `words` and, to change a draft, that
+draft as `changes`. The run status holds the open draft in `adding`.
 
 ## Security
 

@@ -6,6 +6,7 @@
 //! and [`RunWatcher`], which live in `agenkitty-run` so a host can link them
 //! alone; any harness that runs an agent turn can do a plan's work.
 
+mod adding;
 mod agk;
 mod check;
 mod delete;

@@ -3,6 +3,7 @@
 //! the plan's branch, the checks between, and a card whenever it needs the
 //! person. Everything it does goes in its log, so it carries on from there.
 
+mod adding;
 mod budget;
 mod evals;
 mod places;
@@ -16,9 +17,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use agenkitty_core::ToolProfile;
 use agenkitty_core::plan::{
-    AnswersPolicy, CheckRunState, Moved, NOTE_META, Plan, PlanRunStatus, PlanTask, ProgressKind,
-    RunCard, RunCost, RunState, RunStep, RunTask, TaskMark, TaskRunState, TaskStatus,
-    add_progress_in_text, eval_in, parse, set_field_in_text, set_task_mark_in_text,
+    AddingTask, AnswersPolicy, CheckRunState, Moved, NOTE_META, Plan, PlanRunStatus, PlanTask,
+    ProgressKind, RunCard, RunCost, RunState, RunStep, RunTask, TaskDraft, TaskMark, TaskRunState,
+    TaskStatus, add_progress_in_text, eval_in, parse, set_field_in_text, set_task_mark_in_text,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use futures::StreamExt as _;
@@ -29,10 +30,12 @@ use tokio::sync::{mpsc, oneshot};
 use crate::plan::draft::plans_dir_inside;
 use crate::tools::session::redact_text;
 
+use self::adding::Drafting;
 pub(super) use self::evals::evals_folder;
 #[cfg(test)]
 pub(super) use self::evals::weakened;
 use self::evals::{Checking, UNCHECKED, headline};
+use super::adding::Drafted;
 use super::goal_check::{self, GoalCheck, GoalVerdict};
 use super::log::{Ended, Place, Progress, ReplanKind, RunEvent, RunLog, Setup};
 use super::machines::{self, Placed, PlanMachines, Wanted};
@@ -88,6 +91,16 @@ pub(super) enum Control {
         task: u32,
         now: agenkitty_core::plan::EvalNow,
     },
+    /// The person asks for one more task, or changes a draft of one.
+    AddTask {
+        words: String,
+        changes: Option<TaskDraft>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// The coordinator's draft of it.
+    Drafted(Result<Drafted>),
+    /// Run the plan, in a run that was only adding a task to it.
+    CarryOn,
     /// The person has a moved task wait for its machine, or a waiting one
     /// wait no longer.
     SendBack {
@@ -155,9 +168,45 @@ impl RunLock {
 pub struct RunControl {
     control: mpsc::UnboundedSender<Control>,
     stop_reading: Arc<AtomicBool>,
+    /// The plan isn't running: a task is being added to it.
+    idle: Arc<AtomicBool>,
 }
 
 impl RunControl {
+    pub(super) fn set_idle(&self, idle: bool) {
+        self.idle.store(idle, Ordering::Release);
+    }
+
+    /// Whether this only adds a task to a plan that isn't running.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.idle.load(Ordering::Acquire)
+    }
+
+    /// Run the plan this only adds a task to.
+    pub(super) fn carry_on(&self) -> Result<()> {
+        self.idle.store(false, Ordering::Release);
+        self.control
+            .send(Control::CarryOn)
+            .map_err(|_| anyhow!("The task is settled; carry the plan on again"))
+    }
+
+    /// Have the coordinator draft a task for `words`, which change the draft
+    /// `changes` when there is one.
+    pub async fn add_task(&self, words: String, changes: Option<TaskDraft>) -> Result<()> {
+        let (reply, answered) = oneshot::channel();
+        self.control
+            .send(Control::AddTask {
+                words,
+                changes,
+                reply,
+            })
+            .map_err(|_| anyhow!("The plan isn't running"))?;
+        answered
+            .await
+            .map_err(|_| anyhow!("The plan stopped first"))?
+            .map_err(anyhow::Error::msg)
+    }
+
     /// Let running agents finish and start nothing new.
     pub fn pause(&self) {
         self.stop_reading.store(true, Ordering::Release);
@@ -256,6 +305,8 @@ enum CardAction {
     Question(u32, TaskQuestion),
     /// The step under way waits for the answer.
     Blocking,
+    /// A task the person asked for, once the coordinator answered.
+    NewTask(Option<TaskDraft>),
 }
 
 const RUN_AGAIN: &str = "Run it again";
@@ -307,6 +358,20 @@ pub struct PlanRun {
     eval_commands: HashMap<u32, Vec<String>>,
     /// Finished work whose eval comes next.
     to_check: VecDeque<u32>,
+    /// The run is on its steps, the one in its status and those before it.
+    going: bool,
+    /// The script as the run read it, and its steps.
+    source: String,
+    steps: Vec<Step>,
+    /// Who drafts a task, and the folder they read.
+    drafts_with: Option<(Arc<Coordinator>, PathBuf)>,
+    /// The task being added, and the turn that drafts it.
+    adding: Option<AddingTask>,
+    drafting: Option<Drafting>,
+    /// A task joined the plan since the run read it.
+    added: bool,
+    /// The coordinator writes a new plan.
+    replanning: bool,
 }
 
 /// Where a plan's files are.
@@ -339,10 +404,12 @@ impl PlanRun {
             cost: RunCost::default(),
             budget_micros: None,
             machines: Vec::new(),
+            adding: None,
         };
         let handle = RunControl {
             control: control_tx.clone(),
             stop_reading: stop_reading.clone(),
+            idle: Arc::default(),
         };
         let run = Self {
             request,
@@ -373,6 +440,14 @@ impl PlanRun {
             evals: None,
             eval_commands: HashMap::new(),
             to_check: VecDeque::new(),
+            going: false,
+            source: String::new(),
+            steps: Vec::new(),
+            drafts_with: None,
+            adding: None,
+            drafting: None,
+            added: false,
+            replanning: false,
         };
         Ok((run, handle))
     }
@@ -444,6 +519,7 @@ impl PlanRun {
                 machines.clear(&self.progress.machines, &folder).await;
             }
         }
+        self.drop_adding();
         self.cards.clear();
         self.status.cards.clear();
         self.status.state = state;
@@ -467,7 +543,8 @@ impl PlanRun {
         (self.status, self.lock)
     }
 
-    async fn drive(&mut self) -> Result<Flow> {
+    /// Read the plan and its script, and what the log says is done.
+    async fn read_plan(&mut self) -> Result<Plan> {
         let markdown = std::fs::read_to_string(&self.markdown)
             .with_context(|| format!("Could not read {}", self.markdown.display()))?;
         let plan = parse(&markdown).map_err(|error| anyhow!("The plan doesn't parse: {error}"))?;
@@ -475,6 +552,7 @@ impl PlanRun {
         let source = std::fs::read_to_string(&self.script)
             .with_context(|| format!("Could not read {}", self.script.display()))?;
         let reading = plan.clone();
+        self.source.clone_from(&source);
         let stop = self.stop_reading.clone();
         let steps = tokio::task::spawn_blocking(move || plan_steps(&reading, &source, stop))
             .await
@@ -485,6 +563,8 @@ impl PlanRun {
         }
         self.next_card = self.progress.last_card + 1;
         self.check_taken_tasks_stay(&steps)?;
+        // A draft of a task stays open while the run reads its new steps.
+        let cards = std::mem::take(&mut self.status.cards);
         self.status = status_of(
             &self.request.workspace,
             &self.request.slug,
@@ -492,7 +572,10 @@ impl PlanRun {
             &steps,
             &self.progress,
         );
-        self.status.state = RunState::Running;
+        self.status.cards = cards;
+        self.status.adding.clone_from(&self.adding);
+        self.steps = steps;
+        self.added = false;
         self.budget = plan.front_matter.budget.map(budget::micros);
         self.eval_commands = plan
             .groups
@@ -502,6 +585,25 @@ impl PlanRun {
             .collect();
         self.decided.clear();
         self.show_cost();
+        Ok(plan)
+    }
+
+    fn coordinator(&self, plan: &Plan, setup: &Setup) -> Arc<Coordinator> {
+        Arc::new(Coordinator {
+            harness: self.host.harness.clone(),
+            workspace: self.request.workspace.clone(),
+            session: setup.session.clone(),
+            model: plan.front_matter.coordinator.model.clone(),
+            effort: plan.front_matter.coordinator.effort,
+            control: self.control_tx.clone(),
+        })
+    }
+
+    async fn drive(&mut self) -> Result<Flow> {
+        self.going = false;
+        let plan = self.read_plan().await?;
+        let steps = self.steps.clone();
+        self.status.state = RunState::Running;
         self.publish();
 
         let setup = match self.progress.setup.clone() {
@@ -526,14 +628,8 @@ impl PlanRun {
         }
         let plan_tree = self.host.workspaces.checkout(&line).await?;
         self.offered = self.host.harness.models(&self.request.workspace).await;
-        let coordinator = Arc::new(Coordinator {
-            harness: self.host.harness.clone(),
-            workspace: self.request.workspace.clone(),
-            session: setup.session.clone(),
-            model: plan.front_matter.coordinator.model.clone(),
-            effort: plan.front_matter.coordinator.effort,
-            control: self.control_tx.clone(),
-        });
+        let coordinator = self.coordinator(&plan, &setup);
+        self.drafts_with = Some((coordinator.clone(), plan_tree.root.clone()));
         let crew = Arc::new(Crew {
             harness: self.host.harness.clone(),
             session: setup.session.clone(),
@@ -564,7 +660,11 @@ impl PlanRun {
             if self.pausing {
                 return Ok(Flow::Paused);
             }
+            if self.added {
+                return Ok(Flow::Replanned);
+            }
             self.status.step = index;
+            self.going = true;
             self.publish();
             let flow = match step {
                 Step::Group { name, tasks } if !self.progress.taken.contains_key(name) => {
@@ -578,7 +678,7 @@ impl PlanRun {
                     };
                     let flow = self.run_group(&at, name).await?;
                     let dropped = std::mem::take(&mut self.dropped_lately);
-                    let later = steps[index + 1..].iter().any(|step| {
+                    let later = self.steps[index + 1..].iter().any(|step| {
                         matches!(step, Step::Group { name, .. } if !self.progress.taken.contains_key(name))
                     });
                     // Groups after a dropped task may count on its work, so
@@ -603,6 +703,9 @@ impl PlanRun {
                 return Ok(flow);
             }
         }
+        if let Some(flow) = self.settle_adding().await? {
+            return Ok(flow);
+        }
         // Every group is taken: the plan is done only when its goal holds
         // on its branch.
         let at = GroupContext {
@@ -613,7 +716,11 @@ impl PlanRun {
             plan_tree: &plan_tree,
             tasks: &[],
         };
-        self.check_goal(&at).await
+        match self.check_goal(&at).await? {
+            // A task can be asked for while the goal is checked.
+            Flow::Continue => Ok(self.settle_adding().await?.unwrap_or(Flow::Continue)),
+            flow => Ok(flow),
+        }
     }
 
     /// Check the plan's goal on its branch: done when met, a replan for
@@ -1377,6 +1484,9 @@ impl PlanRun {
         pending: PendingReplan,
     ) -> Result<Option<Flow>> {
         let number = pending.task;
+        // A draft for the plan as it was doesn't fit the one to come.
+        self.drop_adding();
+        self.replanning = true;
         let progress = number
             .and_then(|number| self.progress.tasks.get(&number).cloned())
             .unwrap_or_default();
@@ -1450,6 +1560,7 @@ impl PlanRun {
                 }
             }
         };
+        self.replanning = false;
         // A pause or stop asked for as the answer was read stops its script
         // being read, which isn't the answer's fault.
         if outcome.is_err() && self.stop_reading.load(Ordering::Acquire) {
@@ -1961,6 +2072,16 @@ impl PlanRun {
             Control::Spent { thread, cost } => self.thread_spent(thread, cost)?,
             Control::TaskPlaced { task, placed } => self.task_placed(task, placed)?,
             Control::Evaluating { task, now } => self.evaluating(task, now),
+            Control::AddTask {
+                words,
+                changes,
+                reply,
+            } => {
+                let _ = reply.send(self.add_task(&words, changes)?);
+            }
+            Control::Drafted(drafted) => self.drafted(drafted)?,
+            // The plan runs already.
+            Control::CarryOn => {}
             Control::MachineSeen { machine, problem } => self.machine_seen(&machine, problem),
             Control::SendBack { task, reply } => {
                 let _ = reply.send(self.send_back(task)?);
@@ -2059,6 +2180,7 @@ impl PlanRun {
                 self.answer_question(task, &question, choice, "You", None, waiting)?;
             }
             CardAction::Blocking => self.answered = Some((card, choice)),
+            CardAction::NewTask(draft) => self.new_task_answered(draft, choice)?,
         }
         Ok(())
     }
@@ -2434,6 +2556,7 @@ fn status_of(
         cost: progress.cost(),
         budget_micros: plan.front_matter.budget.map(budget::micros),
         machines: Vec::new(),
+        adding: None,
     }
 }
 

@@ -1,6 +1,7 @@
 //! Plan runs end to end, on a temporary git repository, with agk's own
 //! harness over the mock provider.
 
+mod adding;
 mod evals;
 mod limits;
 mod machines;

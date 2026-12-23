@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use agenkitty_core::plan::{PLANS_DIR, PlanRunStatus};
+use agenkitty_core::plan::{PLANS_DIR, PlanRunStatus, TaskDraft};
 use anyhow::{Result, bail};
 use tokio::sync::mpsc;
 
@@ -73,10 +73,46 @@ impl PlanRuns {
         host: impl FnOnce(Arc<dyn RunWatcher>) -> RunHost,
     ) -> Result<()> {
         let key = key(&request.workspace, &request.slug);
-        let mut hub = self.hub();
-        if hub.running.contains_key(&key) {
+        let hub = self.hub();
+        if let Some(control) = hub.running.get(&key) {
+            // A run that only adds a task goes on to run the plan.
+            if control.is_idle() {
+                return control.carry_on();
+            }
             bail!("This plan is running already");
         }
+        self.begin(hub, key, request, host, false).map(|_| ())
+    }
+
+    /// Have the coordinator draft one more task for the plan, whether it
+    /// runs or not.
+    pub(crate) async fn add_task(
+        &self,
+        request: RunRequest,
+        words: String,
+        changes: Option<TaskDraft>,
+        host: impl FnOnce(Arc<dyn RunWatcher>) -> RunHost,
+    ) -> Result<()> {
+        let control = {
+            let key = key(&request.workspace, &request.slug);
+            let hub = self.hub();
+            match hub.running.get(&key).cloned() {
+                Some(control) => control,
+                None => self.begin(hub, key, request, host, true)?,
+            }
+        };
+        control.add_task(words, changes).await
+    }
+
+    /// Set a run going: the plan's own, or one that only adds a task.
+    fn begin(
+        &self,
+        mut hub: MutexGuard<'_, Hub>,
+        key: PathBuf,
+        request: RunRequest,
+        host: impl FnOnce(Arc<dyn RunWatcher>) -> RunHost,
+        idle: bool,
+    ) -> Result<RunControl> {
         let lock = match hub.held.remove(&key) {
             Some(lock) => lock,
             None => RunLock::take(&request.workspace, &request.slug)?,
@@ -86,16 +122,20 @@ impl PlanRuns {
             key: key.clone(),
         });
         let (run, control) = PlanRun::new(request, host(watcher), lock)?;
-        hub.running.insert(key.clone(), control);
+        control.set_idle(idle);
+        hub.running.insert(key.clone(), control.clone());
         drop(hub);
         let runs = self.clone();
         tokio::spawn(async move {
-            let (_, lock) = run.run().await;
+            let (_, lock) = match idle {
+                true => run.run_adding().await,
+                false => run.run().await,
+            };
             let mut hub = runs.hub();
             hub.running.remove(&key);
             hub.held.insert(key, lock);
         });
-        Ok(())
+        Ok(control)
     }
 
     /// Delete the plan `slug` of `workspace`, unless a run has it, with the

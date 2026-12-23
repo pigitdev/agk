@@ -70,6 +70,8 @@ pub const PLAN_RUN_STOP_REQUEST: &str = "_agk/plan/run_stop";
 /// ACP extension method to have a moved task wait for the machine its
 /// script names, or a waiting one run where it can: `sessionId`, `slug` and `task`.
 pub const PLAN_RUN_SEND_BACK_REQUEST: &str = "_agk/plan/run_send_back";
+/// Has the coordinator draft one more task for a plan, in the person's words.
+pub const PLAN_RUN_ADD_TASK_REQUEST: &str = "_agk/plan/run_add_task";
 
 /// ACP extension method to delete a plan that isn't running: its files and
 /// worktrees go, and its branches stay where they hold work.
@@ -422,6 +424,8 @@ pub enum ProgressKind {
     Started,
     Taken,
     Learned,
+    /// The person had a task added.
+    Added,
     Asked,
     Moved,
     Failed,
@@ -431,10 +435,11 @@ pub enum ProgressKind {
 }
 
 impl ProgressKind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Started,
         Self::Taken,
         Self::Learned,
+        Self::Added,
         Self::Asked,
         Self::Moved,
         Self::Failed,
@@ -447,6 +452,7 @@ impl ProgressKind {
             Self::Started => "Started",
             Self::Taken => "Taken",
             Self::Learned => "Learned",
+            Self::Added => "Added",
             Self::Asked => "Asked",
             Self::Moved => "Moved",
             Self::Failed => "Failed",

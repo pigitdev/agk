@@ -233,6 +233,44 @@ pub struct RunCard {
     pub choices: Vec<String>,
 }
 
+/// A task the person asked for while the plan runs, until it is settled.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddingTask {
+    /// What the person asked for.
+    pub words: String,
+    /// The coordinator's draft, once there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<TaskDraft>,
+    /// The card that settles it, once the coordinator has answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<u64>,
+}
+
+/// One task as the coordinator drafted it, before it is in the plan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDraft {
+    pub number: u32,
+    pub title: String,
+    pub brief: Vec<String>,
+    /// One sentence that starts "Done when".
+    pub done_when: String,
+    /// The commands that judge its commit; none for a task that only reads.
+    #[serde(default)]
+    pub evals: Vec<String>,
+    pub model: String,
+    pub effort: String,
+    /// The group it joins, or empty for one of its own.
+    #[serde(default)]
+    pub group: String,
+    /// When it runs, in words.
+    #[serde(default)]
+    pub runs: String,
+    /// Why it needs a task of its own.
+    pub why: String,
+}
+
 /// What a run has cost so far.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -285,6 +323,9 @@ pub struct PlanRunStatus {
     /// The machines the run has looked at.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub machines: Vec<RunMachine>,
+    /// The task being added, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adding: Option<AddingTask>,
 }
 
 impl PlanRunStatus {

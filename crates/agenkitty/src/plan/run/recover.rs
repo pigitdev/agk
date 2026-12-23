@@ -223,6 +223,11 @@ impl Limits {
         }
     }
 
+    /// The most effort a task may use.
+    pub(super) fn effort(&self) -> PlanEffort {
+        self.effort
+    }
+
     pub(super) fn allows(&self, model: &str) -> bool {
         if self.unavailable.contains(model) {
             return false;
@@ -236,7 +241,7 @@ impl Limits {
         }
     }
 
-    fn models(&self) -> String {
+    pub(super) fn models(&self) -> String {
         match &self.offered {
             Some(offered) if offered.is_empty() => format!(
                 "none: the account offers none of the plan's worker models ({})",

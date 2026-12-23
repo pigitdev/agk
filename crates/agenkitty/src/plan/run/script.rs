@@ -273,5 +273,7 @@ pub(crate) fn glob_matches(pattern: &str, text: &str) -> bool {
     pattern[p..].iter().all(|c| *c == '*')
 }
 
+pub(crate) mod place;
+
 #[cfg(test)]
 mod tests;

@@ -85,10 +85,11 @@ pub async fn start_with_evals(
 
 /// The slow limit a run's wait for an eval must outlast: its eval
 /// service's when the service says, else the host checker's.
-pub(super) fn slow_limit(host: &RunHost, service: Option<&dyn crate::Evals>) -> Duration {
+pub(super) fn slow_limit(host: &RunHost, service: Option<&dyn crate::Evals>) -> Result<Duration> {
     service
         .and_then(crate::Evals::slow_limit)
-        .unwrap_or_else(|| host.checker.settings().slow_limit)
+        .or_else(|| host.checker.settings().slow_limit)
+        .context("A run needs a slow limit for its evals")
 }
 
 async fn begin(
@@ -97,7 +98,7 @@ async fn begin(
     answerer: Option<Arc<dyn super::Answerer>>,
     service: Option<Arc<dyn crate::Evals>>,
 ) -> Result<(RunHandle, BoxFuture<'static, Result<()>>)> {
-    start.limits.check(slow_limit(&host, service.as_deref()))?;
+    start.limits.check(slow_limit(&host, service.as_deref())?)?;
     let log = RunLog::new(start.log.clone());
     let mut book = Book::read(log.read()?);
     let add = |book: &mut Book, event: RunEvent| -> Result<()> {

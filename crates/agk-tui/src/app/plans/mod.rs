@@ -6,6 +6,7 @@ mod click;
 mod compose;
 mod divider;
 mod drafting;
+mod eval_view;
 mod layout;
 mod log_tail;
 #[cfg(test)]

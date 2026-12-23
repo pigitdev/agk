@@ -29,6 +29,12 @@ impl GitWorktrees {
         Self { root }
     }
 
+    /// Where the line named `key` of `repo` has its folder, under `root`.
+    #[must_use]
+    pub fn folder(root: &Path, repo: &Path, key: &str) -> PathBuf {
+        root.join(repo_key(repo)).join(key)
+    }
+
     /// The worktree that is the line's own folder.
     fn line_tree(line: &Line) -> PathBuf {
         line.folder.join("plan")
@@ -80,7 +86,7 @@ impl Workspaces for GitWorktrees {
                 })?,
                 None => git::head(&start.workspace).await?,
             };
-            let folder = root.join(repo_key(&repo)).join(&start.key);
+            let folder = Self::folder(&root, &repo, &start.key);
             if folder.exists() {
                 bail!(
                     "{} is left from an earlier run of this plan; remove it to start again",
@@ -123,7 +129,7 @@ impl Workspaces for GitWorktrees {
                 ],
             )
             .await?;
-            let folder = root.join(repo_key(&repo)).join(&start.key);
+            let folder = Self::folder(&root, &repo, &start.key);
             if folder.exists() {
                 bail!(
                     "{} is left from an earlier run on {}; remove it to start again",

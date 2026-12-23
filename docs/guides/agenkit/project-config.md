@@ -97,6 +97,18 @@ A session that holds a goal can hand it to a plan when the goal needs more than 
 | `budget` | unset | How much a plan may spend. Set it to `"none"` to let plans start on their own with no budget. |
 | `machines` | unset | The machines a plan may use. `[]` keeps it on this one. |
 
+## `[evals]`
+
+A task in a plan can name commands that must pass on its own commit before it counts as finished: `Eval: <command>` lines in its brief. AGK runs them in a separate checkout, a slot, in the same sandbox as a plan's checks. A failure goes back to the task's agent.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `fast_slots` | `2` | How many evals that usually end within `fast_limit` run at once. |
+| `build_slots` | `1` | How many of the others run at once. Each slot keeps its own build folder, so more slots use more disk space. |
+| `fast_limit` | `"10s"` | How long an eval can take in a fast slot. One that takes longer starts again in a build slot. |
+| `keep` | `["target"]` | Folders Git doesn't track that a slot keeps between evals, such as a build's. |
+| `limit` | no limit | How long an eval can take in a build slot, for example `"30m"`. A task whose eval runs out of time finishes marked unchecked. |
+
 ## `[tui]`
 
 | Key | Default | Meaning |

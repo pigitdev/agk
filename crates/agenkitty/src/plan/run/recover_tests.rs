@@ -127,6 +127,7 @@ fn progress() -> Progress {
                 task: 1,
                 commit: Some("a".to_owned()),
                 report: None,
+                unchecked: false,
             },
         ),
         (
@@ -135,6 +136,7 @@ fn progress() -> Progress {
                 task: 2,
                 commit: None,
                 report: None,
+                unchecked: false,
             },
         ),
         (
@@ -154,6 +156,7 @@ fn progress() -> Progress {
                 unstarted: false,
                 model: None,
                 lost: None,
+                eval: false,
             },
         ),
     ])

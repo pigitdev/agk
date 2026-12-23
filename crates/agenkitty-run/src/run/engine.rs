@@ -777,11 +777,11 @@ async fn eval(inner: &Inner, task: TaskId) -> Result<()> {
         ));
         let slow = inner.host.checker.settings().slow_limit;
         let left = wait.map(|wait| wait.saturating_sub(since.elapsed()));
-        let limit = left.map_or(slow, |left| left.min(slow));
+        let limit = left.into_iter().chain(slow).min();
         let run = inner
             .host
             .checker
-            .within(
+            .bounded(
                 CheckJob {
                     command,
                     workspace: &inner.line.workspace,
@@ -793,7 +793,8 @@ async fn eval(inner: &Inner, task: TaskId) -> Result<()> {
             )
             .await?;
         let Some(run) = run else {
-            if limit < slow {
+            // The wait ran out before the checker's own limit did.
+            if slow.is_none_or(|slow| limit.is_some_and(|limit| limit < slow)) {
                 return waited();
             }
             return inner.record(RunEvent::EvalTimedOut {

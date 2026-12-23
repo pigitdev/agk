@@ -180,7 +180,7 @@ async fn run_command(
         cwd: &place.root,
         log: &log,
     };
-    let answer = match inner.host.checker.within(job, settings.slow_limit).await {
+    let answer = match inner.host.checker.bounded(job, settings.slow_limit).await {
         Ok(answer) => answer,
         Err(error) => {
             tracing::warn!(%error, task = attempt.task, command, "a base command couldn't run");

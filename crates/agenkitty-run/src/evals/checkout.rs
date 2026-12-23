@@ -1,12 +1,16 @@
 //! A slot borrows Git objects from the host repository. A commit made
 //! after the slot was first used is already visible by its object name.
+//!
+//! What runs in a slot can write anywhere in it, and Git runs programs its
+//! configuration names. So a slot's Git folder is beside the slot, not in
+//! it, and the host's Git is always told where that is.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
 
-use super::{EvalJob, LocalSettings};
+use super::EvalJob;
 use crate::git::git;
 
 /// Check the object itself, before looking for a receipt. A tag, a branch
@@ -41,23 +45,56 @@ fn name(path: &Path) -> Result<&str> {
     path.to_str().context("An eval path isn't UTF-8")
 }
 
-/// Only ever clean a slot we made. In particular a missing .git directory
-/// mustn't let Git walk up to the host's repository.
+/// The Git folder of the slot at `slot`, which nothing run there can write.
+pub(super) fn git_folder(slot: &Path) -> PathBuf {
+    slot.with_extension("git")
+}
+
+/// Run Git on `slot` with its own Git folder, whatever `.git` there says.
+async fn slot_git(slot: &Path, args: &[&str]) -> Result<String> {
+    let folder = git_folder(slot);
+    let git_dir = format!("--git-dir={}", name(&folder)?);
+    let work_tree = format!("--work-tree={}", name(slot)?);
+    let mut all = vec!["--no-replace-objects", git_dir.as_str(), work_tree.as_str()];
+    all.extend(args);
+    git(slot, &all).await
+}
+
+/// Take away whatever is at `path`, without following a link.
+pub(super) fn remove(path: &Path) -> Result<()> {
+    match path.symlink_metadata() {
+        Ok(found) if found.is_dir() => fs::remove_dir_all(path)?,
+        Ok(_) => fs::remove_file(path)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+/// Bring a slot to the job's commit. Only ever clean a slot we made.
+/// `kept` are the folders to leave as they are, from the slot's root.
 pub(super) async fn checkout(
     repo: &Path,
     slot: &Path,
     job: &EvalJob,
-    settings: &LocalSettings,
+    kept: &[String],
 ) -> Result<()> {
-    let git_dir = slot.join(".git");
+    let git_dir = git_folder(slot);
     let source = git_dir.join("agk-source");
-    if !slot.try_exists()? {
+    if !source.try_exists()? {
+        // A clone that was cut off. Its Git folder says it was ours.
+        if git_dir.try_exists()? {
+            remove(slot)?;
+            remove(&git_dir)?;
+        }
+        let separate = format!("--separate-git-dir={}", name(&git_dir)?);
         git(
             repo,
             &[
                 "clone",
                 "--shared",
                 "--no-checkout",
+                &separate,
                 "--",
                 name(repo)?,
                 name(slot)?,
@@ -69,38 +106,22 @@ pub(super) async fn checkout(
     ensure!(
         slot.canonicalize()? == slot
             && git_dir.symlink_metadata()?.is_dir()
-            && fs::read_to_string(&source)? == name(repo)?
-            && git(slot, &["rev-parse", "--show-toplevel"]).await? == name(slot)?,
+            && fs::read_to_string(&source)? == name(repo)?,
         "This isn't an eval slot for this repository"
     );
+    // The last job may have left anything here.
+    let link = slot.join(".git");
+    remove(&link)?;
+    fs::write(&link, format!("gitdir: {}\n", name(&git_dir)?))?;
     let mut clean = vec!["clean", "-ffdx"];
-    let excludes: Vec<_> = settings
-        .keep
-        .iter()
-        .map(|folder| format!("/{folder}/"))
-        .collect();
-    if !settings.keep.is_empty() {
-        let mut args = vec![
-            "--no-replace-objects",
-            "ls-tree",
-            "--name-only",
-            &job.commit,
-            "--",
-        ];
-        args.extend(settings.keep.iter().map(String::as_str));
-        ensure!(
-            git(slot, &args).await?.is_empty(),
-            "The candidate tracks a kept folder"
-        );
-        for pattern in &excludes {
-            clean.extend(["-e", pattern]);
-        }
+    let excludes: Vec<_> = kept.iter().map(|folder| format!("/{folder}/")).collect();
+    for pattern in &excludes {
+        clean.extend(["-e", pattern]);
     }
-    git(slot, &clean).await?;
-    git(
+    slot_git(slot, &clean).await?;
+    slot_git(
         slot,
         &[
-            "--no-replace-objects",
             "checkout",
             "--force",
             "--detach",
@@ -110,7 +131,7 @@ pub(super) async fn checkout(
         ],
     )
     .await?;
-    for folder in &settings.keep {
+    for folder in kept {
         let path = slot.join(folder);
         fs::create_dir_all(&path)?;
         ensure!(
@@ -119,4 +140,28 @@ pub(super) async fn checkout(
         );
     }
     Ok(())
+}
+
+/// The folders of `keep` that `commit` has files in. Keeping one would mix
+/// one commit's files with another's.
+pub(super) async fn tracked(repo: &Path, commit: &str, keep: &[String]) -> Result<Vec<String>> {
+    if keep.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args = vec![
+        "--no-replace-objects",
+        "ls-tree",
+        "--full-tree",
+        "--name-only",
+        "-z",
+        commit,
+        "--",
+    ];
+    args.extend(keep.iter().map(String::as_str));
+    let found = git(repo, &args).await?;
+    Ok(found
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect())
 }

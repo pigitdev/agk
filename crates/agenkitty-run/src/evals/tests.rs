@@ -224,7 +224,7 @@ async fn a_fast_job_that_overruns_runs_again_in_the_slow_queue_once() -> Result<
     let r = Repo::new().await?;
     let service = r.open(LocalSettings {
         fast_limit: Duration::from_millis(150),
-        slow_limit: Duration::from_secs(2),
+        slow_limit: Some(Duration::from_secs(2)),
         ..r.settings()
     })?;
     let commands = [
@@ -296,7 +296,7 @@ async fn a_slow_timeout_is_recorded_and_doesnt_pass_the_next_job() -> Result<()>
     let limit = Duration::from_millis(250);
     let service = r.open(LocalSettings {
         fast_limit: limit,
-        slow_limit: limit,
+        slow_limit: Some(limit),
         ..r.settings()
     })?;
     let commands = ["sleep 0.13", "echo waiting; sleep 0.2", "echo last"];
@@ -523,5 +523,131 @@ async fn two_copies_of_the_same_eval_share_even_a_failure() -> Result<()> {
     let job = repo.job("one", &["echo counted; exit 1"]).await?;
     crate::conformance::same_eval(&service, job).await?;
     assert_eq!(repo.receipts()?.len(), 1);
+    Ok(())
+}
+
+/// Runs a command in a shell, in the folder the job names.
+struct Shell(&'static str);
+
+impl crate::Checker for Shell {
+    fn identity(&self, _: &std::path::Path) -> Result<String> {
+        Ok(self.0.to_owned())
+    }
+
+    fn check<'a>(
+        &'a self,
+        job: crate::CheckJob<'a>,
+    ) -> futures::future::BoxFuture<'a, Result<crate::CheckRun>> {
+        Box::pin(async move {
+            let output = fs::File::create(job.log)?;
+            let status = tokio::process::Command::new("/bin/sh")
+                .args(["-c", job.command])
+                .current_dir(job.cwd)
+                .stdout(output)
+                .kill_on_drop(true)
+                .status()
+                .await?;
+            Ok(crate::CheckRun {
+                passed: status.success(),
+                ending: status.to_string(),
+            })
+        })
+    }
+}
+
+impl Repo {
+    async fn checked(&self, folder: &str, by: &'static str) -> Result<LocalEvals> {
+        let settings = LocalSettings {
+            keep: vec!["target".into()],
+            slow_limit: None,
+            ..LocalSettings::default()
+        };
+        let shell = std::sync::Arc::new(Shell(by));
+        LocalEvals::with_checker(&self.repo.join(folder), &self.folder, settings, shell).await
+    }
+}
+
+#[tokio::test]
+async fn a_checker_runs_in_the_workspaces_folder_and_keeps_its_builds() -> Result<()> {
+    let r = Repo::new().await?;
+    fs::create_dir(r.repo.join("app"))?;
+    fs::write(r.repo.join("app/main"), "main\n")?;
+    let build = ["test -f main && echo built >> target/log && cat target/log"];
+    let job = r.job("one", &build).await?;
+    let service = r.checked("app", "one").await?;
+    assert_eq!(Evals::slow_limit(&service), None);
+    assert_eq!(run(&service, job.clone()).await?, Outcome::Passed);
+    let next = r.job("two", &build).await?;
+    assert_eq!(run(&service, next).await?, Outcome::Passed);
+    let logs = r.receipts()?[1].logs.clone();
+    assert_eq!(fs::read_to_string(&logs[0])?, "built\nbuilt\n");
+    service.close().await;
+
+    // The same settings take the answer already there; another sandbox or
+    // folder doesn't.
+    for (folder, by, receipts) in [("app", "one", 2), ("app", "two", 3)] {
+        let service = r.checked(folder, by).await?;
+        assert_eq!(run(&service, job.clone()).await?, Outcome::Passed);
+        assert_eq!(r.receipts()?.len(), receipts);
+        service.close().await;
+    }
+    let service = r.checked("", "one").await?;
+    assert!(matches!(run(&service, job).await?, Outcome::Failed { .. }));
+
+    // A commit with files in a kept folder gets that folder as it has it.
+    fs::create_dir(r.repo.join("target"))?;
+    fs::write(r.repo.join("target/tracked"), "")?;
+    let job = r.job("three", &["ls target"]).await?;
+    assert_eq!(run(&service, job).await?, Outcome::Passed);
+    let receipts = r.receipts()?;
+    let log = &receipts.last().context("a receipt")?.logs[0];
+    assert_eq!(fs::read_to_string(log)?, "tracked\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn what_a_command_leaves_in_a_slot_cant_run_with_the_services_git() -> Result<()> {
+    let r = Repo::new().await?;
+    let service = r.checked("", "one").await?;
+    let ran = r.folder.join("ran");
+    let trap = format!("touch '{}'", ran.display());
+    // A Git folder of its own in the slot, whose settings name programs.
+    let plant = format!(
+        "rm -rf .git && git init -q . && git config core.fsmonitor \"{trap}\" \
+         && git config filter.trap.smudge \"{trap}; cat\" \
+         && git config core.hooksPath \"$PWD/hooks\" && mkdir hooks \
+         && printf '#!/bin/sh\\n{trap}\\n' > hooks/post-checkout && chmod +x hooks/post-checkout \
+         && mkdir -p .git/info && echo '* filter=trap' > .git/info/attributes"
+    );
+    let job = r.job("one", &[plant.as_str()]).await?;
+    assert_eq!(run(&service, job).await?, Outcome::Passed);
+    let job = r
+        .job("two", &["test ! -e hooks && test -f .git && cat state"])
+        .await?;
+    assert_eq!(run(&service, job).await?, Outcome::Passed);
+    assert!(!ran.exists(), "the trap ran");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_job_tells_when_it_gets_a_slot_and_where_its_output_goes() -> Result<()> {
+    let r = Repo::new().await?;
+    let service = r.open(r.settings())?;
+    let job = r.job("one", &["echo working; sleep 5"]).await?;
+    let id = service.submit(job).await?;
+    let mut progress = service.progress(id).context("its progress")?;
+    let now = timeout(
+        Duration::from_secs(5),
+        progress.wait_for(|now| *now != EvalProgress::Queued),
+    )
+    .await??
+    .clone();
+    let EvalProgress::Running { log } = now else {
+        anyhow::bail!("it runs");
+    };
+    assert!(log.ends_with("fast/1.log"));
+    service.cancel(id);
+    assert_eq!(service.outcome(id).await?, Outcome::Cancelled);
+    assert!(service.progress(id).is_none());
     Ok(())
 }

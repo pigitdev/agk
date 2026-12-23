@@ -30,7 +30,7 @@ use super::view::{
 
 /// The spinner's frame now: one a tenth of a second, or a still grid when
 /// motion is reduced.
-fn spinner() -> char {
+pub(super) fn spinner() -> char {
     if surface::motion_reduced() {
         return '⣿';
     }
@@ -57,7 +57,9 @@ pub(super) fn took(from_ms: u64, to_ms: u64) -> String {
 
 pub(super) fn square_style(state: TaskRunState, group: char) -> Style {
     match state {
-        TaskRunState::Working | TaskRunState::Finished => group_style(group),
+        TaskRunState::Working | TaskRunState::Checking | TaskRunState::Finished => {
+            group_style(group)
+        }
         TaskRunState::NeedsYou => surface::accent_plain(),
         TaskRunState::Failed => surface::fault(),
         TaskRunState::Taken => surface::ok(),
@@ -114,6 +116,7 @@ fn state_text(run: Option<&PlanRunStatus>, entry: &PlanEntry) -> String {
 pub(super) fn build_run_lines(
     entry: &PlanEntry,
     run: Option<&PlanRunStatus>,
+    picked: Option<u32>,
     width: u16,
     height: usize,
 ) -> DocLines {
@@ -153,10 +156,12 @@ pub(super) fn build_run_lines(
                         machine: None,
                         moved: None,
                         waits_for: None,
+                        eval: None,
                     })
                     .collect();
                 group_lines(
                     &mut lines,
+                    None,
                     None,
                     &group.letter.to_string(),
                     &tasks,
@@ -166,8 +171,9 @@ pub(super) fn build_run_lines(
                 );
             }
         }
-        return finish(lines, targets);
+        return finish(lines, targets, None);
     };
+    let mut picked_row = picked.map(|task| (task, None));
     if let Some(branch) = &run.branch {
         let tally = run.tally();
         let room = w.saturating_sub(display_width(&tally) + 1);
@@ -181,6 +187,9 @@ pub(super) fn build_run_lines(
     let before = lines.len();
     super::timeline::agent_lines(&mut lines, run, w, now_ms());
     machine_lines(&mut lines, run, w);
+    if run.state == RunState::Done {
+        super::eval_view::summary_lines(&mut lines, run, w);
+    }
     lines.push(Line::default());
     if lines.len() > before + 1 {
         lines.push(Line::styled("TASKS", surface::quiet()));
@@ -200,6 +209,7 @@ pub(super) fn build_run_lines(
                 group_lines(
                     &mut lines,
                     Some(&mut targets),
+                    picked_row.as_mut(),
                     name,
                     &tasks,
                     commit.as_deref(),
@@ -264,7 +274,7 @@ pub(super) fn build_run_lines(
     if let Some((at, log)) = failed_log {
         log_lines(&mut lines, &mut targets, at, &log, height, w);
     }
-    finish(lines, targets)
+    finish(lines, targets, picked_row.and_then(|(_, row)| row))
 }
 
 /// Where work runs, as its line names it: `build-box`, `here`, or `↩ here`
@@ -412,20 +422,40 @@ fn log_lines(
     lines.splice(at..at, rows);
 }
 
-fn finish(lines: Vec<Line<'static>>, targets: Vec<DocTarget>) -> DocLines {
+fn finish(
+    lines: Vec<Line<'static>>,
+    targets: Vec<DocTarget>,
+    picked: Option<std::ops::Range<usize>>,
+) -> DocLines {
     let copies = vec![RowCopy::default(); lines.len()];
     DocLines {
         lines,
         targets,
         copies,
         notes: Vec::new(),
+        picked,
     }
 }
 
+/// Lay the picked row's background over the whole of `line`.
+fn highlight(line: &mut Line<'static>, w: usize) {
+    let style = super::view::selected_background(true);
+    let room = w.saturating_sub(line.width());
+    line.spans.push(Span::raw(" ".repeat(room)));
+    for span in &mut line.spans {
+        span.style = span.style.patch(style);
+    }
+}
+
+/// The task picked, and the rows it turned out to have.
+type Picked = (u32, Option<std::ops::Range<usize>>);
+
 /// A group's letter with one square per task, then a line per task.
+#[expect(clippy::too_many_arguments)]
 fn group_lines(
     lines: &mut Vec<Line<'static>>,
     mut targets: Option<&mut Vec<DocTarget>>,
+    mut picked: Option<&mut Picked>,
     name: &str,
     tasks: &[RunTask],
     commit: Option<&str>,
@@ -459,6 +489,7 @@ fn group_lines(
                     .unwrap_or_default();
                 (format!("{}{elapsed}", spinner()), group_style(group))
             }
+            TaskRunState::Checking => ("eval".to_owned(), super::eval_view::eval_style()),
             TaskRunState::NeedsYou => ("needs you".to_owned(), surface::accent_plain()),
             TaskRunState::Failed => ("failed".to_owned(), surface::fault()),
             TaskRunState::Finished => ("finished".to_owned(), surface::quiet()),
@@ -484,7 +515,13 @@ fn group_lines(
             (false, true) => place,
             (false, false) => format!("{place} {status}"),
         };
-        let status_width = display_width(&status);
+        let status = match super::eval_view::row_status(task) {
+            Some(status) => status,
+            None if status.is_empty() => Vec::new(),
+            None => vec![Span::styled(status, status_style)],
+        };
+        let status_width: usize = status.iter().map(Span::width).sum();
+        let first = lines.len();
         let prefix = 4 + number.len() + 1;
         let title_budget = w
             .saturating_sub(prefix + status_width + usize::from(status_width > 0))
@@ -517,10 +554,16 @@ fn group_lines(
             spans.push(Span::raw(
                 " ".repeat(w.saturating_sub(used + status_width).max(1)),
             ));
-            spans.push(Span::styled(status, status_style));
+            spans.extend(status);
         }
         lines.push(Line::from(spans));
-        if let Some(note) = &task.note {
+        lines.extend(super::eval_view::failure_rows(task, group, w));
+        // Those rows say it already.
+        let note = task
+            .note
+            .as_ref()
+            .filter(|note| !(super::eval_view::failing(task) && note.contains("Its eval failed")));
+        if let Some(note) = note {
             for wrapped in wrap_text(&safe_text(note), w.saturating_sub(4).max(1)) {
                 lines.push(Line::from(vec![
                     Span::styled("▌", group_style(group)),
@@ -528,6 +571,14 @@ fn group_lines(
                     Span::styled(wrapped, surface::quiet()),
                 ]));
             }
+        }
+        if let Some((number, rows)) = picked.as_deref_mut()
+            && *number == task.number
+        {
+            for line in &mut lines[first..] {
+                highlight(line, w);
+            }
+            *rows = Some(first..lines.len());
         }
     }
 }
@@ -715,5 +766,6 @@ pub(super) fn build_script_lines(
         targets,
         copies,
         notes: Vec::new(),
+        picked: None,
     }
 }

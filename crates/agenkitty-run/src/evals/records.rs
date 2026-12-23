@@ -4,6 +4,7 @@ use std::time::Duration;
 use anyhow::Result;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 /// The run hands off a finished task's eval, then asks how it went.
 /// A job belongs to the answer that took it.
@@ -39,8 +40,24 @@ pub trait Evals: Send + Sync {
         })
     }
 
+    /// Where a job is, and each change of it, when the service tells.
+    fn progress(&self, job: JobId) -> Option<watch::Receiver<EvalProgress>> {
+        let _ = job;
+        None
+    }
+
     /// Stop a queued or running job. A job already over keeps its answer.
     fn cancel(&self, job: JobId);
+}
+
+/// Where a job the service took is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum EvalProgress {
+    /// It waits for a slot.
+    #[default]
+    Queued,
+    /// Its command under way writes to `log`.
+    Running { log: PathBuf },
 }
 
 /// A number the service gives a job, good until its answer is collected.
@@ -138,7 +155,7 @@ pub struct RunnerSettings {
     pub fast_slots: usize,
     pub slow_slots: usize,
     pub fast_limit: Duration,
-    pub slow_limit: Duration,
+    pub slow_limit: Option<Duration>,
 }
 
 impl Receipt {

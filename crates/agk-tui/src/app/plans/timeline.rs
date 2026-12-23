@@ -303,6 +303,7 @@ mod tests {
             machine: None,
             moved: None,
             waits_for: None,
+            eval: None,
         }
     }
 

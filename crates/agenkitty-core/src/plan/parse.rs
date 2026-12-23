@@ -602,6 +602,12 @@ fn parse_body(
                         .unwrap_or(raw)
                         .trim_end()
                         .to_owned();
+                    if super::model::eval_in(&brief_line).is_some_and(str::is_empty) {
+                        return Err(PlanParseError::new(
+                            line_no,
+                            "`Eval:` needs a command, such as `Eval: cargo test lane`",
+                        ));
+                    }
                     task.brief.push(brief_line);
                 } else {
                     return Err(PlanParseError::new(

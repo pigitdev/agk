@@ -39,6 +39,13 @@ Plan document rules:
   and no model or agent names on the task line. Put the task brief on 2-space
   indented lines beneath it, ending with a sentence that starts with
   `Done when`: the worker keeps going until it holds.
+- After that sentence, a task that changes something a command can judge gets
+  its eval: one `Eval: <command>` line for each command, in order. agk runs
+  them on the task's own commit, in a checkout of its own in the command
+  sandbox: the other tasks' work and files git ignores, such as installed
+  packages, aren't there. A failure goes back to the task's worker. Use the
+  narrowest command that covers the task, such as one test's name, and one
+  that fails when the work isn't done. A task that only reads has none.
 - Never write a fixed cap into a brief, such as a count, size, entry or time
   limit the work picks for itself. Where a bound is needed, make it a setting
   with no limit by default.

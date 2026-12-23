@@ -342,11 +342,42 @@ pub struct PlanTask {
     pub brief: Vec<String>,
 }
 
+/// The command of a brief's `Eval:` line, when `line` is one. Backquotes
+/// around the whole command aren't part of it.
+#[must_use]
+pub fn eval_in(line: &str) -> Option<&str> {
+    let command = line.trim().strip_prefix("Eval:")?.trim();
+    Some(
+        command
+            .strip_prefix('`')
+            .and_then(|command| command.strip_suffix('`'))
+            .filter(|command| !command.contains('`'))
+            .map_or(command, str::trim),
+    )
+}
+
 impl PlanTask {
+    /// The commands that must pass on the task's own commit before it
+    /// counts as finished: its brief's `Eval:` lines, in order.
+    #[must_use]
+    pub fn evals(&self) -> Vec<String> {
+        self.brief
+            .iter()
+            .filter_map(|line| eval_in(line))
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// How to tell the task is done: its brief from "Done when" on, which
     /// its worker's turn works toward until it holds.
     pub fn done_when(&self) -> Option<String> {
-        let brief = self.brief.join(" ");
+        let brief: Vec<_> = self
+            .brief
+            .iter()
+            .map(String::as_str)
+            .filter(|line| eval_in(line).is_none())
+            .collect();
+        let brief = brief.join(" ");
         let at = brief.rfind("Done when")?;
         let goal = brief[at..].trim();
         (goal.len() > "Done when".len()).then(|| goal.to_owned())

@@ -229,7 +229,7 @@ pub fn classify_ssh_error(stderr: &str) -> SshErrorKind {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -259,15 +259,26 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// Write a program for a test to run. Another process writes it: a file
+    /// this one had open for writing can't run while another test's child,
+    /// between its fork and its exec, still holds the handle.
+    pub(in crate::machines) fn write_program(path: &std::path::Path, text: &str) -> Result<()> {
+        let source = path.with_extension("source");
+        std::fs::write(&source, text)?;
+        let copied = std::process::Command::new("install")
+            .args(["-m", "755"])
+            .args([&source, &path.to_path_buf()])
+            .status()?;
+        anyhow::ensure!(copied.success(), "install: {copied}");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn the_script_goes_over_stdin_and_ssh_gets_only_the_env_it_was_given() -> Result<()> {
         // A stand-in `ssh` that prints its stdin and environment.
         let dir = tempfile::tempdir()?;
         let fake = dir.path().join("ssh");
-        std::fs::write(&fake, "#!/bin/sh\nenv | sort\necho ---\ncat\n")?;
-        let mut permissions = std::fs::metadata(&fake)?.permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-        std::fs::set_permissions(&fake, permissions)?;
+        write_program(&fake, "#!/bin/sh\nenv | sort\necho ---\ncat\n")?;
 
         let runner = SystemSshRunner::new(
             fake.to_string_lossy(),

@@ -418,6 +418,32 @@ fn a_task_is_done_when_its_brief_says() {
 }
 
 #[test]
+fn a_tasks_evals_are_its_brief_s_eval_lines_and_no_part_of_its_goal() {
+    let text = "# Demo\n## Goal\nG\n## Tasks\n### A · now\n- [ ] 1 One\n  Keep the lane. Done when it\n  \
+                holds in both themes.\n  Eval: cargo test -p agk-tui lane\n  Eval: `just \"check it\"`\n";
+    let plan = parse(&format!("{FRONT}\n{text}")).expect("the plan");
+    let task = &plan.groups[0].tasks[0];
+    assert_eq!(
+        task.evals(),
+        ["cargo test -p agk-tui lane", "just \"check it\""]
+    );
+    assert_eq!(
+        task.done_when().as_deref(),
+        Some("Done when it holds in both themes.")
+    );
+    assert_eq!(parse(&print(&plan)).expect("it reads back"), plan);
+
+    let empty = text.replace("Eval: cargo test -p agk-tui lane", "Eval:");
+    let error = parse(&format!("{FRONT}\n{empty}")).expect_err("no command");
+    let line = format!("{FRONT}\n{empty}")
+        .lines()
+        .position(|line| line.trim() == "Eval:")
+        .expect("the line")
+        + 1;
+    assert_eq!(error.line, line);
+}
+
+#[test]
 fn a_raised_effort_stays_within_the_plan() {
     assert_eq!(PlanEffort::Low.raised(PlanEffort::High), PlanEffort::Medium);
     assert_eq!(PlanEffort::High.raised(PlanEffort::High), PlanEffort::High);

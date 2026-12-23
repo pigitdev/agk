@@ -27,8 +27,8 @@ pub struct LocalSettings {
     pub slow_slots: usize,
     /// Both the threshold for the fast queue and its budget per try.
     pub fast_limit: Duration,
-    /// The budget for a slow try. Setup gets this long separately.
-    pub slow_limit: Duration,
+    /// The budget for a slow try, or none. Setup gets this long separately.
+    pub slow_limit: Option<Duration>,
 }
 
 impl Default for LocalSettings {
@@ -41,10 +41,13 @@ impl Default for LocalSettings {
             fast_slots: 2,
             slow_slots: 1,
             fast_limit: Duration::from_secs(10),
-            slow_limit: Duration::from_secs(30 * 60),
+            slow_limit: Some(Duration::from_secs(30 * 60)),
         }
     }
 }
+
+/// How slots are laid out. Slots of another layout are left alone.
+const LAYOUT: u32 = 2;
 
 /// The slow limit of a round's local runner. The slow round must be able to
 /// retry the exact commit that exhausted a task's budget.
@@ -76,18 +79,24 @@ impl LocalSettings {
     /// environment and run outside the caller's repository so its object
     /// format and the order in which values were set don't change the key.
     pub fn digest(&self) -> Result<EnvironmentDigest> {
+        self.digest_with("")
+    }
+
+    /// [`digest`](Self::digest), which also covers `host`: what else of the
+    /// host decides how a command ends.
+    pub(super) fn digest_with(&self, host: &str) -> Result<EnvironmentDigest> {
         ensure!(
             self.fast_slots > 0 && self.slow_slots > 0,
             "Each queue needs a slot"
         );
         ensure!(
-            !self.fast_limit.is_zero() && self.slow_limit >= self.fast_limit,
+            !self.fast_limit.is_zero()
+                && self.slow_limit.is_none_or(|limit| limit >= self.fast_limit),
             "The fast limit must be positive and at most the slow limit"
         );
         ensure!(
-            std::time::Instant::now()
-                .checked_add(self.slow_limit)
-                .is_some(),
+            self.slow_limit
+                .is_none_or(|limit| std::time::Instant::now().checked_add(limit).is_some()),
             "The slow limit is too long"
         );
         for name in &self.keep {
@@ -112,7 +121,7 @@ impl LocalSettings {
                 "Invalid setup command"
             );
         }
-        let bytes = serde_json::to_vec(&(self, self.public()))?;
+        let bytes = serde_json::to_vec(&(LAYOUT, self, self.public(), host))?;
         let mut child = Command::new("git")
             .args(["hash-object", "--stdin"])
             .current_dir("/")
@@ -165,7 +174,11 @@ mod tests {
                 ..settings.clone()
             },
             LocalSettings {
-                slow_limit: Duration::from_secs(60),
+                slow_limit: Some(Duration::from_secs(60)),
+                ..settings.clone()
+            },
+            LocalSettings {
+                slow_limit: None,
                 ..settings.clone()
             },
         ] {

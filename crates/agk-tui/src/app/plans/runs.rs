@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use agenkitty_core::plan::{PlanRunStatus, RunState};
+use agenkitty_core::plan::{PlanRunStatus, RunState, TaskRunState};
 
 use super::state::{PaneTab, PlanPane, PlanViewTab};
 
@@ -86,7 +86,13 @@ impl PlanPane {
             && matches!(
                 self.active(),
                 Some(PaneTab::Plan { view: PlanViewTab::Run, slug, .. })
-                    if self.runs.get(slug).is_some_and(|run| run.working() > 0)
+                    if self.runs.get(slug).is_some_and(|run| {
+                        run.working() > 0
+                            || run
+                                .tasks
+                                .iter()
+                                .any(|task| task.state == TaskRunState::Checking)
+                    })
             )
     }
 

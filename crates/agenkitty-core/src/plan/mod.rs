@@ -22,12 +22,12 @@ pub use model::{
     PLAN_RUN_STOP_REQUEST, PLAN_RUN_TRANSCRIPT_REQUEST, PLAN_START_REQUEST, PLAN_STARTED_EVENT,
     PLAN_TRUST_REQUEST, PLAN_UNTRUSTED_ERROR, PLAN_WRITE_TOOL, PLANS_DIR, Plan, PlanEffort,
     PlanFrontMatter, PlanGroup, PlanParseError, PlanState, PlanTask, ProgressKind, ProgressNote,
-    QuestionChoice, TaskStatus, WorkersSpec, is_valid_slug, plan_markdown_rel_path,
+    QuestionChoice, TaskStatus, WorkersSpec, eval_in, is_valid_slug, plan_markdown_rel_path,
     plan_script_rel_path, slugify,
 };
 pub use parse::parse;
 pub use print::{print, print_front_matter};
 pub use run_status::{
-    CheckRunState, Moved, PlanRunStatus, RunCard, RunCost, RunMachine, RunState, RunStep, RunTask,
-    TaskMark, TaskRunState, dollars,
+    CheckRunState, EvalNow, EvalResult, EvalTry, Moved, PlanRunStatus, RunCard, RunCost, RunEval,
+    RunMachine, RunState, RunStep, RunTask, TaskMark, TaskRunState, dollars,
 };

@@ -20,7 +20,7 @@ pub use local::LocalEvals;
 pub(crate) use local::Slots;
 pub use measurements::Measurements;
 pub use records::{
-    EnvironmentDigest, EvalJob, Evals, JobId, Outcome, Queue, Receipt, RunnerSettings,
+    EnvironmentDigest, EvalJob, EvalProgress, Evals, JobId, Outcome, Queue, Receipt, RunnerSettings,
 };
 pub use settings::{LocalSettings, round_limit};
 

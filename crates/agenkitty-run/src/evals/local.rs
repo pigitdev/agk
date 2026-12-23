@@ -13,10 +13,12 @@ use futures::future::{BoxFuture, select_all};
 use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 use tokio::time::Instant;
 
-use super::checkout::{checkout, verify};
+use super::checkout::{checkout, git_folder, tracked, verify};
 use super::process::{self, End};
 use super::receipts::Receipts;
-use super::{EnvironmentDigest, EvalJob, Evals, JobId, LocalSettings, Outcome, Queue, Receipt};
+use super::{
+    EnvironmentDigest, EvalJob, EvalProgress, Evals, JobId, LocalSettings, Outcome, Queue, Receipt,
+};
 
 /// Runs trusted commands on this computer with Git and a Unix shell.
 /// The host must authorize both the code and the commands. A slot keeps
@@ -28,6 +30,7 @@ pub struct LocalEvals {
 }
 
 struct Pending {
+    progress: watch::Receiver<EvalProgress>,
     cancel: Option<oneshot::Sender<()>>,
     answer: watch::Receiver<Option<Result<Option<Receipt>, String>>>,
 }
@@ -38,8 +41,23 @@ pub(crate) struct Slots {
     pub checker: Arc<dyn crate::Checker>,
 }
 
+/// What runs a job's commands.
+enum Host {
+    /// A shell of the service's own, with the person's full permissions.
+    Shell,
+    /// The run's checker, in folders the run's workspaces make.
+    Run(Slots),
+    /// A checker, in the service's own slots.
+    Checker {
+        checker: Arc<dyn crate::Checker>,
+        workspace: PathBuf,
+        /// The workspace's folder inside the repository.
+        prefix: PathBuf,
+    },
+}
+
 struct Runner {
-    slots: Option<Slots>,
+    host: Host,
     // Only equal jobs wait for each other. The next waiter sees the durable answer.
     running: Mutex<HashMap<String, std::sync::Weak<AsyncMutex<()>>>>,
     repo: PathBuf,
@@ -53,11 +71,11 @@ struct Runner {
 
 struct Pool {
     slots: Vec<AsyncMutex<PathBuf>>,
-    limit: Duration,
+    limit: Option<Duration>,
 }
 
 impl Pool {
-    fn new(root: &Path, name: &str, count: usize, limit: Duration) -> Self {
+    fn new(root: &Path, name: &str, count: usize, limit: Option<Duration>) -> Self {
         let slots = (1..=count)
             .map(|n| AsyncMutex::new(root.join(format!("{name}-{n}"))))
             .collect();
@@ -70,8 +88,42 @@ impl LocalEvals {
     /// receipts.jsonl, command logs and the slots. Only one service can
     /// use the folder at a time. Setup and checkout wait for the first job.
     pub fn open(repo: &Path, folder: &Path, settings: LocalSettings) -> Result<Self> {
-        let repo = repo.canonicalize()?;
         let environment = settings.digest()?;
+        Self::with_host(repo, folder, settings, environment, Host::Shell)
+    }
+
+    /// Like [`open`](Self::open), with each command run by `checker` in the
+    /// workspace's folder of a slot. The service's slots are its own clones,
+    /// and what `checker` confines a command to is all it can write.
+    pub async fn with_checker(
+        workspace: &Path,
+        folder: &Path,
+        settings: LocalSettings,
+        checker: Arc<dyn crate::Checker>,
+    ) -> Result<Self> {
+        ensure!(
+            settings.setup.is_none() && settings.environment.is_empty(),
+            "The checker gives its commands their environment"
+        );
+        let (repo, prefix) = crate::git::locate(workspace).await?;
+        let host = serde_json::to_string(&(checker.identity(workspace)?, &prefix))?;
+        let environment = settings.digest_with(&host)?;
+        let host = Host::Checker {
+            checker,
+            workspace: workspace.to_path_buf(),
+            prefix,
+        };
+        Self::with_host(&repo, folder, settings, environment, host)
+    }
+
+    fn with_host(
+        repo: &Path,
+        folder: &Path,
+        settings: LocalSettings,
+        environment: EnvironmentDigest,
+        host: Host,
+    ) -> Result<Self> {
+        let repo = repo.canonicalize()?;
         fs::create_dir_all(folder)?;
         let folder = folder.canonicalize()?;
         let receipts = AsyncMutex::new(Receipts::open(&folder, &environment)?);
@@ -91,13 +143,18 @@ impl LocalEvals {
         );
         Ok(Self {
             runner: Arc::new(Runner {
-                slots: None,
+                host,
                 running: Mutex::default(),
                 repo,
                 logs,
                 environment,
                 receipts,
-                fast: Pool::new(&slots, "fast", settings.fast_slots, settings.fast_limit),
+                fast: Pool::new(
+                    &slots,
+                    "fast",
+                    settings.fast_slots,
+                    Some(settings.fast_limit),
+                ),
                 slow: Pool::new(&slots, "slow", settings.slow_slots, settings.slow_limit),
                 settings,
             }),
@@ -110,13 +167,17 @@ impl LocalEvals {
         let mut settings = slots.checker.settings();
         if round {
             // A different runner limit from a task's.
-            settings.slow_limit = super::settings::round_limit(settings.slow_limit);
+            settings.slow_limit = settings.slow_limit.map(super::settings::round_limit);
         }
-        let mut service = Self::open(&slots.line.workspace, folder, settings)?;
-        Arc::get_mut(&mut service.runner)
-            .context("Runner already shared")?
-            .slots = Some(slots);
-        Ok(service)
+        let environment = settings.digest()?;
+        let repo = slots.line.workspace.clone();
+        Self::with_host(&repo, folder, settings, environment, Host::Run(slots))
+    }
+
+    /// Remove the slots kept in `folder`, of any settings. The receipts and
+    /// logs stay. No service may have the folder open.
+    pub fn remove_slots(folder: &Path) -> Result<()> {
+        super::checkout::remove(&folder.join("slots"))
     }
 
     /// The digest this service requires when a job specifies one.
@@ -174,9 +235,10 @@ impl Evals for LocalEvals {
             let id = JobId(last + 1);
             let (send, cancel) = oneshot::channel();
             let (done, answer) = watch::channel(None);
+            let (tell, progress) = watch::channel(EvalProgress::default());
             let runner = self.runner.clone();
             tokio::spawn(async move {
-                let outcome = runner.run(id, job, cancel).await;
+                let outcome = runner.run(id, job, cancel, &tell).await;
                 // Both close and outcome rely on the job giving up its
                 // share of the slots and receipt lock before it answers.
                 drop(runner);
@@ -185,6 +247,7 @@ impl Evals for LocalEvals {
             self.jobs().insert(
                 id,
                 Pending {
+                    progress,
                     cancel: Some(send),
                     answer,
                 },
@@ -215,6 +278,16 @@ impl Evals for LocalEvals {
         })
     }
 
+    fn slow_limit(&self) -> Option<Duration> {
+        self.runner.slow.limit
+    }
+
+    fn progress(&self, job: JobId) -> Option<watch::Receiver<EvalProgress>> {
+        self.jobs()
+            .get(&job)
+            .map(|pending| pending.progress.clone())
+    }
+
     fn cancel(&self, job: JobId) {
         if let Some(cancel) = self.jobs().get_mut(&job).and_then(|p| p.cancel.take()) {
             let _ = cancel.send(());
@@ -228,6 +301,7 @@ impl Runner {
         id: JobId,
         job: EvalJob,
         mut cancel: oneshot::Receiver<()>,
+        progress: &watch::Sender<EvalProgress>,
     ) -> Result<Option<Receipt>> {
         let key = serde_json::to_string(&(&job.commit, &job.commands, &job.reading))?;
         let lock = {
@@ -252,7 +326,7 @@ impl Runner {
                 Some(_) => Queue::Slow,
                 None => receipts
                     .times
-                    .queue(&job, &self.environment, self.fast.limit),
+                    .queue(&job, &self.environment, self.settings.fast_limit),
             }
         };
         loop {
@@ -272,22 +346,49 @@ impl Runner {
             fs::create_dir_all(&logs)?;
             let (outcome, elapsed, output) = if job.commands.is_empty() {
                 (Outcome::Passed, Duration::ZERO, Vec::new())
-            } else if let Some(host) = &self.slots {
-                let index = match queue {
-                    Queue::Fast => index,
-                    Queue::Slow => index + self.fast.slots.len(),
-                };
-                host.commands(index, &job, &logs, pool.limit, &mut cancel)
-                    .await?
             } else {
-                if !self.prepare(&slot, &job, &logs, &mut cancel).await? {
-                    return Ok(None);
+                let mut attempt = Try {
+                    job: &job,
+                    logs: &logs,
+                    limit: pool.limit,
+                    cancel: &mut cancel,
+                    progress,
+                };
+                match &self.host {
+                    Host::Run(slots) => {
+                        let index = match queue {
+                            Queue::Fast => index,
+                            Queue::Slow => index + self.fast.slots.len(),
+                        };
+                        let place = slots
+                            .workspaces
+                            .batches()
+                            .context("No evaluator slots")?
+                            .evaluator(&slots.line, index, &job.commit)
+                            .await?;
+                        attempt
+                            .check(&*slots.checker, &slots.line.workspace, &place)
+                            .await?
+                    }
+                    Host::Checker {
+                        checker,
+                        workspace,
+                        prefix,
+                    } => {
+                        let place = self.place(&slot, prefix, &job).await?;
+                        attempt.check(&**checker, workspace, &place).await?
+                    }
+                    Host::Shell => {
+                        if !self.prepare(&slot, &mut attempt).await? {
+                            return Ok(None);
+                        }
+                        #[cfg(test)]
+                        super::tests::cut("prepared");
+                        attempt.shell(&slot, &self.settings).await?
+                    }
                 }
-                #[cfg(test)]
-                super::tests::cut("prepared");
-                self.commands(&slot, &logs, &job.commands, pool.limit, &mut cancel)
-                    .await?
             };
+            progress.send_replace(EvalProgress::Queued);
             if outcome == Outcome::Cancelled {
                 return Ok(None);
             }
@@ -316,24 +417,53 @@ impl Runner {
         }
     }
 
+    /// The slot at the job's commit, for a checker to run commands in. It
+    /// keeps its folders at the repository's root and in the workspace's
+    /// folder, except those the commit has files in.
+    async fn place(&self, slot: &Path, prefix: &Path, job: &EvalJob) -> Result<crate::Workspace> {
+        let mut kept = self.settings.keep.clone();
+        if !prefix.as_os_str().is_empty() {
+            for folder in &self.settings.keep {
+                let path = prefix.join(folder);
+                kept.push(
+                    path.to_str()
+                        .context("An eval path isn't UTF-8")?
+                        .to_owned(),
+                );
+            }
+        }
+        let tracked = tracked(&self.repo, &job.commit, &kept).await?;
+        kept.retain(|folder| !tracked.contains(folder));
+        checkout(&self.repo, slot, job, &kept).await?;
+        let root = slot.join(prefix);
+        ensure!(
+            root.canonicalize().is_ok_and(|root| root.starts_with(slot)),
+            "The commit has no {}",
+            prefix.display()
+        );
+        Ok(crate::Workspace {
+            folder: slot.to_path_buf(),
+            root,
+        })
+    }
+
     /// Return false if the host stopped the job during setup.
-    async fn prepare(
-        &self,
-        slot: &Path,
-        job: &EvalJob,
-        logs: &Path,
-        cancel: &mut oneshot::Receiver<()>,
-    ) -> Result<bool> {
-        checkout(&self.repo, slot, job, &self.settings).await?;
-        let ready = slot.join(".git/agk-ready");
+    async fn prepare(&self, slot: &Path, attempt: &mut Try<'_>) -> Result<bool> {
+        let job = attempt.job;
+        let keep = &self.settings.keep;
+        ensure!(
+            tracked(&self.repo, &job.commit, keep).await?.is_empty(),
+            "The candidate tracks a kept folder"
+        );
+        checkout(&self.repo, slot, job, keep).await?;
+        let ready = git_folder(slot).join("agk-ready");
         if let Some(setup) = &self.settings.setup
             && !ready.try_exists()?
         {
-            let log = logs.join("setup.log");
-            let deadline = Instant::now()
-                .checked_add(self.slow.limit)
-                .context("Invalid setup deadline")?;
-            match process::run(slot, &self.settings, setup, &log, deadline, cancel).await? {
+            let log = attempt.logs.join("setup.log");
+            let deadline = deadline(Instant::now(), self.slow.limit)?;
+            let end = process::run(slot, &self.settings, setup, &log, deadline, attempt.cancel);
+            match end.await? {
                 End::Cancelled => return Ok(false),
                 End::TimedOut => bail!("Slot setup timed out. See {}", log.display()),
                 End::Exit(status) => ensure!(
@@ -344,26 +474,51 @@ impl Runner {
             }
             // Setup may have written into the source tree. Keep only
             // the same folders we would keep on a later try.
-            checkout(&self.repo, slot, job, &self.settings).await?;
+            checkout(&self.repo, slot, job, keep).await?;
             fs::write(ready, b"")?;
         }
         Ok(true)
     }
+}
 
-    async fn commands(
-        &self,
-        slot: &Path,
-        logs: &Path,
-        commands: &[String],
-        limit: Duration,
-        cancel: &mut oneshot::Receiver<()>,
-    ) -> Result<(Outcome, Duration, Vec<PathBuf>)> {
+fn deadline(start: Instant, limit: Option<Duration>) -> Result<Option<Instant>> {
+    limit
+        .map(|limit| start.checked_add(limit).context("Invalid eval deadline"))
+        .transpose()
+}
+
+/// One try at a job's commands, in a slot that is ready.
+struct Try<'a> {
+    job: &'a EvalJob,
+    logs: &'a Path,
+    limit: Option<Duration>,
+    cancel: &'a mut oneshot::Receiver<()>,
+    progress: &'a watch::Sender<EvalProgress>,
+}
+
+type Tried = (Outcome, Duration, Vec<PathBuf>);
+
+impl Try<'_> {
+    /// Where the next command's output goes.
+    fn log(&self, index: usize) -> PathBuf {
+        let log = self.logs.join(format!("{}.log", index + 1));
+        self.progress
+            .send_replace(EvalProgress::Running { log: log.clone() });
+        log
+    }
+
+    fn within(&self, elapsed: Duration) -> bool {
+        self.limit.is_none_or(|limit| elapsed < limit)
+    }
+
+    /// Run the commands in a shell of the service's own.
+    async fn shell(&mut self, slot: &Path, settings: &LocalSettings) -> Result<Tried> {
         let mut output = Vec::new();
         let start = Instant::now();
-        let deadline = start.checked_add(limit).context("Invalid eval deadline")?;
-        for (i, command) in commands.iter().enumerate() {
-            let log = logs.join(format!("{}.log", i + 1));
-            let end = process::run(slot, &self.settings, command, &log, deadline, cancel).await?;
+        let deadline = deadline(start, self.limit)?;
+        for (index, command) in self.job.commands.iter().enumerate() {
+            let log = self.log(index);
+            let end = process::run(slot, settings, command, &log, deadline, self.cancel).await?;
             let elapsed = start.elapsed();
             output.push(log.clone());
             let outcome = match end {
@@ -373,7 +528,7 @@ impl Runner {
                     ending: status.to_string(),
                     log,
                 },
-                End::Exit(_) if elapsed < limit => continue,
+                End::Exit(_) if self.within(elapsed) => continue,
                 End::TimedOut | End::Exit(_) => Outcome::TimedOut {
                     command: command.clone(),
                     after: elapsed,
@@ -384,48 +539,44 @@ impl Runner {
         }
         Ok((Outcome::Passed, start.elapsed(), output))
     }
-}
 
-impl Slots {
-    async fn commands(
-        &self,
-        index: usize,
-        job: &EvalJob,
-        logs: &Path,
-        limit: Duration,
-        cancel: &mut oneshot::Receiver<()>,
-    ) -> Result<(Outcome, Duration, Vec<PathBuf>)> {
-        let place = self
-            .workspaces
-            .batches()
-            .context("No evaluator slots")?
-            .evaluator(&self.line, index, &job.commit)
-            .await?;
+    /// Run the commands with `checker`, in `place`.
+    async fn check(
+        &mut self,
+        checker: &dyn crate::Checker,
+        workspace: &Path,
+        place: &crate::Workspace,
+    ) -> Result<Tried> {
         let mut output = Vec::new();
         let start = Instant::now();
-        for (i, command) in job.commands.iter().enumerate() {
-            let log = logs.join(format!("{}.log", i + 1));
+        for (index, command) in self.job.commands.iter().enumerate() {
+            let log = self.log(index);
             let check = crate::CheckJob {
                 command,
-                workspace: &self.line.workspace,
+                workspace,
                 worktree: &place.folder,
                 cwd: &place.root,
                 log: &log,
             };
+            let left = self
+                .limit
+                .map(|limit| limit.saturating_sub(start.elapsed()));
             let answer = tokio::select! {
                 biased;
-                _= &mut *cancel =>return Ok((Outcome::Cancelled,start.elapsed(),output)),
-                result=self.checker.within(check,limit.saturating_sub(start.elapsed()))=>result?,
+                _ = &mut *self.cancel => {
+                    return Ok((Outcome::Cancelled, start.elapsed(), output));
+                }
+                answer = checker.bounded(check, left) => answer?,
             };
             output.push(log.clone());
             let elapsed = start.elapsed();
             let outcome = match answer {
-                Some(r) if !r.passed => Outcome::Failed {
+                Some(run) if !run.passed => Outcome::Failed {
                     command: command.clone(),
-                    ending: r.ending,
+                    ending: run.ending,
                     log,
                 },
-                Some(_) if elapsed < limit => continue,
+                Some(_) if self.within(elapsed) => continue,
                 _ => Outcome::TimedOut {
                     command: command.clone(),
                     after: elapsed,

@@ -133,6 +133,10 @@ pub(crate) struct PlanPane {
     pub waiting: Option<String>,
     /// One of a run's agents, open over its Run view.
     pub agent: Option<super::agent_view::AgentView>,
+    /// The output of a task's eval, open over its Run view.
+    pub eval: Option<super::eval_view::EvalView>,
+    /// The task picked in the Run view with `↑↓`.
+    pub pick: super::eval_view::TaskPick,
     /// Whether each plan runs as it stands, as agk last said.
     pub trust: HashMap<String, super::trust::Trust>,
     /// Plans agk was asked about since their files were last read, with
@@ -411,6 +415,27 @@ impl PlanPane {
         if let Some(action) = self.agent_key(key.code, plain) {
             return action;
         }
+        if let Some(action) = self.eval_key(key.code, plain) {
+            return action;
+        }
+        // In Run, ↑↓ pick a task, and scroll past the first and the last.
+        if plain
+            && let Some(down) = match key.code {
+                KeyCode::Up | KeyCode::Char('k') => Some(false),
+                KeyCode::Down | KeyCode::Char('j') => Some(true),
+                _ => None,
+            }
+            && let Some(PaneTab::Plan {
+                slug,
+                view: PlanViewTab::Run,
+                ..
+            }) = self.tabs.get(self.active_tab)
+        {
+            let slug = slug.clone();
+            if self.pick_task(&slug, down) {
+                return PlanKeyAction::None;
+            }
+        }
 
         match self.tabs.get_mut(self.active_tab) {
             Some(PaneTab::List { selected }) => match key.code {
@@ -623,14 +648,21 @@ impl PlanPane {
                 }
                 KeyCode::Enter if key.modifiers.is_empty() && *view == PlanViewTab::Run => {
                     let slug = slug.clone();
-                    match self
-                        .runs
-                        .get(&slug)
-                        .and_then(super::agent_view::current_agent)
-                    {
+                    let picked = self.pick.task;
+                    match self.runs.get(&slug).and_then(|run| match picked {
+                        Some(task) => super::agent_view::task_agent(run, task),
+                        None => super::agent_view::current_agent(run),
+                    }) {
                         Some(agent) => self.open_agent(&slug, agent),
+                        None if picked.is_some() => {
+                            PlanKeyAction::Flash("Its agent hasn't started yet".to_owned())
+                        }
                         None => PlanKeyAction::Flash("No agent has started yet".to_owned()),
                     }
+                }
+                KeyCode::Char('o') if plain && *view == PlanViewTab::Run => {
+                    let slug = slug.clone();
+                    self.open_eval(&slug)
                 }
                 KeyCode::Char('w') if plain && *view == PlanViewTab::Run => {
                     let slug = slug.clone();

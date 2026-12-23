@@ -12,6 +12,19 @@ use agenkitty_run::{CheckJob, CheckRun, Checker};
 pub(crate) struct SandboxChecker;
 
 impl Checker for SandboxChecker {
+    /// The sandbox its commands get, and where they find programs.
+    #[cfg(unix)]
+    fn identity(&self, workspace: &Path) -> Result<String> {
+        let config = crate::project::load_project_config(workspace)?;
+        let settings = crate::tools::command_sandbox(workspace, &config)?;
+        Ok(serde_json::to_string(&(
+            "sandbox",
+            &config.workspace.writable_roots,
+            settings.allow_network,
+            crate::tools::process::default_path(),
+        ))?)
+    }
+
     fn check<'a>(&'a self, job: CheckJob<'a>) -> BoxFuture<'a, Result<CheckRun>> {
         Box::pin(run(job))
     }

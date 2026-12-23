@@ -1,6 +1,6 @@
 # RFC-129: evals and added tasks in a plan
 
-**Status:** Proposed. Nothing here is built.
+**Status:** E1 to E3 are built. E4, adding a task, is not.
 **Crates:** `agenkitty-core` (plan file, run status), `agenkitty-run` (`src/evals/`), `agenkitty` (plan engine), `agk-tui` (plan pane)
 **Relates to:** RFC-122 (plans), RFC-123 (goals), RFC-124 (evals)
 **Board:** 22 Evals, in the Paper file "Agk Cli"
@@ -97,7 +97,8 @@ lines run in order, and the first failure ends the eval.
 A worker can't edit the plan. When the coordinator changes a failing task with
 `retry`, its eval stays as it was. A replan may change or drop an eval, but the
 run then **pauses for the person, even with `answers: all`**, and the note names
-the old and new commands.
+the old and new commands. Commands added after the old ones ask for more, not
+less, so they don't pause it.
 
 A worker can still edit the tests an eval runs. The diff shows that, and the
 goal check reads it. This RFC doesn't prevent it.
@@ -106,7 +107,8 @@ goal check reads it. This RFC doesn't prevent it.
 
 One `LocalEvals` per running plan, in `evals/` beside the plan's worktrees. The
 folder allows one service at a time, and the plan's run lock already ensures
-that. Deleting the plan deletes the folder.
+that. A plan that is done gives back its slots and keeps each eval's output.
+Deleting the plan deletes the folder.
 
 Changes to `agenkitty-run`:
 
@@ -114,11 +116,15 @@ Changes to `agenkitty-run`:
    keep their own clones, and each command goes through `Checker::within`. agk
    passes `SandboxChecker`, so an eval gets the same sandbox and network rule as
    a check. The slot is the writable root; the repository stays read-only.
+   A slot's Git folder is beside the slot, not in it, and agk always tells its
+   own Git where that is. A command can write anywhere in its slot, and Git runs
+   programs its configuration names, so a Git folder in the slot would let a
+   command run something outside the sandbox.
 2. **A complete digest.** It also covers the sandbox settings and the
    workspace's folder inside the repository. Changing either makes old receipts
    miss.
-3. **Progress.** `Evals::progress(job)` answers queued or running, the queue,
-   and since when. It defaults to `None`, which the TUI shows as plain "eval".
+3. **Progress.** `Evals::progress(job)` is a watch on whether the job is queued
+   or running, and where its output goes. It defaults to `None`.
 4. **An optional limit.** `LocalSettings::slow_limit` becomes an `Option`. A
    plan leaves it out unless the person sets one. The run that starts empty
    bounds its wait by this limit, so it still requires one.
@@ -189,6 +195,8 @@ One line per task, as now. The right-hand end says where it stands:
 - **Quiet.** A failed eval sends no notice to the conversation, because its agent
   is already on it. A card does, like any other.
 - **Without colour** every state still has its own words.
+- **`↑` and `↓`** pick a task, for `⏎` and `o`. Past the first and last task they
+  scroll.
 
 `RunTask` gains `eval` and `TaskRunState` gains `Checking`. Logs from before
 this RFC still read, and their tasks show no eval. The request to add a task is

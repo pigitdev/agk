@@ -105,6 +105,7 @@ impl PlanRuns {
         workspace: &Path,
         slug: &str,
         machines: Option<&PlanMachines>,
+        worktrees: Option<&Path>,
     ) -> Result<Deleted> {
         let key = key(workspace, slug);
         let lock = {
@@ -117,7 +118,7 @@ impl PlanRuns {
                 None => RunLock::take(workspace, slug)?,
             }
         };
-        let deleted = delete::delete(workspace, slug, machines, lock).await?;
+        let deleted = delete::delete(workspace, slug, machines, worktrees, lock).await?;
         self.hub().statuses.remove(&key);
         Ok(deleted)
     }

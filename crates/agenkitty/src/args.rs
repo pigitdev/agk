@@ -885,6 +885,11 @@ impl SessionOptions {
         self.machines.as_ref()
     }
 
+    /// Where agk keeps plans' worktrees, when it has a folder of its own.
+    pub(crate) fn plan_worktrees(&self) -> Option<&Path> {
+        self.plan_worktrees.as_deref()
+    }
+
     /// The plans this user trusts, when agk has a folder of its own for it.
     pub(crate) fn plan_trust(&self) -> Option<crate::plan::PlanTrust> {
         self.plan_trust.clone().map(crate::plan::PlanTrust::new)

@@ -47,6 +47,8 @@ pub enum TaskRunState {
     /// Its group hasn't started, or no agent is free for it yet.
     Waiting,
     Working,
+    /// Its agent finished, and its eval runs or waits for a slot.
+    Checking,
     /// Its agent waits on a card.
     NeedsYou,
     /// It failed and waits on a card.
@@ -106,6 +108,69 @@ pub struct RunTask {
     /// The machine it waits for, when the person has it wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waits_for: Option<String>,
+    /// Its eval, when its brief has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval: Option<RunEval>,
+}
+
+/// The commands that judge a task's own commit, and how they went.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunEval {
+    pub commands: Vec<String>,
+    /// Each time they ran, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tries: Vec<EvalTry>,
+    /// The try under way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now: Option<EvalNow>,
+    /// The task was taken without a pass.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchecked: bool,
+}
+
+/// One time a task's eval ran.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvalTry {
+    /// The commit it ran on.
+    pub commit: String,
+    pub result: EvalResult,
+    /// The command that ended it, unless they all passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// How that command ended, such as `exit 101`, or why it couldn't run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ending: Option<String>,
+    /// Each command's whole output, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logs: Vec<String>,
+    #[serde(default)]
+    pub took_ms: u64,
+    #[serde(default)]
+    pub at_ms: u64,
+}
+
+/// How one try of an eval ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvalResult {
+    Passed,
+    Failed,
+    TimedOut,
+    CouldntRun,
+}
+
+/// Where the try under way is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvalNow {
+    pub commit: String,
+    /// When it began to wait, or to run.
+    pub since_ms: u64,
+    /// The output of the command under way; none while it waits for a slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<String>,
 }
 
 /// One of the person's machines, as the run last found it.
@@ -260,7 +325,10 @@ impl PlanRunStatus {
             (task.moved.is_some() || task.waits_for.is_some())
                 && !matches!(
                     task.state,
-                    TaskRunState::Finished | TaskRunState::Taken | TaskRunState::Dropped
+                    TaskRunState::Checking
+                        | TaskRunState::Finished
+                        | TaskRunState::Taken
+                        | TaskRunState::Dropped
                 )
         })
     }

@@ -484,15 +484,16 @@ fn a_service_that_names_its_slow_limit_bounds_the_wait_instead_of_the_checker() 
     let minutes = |n: u64| std::time::Duration::from_secs(n * 60);
     let digest = || crate::evals::EnvironmentDigest("says".into());
     let checker = bench.checks.settings().slow_limit;
-    assert_eq!(super::handle::slow_limit(&host, None), checker);
+    assert_eq!(super::handle::slow_limit(&host, None).ok(), checker);
     assert_eq!(
-        super::handle::slow_limit(&host, Some(&Says(None, digest()))),
+        super::handle::slow_limit(&host, Some(&Says(None, digest()))).ok(),
         checker
     );
     let team = Says(Some(minutes(60)), digest());
-    assert_eq!(super::handle::slow_limit(&host, Some(&team)), minutes(60));
+    let slow = super::handle::slow_limit(&host, Some(&team)).expect("a slow limit");
+    assert_eq!(slow, minutes(60));
     let error = Limits::default()
-        .check(super::handle::slow_limit(&host, Some(&team)))
+        .check(slow)
         .expect_err("a team that lets a slow eval run an hour outlasts the default wait");
     assert_eq!(
         error.to_string(),

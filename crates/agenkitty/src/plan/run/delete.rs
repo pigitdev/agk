@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use agenkitty_core::plan::is_valid_slug;
 use anyhow::{Context, Result, ensure};
 
+use super::engine::evals_folder;
 use super::engine::{RunLock, plan_files};
 use super::log::Progress;
 use super::log::RunLog;
@@ -33,6 +34,7 @@ pub(super) async fn delete(
     workspace: &Path,
     slug: &str,
     machines: Option<&PlanMachines>,
+    worktrees: Option<&Path>,
     lock: RunLock,
 ) -> Result<Deleted> {
     ensure!(is_valid_slug(slug), "That isn't a plan's name");
@@ -42,12 +44,14 @@ pub(super) async fn delete(
     let mut deleted = Deleted::default();
     if let Ok((repo, _)) = git::locate(workspace).await {
         deleted.kept = remove_branches(&repo, slug).await?;
-    }
-    // The folder the runs kept their worktrees in, once it is empty.
-    if let Some(setup) = &progress.setup
-        && setup.worktrees.file_name() == Some(slug.as_ref())
-    {
-        let _ = std::fs::remove_dir(&setup.worktrees);
+        // The folder the runs kept their worktrees in, once it is empty of
+        // work. Its place is worked out here: the log is a file of the
+        // repository's, which can name any folder.
+        if let Some(root) = worktrees {
+            let folder = agenkitty_run::GitWorktrees::folder(root, &repo, slug);
+            clear_output(&folder)?;
+            let _ = std::fs::remove_dir(&folder);
+        }
     }
     if let (Some(machines), Some(setup)) = (machines, &progress.setup)
         && !progress.machines.is_empty()
@@ -61,6 +65,26 @@ pub(super) async fn delete(
     }
     drop(lock);
     Ok(deleted)
+}
+
+/// Take away what the plan's evals and checks left in `folder`.
+fn clear_output(folder: &Path) -> Result<()> {
+    let evals = evals_folder(folder);
+    if evals.symlink_metadata().is_ok_and(|found| found.is_dir()) {
+        std::fs::remove_dir_all(&evals)
+            .with_context(|| format!("Could not delete {}", evals.display()))?;
+    }
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("check-") && name.ends_with(".log") {
+            remove(&entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn remove(path: &Path) -> Result<()> {

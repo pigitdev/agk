@@ -29,6 +29,8 @@ pub struct AgenkittyConfig {
     #[serde(default)]
     pub plan: PlanConfigSection,
     #[serde(default)]
+    pub evals: EvalsConfigSection,
+    #[serde(default)]
     pub tui: TuiConfigSection,
 }
 
@@ -185,6 +187,106 @@ pub struct PlanConfigSection {
     pub machines: Option<Vec<String>>,
 }
 
+/// `[evals]`: how the commands that judge a plan's tasks run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EvalsConfigSection {
+    /// How many evals that usually end within `fast_limit` run at once.
+    pub fast_slots: usize,
+    /// How many of the others run at once.
+    pub build_slots: usize,
+    /// How long an eval may take in a fast slot. One that takes longer
+    /// starts again in a build slot.
+    #[serde(with = "span")]
+    pub fast_limit: std::time::Duration,
+    /// Folders git doesn't track that a slot keeps from one eval to the
+    /// next, such as a build's.
+    pub keep: Vec<String>,
+    /// How long an eval may take in a build slot. Unset, as long as it
+    /// takes. A task whose eval runs out of time ends unchecked.
+    #[serde(with = "optional_span", skip_serializing_if = "Option::is_none")]
+    pub limit: Option<std::time::Duration>,
+}
+
+impl Default for EvalsConfigSection {
+    fn default() -> Self {
+        Self {
+            fast_slots: 2,
+            build_slots: 1,
+            fast_limit: std::time::Duration::from_secs(10),
+            keep: vec!["target".to_owned()],
+            limit: None,
+        }
+    }
+}
+
+/// A length of time as a person writes it: `10s`, `30m`, `2h`.
+mod span {
+    use std::time::Duration;
+
+    use serde::{Deserialize as _, Deserializer, Serializer, de::Error as _};
+
+    pub(super) fn write(span: Duration) -> String {
+        match span.as_secs() {
+            secs if secs > 0 && secs % 3600 == 0 => format!("{}h", secs / 3600),
+            secs if secs > 0 && secs % 60 == 0 => format!("{}m", secs / 60),
+            secs => format!("{secs}s"),
+        }
+    }
+
+    pub(super) fn read(text: &str) -> Result<Duration, String> {
+        let wrong = || format!("`{text}` isn't a length of time, such as `10s`, `30m` or `2h`");
+        let text = text.trim();
+        let unit = text.chars().last().ok_or_else(wrong)?;
+        let seconds = match unit {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            _ => return Err(wrong()),
+        };
+        text[..text.len() - 1]
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .and_then(|count| count.checked_mul(seconds))
+            .filter(|seconds| *seconds > 0)
+            .map(Duration::from_secs)
+            .ok_or_else(wrong)
+    }
+
+    pub(super) fn serialize<S: Serializer>(span: &Duration, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(&write(*span))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Duration, D::Error> {
+        read(&String::deserialize(from)?).map_err(D::Error::custom)
+    }
+}
+
+mod optional_span {
+    use std::time::Duration;
+
+    use serde::{Deserialize as _, Deserializer, Serializer, de::Error as _};
+
+    pub(super) fn serialize<S: Serializer>(
+        span: &Option<Duration>,
+        to: S,
+    ) -> Result<S::Ok, S::Error> {
+        match span {
+            Some(span) => to.serialize_str(&super::span::write(*span)),
+            None => to.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        from: D,
+    ) -> Result<Option<Duration>, D::Error> {
+        Option::<String>::deserialize(from)?
+            .map(|text| super::span::read(&text).map_err(D::Error::custom))
+            .transpose()
+    }
+}
+
 /// A plan's budget in settings: an amount, or `"none"`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -307,6 +409,23 @@ mod tests {
         assert_eq!(section.network_mode, Some(ToolMode::Allow));
         assert_eq!(section.read_mode, None);
         assert_eq!(section.command_mode, None);
+    }
+
+    #[test]
+    fn evals_take_their_times_as_a_person_writes_them() {
+        let read = |text: &str| toml::from_str::<AgenkittyConfig>(text).map(|config| config.evals);
+        let defaults = read("").unwrap();
+        assert_eq!(defaults.limit, None, "no limit until the person sets one");
+        let set = read("[evals]\nfast_limit = \"2m\"\nlimit = \"1h\"\nkeep = []\n").unwrap();
+        assert_eq!(set.fast_limit.as_secs(), 120);
+        assert_eq!(set.limit.map(|limit| limit.as_secs()), Some(3600));
+        let written = toml::to_string(&set).unwrap();
+        assert!(written.contains("fast_limit = \"2m\""), "{written}");
+        assert_eq!(toml::from_str::<EvalsConfigSection>(&written).unwrap(), set);
+        for wrong in ["10", "0s", "ten s", "", "5 é"] {
+            let error = read(&format!("[evals]\nlimit = \"{wrong}\"\n")).unwrap_err();
+            assert!(error.to_string().contains("length of time"), "{error}");
+        }
     }
 
     #[test]

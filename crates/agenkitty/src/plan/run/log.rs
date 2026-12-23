@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use agenkitty_core::ToolProfile;
 use agenkitty_core::plan::RunCost;
-use agenkitty_core::plan::{PlanEffort, TaskMark, TaskRunState};
+use agenkitty_core::plan::{EvalTry, PlanEffort, TaskMark, TaskRunState};
 use agenkitty_run::{HostRecord, ThreadCost};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,9 @@ pub(super) enum RunEvent {
         /// What its agent said it did or found, for the tasks after it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         report: Option<String>,
+        /// It was taken without a pass from its eval.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unchecked: bool,
     },
     TaskFailed {
         task: u32,
@@ -65,12 +68,29 @@ pub(super) enum RunEvent {
         /// The machine that stopped answering while the task was on it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lost: Option<String>,
+        /// Its eval failed, so its work can still be taken unchecked.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        eval: bool,
     },
     /// A task the script sends to a machine found its place.
     TaskPlaced {
         task: u32,
         #[serde(flatten)]
         place: Place,
+    },
+    /// A task's agent finished, and its eval has to pass before the task has.
+    EvalOwed {
+        task: u32,
+        /// Its work's commit, unless it changed nothing.
+        commit: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        report: Option<String>,
+    },
+    /// A task's eval ran, or couldn't.
+    EvalEnded {
+        task: u32,
+        #[serde(flatten)]
+        tried: EvalTry,
     },
     /// The person had a moved task wait for its machine, or stop waiting.
     TaskWaits {
@@ -354,6 +374,14 @@ pub(super) struct TaskProgress {
     /// Its work's commit, once its agent finished: `Some(None)` when it
     /// changed nothing.
     pub finished: Option<Option<String>>,
+    /// It finished without a pass from its eval.
+    pub unchecked: bool,
+    /// Its work, while its eval hasn't answered.
+    pub owed: Option<Owed>,
+    /// Its work, when its eval failed it last.
+    pub refused: Option<Owed>,
+    /// Each time its eval ran, oldest first. A new plan keeps them.
+    pub evals: Vec<EvalTry>,
     pub dropped: bool,
     /// What its agent said it did or found, once it finished.
     pub report: Option<String>,
@@ -379,7 +407,23 @@ pub(super) struct TaskProgress {
     pub marks: Vec<TaskMark>,
 }
 
+/// A task's work, on its way through its eval.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Owed {
+    pub commit: Option<String>,
+    pub report: Option<String>,
+}
+
 impl TaskProgress {
+    /// It starts again from nothing, with its past still to read.
+    fn afresh(&mut self) -> Self {
+        Self {
+            marks: std::mem::take(&mut self.marks),
+            evals: std::mem::take(&mut self.evals),
+            ..Self::default()
+        }
+    }
+
     fn mark(&mut self, at_ms: u64, state: TaskRunState) {
         if self.marks.last().map(|mark| mark.state) != Some(state) {
             self.marks.push(TaskMark { at_ms, state });
@@ -447,7 +491,11 @@ impl Progress {
     /// Agents at work stop with the run.
     fn idle_all(&mut self, at_ms: u64) {
         for task in self.tasks.values_mut() {
-            if task.marks.last().is_some_and(|mark| mark.state.is_active()) {
+            if task
+                .marks
+                .last()
+                .is_some_and(|mark| mark.state.is_active() || mark.state == TaskRunState::Checking)
+            {
                 task.mark(at_ms, TaskRunState::Waiting);
             }
         }
@@ -497,6 +545,8 @@ impl Progress {
                 task.failed = false;
                 task.blocked = false;
                 task.unstarted = false;
+                task.owed = None;
+                task.refused = None;
                 task.started_at_ms.get_or_insert(at_ms);
                 task.mark(at_ms, TaskRunState::Working);
             }
@@ -504,13 +554,39 @@ impl Progress {
                 task,
                 commit,
                 report,
+                unchecked,
             } => {
                 let task = self.tasks.entry(task).or_default();
+                task.owed = None;
+                task.refused = None;
+                task.unchecked = unchecked;
                 task.finished = Some(commit);
                 task.report = report;
                 task.failed = false;
                 task.finished_at_ms = Some(at_ms);
                 task.mark(at_ms, TaskRunState::Finished);
+            }
+            RunEvent::EvalOwed {
+                task,
+                commit,
+                report,
+            } => {
+                let task = self.tasks.entry(task).or_default();
+                task.owed = Some(Owed { commit, report });
+                task.failed = false;
+                task.mark(at_ms, TaskRunState::Checking);
+            }
+            RunEvent::EvalEnded { task, tried } => {
+                let evals = &mut self.tasks.entry(task).or_default().evals;
+                // The same answer read again after a restart is no new try.
+                if evals.last().is_some_and(|last| {
+                    last.logs == tried.logs
+                        && last.commit == tried.commit
+                        && last.result == tried.result
+                }) {
+                    evals.pop();
+                }
+                evals.push(tried);
             }
             RunEvent::TaskFailed {
                 task,
@@ -519,12 +595,14 @@ impl Progress {
                 unstarted,
                 model,
                 lost,
+                eval,
             } => {
                 if unstarted && let Some(model) = model {
                     self.unavailable.insert(model);
                 }
                 let task = self.tasks.entry(task).or_default();
                 task.failures += 1;
+                task.refused = task.owed.take().filter(|_| eval);
                 task.failed = true;
                 task.blocked = blocked;
                 task.unstarted = unstarted;
@@ -582,11 +660,7 @@ impl Progress {
             } => {
                 for progress in self.tasks.values_mut() {
                     if progress.finished.is_none() && !progress.dropped {
-                        let marks = std::mem::take(&mut progress.marks);
-                        *progress = TaskProgress {
-                            marks,
-                            ..TaskProgress::default()
-                        };
+                        *progress = progress.afresh();
                         progress.mark(at_ms, TaskRunState::Waiting);
                     }
                 }
@@ -608,13 +682,11 @@ impl Progress {
             }
             RunEvent::TaskSetAside { task, saved, files } => {
                 let progress = self.tasks.entry(task).or_default();
-                let marks = std::mem::take(&mut progress.marks);
                 let count = progress.set_aside_count + 1;
                 *progress = TaskProgress {
-                    marks,
                     set_aside: Some(SetAside { saved, files }),
                     set_aside_count: count,
-                    ..TaskProgress::default()
+                    ..progress.afresh()
                 };
                 progress.mark(at_ms, TaskRunState::Waiting);
             }
@@ -735,6 +807,7 @@ mod tests {
                 unstarted: false,
                 model: None,
                 lost: None,
+                eval: false,
             },
             RunEvent::TaskStarted {
                 task: 1,
@@ -744,6 +817,7 @@ mod tests {
                 task: 1,
                 commit: Some("def".to_owned()),
                 report: None,
+                unchecked: false,
             },
             RunEvent::TaskDropped { task: 2 },
             RunEvent::GroupTaken {
@@ -801,6 +875,7 @@ mod tests {
             unstarted: task == 2,
             model: None,
             lost: None,
+            eval: false,
         };
         let mut progress = Progress::from_events(vec![
             (1, failed(1, "locked")),
@@ -812,6 +887,7 @@ mod tests {
                     task: 3,
                     commit: None,
                     report: None,
+                    unchecked: false,
                 },
             ),
         ]);
@@ -895,6 +971,7 @@ mod tests {
                 unstarted: true,
                 model: Some("local/gone".to_owned()),
                 lost: None,
+                eval: false,
             },
         );
         // A failure after the agent started says nothing about its model.
@@ -907,6 +984,7 @@ mod tests {
                 unstarted: false,
                 model: Some("local/default".to_owned()),
                 lost: None,
+                eval: false,
             },
         );
         assert_eq!(
@@ -932,6 +1010,7 @@ mod tests {
                     task,
                     commit: Some(format!("c{task}")),
                     report: Some(format!("Task {task} did it.")),
+                    unchecked: false,
                 },
             );
         }
@@ -990,7 +1069,8 @@ mod tests {
             RunEvent::TaskFinished {
                 task: 1,
                 commit: None,
-                report: None
+                report: None,
+                unchecked: false,
             }
         );
         let replanned: RunEvent = serde_json::from_str(

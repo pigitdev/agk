@@ -311,12 +311,32 @@ pub trait Checker: Send + Sync {
         crate::evals::LocalSettings::default()
     }
 
+    /// What of this checker decides how a command in `workspace` ends, such
+    /// as its sandbox. An eval's answer stands only while this is the same.
+    fn identity(&self, workspace: &Path) -> Result<String> {
+        let _ = workspace;
+        Ok(String::new())
+    }
+
     /// Whether this checker would run `command`, or why not, such as
     /// "it reaches the network". A task whose eval holds a refused command
     /// is refused when it is added or changed, before any agent starts.
     fn admit(&self, command: &str) -> Result<(), String> {
         let _ = command;
         Ok(())
+    }
+
+    /// Run a command within `limit`, when there is one. `None` means time
+    /// ran out.
+    fn bounded<'a>(
+        &'a self,
+        job: CheckJob<'a>,
+        limit: Option<std::time::Duration>,
+    ) -> BoxFuture<'a, Result<Option<CheckRun>>> {
+        match limit {
+            Some(limit) => self.within(job, limit),
+            None => Box::pin(async move { self.check(job).await.map(Some) }),
+        }
     }
 
     /// Stop the whole command at the deadline. None means time ran out.

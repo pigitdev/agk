@@ -4,6 +4,7 @@
 //! person. Everything it does goes in its log, so it carries on from there.
 
 mod budget;
+mod evals;
 mod places;
 mod questions;
 
@@ -17,7 +18,7 @@ use agenkitty_core::ToolProfile;
 use agenkitty_core::plan::{
     AnswersPolicy, CheckRunState, Moved, NOTE_META, Plan, PlanRunStatus, PlanTask, ProgressKind,
     RunCard, RunCost, RunState, RunStep, RunTask, TaskMark, TaskRunState, TaskStatus,
-    add_progress_in_text, parse, set_field_in_text, set_task_mark_in_text,
+    add_progress_in_text, eval_in, parse, set_field_in_text, set_task_mark_in_text,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use futures::StreamExt as _;
@@ -28,6 +29,10 @@ use tokio::sync::{mpsc, oneshot};
 use crate::plan::draft::plans_dir_inside;
 use crate::tools::session::redact_text;
 
+pub(super) use self::evals::evals_folder;
+#[cfg(test)]
+pub(super) use self::evals::weakened;
+use self::evals::{Checking, UNCHECKED, headline};
 use super::goal_check::{self, GoalCheck, GoalVerdict};
 use super::log::{Ended, Place, Progress, ReplanKind, RunEvent, RunLog, Setup};
 use super::machines::{self, Placed, PlanMachines, Wanted};
@@ -77,6 +82,11 @@ pub(super) enum Control {
     MachineSeen {
         machine: String,
         problem: Option<String>,
+    },
+    /// Where a task's eval is.
+    Evaluating {
+        task: u32,
+        now: agenkitty_core::plan::EvalNow,
     },
     /// The person has a moved task wait for its machine, or a waiting one
     /// wait no longer.
@@ -240,6 +250,8 @@ enum CardAction {
     },
     /// A task failed twice; it waits until the person says what to do.
     TaskFailed(u32),
+    /// A task's eval couldn't run; it waits until the person says what to do.
+    EvalStuck(u32),
     /// A task's worker asked something, and carries on with the answer.
     Question(u32, TaskQuestion),
     /// The step under way waits for the answer.
@@ -289,6 +301,12 @@ pub struct PlanRun {
     recovered: bool,
     /// What ends each running task's turn, to send it back to its machine.
     backs: HashMap<u32, oneshot::Sender<()>>,
+    /// The plan's evals, from the first that ran.
+    evals: Option<Arc<agenkitty_run::evals::LocalEvals>>,
+    /// The commands that judge each task, as the plan has them.
+    eval_commands: HashMap<u32, Vec<String>>,
+    /// Finished work whose eval comes next.
+    to_check: VecDeque<u32>,
 }
 
 /// Where a plan's files are.
@@ -352,6 +370,9 @@ impl PlanRun {
             dropped_lately: Vec::new(),
             recovered: false,
             backs: HashMap::new(),
+            evals: None,
+            eval_commands: HashMap::new(),
+            to_check: VecDeque::new(),
         };
         Ok((run, handle))
     }
@@ -366,6 +387,8 @@ impl PlanRun {
                 outcome => break outcome,
             }
         };
+        self.close_evals(matches!(outcome, Ok(Flow::Continue)))
+            .await;
         // What the last turns cost can still be on its way.
         while let Ok(control) = self.control.try_recv() {
             if let Control::Spent { thread, cost } = control
@@ -426,7 +449,13 @@ impl PlanRun {
         self.status.state = state;
         let now = crate::plan::now_ms();
         for task in &mut self.status.tasks {
-            if matches!(task.state, TaskRunState::Working | TaskRunState::NeedsYou) {
+            if let Some(eval) = &mut task.eval {
+                eval.now = None;
+            }
+            if matches!(
+                task.state,
+                TaskRunState::Working | TaskRunState::NeedsYou | TaskRunState::Checking
+            ) {
                 task.state = TaskRunState::Waiting;
                 task.timeline.push(TaskMark {
                     at_ms: now,
@@ -465,6 +494,12 @@ impl PlanRun {
         );
         self.status.state = RunState::Running;
         self.budget = plan.front_matter.budget.map(budget::micros);
+        self.eval_commands = plan
+            .groups
+            .iter()
+            .flat_map(|group| &group.tasks)
+            .map(|task| (task.number, task.evals()))
+            .collect();
         self.decided.clear();
         self.show_cost();
         self.publish();
@@ -798,6 +833,7 @@ impl PlanRun {
         let mut waiting = VecDeque::new();
         let mut recovering = Recovering::new();
         self.to_look.clear();
+        self.to_check.clear();
         for task in at.tasks {
             let progress = self
                 .progress
@@ -808,7 +844,9 @@ impl PlanRun {
             if progress.finished.is_some() || progress.dropped {
                 continue;
             }
-            if progress.failed {
+            if progress.owed.is_some() {
+                self.owes_eval(task.number);
+            } else if progress.failed {
                 self.after_failure(task.number, &mut waiting)?;
             } else if progress.question.is_some() {
                 self.to_look.push_back(task.number);
@@ -824,7 +862,15 @@ impl PlanRun {
         // Tasks that wait for their machine take none of the plan's places.
         let mut in_line = FuturesUnordered::new();
         let mut ready = BTreeSet::new();
+        // An eval is no agent's, so it takes none of those places either.
+        let mut checking = Checking::new();
         loop {
+            while !self.pausing
+                && !self.stopping
+                && let Some(number) = self.to_check.pop_front()
+            {
+                self.check_task(number, at, &mut checking).await;
+            }
             let within = !self.over_budget();
             while within
                 && !self.pausing
@@ -875,11 +921,11 @@ impl PlanRun {
             // The coordinator's look at a failed task changes nothing until
             // it answers, so a pause doesn't wait on it: the coordinator
             // looks again when the plan carries on.
-            if self.pausing && running.is_empty() {
+            if self.pausing && running.is_empty() && checking.is_empty() {
                 self.let_go_of_looks();
                 return Ok(Some(Flow::Paused));
             }
-            if running.is_empty() && recovering.is_empty() {
+            if running.is_empty() && recovering.is_empty() && checking.is_empty() {
                 let more = !waiting.is_empty() || !self.to_look.is_empty() || self.replan.is_some();
                 if more && self.over_budget() {
                     match self.within_budget(&mut waiting).await? {
@@ -894,7 +940,12 @@ impl PlanRun {
                     }
                 }
                 let cards = self.cards.iter().any(|(_, action)| {
-                    matches!(action, CardAction::TaskFailed(_) | CardAction::Question(..))
+                    matches!(
+                        action,
+                        CardAction::TaskFailed(_)
+                            | CardAction::EvalStuck(_)
+                            | CardAction::Question(..)
+                    )
                 });
                 if waiting.is_empty() && in_line.is_empty() && !cards {
                     break;
@@ -903,6 +954,13 @@ impl PlanRun {
             tokio::select! {
                 Some((number, outcome)) = running.next(), if !running.is_empty() => {
                     self.task_ended(number, outcome, &mut waiting)?;
+                }
+                Some((number, answer)) = checking.next(), if !checking.is_empty() => {
+                    // Where it was comes before what it answered.
+                    while let Ok(control) = self.control.try_recv() {
+                        self.handle(control, &mut waiting)?;
+                    }
+                    self.evaluated(number, answer, &mut waiting)?;
                 }
                 Some((number, why)) = in_line.next(), if !in_line.is_empty() => {
                     self.backs.remove(&number);
@@ -933,9 +991,18 @@ impl PlanRun {
         let progress = self.progress.tasks.get(&script.number);
         // The coordinator's change to a task that kept failing, if it made one.
         let recovery = progress.and_then(|progress| progress.recovery.clone());
+        let own = task.map(|task| task.brief.clone()).unwrap_or_default();
         let brief = match &recovery {
-            Some(recovery) => recovery.brief.clone(),
-            None => task.map(|task| task.brief.clone()).unwrap_or_default(),
+            // The coordinator changes what the agent hears, never what
+            // judges its work.
+            Some(recovery) => recovery
+                .brief
+                .iter()
+                .filter(|line| eval_in(line).is_none())
+                .chain(own.iter().filter(|line| eval_in(line).is_some()))
+                .cloned()
+                .collect(),
+            None => own,
         };
         let base = recovery
             .as_ref()
@@ -1030,15 +1097,7 @@ impl PlanRun {
         }
         self.backs.remove(&number);
         match outcome {
-            Ok(Finished { commit, report }) => {
-                self.record(RunEvent::TaskFinished {
-                    task: number,
-                    commit,
-                    report: (!report.is_empty()).then(|| redact_text(&report)),
-                })?;
-                self.sync_task(number);
-                self.set_task(number, |task| task.state = TaskRunState::Finished);
-            }
+            Ok(done) => self.worked(number, done)?,
             Err(error) if error.is::<TaskQuestion>() => {
                 if let Some(question) = error.downcast_ref::<TaskQuestion>() {
                     self.record(RunEvent::TaskAsked {
@@ -1073,6 +1132,7 @@ impl PlanRun {
                     lost: error
                         .downcast_ref::<MachineLost>()
                         .map(|lost| lost.machine.clone()),
+                    eval: false,
                 })?;
                 self.after_failure(number, waiting)?;
             }
@@ -1094,6 +1154,10 @@ impl PlanRun {
             .cloned()
             .unwrap_or_default();
         let error = progress.last_error.clone().unwrap_or_default();
+        let said = match progress.refused.is_some() {
+            true => headline(&error).to_owned(),
+            false => error.clone(),
+        };
         if progress.recovery.is_some() {
             if progress.blocked {
                 return self.blocked_card(number, &error);
@@ -1104,7 +1168,7 @@ impl PlanRun {
             self.to_look.push_back(number);
             self.set_task(number, |task| {
                 task.state = TaskRunState::Failed;
-                task.note = Some(error);
+                task.note = Some(said);
             });
             return Ok(());
         }
@@ -1119,7 +1183,7 @@ impl PlanRun {
         waiting.push_back((number, why));
         self.set_task(number, |task| {
             task.state = TaskRunState::Waiting;
-            task.note = Some(format!("Failed once, so it runs again: {error}"));
+            task.note = Some(format!("Failed once, so it runs again: {said}"));
         });
         Ok(())
     }
@@ -1276,7 +1340,12 @@ impl PlanRun {
     /// after a replan means replanning isn't getting closer, so the person
     /// decides instead.
     fn want_replan(&mut self, number: u32, error: &str, asked: bool) -> Result<()> {
-        if !asked && self.progress.replans.iter().any(|after| after == error) {
+        // An eval's output says when it ran, so only how it ended counts.
+        let same = |after: &String| match self.refused(number) {
+            true => headline(after) == headline(error),
+            false => after == error,
+        };
+        if !asked && self.progress.replans.iter().any(same) {
             return self.failed_card(
                 number,
                 format!("Task {number} failed the same way after the plan changed"),
@@ -1314,7 +1383,11 @@ impl PlanRun {
         // What led here, as the log and the notes say it.
         let error = match &pending.cause {
             ReplanCause::Failed | ReplanCause::Asked => {
-                progress.last_error.clone().unwrap_or_default()
+                let error = progress.last_error.clone().unwrap_or_default();
+                match progress.refused.is_some() {
+                    true => headline(&error).to_owned(),
+                    false => error,
+                }
             }
             ReplanCause::Dropped(numbers) => format!(
                 "task {} dropped",
@@ -1335,7 +1408,7 @@ impl PlanRun {
             parse(&markdown).map_err(|error| anyhow!("The plan doesn't parse: {error}"))?;
         let limits = Limits::new(&current, &self.offered, &self.progress.unavailable);
         let request = Replan {
-            plan: current,
+            plan: current.clone(),
             markdown,
             script,
             number,
@@ -1423,14 +1496,24 @@ impl PlanRun {
                 return Ok(None);
             }
         };
+        // An eval is what the person agreed to judge the work by, so they
+        // read a plan that changes one, whoever answers its questions.
+        let weakened = match parse(&replanned.markdown) {
+            Ok(new) => evals::weakened(&current, &new, &self.progress),
+            Err(error) => bail!("The new plan doesn't parse: {error}"),
+        };
         recover::write_plan(&self.markdown, &self.script, &replanned)?;
         if let Some(trust) = &self.host.trust
             && let Err(error) = trust.trust(&self.request.workspace, &self.request.slug)
         {
             tracing::warn!(%error, "could not trust the rewritten plan");
         }
-        let waits = at.plan.front_matter.answers != AnswersPolicy::All;
-        let why = redact_text(&replanned.why);
+        let waits = at.plan.front_matter.answers != AnswersPolicy::All || !weakened.is_empty();
+        let mut why = redact_text(&replanned.why);
+        for changed in &weakened {
+            why.push('\n');
+            why.push_str(&redact_text(changed));
+        }
         // Tasks not done yet start again from nothing.
         let unfinished: Vec<u32> = at
             .plan
@@ -1493,17 +1576,17 @@ impl PlanRun {
     }
 
     fn failed_card(&mut self, number: u32, title: String, error: &str) -> Result<()> {
+        let mut choices = vec![RUN_AGAIN.to_owned(), REPLAN.to_owned(), DROP.to_owned()];
+        if self.refused(number) {
+            choices.push(UNCHECKED.to_owned());
+        }
+        choices.push(STOP.to_owned());
         self.add_card(
             Some(number),
             Question {
                 title,
                 detail: Some(error.to_owned()),
-                choices: vec![
-                    RUN_AGAIN.to_owned(),
-                    REPLAN.to_owned(),
-                    DROP.to_owned(),
-                    STOP.to_owned(),
-                ],
+                choices,
             },
             CardAction::TaskFailed(number),
         )?;
@@ -1877,6 +1960,7 @@ impl PlanRun {
             }
             Control::Spent { thread, cost } => self.thread_spent(thread, cost)?,
             Control::TaskPlaced { task, placed } => self.task_placed(task, placed)?,
+            Control::Evaluating { task, now } => self.evaluating(task, now),
             Control::MachineSeen { machine, problem } => self.machine_seen(&machine, problem),
             Control::SendBack { task, reply } => {
                 let _ = reply.send(self.send_back(task)?);
@@ -1963,6 +2047,12 @@ impl PlanRun {
                     self.want_replan(task, &error, true)?;
                 }
                 2 => self.drop_task(task)?,
+                3 if self.refused(task) => self.take_unchecked(task)?,
+                _ => self.stopping = true,
+            },
+            CardAction::EvalStuck(task) => match choice {
+                0 => self.owes_eval(task),
+                1 => self.take_unchecked(task)?,
                 _ => self.stopping = true,
             },
             CardAction::Question(task, question) => {
@@ -1979,6 +2069,14 @@ impl PlanRun {
         self.edit_plan(|text| set_task_mark_in_text(text, number, TaskStatus::Dropped));
         self.set_task(number, |task| task.state = TaskRunState::Dropped);
         Ok(())
+    }
+
+    /// Whether task `number`'s eval is what failed it last.
+    fn refused(&self, number: u32) -> bool {
+        self.progress
+            .tasks
+            .get(&number)
+            .is_some_and(|progress| progress.refused.is_some())
     }
 
     fn dropped(&self, number: u32) -> bool {
@@ -2041,6 +2139,11 @@ impl PlanRun {
             task.thread = progress.thread;
             task.started_at_ms = progress.started_at_ms;
             task.finished_at_ms = progress.finished_at_ms;
+            if let Some(eval) = &mut task.eval {
+                eval.tries = progress.evals;
+                eval.unchecked = progress.unchecked;
+                eval.now = None;
+            }
         });
     }
 
@@ -2198,11 +2301,11 @@ fn status_of(
     steps: &[Step],
     progress: &Progress,
 ) -> PlanRunStatus {
-    let titles: HashMap<u32, String> = plan
+    let planned: HashMap<u32, &PlanTask> = plan
         .groups
         .iter()
         .flat_map(|group| &group.tasks)
-        .map(|task| (task.number, task.title.clone()))
+        .map(|task| (task.number, task))
         .collect();
     let task = |group: &str, number: u32, model: &str, effort: &str, on: Option<&String>| {
         let own = progress.tasks.get(&number).cloned().unwrap_or_default();
@@ -2217,10 +2320,22 @@ fn status_of(
         } else {
             TaskRunState::Waiting
         };
+        let commands = planned
+            .get(&number)
+            .map(|task| task.evals())
+            .unwrap_or_default();
+        let note = match own.owed {
+            Some(_) => Some("Its eval runs when the plan carries on".to_owned()),
+            None => own.failed.then(|| own.last_error.clone()).flatten(),
+        };
         RunTask {
             number,
+            eval: evals::shown(commands, &own),
             group: group.to_owned(),
-            title: titles.get(&number).cloned().unwrap_or_default(),
+            title: planned
+                .get(&number)
+                .map(|task| task.title.clone())
+                .unwrap_or_default(),
             model: model.to_owned(),
             effort: effort.to_owned(),
             state,
@@ -2228,7 +2343,7 @@ fn status_of(
             started_at_ms: own.started_at_ms,
             finished_at_ms: own.finished_at_ms,
             thread: own.thread,
-            note: own.failed.then_some(own.last_error).flatten(),
+            note,
             timeline: own.marks,
             machine: match &own.place {
                 Some(place) => place.machine.clone(),

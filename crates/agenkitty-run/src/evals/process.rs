@@ -42,19 +42,26 @@ impl Drop for Group {
     }
 }
 
+async fn until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
 pub(super) async fn run(
     slot: &Path,
     settings: &LocalSettings,
     command: &str,
     log: &Path,
-    deadline: Instant,
+    deadline: Option<Instant>,
     cancel: &mut oneshot::Receiver<()>,
 ) -> Result<End> {
     if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
         return Ok(End::Cancelled);
     }
     let output = File::create_new(log)?;
-    if Instant::now() >= deadline {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
         return Ok(End::TimedOut);
     }
     let mut group = Group(
@@ -75,7 +82,7 @@ pub(super) async fn run(
         biased;
         status = group.0.wait() => return Ok(End::Exit(status?)),
         _ = cancel => End::Cancelled,
-        _ = sleep_until(deadline) => End::TimedOut,
+        () = until(deadline) => End::TimedOut,
     };
     group.stop()?;
     group.0.wait().await?;

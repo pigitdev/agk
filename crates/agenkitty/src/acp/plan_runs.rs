@@ -235,7 +235,12 @@ pub(super) async fn delete(
     };
     match options
         .plan_runs()
-        .delete(workspace, slug, options.plan_machines())
+        .delete(
+            workspace,
+            slug,
+            options.plan_machines(),
+            options.plan_worktrees(),
+        )
         .await
     {
         Ok(deleted) => {

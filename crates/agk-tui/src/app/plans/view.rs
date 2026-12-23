@@ -18,6 +18,7 @@ use crate::transcript::markdown;
 use crate::ui::section::pad_between;
 
 use super::click::PaneClick;
+use super::eval_view::TaskPick;
 use super::progress::NoteCursor;
 use super::state::{DocView, PaneTab, PlanPane, PlanViewTab, is_draft};
 use super::store::{PlanEntry, PlanListStatus};
@@ -230,6 +231,22 @@ pub(crate) fn render(
                 pane.hits = hits;
                 return;
             }
+            if pane.shown_eval().is_some()
+                && let Some(eval) = pane.eval.as_mut()
+            {
+                super::eval_view::render_eval(frame, eval, run.as_ref(), body_area);
+                render_footer(
+                    frame,
+                    FooterMode::Eval,
+                    pane.zoomed,
+                    split,
+                    main_busy,
+                    footer_area,
+                    &mut hits,
+                );
+                pane.hits = hits;
+                return;
+            }
             let tab = Some((pane.active_tab, view));
             if pane.doc.tab != tab {
                 pane.selector.clear();
@@ -243,6 +260,7 @@ pub(crate) fn render(
                 from_elsewhere,
                 &mut scroll,
                 &mut notes,
+                &mut pane.pick,
                 body_area,
                 &mut hits,
                 &mut pane.selector,
@@ -291,6 +309,13 @@ pub(crate) fn render(
                     agents: run
                         .as_ref()
                         .is_some_and(|run| run.tasks.iter().any(|task| task.thread.is_some())),
+                    evals: view == PlanViewTab::Run
+                        && run.as_ref().is_some_and(|run| {
+                            run.tasks
+                                .iter()
+                                .filter_map(|task| task.eval.as_ref())
+                                .any(|eval| eval.now.is_some() || !eval.tries.is_empty())
+                        }),
                     stops: view == PlanViewTab::Run
                         && run.as_ref().is_some_and(|run| {
                             matches!(run.state, RunState::Running | RunState::Pausing)
@@ -492,7 +517,7 @@ fn render_list(
     frame.render_widget(Paragraph::new(visible), area);
 }
 
-fn selected_background(selected: bool) -> Style {
+pub(super) fn selected_background(selected: bool) -> Style {
     if selected && surface::color_enabled() {
         Style::new().bg(surface::rgb(surface::palette().accent_background))
     } else if selected {
@@ -571,6 +596,7 @@ fn render_doc(
     from_elsewhere: bool,
     scroll: &mut usize,
     notes: &mut NoteCursor,
+    pick: &mut TaskPick,
     area: Rect,
     hits: &mut Hits,
     selector: &mut Selector,
@@ -589,10 +615,15 @@ fn render_doc(
         mut targets,
         copies,
         notes: note_rows,
+        picked,
     } = match (&entry.content, view) {
-        (_, PlanViewTab::Run) => {
-            super::run_view::build_run_lines(entry, run, padded.width, usize::from(padded.height))
-        }
+        (_, PlanViewTab::Run) => super::run_view::build_run_lines(
+            entry,
+            run,
+            pick.task,
+            padded.width,
+            usize::from(padded.height),
+        ),
         (_, PlanViewTab::Script) => super::run_view::build_script_lines(entry, run, padded.width),
         (Ok(plan), PlanViewTab::Doc) => {
             build_doc_lines(plan, view, padded.width, from_elsewhere, Some(notes))
@@ -602,6 +633,7 @@ fn render_doc(
             targets: Vec::new(),
             copies: Vec::new(),
             notes: Vec::new(),
+            picked: None,
         },
     };
     let height = usize::from(padded.height);
@@ -635,6 +667,14 @@ fn render_doc(
             }
         }
     } else {
+        if std::mem::take(&mut pick.reveal)
+            && let Some(rows) = picked
+        {
+            if rows.end > *scroll + height {
+                *scroll = rows.end - height;
+            }
+            *scroll = (*scroll).min(rows.start);
+        }
         *scroll = (*scroll).min(max_scroll);
     }
     for target in targets {
@@ -755,6 +795,8 @@ pub(super) struct DocLines {
     pub copies: Vec<RowCopy>,
     /// Each progress note's rows.
     pub notes: Vec<std::ops::Range<usize>>,
+    /// The rows of the task picked in Run.
+    pub picked: Option<std::ops::Range<usize>>,
 }
 
 /// Markdown rows after a two-cell marker, as copies to put next to them.
@@ -914,6 +956,11 @@ fn build_doc_lines(
         ),
         surface::quiet(),
     ));
+    let judged = plan
+        .groups
+        .iter()
+        .flat_map(|group| &group.tasks)
+        .any(|task| !task.evals().is_empty());
     for group in &plan.groups {
         let g_style = group_style(group.letter);
         let desc_budget = w.saturating_sub(3);
@@ -942,6 +989,29 @@ fn build_doc_lines(
             ];
             spans.extend(fit_spans(inline_markdown(&task.title), title_budget));
             lines.push(Line::from(spans));
+            let commands = task.evals();
+            if commands.is_empty() && judged {
+                lines.push(Line::from(vec![
+                    Span::styled("▌", g_style),
+                    Span::styled("     no eval", surface::dim()),
+                ]));
+            }
+            // Whole, however long: Start agrees to run them.
+            for command in commands {
+                let rows = wrap_text(&safe_text(&command), w.saturating_sub(11).max(1));
+                for (index, row) in rows.into_iter().enumerate() {
+                    let label = if index == 0 {
+                        "     eval "
+                    } else {
+                        "          "
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled("▌", g_style),
+                        Span::styled(label, super::eval_view::eval_style()),
+                        Span::styled(row, surface::quiet()),
+                    ]));
+                }
+            }
         }
     }
 
@@ -1071,6 +1141,7 @@ fn build_doc_lines(
         lines,
         targets,
         copies,
+        picked: None,
         notes,
     }
 }
@@ -1158,6 +1229,8 @@ enum FooterMode {
         wait: Option<&'static str>,
         /// Whether an agent has started, for `⏎` in Run.
         agents: bool,
+        /// Whether an eval has run, for `o` in Run.
+        evals: bool,
         /// Whether `S` stops the run here.
         stops: bool,
         /// The plan came from elsewhere, so `s` is held to start it.
@@ -1167,6 +1240,8 @@ enum FooterMode {
         /// The keys of the plan's progress notes, when it has some.
         notes: Option<NoteKeys>,
     },
+    /// The output of a task's eval, over the Run view.
+    Eval,
     /// One of the run's agents, over its Run view.
     Agent {
         answers: bool,
@@ -1243,6 +1318,13 @@ fn render_footer(
             vec![("r", "retry"), ("x", "let go"), ("^/", switch_label)]
         }
         FooterMode::Drafting { has_error: false } => vec![("^/", switch_label)],
+        FooterMode::Eval => vec![
+            ("↑↓", "scroll"),
+            ("←→", "try"),
+            ("c", "copy"),
+            ("esc", "tasks"),
+            ("^/", switch_label),
+        ],
         FooterMode::Agent { answers } => {
             let mut keys = Vec::new();
             if answers {
@@ -1257,6 +1339,7 @@ fn render_footer(
             run,
             wait,
             agents,
+            evals,
             stops,
             from_elsewhere,
             revises,
@@ -1294,6 +1377,9 @@ fn render_footer(
             }
             if agents && view == PlanViewTab::Run {
                 keys.push(("⏎", "agent"));
+            }
+            if evals {
+                keys.push(("o", "output"));
             }
             keys.push(("⇥", "view"));
             if view != PlanViewTab::Run {

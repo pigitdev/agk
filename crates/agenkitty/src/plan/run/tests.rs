@@ -1,6 +1,7 @@
 //! Plan runs end to end, on a temporary git repository, with agk's own
 //! harness over the mock provider.
 
+mod evals;
 mod limits;
 mod machines;
 
@@ -1012,7 +1013,7 @@ async fn deleting_a_plan_takes_its_files_worktrees_and_branches_without_work() {
     let fixture = fixture();
     let (_, lock) = stopped_run(&fixture).await;
     assert!(branches(&fixture).contains("plan/three.t1"));
-    let deleted = super::delete::delete(&fixture.repo, "three", None, lock)
+    let deleted = super::delete::delete(&fixture.repo, "three", None, None, lock)
         .await
         .expect("the plan is deleted");
     assert!(deleted.kept.is_empty(), "{deleted:?}");
@@ -1045,7 +1046,7 @@ async fn deleting_a_plan_keeps_a_branch_with_its_work() {
     )
     .await;
     assert_eq!(status.state, RunState::Done, "{status:#?}");
-    let deleted = super::delete::delete(&fixture.repo, "three", None, lock)
+    let deleted = super::delete::delete(&fixture.repo, "three", None, None, lock)
         .await
         .expect("the plan is deleted");
     assert_eq!(deleted.kept, ["plan/three"]);

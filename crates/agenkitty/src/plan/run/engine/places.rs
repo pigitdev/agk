@@ -180,7 +180,10 @@ impl PlanRun {
         };
         if matches!(
             task.state,
-            TaskRunState::Finished | TaskRunState::Taken | TaskRunState::Dropped
+            TaskRunState::Checking
+                | TaskRunState::Finished
+                | TaskRunState::Taken
+                | TaskRunState::Dropped
         ) {
             return Ok(Err(format!("Task {number} is over")));
         }

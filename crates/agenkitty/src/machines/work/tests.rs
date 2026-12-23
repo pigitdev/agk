@@ -25,9 +25,9 @@ impl TestMachine {
         std::fs::create_dir_all(&home)?;
         let program = dir.join("ssh");
         // What to run is ssh's last argument, whoever calls it.
-        std::fs::write(
+        crate::machines::ssh::tests::write_program(
             &program,
-            format!(
+            &format!(
                 "#!/bin/sh\n\
                  if [ -e {down} ]; then echo 'ssh: connect to host: No route to host' >&2; exit 255; fi\n\
                  for last; do :; done\n\
@@ -36,7 +36,6 @@ impl TestMachine {
                 home = shell_quote(&home.to_string_lossy()),
             ),
         )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
         let path = crate::tools::process::default_path();
         Ok(Self {
             ssh: SystemSshRunner::new(

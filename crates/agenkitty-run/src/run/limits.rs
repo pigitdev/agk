@@ -122,7 +122,9 @@ mod tests {
 
     #[test]
     fn the_default_wait_outlasts_the_default_slow_limit_and_no_wait_needs_none() {
-        let slow = crate::evals::LocalSettings::default().slow_limit;
+        let slow = crate::evals::LocalSettings::default()
+            .slow_limit
+            .expect("the default has a slow limit");
         assert!(Limits::default().check(slow).is_ok());
         assert!(
             Limits {

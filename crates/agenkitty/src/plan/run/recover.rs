@@ -332,7 +332,8 @@ fn recovery_prompt(plan: &Plan, failing: &Failing, limits: &Limits) -> String {
          Decide one of these:\n\
          - retry: run it again from a fresh thread, with a brief that fixes what went wrong, \
          on one of those models, at an effort within the limit. End the brief with a \
-         sentence that starts \"Done when\".\n\
+         sentence that starts \"Done when\". Its \"Eval:\" lines, the commands agk runs on \
+         its commit, stay as they are: leave them out.\n\
          - replan: the task can't work as the plan has it, and the plan's other tasks need \
          to change too.\n\
          - ask: only the person can fix it, such as access, a tool, or a decision the plan \
@@ -572,7 +573,9 @@ fn replan_prompt(replan: &Replan, progress: &Progress, limits: &Limits) -> Strin
          - Change, split, drop or add the other tasks. A new task gets a number above every \
          number the plan has used.\n\
          - Workers can use these models: {}. Effort can be at most {}.\n\
-         - Each task's brief ends with a sentence that starts \"Done when\".\n\
+         - Each task's brief ends with a sentence that starts \"Done when\", then an \
+         \"Eval: <command>\" line for each command that must pass on its commit. Keep each \
+         task's Eval lines: the person has to read a plan that changes or drops one.\n\
          - Groups run in order and a group's tasks at once, so tasks in a group don't edit \
          the same files.\n\
          - Only the tasks and the script change: the rest of the plan stays as it is.\n\n\

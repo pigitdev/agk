@@ -2,8 +2,8 @@
 //! what the conversation hears.
 
 use agenkitty_core::plan::{
-    CheckRunState, Moved, PLAN_RUN_STATUS_EVENT, PlanRunStatus, RunCard, RunMachine, RunState,
-    RunStep, RunTask, TaskRunState,
+    CheckRunState, EvalNow, EvalResult, EvalTry, Moved, PLAN_RUN_STATUS_EVENT, PlanRunStatus,
+    RunCard, RunEval, RunMachine, RunState, RunStep, RunTask, TaskRunState,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::json;
@@ -43,6 +43,7 @@ fn task(number: u32, state: TaskRunState) -> RunTask {
         machine: None,
         moved: None,
         waits_for: None,
+        eval: None,
     }
 }
 
@@ -680,4 +681,173 @@ fn a_task_that_moved_says_why_and_w_has_it_wait_for_its_machine() {
         press(&mut app.plans, KeyCode::Char('w'), dir.path()),
         PlanKeyAction::Flash("No task has moved".to_owned())
     );
+}
+
+/// Task 1's eval, tried once with `result`, on a log of its own.
+fn judged(result: EvalResult, log: &std::path::Path) -> RunEval {
+    let failed = result == EvalResult::Failed;
+    RunEval {
+        commands: vec!["cargo test -p agk-tui lane".to_owned()],
+        tries: vec![EvalTry {
+            commit: "7d28b1f0c0ffee".to_owned(),
+            result,
+            command: failed.then(|| "cargo test -p agk-tui lane".to_owned()),
+            ending: failed.then(|| "exit 101".to_owned()),
+            logs: vec![log.display().to_string()],
+            took_ms: 38_000,
+            at_ms: 1,
+        }],
+        now: None,
+        unchecked: false,
+    }
+}
+
+#[test]
+fn each_state_of_an_eval_has_its_own_words_in_a_narrow_pane() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    write_plan_file(dir.path(), "docs-for-plan.md", PLAIN_PLAN_MD);
+    let log = dir.path().join("1.log");
+    let mut app = app_in(dir.path());
+    app.plans.open_plan(dir.path(), "docs-for-plan");
+    press(&mut app.plans, KeyCode::Tab, dir.path());
+    let mut show = |state: TaskRunState, eval: RunEval, ended: RunState| {
+        let mut status = run(dir.path(), ended, Vec::new());
+        status.tasks = vec![task(1, state), task(2, TaskRunState::Finished)];
+        status.tasks[0].eval = Some(eval);
+        app.receive(&json!({
+            "jsonrpc": "2.0",
+            "method": PLAN_RUN_STATUS_EVENT,
+            "params": status,
+        }));
+        render_text(&mut app, 58, 30).0.join("\n")
+    };
+    let now = |log: Option<&str>| {
+        let mut eval = judged(EvalResult::Passed, dir.path());
+        eval.tries.clear();
+        eval.now = Some(EvalNow {
+            commit: "7d28b1f".to_owned(),
+            since_ms: super::run_view::now_ms() - 12_500,
+            log: log.map(str::to_owned),
+        });
+        eval
+    };
+    let unchecked = || RunEval {
+        unchecked: true,
+        ..judged(EvalResult::Failed, &log)
+    };
+    let going = RunState::Running;
+    for (screen, wanted) in [
+        (
+            show(TaskRunState::Checking, now(None), going),
+            "eval queued",
+        ),
+        (
+            show(TaskRunState::Checking, now(Some("a.log")), going),
+            " eval 12s",
+        ),
+        (
+            show(
+                TaskRunState::Finished,
+                judged(EvalResult::Passed, &log),
+                going,
+            ),
+            "finished ✓",
+        ),
+        (
+            show(TaskRunState::Finished, unchecked(), going),
+            "unchecked",
+        ),
+        (show(TaskRunState::Taken, unchecked(), going), "unchecked"),
+        (
+            show(
+                TaskRunState::Working,
+                judged(EvalResult::Failed, &log),
+                going,
+            ),
+            "exit 101 after 38s · back with its agent",
+        ),
+        (
+            show(
+                TaskRunState::Working,
+                judged(EvalResult::Failed, &log),
+                going,
+            ),
+            "✗ cargo test -p agk-tui lane",
+        ),
+        (
+            show(TaskRunState::Taken, unchecked(), RunState::Done),
+            "EVALS · 0 passed · 1 unchecked",
+        ),
+    ] {
+        assert!(screen.contains(wanted), "{wanted:?} in\n{screen}");
+    }
+}
+
+#[test]
+fn o_opens_the_picked_tasks_eval_and_steps_through_its_tries() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    write_plan_file(dir.path(), "docs-for-plan.md", PLAIN_PLAN_MD);
+    let (first, second) = (dir.path().join("1.log"), dir.path().join("2.log"));
+    std::fs::write(&first, "test lane ... FAILED\n").expect("the log");
+    std::fs::write(&second, "test lane ... ok\n").expect("the log");
+    let mut app = app_in(dir.path());
+    app.plans.open_plan(dir.path(), "docs-for-plan");
+    press(&mut app.plans, KeyCode::Tab, dir.path());
+    let mut status = run(dir.path(), RunState::Running, Vec::new());
+    status.tasks = vec![
+        task(1, TaskRunState::Finished),
+        task(2, TaskRunState::Working),
+    ];
+    let mut eval = judged(EvalResult::Failed, &first);
+    eval.tries.extend(judged(EvalResult::Passed, &second).tries);
+    status.tasks[0].eval = Some(eval);
+    app.receive(&json!({
+        "jsonrpc": "2.0",
+        "method": PLAN_RUN_STATUS_EVENT,
+        "params": status,
+    }));
+    let mut key = |code: KeyCode| {
+        let action = press(&mut app.plans, code, dir.path());
+        (action, render_text(&mut app, 120, 30).0.join("\n"))
+    };
+    let (_, screen) = key(KeyCode::Char('o'));
+    for wanted in [
+        "try 2 of 2",
+        "✓ cargo test",
+        "on 7d28b1f",
+        "test lane ... ok",
+    ] {
+        assert!(screen.contains(wanted), "{wanted:?} in\n{screen}");
+    }
+    let (_, screen) = key(KeyCode::Left);
+    for wanted in ["try 1 of 2", "✗ cargo test", "exit 101 · 38s", "... FAILED"] {
+        assert!(screen.contains(wanted), "{wanted:?} in\n{screen}");
+    }
+    assert_eq!(
+        key(KeyCode::Char('c')).0,
+        PlanKeyAction::Copy("test lane ... FAILED\n".to_owned())
+    );
+    let (_, screen) = key(KeyCode::Esc);
+    assert!(screen.contains("finished ✓"), "{screen}");
+    // ↓ picks task 1, then task 2, which has none.
+    key(KeyCode::Down);
+    key(KeyCode::Down);
+    assert_eq!(
+        key(KeyCode::Char('o')).0,
+        PlanKeyAction::Flash("Task 2 has no eval".to_owned())
+    );
+}
+
+#[test]
+fn the_doc_shows_every_command_before_the_plan_starts() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let at = PLAIN_PLAN_MD.find("- [ ] 1 ").expect("a first task");
+    let end = at + PLAIN_PLAN_MD[at..].find('\n').expect("its line") + 1;
+    let mut plan = PLAIN_PLAN_MD.to_owned();
+    plan.insert_str(end, "  Eval: just docs\n");
+    write_plan_file(dir.path(), "docs-for-plan.md", &plan);
+    let mut app = app_in(dir.path());
+    app.plans.open_plan(dir.path(), "docs-for-plan");
+    let screen = render_text(&mut app, 120, 40).0.join("\n");
+    assert!(screen.contains("eval just docs"), "{screen}");
 }

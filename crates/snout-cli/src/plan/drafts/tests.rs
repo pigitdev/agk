@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use serde_json::Value;
 use snout::server::MockProvider;
 use snout_agent::SessionEventKind;
@@ -158,11 +160,18 @@ async fn a_draft_runs_once_however_many_ask() {
 
     // Here, a second ask while it runs is turned away.
     let mut statuses = drafts.listen();
-    assert!(
-        drafts
+    // A child process another test forks holds the dropped lock until it
+    // starts its program, so the first ask may have to wait for it.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while drafts
             .run(runner.clone(), store.clone(), &record.id, false)
-            .is_some()
-    );
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the draft runs once nothing holds it");
     assert!(
         drafts
             .run(runner.clone(), store.clone(), &record.id, false)

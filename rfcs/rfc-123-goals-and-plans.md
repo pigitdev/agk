@@ -1,6 +1,6 @@
 # RFC-123: goals and plans — one goal, carried by a plan when it is big
 
-**Status:** Draft (design only; nothing below is built yet)
+**Status:** Built, G1 to G4.
 **Crates:** `agenkitty` (goal owner, the plan's goal check, `goal.plan`, `plan.write`, planning mode), `agenkitty-core` (plan front matter), `agk-tui` (status line, transcript, planning card)
 **Design:** Paper file "Agk Cli", boards 20 Goal (steps A and B) and 21 Planning
 **Amends:** RFC-122 (see "Changes to RFC-122")

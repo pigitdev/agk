@@ -1,7 +1,7 @@
 # RFC-124: evals on the commit a task would land as
 
 **Status:** Built for runs that land batches.
-**Crate:** `agenkitty-run` (`src/evals/`)
+**Crate:** `snout-run` (`src/evals/`)
 **Relates to:** RFC-122 (a plan's checks), RFC-123 (a task's goal)
 
 ## Summary
@@ -152,7 +152,7 @@ the receipt, including a timeout.
 
 ## What is left
 
-- A client for a team's queue, supplied outside AGK.
+- A client for a team's queue, supplied outside Snout.
 - Known failures per runner.
 - A policy for who may write to a shared cache.
 - Reuse across a moved tip when the tree differs.

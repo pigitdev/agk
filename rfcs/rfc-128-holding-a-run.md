@@ -1,7 +1,7 @@
 # RFC-128: holding a run, and a task that waits for another
 
 **Status:** Proposed.
-**Crate:** `agenkitty-run` (`src/run/`)
+**Crate:** `snout-run` (`src/run/`)
 **Relates to:** RFC-125 (talking to a run), RFC-127 (when a try stops)
 
 ## Summary

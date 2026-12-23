@@ -1,7 +1,7 @@
 # RFC-125: talking to an agent while it works
 
 **Status:** Built for the run that starts empty.
-**Crate:** `agenkitty-run`
+**Crate:** `snout-run`
 **Relates to:** RFC-123 (a task's goal), RFC-124 (its eval)
 
 ## Summary

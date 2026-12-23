@@ -1,7 +1,7 @@
 # RFC-129: evals and added tasks in a plan
 
 **Status:** Built, E1 to E4.
-**Crates:** `agenkitty-core` (plan file, run status), `agenkitty-run` (`src/evals/`), `agenkitty` (plan engine), `agk-tui` (plan pane)
+**Crates:** `snout-agent` (plan file, run status), `snout-run` (`src/evals/`), `snout-cli` (plan engine), `snout-tui` (plan pane)
 **Relates to:** RFC-122 (plans), RFC-123 (goals), RFC-124 (evals)
 **Board:** 22 Evals, in the Paper file "Agk Cli"
 
@@ -21,8 +21,8 @@ stopping the agents at work.
 ## Where things stand
 
 - **Two engines.** RFC-124's evals are used by the run that starts empty
-  (`agenkitty-run/src/run/`). A plan runs on its own engine
-  (`agenkitty/src/plan/run/engine.rs`), which never calls them.
+  (`snout-run/src/run/`). A plan runs on its own engine
+  (`snout-cli/src/plan/run/engine.rs`), which never calls them.
 - **Batches.** `start_with_evals` needs a `Workspaces` that offers `Batches`.
   `GitWorktrees`, which plans use, offers none. A plan can use the service
   itself, `Evals`, without either.
@@ -53,7 +53,7 @@ lines run in order, and the first failure ends the eval.
 - [ ] 4 Keep the commit lane
   Read crates/reviews/src/lane.rs first.
   Done when a folded stack keeps its lane in both themes.
-  Eval: cargo test -p agk-tui reviews::lane
+  Eval: cargo test -p snout-tui reviews::lane
 ```
 
 - The coordinator writes the evals with the plan, using the narrowest command
@@ -67,7 +67,7 @@ lines run in order, and the first failure ends the eval.
 
 ## Running an eval
 
-1. The worker's goal holds and agk commits its work, as today.
+1. The worker's goal holds and Snout commits its work, as today.
 2. The engine submits that commit and the task's commands. The task is
    `Checking`. Its agent no longer counts toward `at_once`, so another task can
    start.
@@ -110,13 +110,13 @@ folder allows one service at a time, and the plan's run lock already ensures
 that. A plan that is done gives back its slots and keeps each eval's output.
 Deleting the plan deletes the folder.
 
-Changes to `agenkitty-run`:
+Changes to `snout-run`:
 
 1. **A checker for clone slots.** A new constructor takes a `Checker`. Slots
-   keep their own clones, and each command goes through `Checker::within`. agk
+   keep their own clones, and each command goes through `Checker::within`. Snout
    passes `SandboxChecker`, so an eval gets the same sandbox and network rule as
    a check. The slot is the writable root; the repository stays read-only.
-   A slot's Git folder is beside the slot, not in it, and agk always tells its
+   A slot's Git folder is beside the slot, not in it, and Snout always tells its
    own Git where that is. A command can write anywhere in its slot, and Git runs
    programs its configuration names, so a Git folder in the slot would let a
    command run something outside the sandbox.
@@ -129,7 +129,7 @@ Changes to `agenkitty-run`:
    plan leaves it out unless the person sets one. The run that starts empty
    bounds its wait by this limit, so it still requires one.
 
-There is no fallback to running unsandboxed. Where agk has no command sandbox,
+There is no fallback to running unsandboxed. Where Snout has no command sandbox,
 the eval couldn't run, and the card says why.
 
 ### Settings
@@ -154,7 +154,7 @@ they want in their own words.
 
 1. The coordinator reads the plan and the branch in a read-only turn and drafts
    one task: title, brief, "done when", eval, model, effort and group.
-2. agk checks the draft against the plan's limits, as it does a replan.
+2. Snout checks the draft against the plan's limits, as it does a replan.
 3. A card shows it: **1 Add it, 2 Change it, 3 Drop it**. "Change it" takes more
    words and drafts again.
 4. Adding writes the plan and the script together, records `TaskAdded`, keeps
@@ -205,13 +205,13 @@ One line per task, as now. The right-hand end says where it stands:
 
 `RunTask` gains `eval` and `TaskRunState` gains `Checking`. Logs from before
 this RFC still read, and their tasks show no eval. The request to add a task is
-`_agk/plan/run_add_task`, with the person's `words` and, to change a draft, that
+`_snout/plan/run_add_task`, with the person's `words` and, to change a draft, that
 draft as `changes`. The run status holds the open draft in `adding`.
 
 ## Security
 
 - Plan files are input. An eval runs only in a trusted plan, in the sandbox.
-- Eval output can hold anything a command prints. agk redacts the part sent to
+- Eval output can hold anything a command prints. Snout redacts the part sent to
   an agent; the log on disk stays whole, as a check's does.
 - Slots get the environment a check gets, and no credentials.
 

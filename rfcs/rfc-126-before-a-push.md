@@ -1,7 +1,7 @@
 # RFC-126: the round before a push
 
 **Status:** Built for runs that land batches.
-**Crate:** `agenkitty-run` (`src/run/rounds.rs`)
+**Crate:** `snout-run` (`src/run/rounds.rs`)
 **Relates to:** RFC-124 (evals on an exact commit)
 
 ## What the run checks

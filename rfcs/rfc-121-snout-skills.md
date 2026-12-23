@@ -1,29 +1,29 @@
-# RFC-121: agenkitty skills — an Anthropic-compatible skill loader
+# RFC-121: Snout skills — an Anthropic-compatible skill loader
 
 **Status:** Implemented (P1–P3 on this branch; P4 marketplace resolver remains a future RFC)
-**Crates:** `agenkitty-skills` (new: loader library), `agenkitty` (new `skill.*` tool family + `agenkitty skills` CLI subcommand), `agenkitty-core` (`[skills]` config section)
-**Revision (post-merge):** the CLI shipped initially as a standalone `agenkitty-skills` binary behind a `cli` feature; it has since been folded into the `agenkitty` binary as the `skills` subcommand — one binary to install, same four commands, same JSON envelope (`agenkitty-skills/v1`) and exit-code contract. References to "the binary" below read as `agenkitty skills`.
-**Relates to:** the plugin-marketplace research verdict (2026-07-06; phase 1 = SKILL.md loader), the earlier plugin-package draft (tentatively RFC-114, uncommitted — phase 2 territory), RFC-118 (subagent primitives, attenuation recipe), RFC-093 (agenkit), RFC-069 (logging)
+**Crates:** `snout-skills` (new: loader library), `snout-cli` (new `skill.*` tool family + `snout skills` CLI subcommand), `snout-agent` (`[skills]` config section)
+**Revision (post-merge):** the CLI shipped initially as a standalone `snout-skills` binary behind a `cli` feature; it has since been folded into the `snout-cli` binary as the `skills` subcommand — one binary to install, same four commands, same JSON envelope (`snout-skills/v1`) and exit-code contract. References to "the binary" below read as `snout skills`.
+**Relates to:** the plugin-marketplace research verdict (2026-07-06; phase 1 = SKILL.md loader), the earlier plugin-package draft (tentatively RFC-114, uncommitted — phase 2 territory), RFC-118 (subagent primitives, attenuation recipe), RFC-093 (Snout), RFC-069 (logging)
 
 ## Summary
 
-agenkitty gains first-class support for **Agent Skills** — the open standard
+Snout gains first-class support for **Agent Skills** — the open standard
 (agentskills.io) that Anthropic's products implement — via one new subsystem with two
 consumption modes:
 
-1. **Library mode.** A new, dependency-light crate `agenkitty-skills` that any Rust host
-   (the agenkitty runtime, the downstream AgenKitty app, CI tooling) embeds directly:
+1. **Library mode.** A new, dependency-light crate `snout-skills` that any Rust host
+   (the Snout runtime, the downstream AgenKitty app, CI tooling) embeds directly:
    discover skill directories, validate `SKILL.md` against the spec, render a
    byte-budgeted index for system-prompt injection, and serve skill bodies and bundled
    resources on demand.
 2. **Binary execution mode.** The same loader from the command line — the
-   `agenkitty skills` subcommand (revised from an initial standalone binary; see the
+   `snout skills` subcommand (revised from an initial standalone binary; see the
    Revision note above) with `validate` / `list` / `inspect` / `index` and stable,
    versioned `--json` output — usable from shells, CI gates, editors, and non-Rust
    tooling. Unlike `run`/`doctor` it resolves no project config: a pure function over
    the directories it is pointed at.
 
-The agenkitty runtime consumes the library through a new `skill.*` tool family
+The Snout runtime consumes the library through a new `skill.*` tool family
 (`skill.use`, `skill.read`) that implements the standard's **progressive disclosure**:
 skill names + descriptions ride in the system prompt (~100 tokens each), the full
 `SKILL.md` body loads only when the model activates a skill, and bundled
@@ -32,7 +32,7 @@ RFC-118 subagents use the same runtime through an attenuation-only view: a child
 see a subset of its parent's skills, never more.
 
 Compatibility target: a skill directory that validates under Anthropic's `skills-ref`
-reference tool loads in agenkitty unchanged, and Claude Code extension frontmatter is
+reference tool loads in Snout unchanged, and Claude Code extension frontmatter is
 parsed and surfaced without ever being a privilege-escalation channel (§ Compatibility
 matrix).
 
@@ -42,7 +42,7 @@ The July research settled the direction: adopt the Agent Skills open standard fi
 (vendor-neutral, ~40 runtimes, Apache-2.0 spec), with the decentralized git-repo
 marketplace as a later phase. The runtime already has the hard part — capability-scoped
 default-deny admission, secret handles, per-principal isolation, the `AiTool` /
-`register_dyn` seam — but no packaging layer: today there is no way to hand agenkitty a
+`register_dyn` seam — but no packaging layer: today there is no way to hand Snout a
 folder of procedures and have agents discover and use them. Meanwhile the downstream
 AgenKitty app already ships "Skills" UI stubs (a prefs rail entry and a composer menu
 item, both wired to "coming soon") waiting on exactly this subsystem.
@@ -66,17 +66,17 @@ flowchart LR
         C["host-provided roots (app-managed dirs)"]
     end
 
-    subgraph lib ["agenkitty-skills (library)"]
+    subgraph lib ["snout-skills (library)"]
         L[SkillLoader] --> CAT["SkillCatalog<br/>meta + digests + diagnostics"]
         CAT --> IDX["render_index(budget)"]
         CAT --> BODY["body(name) / read_resource(...)"]
     end
 
-    subgraph bin ["agenkitty skills (CLI subcommand)"]
+    subgraph bin ["snout skills (CLI subcommand)"]
         V["validate / list / inspect / index<br/>--json, exit codes 0/1/2"]
     end
 
-    subgraph rt ["agenkitty runtime"]
+    subgraph rt ["Snout runtime"]
         SR[SkillRuntime] --> T1["skill.use"]
         SR --> T2["skill.read"]
         SP["ProjectContext::system_prompt()<br/>+ skills index part"]
@@ -94,16 +94,16 @@ flowchart LR
 
 ### Crate placement
 
-Following the established split (portable data in `agenkitty-core`, host execution in
-`agenkitty`), with one addition justified by the two-mode requirement:
+Following the established split (portable data in `snout-agent`, host execution in
+`snout-cli`), with one addition justified by the two-mode requirement:
 
 | Crate | Contents | Why here |
 |---|---|---|
-| `agenkitty-skills` (new) | `SkillLoader`, `SkillCatalog`, `LoadedSkill`, `SkillMeta`, `SkillDiagnostic`, index rendering, body/resource reads, digesting | Library mode must not drag the runtime's dependency tree (tokio, rmcp, provider stacks). Mirrors the standard's own `skills-ref` reference-library shape. The CLI surface lives in `agenkitty` as the `skills` subcommand (post-merge revision). |
-| `agenkitty-core` | `SkillsConfigSection` in `AgenkittyConfig` | `AgenkittyConfig` is `#[serde(deny_unknown_fields)]` — a `[skills]` table in `.agenkitty/config.toml` hard-errors unless the section exists here. Pure serde data, wasm-safe. |
-| `agenkitty` | `src/tools/skills/` family: `SkillRuntime`, `skill.use`, `skill.read`, registry, specs, README | Needs `AiTool`, the admission stack, the fs confinement helpers (`pub(crate)` in `tools/fs/common.rs`), and the prompt-composition seam — all host-layer. |
+| `snout-skills` (new) | `SkillLoader`, `SkillCatalog`, `LoadedSkill`, `SkillMeta`, `SkillDiagnostic`, index rendering, body/resource reads, digesting | Library mode must not drag the runtime's dependency tree (tokio, rmcp, provider stacks). Mirrors the standard's own `skills-ref` reference-library shape. The CLI surface lives in `snout-cli` as the `skills` subcommand (post-merge revision). |
+| `snout-agent` | `SkillsConfigSection` in `SnoutConfig` | `SnoutConfig` is `#[serde(deny_unknown_fields)]` — a `[skills]` table in `.agenkitty/config.toml` hard-errors unless the section exists here. Pure serde data, wasm-safe. |
+| `snout-cli` | `src/tools/skills/` family: `SkillRuntime`, `skill.use`, `skill.read`, registry, specs, README | Needs `AiTool`, the admission stack, the fs confinement helpers (`pub(crate)` in `tools/fs/common.rs`), and the prompt-composition seam — all host-layer. |
 
-`agenkitty` depends on `agenkitty-skills`. Nothing else in the workspace does
+`snout-cli` depends on `snout-skills`. Nothing else in the workspace does
 until it wants to.
 
 ## Format contract (normative)
@@ -149,7 +149,7 @@ each:
 | `model`, `effort` | **Surfaced.** Model/effort overrides are host `AgentConfig` decisions. |
 | `paths` | **Surfaced.** Activation gating on touched files requires session file-tracking the framework doesn't own. |
 | `arguments`, `argument-hint` | **Honored** for substitution (§ skill.use) and surfaced for host autocomplete UX. |
-| `hooks`, `shell` | **Preserved raw, ignored, diagnostic emitted** (info-level "unsupported extension"). agenkitty has no general hook dispatch; silently pretending would be worse than declining loudly. |
+| `hooks`, `shell` | **Preserved raw, ignored, diagnostic emitted** (info-level "unsupported extension"). Snout has no general hook dispatch; silently pretending would be worse than declining loudly. |
 
 Raw frontmatter is retained on `LoadedSkill` (`raw: BTreeMap<String, yaml::Value>`) so
 hosts and future phases can read fields this RFC doesn't model, and `inspect --json`
@@ -163,13 +163,13 @@ the body is rewritten with Claude Code semantics: `$ARGUMENTS` (full string),
 `arguments` mapped by position, backslash-escape for literal `$`, and the trailing
 `ARGUMENTS: <value>` line appended when arguments are supplied but no placeholder
 exists. No other substitution happens in v1 — in particular no `${…}` environment or
-plugin-root expansion (phase 2, alongside `${AGENKITTY_PLUGIN_ROOT}`).
+plugin-root expansion (phase 2, alongside `${SNOUT_PLUGIN_ROOT}`).
 
 ## Discovery
 
 Roots are an **ordered list**; earlier roots win name collisions (the shadowed skill is
 kept in the catalog as `shadowed_by` and reported, not silently dropped). Defaults for
-the agenkitty runtime, relative to project root:
+the Snout runtime, relative to project root:
 
 1. `.agents/skills/` — the vendor-neutral standard path (primary; what we recommend
    authors use)
@@ -193,7 +193,7 @@ cheap change detection. Filesystem watching is a non-goal in v1.
 ## Library mode — API sketch
 
 ```rust
-// agenkitty-skills — no tokio, no runtime deps. Sync fs; callers wrap as needed.
+// snout-skills — no tokio, no runtime deps. Sync fs; callers wrap as needed.
 pub struct SkillLoader { /* roots: Vec<PathBuf>, limits: SkillLimits */ }
 
 impl SkillLoader {
@@ -245,7 +245,7 @@ Design notes:
 
 ## Binary execution mode — CLI contract
 
-`agenkitty skills <command>` (post-merge revision; originally a standalone
+`snout skills <command>` (post-merge revision; originally a standalone
 binary). Subcommands:
 
 | Command | Behavior |
@@ -257,7 +257,7 @@ binary). Subcommands:
 
 Contract:
 
-- `--json` output is a versioned envelope: `{"schema":"agenkitty-skills/v1", ...}` —
+- `--json` output is a versioned envelope: `{"schema":"snout-skills/v1", ...}` —
   additive evolution only within v1.
 - Exit codes: `0` success, `1` validation errors present (validate) / skill not found
   (inspect), `2` usage error. `list`/`index` exit 0 even with per-skill diagnostics
@@ -266,11 +266,11 @@ Contract:
   The binary is a pure function over what you point it at (no config-file magic — the
   runtime owns config resolution).
 
-## Runtime integration (`agenkitty`)
+## Runtime integration (`snout-cli`)
 
 ### The `skill.*` tool family
 
-New family at `crates/agenkitty/src/tools/skills/`, following the memory-family
+New family at `crates/snout-cli/src/tools/skills/`, following the memory-family
 template exactly: private `mod` decls + explicit `pub use` block in `mod.rs`;
 `common.rs` holding `SkillRuntime`, `CurrentSkillContext`, and the context-token
 plumbing; one file per tool; `registry.rs` with `register_skill_tools(builder,
@@ -305,7 +305,7 @@ and a listing tool would just duplicate it as a token sink.
   double-check discipline: validate-relative → join + canonicalize → ensure-inside-root
   → re-check resolved path (symlink-escape defense), plus secret-path rejection
   (`.env*`, key material, etc. — same denylist as `fs.*`). Reuses the `pub(crate)`
-  helpers in `tools/fs/common.rs` directly since the family lives in `agenkitty`.
+  helpers in `tools/fs/common.rs` directly since the family lives in `snout-cli`.
 - Byte-bounded, paged like `fs.read`.
 
 `scripts/` execution is **not** a skill-family capability: a skill body that says "run
@@ -339,7 +339,7 @@ not reach into `AgentConfig` behind the host's back.
 ```mermaid
 sequenceDiagram
     participant H as Host (session start)
-    participant L as agenkitty-skills
+    participant L as snout-skills
     participant M as Model
     participant F as skill.* family
     participant P as Policy gate (F1)
@@ -402,7 +402,7 @@ Numbered requirements, in the family README style:
   denylist. A `references/creds.md → ~/.aws/credentials` symlink reads as a refusal,
   not a file.
 - **S4 — Safe-by-construction outputs.** Sanitization and bounding live in
-  `agenkitty-skills` itself, so no consumer can accidentally obtain the raw form
+  `snout-skills` itself, so no consumer can accidentally obtain the raw form
   through a convenience path. (`raw` frontmatter is the deliberate exception: typed
   YAML values for tooling, never rendered into prompts by the framework.)
 - **S5 — `allowed-tools` never widens.** A skill's `allowed-tools` is resolved via
@@ -437,13 +437,13 @@ entry_byte_cap = 1536                         # per-skill desc(+when_to_use) cap
 body_byte_limit = 65536                       # L2 cap, truncation flagged
 ```
 
-`SkillsConfigSection` in `agenkitty-core::config` with `#[serde(default,
+`SkillsConfigSection` in `snout-agent::config` with `#[serde(default,
 deny_unknown_fields)]`, matching `AgentConfigSection`. Absolute paths allowed in
 `roots` for app-managed directories.
 
 ## Non-goals (v1)
 
-- Marketplace client, plugin manifests, `AKPKG`, git resolvers, `${AGENKITTY_PLUGIN_ROOT}` —
+- Marketplace client, plugin manifests, `AKPKG`, git resolvers, `${SNOUT_PLUGIN_ROOT}` —
   phase 2, on the uncommitted plugin-package draft's territory.
 - Hook dispatch, output styles, slash-command UX — app/product territory.
 - Filesystem watching / live reload — `refresh()` + digests are the v1 seam.
@@ -452,7 +452,7 @@ deny_unknown_fields)]`, matching `AgentConfigSection`. Absolute paths allowed in
 
 ## Test plan
 
-**Conformance fixtures** (`agenkitty-skills/tests/fixtures/`): valid minimal; every
+**Conformance fixtures** (`snout-skills/tests/fixtures/`): valid minimal; every
 `name` rule violation (case, hyphens, length, dir mismatch); description bounds;
 non-string `metadata` downgrade; `allowed-tools` in all three accepted shapes; unknown
 fields preserved through `inspect --json`; every Claude extension field parsed to its
@@ -461,12 +461,12 @@ attempt (S3); ANSI/control chars in description (S2); secret-looking frontmatter
 redacted (S2); index budget whole-line truncation + omission line; argument
 substitution incl. quoting and `\$` escapes.
 
-**Interop (T-int):** run `skills-ref validate` and `agenkitty-skills validate` over the
+**Interop (T-int):** run `skills-ref validate` and `snout-skills validate` over the
 fixture corpus and over two real corpora — this repo's vendored `.claude/skills/` and a
 checkout of `anthropics/skills` — and assert accept/reject agreement on standard-field
 rules. Divergences are spec bugs.
 
-**Runtime integration** (`crates/agenkitty`): registry tests per family convention (ids
+**Runtime integration** (`crates/snout-cli`): registry tests per family convention (ids
 namespaced + unique, `skill.*` non-side-effecting, `is_known_tool_id` accepts them);
 `skill.use` on an out-of-view / `disable-model-invocation` skill fails with
 `tool_policy`; `skill.read` before activation fails; confinement + secret-path
@@ -478,7 +478,7 @@ exit-code matrix.
 
 **Acceptance:** a Claude-Code-authored skill directory dropped into `.agents/skills/`
 (a) validates identically under both validators, (b) appears in the injected index,
-(c) round-trips L1→L2→L3 in a live `agenkitty` session with all S-requirements
+(c) round-trips L1→L2→L3 in a live `snout-cli` session with all S-requirements
 enforced, and (d) is fully inspectable via the binary with no runtime built.
 
 ## Open questions (for evaluation)
@@ -494,18 +494,18 @@ enforced, and (d) is fully inspectable via the binary with no runtime built.
 - **Q4 — S5 strength.** Should `allowed-tools` pre-approval hints be honored by the
   built-in `TtyApprover` in v1, or surfaced-only until there's marketplace provenance?
   Draft says surfaced-only is safer to ship first.
-- **Q5 — Index placement for typed agents.** Framework-injected for the agenkitty CLI
+- **Q5 — Index placement for typed agents.** Framework-injected for the Snout CLI
   runtime but host-composed for `AiAgentBuilder` users (current draft) — acceptable
   asymmetry, or should `pocopine-agenkit` grow a first-class prompt-parts seam first?
 
 ## Phasing
 
-1. **P1** — `agenkitty-skills` crate: loader, validation, index, bodies/resources,
+1. **P1** — `snout-skills` crate: loader, validation, index, bodies/resources,
    digests, CLI + JSON. (Fully evaluable standalone via the binary.)
-2. **P2** — `agenkitty-core` config section; runtime family (`skill.use`, `skill.read`),
+2. **P2** — `snout-agent` config section; runtime family (`skill.use`, `skill.read`),
    specs, admission wiring, prompt part.
 3. **P3** — `SkillRuntime::fork` + subagent view narrowing; app handoff notes
    (prefs pane data source = library mode; composer skills menu = host-invocation
    path).
 4. **P4** *(separate RFC/landing)* — marketplace resolver + pinning on the digest
-   field; `${AGENKITTY_PLUGIN_ROOT}`; hook story if ever.
+   field; `${SNOUT_PLUGIN_ROOT}`; hook story if ever.

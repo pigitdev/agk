@@ -1,10 +1,10 @@
 # RFC-123: goals and plans — one goal, carried by a plan when it is big
 
 **Status:** Built, G1 to G4.
-**Crates:** `agenkitty` (goal owner, the plan's goal check, `goal.plan`, `plan.write`, planning mode), `agenkitty-core` (plan front matter), `agk-tui` (status line, transcript, planning card)
+**Crates:** `snout-cli` (goal owner, the plan's goal check, `goal.plan`, `plan.write`, planning mode), `snout-agent` (plan front matter), `snout-tui` (status line, transcript, planning card)
 **Design:** Paper file "Agk Cli", boards 20 Goal (steps A and B) and 21 Planning
 **Amends:** RFC-122 (see "Changes to RFC-122")
-**Relates to:** `/goal` (`crates/agk-tui/src/app/goal.rs`, `crates/agenkitty/src/supervisor/goal.rs`), the plan runner (`crates/agenkitty/src/plan/run`)
+**Relates to:** `/goal` (`crates/snout-tui/src/app/goal.rs`, `crates/snout-cli/src/supervisor/goal.rs`), the plan runner (`crates/snout-cli/src/plan/run`)
 
 ## Summary
 
@@ -21,7 +21,7 @@ waits on what, how each level is checked, and which rules keep them consistent.
 
 User decisions, 2026-12-14:
 
-- **One goal per session.** Several goals at once, and agk placing each one
+- **One goal per session.** Several goals at once, and Snout placing each one
   (joins a plan, here, beside, after), are dropped. Board 20 steps C to E
   are withdrawn.
 - **Big goals flow through plans.** A goal that needs more than one agent
@@ -107,7 +107,7 @@ or stuck.
   mode lamp reads PLANNING. The agent reads the code and drafts. Tools that
   change files or run commands are off.
 - **The draft:** the agent writes the draft with one tool, `plan.write`. It
-  is the only write planning allows. agk validates each draft as it validates
+  is the only write planning allows. Snout validates each draft as it validates
   a plan today, and saves it as the plan file in state `planning` from the
   first revision, so a draft survives a restart.
 - **The card:** the draft shows as a card in the conversation. It holds the
@@ -161,11 +161,11 @@ The same checker serves both levels. It reads different evidence at each.
 - **The session** waits on nothing. While a plan carries the goal, the
   conversation is free.
 - **Another goal** waits for the current one. `/goal ‹condition›` replaces a
-  goal held here. While a plan carries the goal, agk refuses with "◎ The goal
+  goal held here. While a plan carries the goal, Snout refuses with "◎ The goal
   is on a plan · /goal clear stops it first".
 - **Across sessions:** each session has its own goal. Plans from different
   sessions are independent. They may run at the same time, each within its
-  own `at_once`, and agk never merges their branches into each other.
+  own `at_once`, and Snout never merges their branches into each other.
 
 ## Coherence rules
 
@@ -196,7 +196,7 @@ The same checker serves both levels. It reads different evidence at each.
 9. **The work carries over.** A goal handed from the session to a plan keeps
    the session's work, through a commit or a snapshot, as flow 2 says.
 10. **The person sets the limits.** A plan starts on its own only within
-    limits the person set. agk never raises a limit to keep a goal going.
+    limits the person set. Snout never raises a limit to keep a goal going.
 11. **Planning writes only the draft.** In planning mode, `plan.write` is the
     only change the session can make.
 12. **No caps.** The loop "goal not met, replan" has no count. It ends when
@@ -255,23 +255,23 @@ The rules for these defaults:
 
 - **Unset fields** mean the plan waits for Start, with the coordinator's
   proposal shown.
-- **No limit of agk's own:** as in RFC-122, agk adds none. To let plans
+- **No limit of Snout's own:** as in RFC-122, Snout adds none. To let plans
   start on their own with no budget, set `budget = "none"`.
 
 ## Engine and API
 
 - **Harnesses:** the goal owner, the plan's goal check and planning live in
-  `agenkitty`, not the TUI, so another host can use them with its own
+  `snout-cli`, not the TUI, so another host can use them with its own
   harnesses. The plan's goal check and drafting run as read-only turns
-  through `AgentHarness`, which moves drafting off agk's runner as already
+  through `AgentHarness`, which moves drafting off Snout's runner as already
   planned.
-- **ACP:** the session goal meta (`_agk/session/goal`) gains `owner`,
+- **ACP:** the session goal meta (`_snout/session/goal`) gains `owner`,
   `{ "session" }` or `{ "plan": "<slug>" }`. Planning adds
-  `_agk/plan/planning` (on, off, and the current draft) and `_agk/plan/start`.
+  `_snout/plan/planning` (on, off, and the current draft) and `_snout/plan/start`.
 - **Tools:**
   - `goal.plan(reason)` is offered only while the session holds a goal here;
   - `plan.write(plan, script)` is offered only in planning mode.
-  - agk validates both before anything changes.
+  - Snout validates both before anything changes.
 
 ## Changes to RFC-122
 
@@ -292,7 +292,7 @@ The rules for these defaults:
 | # | Ships | Done when |
 | - | ----- | --------- |
 | G1 | The plan's goal check, done only when met, the replan on "goal not met", `session:` | A plan with the mock provider whose goal isn't met after its last group gets a new group, then ends done with the goal met. |
-| G2 | Goal owner in agk and the TUI: status line, transcript, `/goal` refusing and clearing, stop clears | Stopping a plan clears its session's goal, and `/goal clear` stops the plan, in a TUI test. |
+| G2 | Goal owner in Snout and the TUI: status line, transcript, `/goal` refusing and clearing, stop clears | Stopping a plan clears its session's goal, and `/goal clear` stops the plan, in a TUI test. |
 | G3 | Planning mode: the read-only gate, `plan.write`, the card and revisions, `/start`, one-task plans here | `/plan` drafts and revises in a session with the mock provider; Start runs a one-task plan here and a three-task plan with agents. |
 | G4 | `goal.plan`, the hand-off by commit or snapshot, `[plan]` defaults and starting on its own | A goal held here becomes a plan that branches from the session's commit, and starts on its own within the defaults. |
 

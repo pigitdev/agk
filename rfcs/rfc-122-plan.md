@@ -2,10 +2,10 @@
 
 **Status:** Built, except long-lived work on a machine (`use = "run"`)
 **Amended by:** RFC-123 (one goal per session, carried by a plan when it is big; `/plan` drafts in the session; a plan is done when its goal is met)
-**Crates:** `agk-tui` (side pane, `/plan`, `/machines`), `agenkitty` (plan runner, the coordinator's turns, machine checks), `agk` (child threads, a script runtime), `agenkitty-core` (plan and machine config types)
+**Crates:** `snout-tui` (side pane, `/plan`, `/machines`), `snout-cli` (plan runner, the coordinator's turns, machine checks), `snout` (child threads, a script runtime), `snout-agent` (plan and machine config types)
 **Design:** Paper file "Agk Cli", boards 14 Plans and 15 Machines
 **Skill:** `.agents/skills/plan/SKILL.md` (how the coordinator drafts and runs a plan)
-**Relates to:** RFC-121 (skills), the code-mode cell (`crates/agk/src/server/code_mode.rs`), agent threads (`crates/agk/src/server/thread.rs`)
+**Relates to:** RFC-121 (skills), the code-mode cell (`crates/snout/src/server/code_mode.rs`), agent threads (`crates/snout/src/server/thread.rs`)
 
 ## Summary
 
@@ -13,7 +13,7 @@
 groups that take turns, a model and effort for each task, the machine each task
 runs on, and the checks that must pass between groups. The plan opens in a side
 pane beside the conversation and nothing runs until the user starts it. While it
-runs, agk follows the plan's script in order. The coordinator steps in only to
+runs, Snout follows the plan's script in order. The coordinator steps in only to
 answer questions, change a task that keeps failing, rewrite the tasks left when
 that fails too, or move a task. `/plan` alone lists every
 plan in the repository. `/machines` lists the computers, reached over SSH, that
@@ -42,7 +42,7 @@ script. Both live in the repository under `.agenkitty/plans/`.
   is shown, never started, until the user starts it.
 - Scheduling across users or a shared queue of machines.
 - Hard-coded caps. Every limit in a plan is a setting the user chooses (see
-  Limits). agk adds no timeout, size or count limit of its own.
+  Limits). Snout adds no timeout, size or count limit of its own.
 
 ## User surface
 
@@ -102,7 +102,7 @@ Keys:
 
 `d` pressed twice deletes the chosen plan, unless it is running: its files,
 its worktrees, and the plan's branches whose commits are all on another
-branch. A branch with work of its own stays, and agk says which.
+branch. A branch with work of its own stays, and Snout says which.
 
 Plans that need the user come first. `n` or the **+ New plan** row at the top
 starts a new one.
@@ -204,7 +204,7 @@ Rules:
   this when drafting, from the files each brief names.
 - **No owners:** no task line names an agent or a model. Those live in the script.
 - **Progress:** each note starts with one of `Started`, `Taken`, `Learned`,
-  `Asked`, `Moved`, `Failed` or `Done`. agk appends these; the user may add their own.
+  `Asked`, `Moved`, `Failed` or `Done`. Snout appends these; the user may add their own.
 - **Parsing:** the file is parsed strictly. A file that doesn't parse is shown with
   the error and the line, and cannot be started.
 
@@ -221,7 +221,7 @@ await group("A", [
   task(1, "glm-5.4", "low"),                         // reading: here
   task(2, "glm-5.4", "low"),
 ])
-await check("cargo test -p agk-tui")
+await check("cargo test -p snout-tui")
 
 await group("B", [
   task(3, "glm-5.4", "medium", { on: "build-box" }), // builds the workspace
@@ -242,7 +242,7 @@ await group("C", [task(6, "glm-5.4", "low")])
 | `group(name, tasks)` | Starts the tasks, never more than `at_once` agents in all, and resolves when each is taken or dropped. |
 | `check(command, { on })` | Runs a command in the plan's worktree on a machine. A non-zero exit fails the check. |
 
-### Before the start, agk validates the script
+### Before the start, Snout validates the script
 
 - Every task in the plan appears exactly once, in a group whose name matches
   its heading.
@@ -269,7 +269,7 @@ A script that fails validation is shown with the reason and cannot be started.
   finished tasks are not run again.
 - **Silent models:** `[agent] model_silence_seconds` fails a model request
   that has sent nothing for that long, so a provider that never answers
-  doesn't hold a task. Unset, AGK waits as long as the model takes. The failed
+  doesn't hold a task. Unset, Snout waits as long as the model takes. The failed
   task goes to the coordinator like any other.
 - **Stopping:** stopping ends the run at once. Agents stop where they are,
   their worktrees stay, and resuming carries the plan on from its log.
@@ -322,14 +322,14 @@ A task or check goes to another machine only when all of these hold:
 The coordinator names the machine in the script, where the work asks for one:
 builds and tests go there, while reading and judgement stay here, because
 copying files costs more than it saves. When the named machine can't take the
-work, agk looks at the others in the order `machines` lists them, this computer
+work, Snout looks at the others in the order `machines` lists them, this computer
 first when it is among them.
 
 The reason goes in the script comment.
 
 ### While a plan runs
 
-agk asks the coordinator one thing at a time, each in a read-only turn that
+Snout asks the coordinator one thing at a time, each in a read-only turn that
 ends with a JSON answer. It has no shell and cannot write files. Any harness
 that runs a turn can do this, so there are no tools to offer it.
 
@@ -367,14 +367,14 @@ it is told.
 
 ## Execution
 
-- **Branch:** at the start, agk creates `plan/<slug>` from the current `HEAD` and
+- **Branch:** at the start, Snout creates `plan/<slug>` from the current `HEAD` and
   records `base`. The user's working tree is never touched.
 - **Tasks:** each task runs as a child agent thread in its own worktree on branch
   `plan/<slug>.t<n>`. Git can't hold a branch `plan/<slug>` and branches under
   `plan/<slug>/` at once.
 - **Worker tools:** a worker uses the tools of the user's permission profile, with
   the worktree as its root.
-- **Taking a group:** when every task in a group is done, agk merges their
+- **Taking a group:** when every task in a group is done, Snout merges their
   branches into `plan/<slug>`, runs the checks after the group, and commits as
   "Group B: <titles>". The group is then taken.
 - **Merge conflicts:** on a conflict, the coordinator re-briefs one task to rebase.
@@ -392,11 +392,11 @@ it is told.
 - **Recovery:** a second failure, a block, or an agent that couldn't start,
   such as one on a model the account doesn't offer, goes to the coordinator
   in a read-only turn. It answers `retry` with a new brief, model and effort,
-  which agk checks against the limits and the models the account offers; the
+  which Snout checks against the limits and the models the account offers; the
   task starts again from a fresh thread, and a progress note records why. It
   can answer `replan` or `ask` instead.
 - **Replanning:** when a changed task fails, or the coordinator calls for it,
-  the coordinator rewrites the tasks left once the running agents end. agk
+  the coordinator rewrites the tasks left once the running agents end. Snout
   checks the new plan as it checks a draft, and refuses one that moves a
   taken task or reuses a task number. It writes both files at once, keeps
   the plan trusted, and starts every unfinished task again from nothing.
@@ -407,7 +407,7 @@ it is told.
 - **Failed checks:** a plan-wide check asks the person to retry, skip or stop.
   It starts no worker on the plan branch. A failed task eval goes back to the
   worker that did the task (RFC-124).
-- **The end:** when the last group is taken the plan is done. agk pushes nothing.
+- **The end:** when the last group is taken the plan is done. Snout pushes nothing.
 
 ## Machines
 
@@ -420,15 +420,15 @@ repository: `<config>/machines.toml`.
 [[machine]]
 name = "build-box"
 host = "build-box"          # an ~/.ssh/config alias, or user@host[:port]
-folder = "~/agk-work"       # each plan works in its own copy under here
+folder = "~/snout-work"     # each plan works in its own copy under here
 use = "build"               # build | run | both
 when = "idle"               # always | idle | on-battery
 ```
 
 - **This computer:** always present as `here`. It cannot be removed, and plans,
   merges and commits always happen on it.
-- **`idle`:** no other agk plan has a command running on the machine, and its
-  one-minute load average is below its core count. Both numbers come from the machine; agk
+- **`idle`:** no other Snout plan has a command running on the machine, and its
+  one-minute load average is below its core count. Both numbers come from the machine; Snout
   picks no threshold.
 - **`on-battery`:** this computer is running on battery. Linux reads it from
   `/sys/class/power_supply`, macOS from `pmset`.
@@ -440,7 +440,7 @@ when = "idle"               # always | idle | on-battery
 - **Host:** the field completes from `~/.ssh/config`.
 - **The check:** one read-only SSH connection runs a fixed script that reports:
   - `uname -sr`, `nproc`, memory, free disk under `folder`, and the load average;
-  - `command -v` for the tools agk knows, plus `git`, `rsync` and `sh`;
+  - `command -v` for the tools Snout knows, plus `git`, `rsync` and `sh`;
   - whether `git ls-remote` reaches the plan's remote, read-only.
 
   It changes nothing on the machine.
@@ -453,16 +453,16 @@ when = "idle"               # always | idle | on-battery
 
 ### SSH
 
-- **Flags:** agk runs the system `ssh` with `-o BatchMode=yes`,
+- **Flags:** Snout runs the system `ssh` with `-o BatchMode=yes`,
   `-o StrictHostKeyChecking=yes`, `-o ForwardAgent=no`, and no `SendEnv`.
-- **Host keys:** a host whose key is not in `known_hosts` stops the add; agk never
+- **Host keys:** a host whose key is not in `known_hosts` stops the add; Snout never
   accepts a new host key for the user.
-- **Keys:** agk stores no SSH keys and no passwords. It uses the user's SSH config
+- **Keys:** Snout stores no SSH keys and no passwords. It uses the user's SSH config
   and agent.
 - **Environment:** remote commands run under `env -i` with an explicit `PATH`,
   `HOME` and `LANG` read from the machine's login shell. Nothing from this
   computer's environment is forwarded.
-- **Timeouts:** agk sets none. A connection that fails, under the user's own SSH
+- **Timeouts:** Snout sets none. A connection that fails, under the user's own SSH
   settings, marks the machine offline.
 
 ### Building on a machine
@@ -470,23 +470,23 @@ when = "idle"               # always | idle | on-battery
 - **What runs there:** a task's worker stays here, and reads and edits its
   worktree here. It gets one more tool, `machine.run`, for a command on the
   machine. A check on a machine is one such command.
-- **Sending:** before each command agk commits the worktree as it stands, with
+- **Sending:** before each command Snout commits the worktree as it stands, with
   no history, and pushes that commit over SSH into
   `<folder>/<slug>-<session hash>/`, where the command's own copy checks it out.
   Git finds what changed, deletions among it, which `rsync --files-from` would
-  miss. Files Git ignores, such as `.env`, stay here, and so do agk's own files.
+  miss. Files Git ignores, such as `.env`, stay here, and so do Snout's own files.
 - **Build cache:** what a build leaves in an ignored folder stays for the task's
   next command. `$PLAN_CACHE` is a folder every task of the plan shares.
-- **Bringing it back:** agk commits what the command left, fetches that commit,
+- **Bringing it back:** Snout commits what the command left, fetches that commit,
   and applies the difference to the worktree here. The change goes in whole or
-  not at all, and never writes agk's own files or outside the worktree. What a
+  not at all, and never writes Snout's own files or outside the worktree. What a
   check changes stays there.
-- **No Git credentials:** both transfers run over agk's own SSH connection, so
+- **No Git credentials:** both transfers run over Snout's own SSH connection, so
   the machine reaches no remote.
 - **Stopping:** each command has a process group of its own. When the
   connection closes, the group ends, whatever it left running.
 - **Cleaning up:** when the plan is done or deleted, its folder goes from each
-  machine it used. agk removes only a folder it marked as its own.
+  machine it used. Snout removes only a folder it marked as its own.
 - **Commits:** they happen here, like every other task's.
 - **Running on a machine** (`use = "run"`): long-lived work starts there and
   keeps running. Examples are a preview server or a GPU job. The plan records
@@ -504,7 +504,7 @@ when = "idle"               # always | idle | on-battery
 - **Machine failures:** a task on a machine that stops answering fails, and its
   one retry goes to another allowed machine, at the same effort. The next
   failure goes the way of any other. A lost machine gets no more of that task.
-- **Moves:** when a machine can't take a task as it starts, agk moves the task
+- **Moves:** when a machine can't take a task as it starts, Snout moves the task
   itself. The Run view says why, and so does the plan's progress. `w` has the
   task wait for its machine instead: it takes none of the plan's `at_once`
   while it waits, and starts there once the machine's rule holds. `w` again
@@ -537,7 +537,7 @@ Defaults:
   without one, or stop the plan. The choice is written to the plan file. When
   a model has no known price the budget can't be kept, and the card says so.
   Drafting the plan is the session's cost, not the run's.
-- **Nothing hidden:** agk adds no timeout, size, retry-count or concurrency limit
+- **Nothing hidden:** Snout adds no timeout, size, retry-count or concurrency limit
   of its own. The built-in rule is "retry once, then the coordinator changes the
   task, then it replans, then ask". It is a behaviour, not a cap, and the skill
   states it. Each step that asks the coordinator again stops when its answer
@@ -545,7 +545,7 @@ Defaults:
 
 ## Security
 
-- **Credentials:** any credential agk handles stays in `SecretString`. None is
+- **Credentials:** any credential Snout handles stays in `SecretString`. None is
   copied to a machine, and none appears in a plan, a log, a progress note or a
   tool result.
 - **Input is fallible:** a plan file, a script, a machine's check output and a
@@ -565,7 +565,7 @@ Defaults:
 | - | ----- | --------- |
 | P1 | Plan file format, `/plan <prompt>` drafting, side pane with the Doc view, `/plan` list | A prompt produces a valid plan file and script; the pane follows the width rules; nothing runs. |
 | P2 | Script validation and runner, worktrees, the Run view, checks, retry once | A local three-group plan runs to done on a test repository with the mock provider. |
-| P3 | Question routing, the coordinator's run-time tools, progress notes, resume after restart | Killing agk mid-plan and starting it again resumes without rerunning finished tasks. |
+| P3 | Question routing, the coordinator's run-time tools, progress notes, resume after restart | Killing Snout mid-plan and starting it again resumes without rerunning finished tasks. |
 | P4 | `/machines`, the check, building and running on a machine, moves | A plan builds on a test SSH host (a local `sshd` fixture) and its diffs come back. |
 | P5 | Narrow terminals, reduced motion, docs | The guide covers `/plan` and `/machines`; the TUI tests cover the width rules. |
 

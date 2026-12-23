@@ -1,13 +1,13 @@
 # RFC-130: recipes and tests
 
 **Status:** Built, R1 to R3. `[ship]` is read here and used by RFC-131.
-**Crates:** `agenkitty-core` (`src/recipes/`), `agenkitty` (`src/recipes/`, the `test` tool), `agk-tui` (`/recipes`, `/test`)
+**Crates:** `snout-agent` (`src/recipes/`), `snout-cli` (`src/recipes/`, the `test` tool), `snout-tui` (`/recipes`, `/test`)
 **Boards:** 18 Recipes and 17 Test, in the Paper file "Agk Cli"
 
 ## Summary
 
 A repository says how it tests and ships itself in `.agenkitty/recipes.toml`,
-committed like a justfile. People and agents write it; agk only reads it. The
+committed like a justfile. People and agents write it; Snout only reads it. The
 agent gets one tool, `test`, which runs the commands that cover what changed.
 `/recipes` shows the file, and `/test` asks for a test run.
 
@@ -19,8 +19,8 @@ default = ["just test"]          # for files no scope covers, and for `all`
 
 [[test.scope]]
 name  = "tui"
-paths = ["crates/agk-tui/**"]    # globs from the repository's root
-run   = ["cargo nextest run -p agk-tui"]
+paths = ["crates/snout-tui/**"]    # globs from the repository's root
+run   = ["cargo nextest run -p snout-tui"]
 
 [[test.scope]]
 name = "site"
@@ -32,7 +32,7 @@ before = ["just check"]          # RFC-131
 pr     = "draft"                 # or "ready", or "none"
 ```
 
-A key agk doesn't know, a scope with no command, two scopes with one name, and
+A key Snout doesn't know, a scope with no command, two scopes with one name, and
 a `dir` outside the repository are mistakes. Each is one line with its line
 number. While the file has a mistake nothing in it runs. Board 18 has the last
 good file keep working; running commands the file no longer says was judged
@@ -48,7 +48,7 @@ worse than stopping.
 
 - Commands run one after another with `/bin/sh -c`, in the sandbox the
   session's other commands get, for as long as they take. They get none of
-  agk's environment.
+  Snout's environment.
 - A failure skips the rest of its scope. The other scopes still run.
 - The result has each command's outcome, ending, time, output and, for common
   runners, how many tests passed and failed.
@@ -66,7 +66,7 @@ Every other command still goes through the shell tool.
 
 - **Changing it always asks**, in Auto and in a project whose policy allows
   writes. There is no Always.
-- **Trust goes by content.** agk keeps a hash of each repository's recipes in
+- **Trust goes by content.** Snout keeps a hash of each repository's recipes in
   the user's own data folder, outside every repository. The person trusts them
   by allowing the edit, by saving the file with `e`, or by allowing a `test`
   call that asked.

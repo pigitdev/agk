@@ -1,16 +1,16 @@
 # RFC-131: ship
 
 **Status:** Built.
-**Crates:** `agenkitty-core` (`src/ship/`), `agenkitty` (`src/shipping/`, the `ship` tool, `src/acp/ships.rs`), `agk-tui` (`/ship`)
+**Crates:** `snout-agent` (`src/ship/`), `snout-cli` (`src/shipping/`, the `ship` tool, `src/acp/ships.rs`), `snout-tui` (`/ship`)
 **Board:** 16 Ship, in the Paper file "Agk Cli"
 
 ## Summary
 
 `/ship` takes the conversation's work to its merge. The agent commits it with
-the `ship` tool, and pushes it once the person says so. From then on agk
+the `ship` tool, and pushes it once the person says so. From then on Snout
 watches: a second reader reviews the change, real bugs are fixed, failing
 checks and reviewers are answered, and the base branch is merged in when it
-moves. The watch ends when somebody merges or closes the pull request. agk
+moves. The watch ends when somebody merges or closes the pull request. Snout
 never merges it.
 
 ## The `ship` tool
@@ -39,7 +39,7 @@ says: `draft`, `ready` or `none`.
 - What the person allowed is sealed: another commit, remote or git setting
   makes it another push, which asks again.
 - It never pushes the base branch and never forces.
-- The pull request goes through the person's own `gh`. agk keeps no token.
+- The pull request goes through the person's own `gh`. Snout keeps no token.
   Without `gh`, or off GitHub, the branch is pushed and the result says why
   there is no pull request.
 
@@ -54,7 +54,7 @@ tool profile, in a checkout of its own. Its agents don't get the `ship` tool.
 2. **Findings.** A worker checks each finding, and fixes it or says why it
    isn't real. The person can send one back with a reply.
 3. **Checks.** A failed check's log is read, and the cause is fixed. One that
-   looks flaky runs once more. When a fix didn't help, agk asks.
+   looks flaky runs once more. When a fix didn't help, Snout asks.
 4. **Comments.** Those of people who can change the repository are acted on or
    answered. Anyone else's are shown and left alone. What only the person can
    answer becomes a question with suggested replies, or they answer it
@@ -79,8 +79,8 @@ A ship is one JSON file in the user's data folder,
 `.agenkitty/ships/`; there, a repository could bring a ship of its own along,
 with a permission to push nobody gave.
 
-A ship at work when agk stops goes on with the next session in its workspace.
-A lock keeps two agks from working on one. A step that can't go on leaves the
+A ship at work when Snout stops goes on with the next session in its workspace.
+A lock keeps two Snouts from working on one. A step that can't go on leaves the
 ship failed with the reason, and `p` carries it on.
 
 ## Settings
@@ -96,19 +96,19 @@ limit       = "7d"                          # unset: until merged or closed
 
 ## ACP
 
-A finished call of `ship` carries a `ShipReport` in `_meta["_agk/shipReport"]`.
-`_agk/ship/status` sends a whole `ShipStatus` on every change. The person's
+A finished call of `ship` carries a `ShipReport` in `_meta["_snout/shipReport"]`.
+`_snout/ship/status` sends a whole `ShipStatus` on every change. The person's
 steps are requests with `sessionId` and `id`:
 
 | Request | Also takes | Does |
 | --- | --- | --- |
-| `_agk/ship/answer` | `card`, `choice` from 1 | answers a question |
-| `_agk/ship/pause` | | pauses it, or carries it on |
-| `_agk/ship/stop` | | ends the watch; the branch and pull request stay |
-| `_agk/ship/reply` | `finding`, `words` | sends a finding back |
-| `_agk/ship/edit` | `title`, `body` | changes the pull request's words |
-| `_agk/ship/diff` | | returns `diff` against the base |
-| `_agk/ship/back` | | switches the checkout to the base branch, up to date |
+| `_snout/ship/answer` | `card`, `choice` from 1 | answers a question |
+| `_snout/ship/pause` | | pauses it, or carries it on |
+| `_snout/ship/stop` | | ends the watch; the branch and pull request stay |
+| `_snout/ship/reply` | `finding`, `words` | sends a finding back |
+| `_snout/ship/edit` | `title`, `body` | changes the pull request's words |
+| `_snout/ship/diff` | | returns `diff` against the base |
+| `_snout/ship/back` | | switches the checkout to the base branch, up to date |
 
 A question to the person waits for as long as they take. That holds for every
 approval since this RFC; they used to be refused after two minutes.

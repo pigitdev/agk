@@ -1,7 +1,7 @@
 # RFC-127: when a try stops, and what counts as checked
 
 **Status:** Proposed.
-**Crate:** `agenkitty-run` (`src/run/`, `src/evals/`)
+**Crate:** `snout-run` (`src/run/`, `src/evals/`)
 **Relates to:** RFC-123 (a task's goal), RFC-124 (evals on an exact commit),
 RFC-126 (the round before a push)
 
@@ -38,7 +38,7 @@ the next round. A landing then says how it was checked: **checked**,
 
 Codex's goal loop stops after three empty turns or three turns of failed
 commands, and Claude Code's after eight continuations without a tool
-call. Both judge the conversation. AGK has the evidence of a pinned
+call. Both judge the conversation. Snout has the evidence of a pinned
 commit, so its stops can use that evidence.
 
 ## What counts as checked
@@ -205,7 +205,7 @@ plus 15 minutes for the queue. A run refuses to start with an
 under a round's slow limit. The slow limit is the eval service's when it
 names one (`Evals::slow_limit`, a team's runner), else the checker's.
 
-The host chooses the limits; AGK hard-codes only their defaults. In
+The host chooses the limits; Snout hard-codes only their defaults. In
 PiGit the project sets `eval_wait`: `[assist] eval-wait` in its own
 `.pigit/settings.toml`, "Wait for an eval" on its page in Settings, in
 minutes from 20 to 240, read when a thread's run starts. A person's own

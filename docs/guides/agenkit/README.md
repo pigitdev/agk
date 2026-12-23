@@ -1,11 +1,11 @@
 ---
 title: "AI (Agenkit)"
-description: "Author principal-scoped flows, register tools, and expose client-safe streams with AGK."
+description: "Author principal-scoped flows, register tools, and expose client-safe streams with Snout."
 ---
 
 # Agenkit
 
-Agenkit is AGK's generative AI runtime. Configure providers and tools once,
+Agenkit is Snout's generative AI runtime. Configure providers and tools once,
 register typed flows, and call them from your CLI, worker, or request handler.
 The runtime traces provider calls, tool execution, and client-safe streams
 under the host-supplied caller identity.
@@ -31,26 +31,26 @@ See [Traceable flow design](./traceable-flows.md).
 
 ## Install & configure
 
-Add `agk` and the provider crate your application uses. For a sibling checkout:
+Add `snout` and the provider crate your application uses. For a sibling checkout:
 
 ```toml
 # Cargo.toml
 [dependencies]
-agk = { path = "../agk/crates/agk" }
+snout = { path = "../snout/crates/snout" }
 # Recommended provider — native Claude Messages API:
-agk-anthropic = { path = "../agk/crates/agk-anthropic" }
+snout-anthropic = { path = "../snout/crates/snout-anthropic" }
 # first-party Qwen / DashScope compatible-mode provider:
-# agk-qwen = { path = "../agk/crates/agk-qwen" }
+# snout-qwen = { path = "../snout/crates/snout-qwen" }
 # or the OpenAI-compatible provider (OpenAI, OpenRouter, Together, vLLM, …):
-# agk-oai = { path = "../agk/crates/agk-oai" }
+# snout-oai = { path = "../snout/crates/snout-oai" }
 ```
 
 Configure the runtime once (§D3). Credentials are read from the environment,
 server-side only — they never reach app code or the client bundle (§D10).
 
 ```rust
-use agk::prelude::*;
-use agk_anthropic::AnthropicProvider;
+use snout::prelude::*;
+use snout_anthropic::AnthropicProvider;
 
 fn agenkit() -> Agenkit {
     Agenkit::builder()
@@ -75,8 +75,8 @@ the fn (PascalCase). `#[ai_flow]` does the same for a flow body, generating a
 marker that carries the flow's id and typed input/output.
 
 ```rust
-use agk::prelude::*;
-use agk::{ai_flow, ai_tool};
+use snout::prelude::*;
+use snout::{ai_flow, ai_tool};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
@@ -140,12 +140,12 @@ Both builders accept `.principal(p)` to supply the caller identity explicitly.
 
 ## Exposing a flow through your host
 
-Authenticate the request in the host, then construct an AGK `Principal` from
+Authenticate the request in the host, then construct a Snout `Principal` from
 the verified identity. Pass it to the flow or use `with_principal` to scope a
 whole async operation. Convert internal errors before returning them to a client.
 
 ```rust
-use agk::server::{Agenkit, Principal, PublicFlowError};
+use snout::server::{Agenkit, Principal, PublicFlowError};
 
 async fn summarize_request(
     runtime: &Agenkit,
@@ -209,7 +209,7 @@ let answer: Answer = ctx.agent::<Researcher>().input(question).run().await?;
   fail-closed / budget rules a host applies on top.
 
 The canonical, compiles-on-every-commit example is
-`crates/agk/examples/summarize.rs`
-(`cargo run -p agk --example summarize`).
+`crates/snout/examples/summarize.rs`
+(`cargo run -p snout --example summarize`).
 
 See the [model registry guide](model-registry.md) for provider discovery, model capabilities, and usage pricing.

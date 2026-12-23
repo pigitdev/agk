@@ -1,0 +1,17 @@
+[package]
+name = "snout-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Wasm-safe Snout framework contracts: specs, events, policy, sandbox descriptions, and tool-use planning types."
+
+[dependencies]
+snout-core = { workspace = true }
+globset = { version = "0.4", default-features = false }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = "1"
+
+[lints]
+workspace = true

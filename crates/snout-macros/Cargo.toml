@@ -1,0 +1,21 @@
+[package]
+name = "snout-macros"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Attribute macros for declaring Snout tools and flows."
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = { workspace = true }
+quote = { workspace = true }
+syn = { workspace = true }
+
+[dev-dependencies]
+trybuild = "1"
+
+[lints]
+workspace = true

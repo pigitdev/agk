@@ -1,0 +1,32 @@
+[package]
+name = "snout-run"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "What a plan run needs from its host: a harness that runs agent turns and checks, and the workspaces its tasks work in and land from."
+
+[features]
+# MemoryWorkspaces and the checks every answer to Workspaces must pass.
+testing = []
+
+# Everything here runs agents, processes and Git, so on wasm32 the crate is
+# empty, as snout-cli is.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+snout-agent = { workspace = true }
+snout = { workspace = true }
+snout-core = { workspace = true }
+anyhow = "1"
+futures = "0.3"
+schemars = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = "3"
+tokio = { version = "1", features = ["process","time"] }
+tracing = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "test-util"] }
+
+[lints]
+workspace = true

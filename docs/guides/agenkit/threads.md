@@ -112,7 +112,7 @@ Both use the model's context window from the host's [live registry](model-regist
 
 ```rust
 use std::sync::Arc;
-use agk::server::{Model, ModelRegistry};
+use snout::server::{Model, ModelRegistry};
 
 let registry = Arc::new(ModelRegistry::default());
 registry.register(Model::new("ollama/qwen3-coder", 65_536, 8_192))?;
@@ -130,7 +130,7 @@ durability, back the same `SessionThreadStore` with a durable `SessionStore`:
 
 ```rust
 use std::sync::Arc;
-use agk::server::{SessionThreadStore, session::SqliteSessionStore};
+use snout::server::{SessionThreadStore, session::SqliteSessionStore};
 
 Agenkit::builder()
     .provider(provider)
@@ -163,7 +163,7 @@ share one blob):
 
 ```rust
 use std::sync::Arc;
-use agk::server::session::{
+use snout::server::session::{
     ExternalizingSessionStore, FsBlobStore, SqliteSessionStore,
 };
 

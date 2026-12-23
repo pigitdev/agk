@@ -20,239 +20,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "agenkitty"
-version = "0.2.0"
-dependencies = [
- "agenkitty-core",
- "agenkitty-run",
- "agenkitty-skills",
- "agk",
- "agk-anthropic",
- "agk-core",
- "agk-oai",
- "agk-primitives",
- "agk-qwen",
- "agk-tui",
- "anyhow",
- "chrono",
- "clap",
- "crossterm",
- "fast_html2md",
- "futures",
- "grep-matcher",
- "grep-regex",
- "grep-searcher",
- "hickory-resolver",
- "http",
- "ignore",
- "ipnet",
- "keyring",
- "landlock",
- "libc",
- "nix",
- "percent-encoding",
- "rand 0.8.8",
- "reqwest",
- "rmcp",
- "rquickjs",
- "rustix",
- "schemars",
- "seccompiler",
- "serde",
- "serde_json",
- "sse-stream",
- "tempfile",
- "tokio",
- "toml",
- "tracing",
- "tracing-test",
- "unicode-width",
- "url",
- "wiremock",
- "zeroize",
-]
-
-[[package]]
-name = "agenkitty-core"
-version = "0.2.0"
-dependencies = [
- "agk-core",
- "globset",
- "serde",
- "serde_json",
- "toml",
-]
-
-[[package]]
-name = "agenkitty-run"
-version = "0.2.0"
-dependencies = [
- "agenkitty-core",
- "agk",
- "agk-core",
- "anyhow",
- "futures",
- "schemars",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "agenkitty-skills"
-version = "0.2.0"
-dependencies = [
- "agenkitty-core",
- "agk-primitives",
- "serde",
- "serde_json",
- "serde_norway",
- "tempfile",
-]
-
-[[package]]
-name = "agk"
-version = "0.2.0"
-dependencies = [
- "agk-core",
- "agk-macros",
- "agk-primitives",
- "async-trait",
- "axum",
- "chrono",
- "futures",
- "getrandom 0.4.4",
- "reqwest",
- "rquickjs",
- "rusqlite",
- "schemars",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-stream",
- "toml",
- "tracing",
- "tracing-subscriber",
- "webpki-root-certs",
- "wiremock",
-]
-
-[[package]]
-name = "agk-anthropic"
-version = "0.2.0"
-dependencies = [
- "agk",
- "agk-core",
- "axum",
- "futures",
- "reqwest",
- "schemars",
- "serde",
- "serde_json",
- "tokio",
- "tokio-stream",
- "tracing",
- "tracing-subscriber",
- "wiremock",
-]
-
-[[package]]
-name = "agk-core"
-version = "0.2.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "agk-macros"
-version = "0.2.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
- "trybuild",
-]
-
-[[package]]
-name = "agk-oai"
-version = "0.2.0"
-dependencies = [
- "agk",
- "agk-core",
- "agk-primitives",
- "axum",
- "futures",
- "reqwest",
- "schemars",
- "serde",
- "serde_json",
- "tokio",
- "tokio-stream",
- "tracing-subscriber",
- "wiremock",
-]
-
-[[package]]
-name = "agk-primitives"
-version = "0.2.0"
-dependencies = [
- "base64 0.23.1",
- "hex",
- "percent-encoding",
- "sha2",
- "zeroize",
-]
-
-[[package]]
-name = "agk-qwen"
-version = "0.2.0"
-dependencies = [
- "agk",
- "agk-core",
- "agk-oai",
- "futures",
- "reqwest",
- "serde_json",
- "tokio",
- "wiremock",
-]
-
-[[package]]
-name = "agk-tui"
-version = "0.2.0"
-dependencies = [
- "agenkitty-core",
- "agk-core",
- "agk-primitives",
- "anyhow",
- "arboard",
- "chrono",
- "crossterm",
- "futures",
- "ignore",
- "latex-to-unicode",
- "pulldown-cmark",
- "ratatui",
- "serde",
- "serde_json",
- "shlex",
- "signal-hook 0.4.6",
- "similar",
- "syntect",
- "tempfile",
- "textwrap",
- "tokio",
- "unicode-segmentation",
- "unicode-width",
- "url",
- "zeroize",
-]
-
-[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3931,6 +3698,239 @@ name = "smallvec"
 version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+
+[[package]]
+name = "snout"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "futures",
+ "getrandom 0.4.4",
+ "reqwest",
+ "rquickjs",
+ "rusqlite",
+ "schemars",
+ "serde",
+ "serde_json",
+ "snout-core",
+ "snout-macros",
+ "snout-primitives",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "webpki-root-certs",
+ "wiremock",
+]
+
+[[package]]
+name = "snout-agent"
+version = "0.2.0"
+dependencies = [
+ "globset",
+ "serde",
+ "serde_json",
+ "snout-core",
+ "toml",
+]
+
+[[package]]
+name = "snout-anthropic"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "futures",
+ "reqwest",
+ "schemars",
+ "serde",
+ "serde_json",
+ "snout",
+ "snout-core",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+ "tracing-subscriber",
+ "wiremock",
+]
+
+[[package]]
+name = "snout-cli"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "crossterm",
+ "fast_html2md",
+ "futures",
+ "grep-matcher",
+ "grep-regex",
+ "grep-searcher",
+ "hickory-resolver",
+ "http",
+ "ignore",
+ "ipnet",
+ "keyring",
+ "landlock",
+ "libc",
+ "nix",
+ "percent-encoding",
+ "rand 0.8.8",
+ "reqwest",
+ "rmcp",
+ "rquickjs",
+ "rustix",
+ "schemars",
+ "seccompiler",
+ "serde",
+ "serde_json",
+ "snout",
+ "snout-agent",
+ "snout-anthropic",
+ "snout-core",
+ "snout-oai",
+ "snout-primitives",
+ "snout-qwen",
+ "snout-run",
+ "snout-skills",
+ "snout-tui",
+ "sse-stream",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-test",
+ "unicode-width",
+ "url",
+ "wiremock",
+ "zeroize",
+]
+
+[[package]]
+name = "snout-core"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "snout-macros"
+version = "0.2.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "trybuild",
+]
+
+[[package]]
+name = "snout-oai"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "futures",
+ "reqwest",
+ "schemars",
+ "serde",
+ "serde_json",
+ "snout",
+ "snout-core",
+ "snout-primitives",
+ "tokio",
+ "tokio-stream",
+ "tracing-subscriber",
+ "wiremock",
+]
+
+[[package]]
+name = "snout-primitives"
+version = "0.2.0"
+dependencies = [
+ "base64 0.23.1",
+ "hex",
+ "percent-encoding",
+ "sha2",
+ "zeroize",
+]
+
+[[package]]
+name = "snout-qwen"
+version = "0.2.0"
+dependencies = [
+ "futures",
+ "reqwest",
+ "serde_json",
+ "snout",
+ "snout-core",
+ "snout-oai",
+ "tokio",
+ "wiremock",
+]
+
+[[package]]
+name = "snout-run"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "schemars",
+ "serde",
+ "serde_json",
+ "snout",
+ "snout-agent",
+ "snout-core",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "snout-skills"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "snout-agent",
+ "snout-primitives",
+ "tempfile",
+]
+
+[[package]]
+name = "snout-tui"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "chrono",
+ "crossterm",
+ "futures",
+ "ignore",
+ "latex-to-unicode",
+ "pulldown-cmark",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "shlex",
+ "signal-hook 0.4.6",
+ "similar",
+ "snout-agent",
+ "snout-core",
+ "snout-primitives",
+ "syntect",
+ "tempfile",
+ "textwrap",
+ "tokio",
+ "unicode-segmentation",
+ "unicode-width",
+ "url",
+ "zeroize",
+]
 
 [[package]]
 name = "socket2"

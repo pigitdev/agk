@@ -97,7 +97,7 @@ snout session export THREAD_ID --path /absolute/workspace
 
 For Qwen, select `--provider qwen` and provide `QWEN_API_KEY` and the `QWEN_BASE_URL` for your Alibaba Model Studio account. For Claude, select `--provider anthropic` and provide `ANTHROPIC_API_KEY`. `ANTHROPIC_BASE_URL` is optional and defaults to Anthropic’s API. Both providers read their settings from the environment or a dotenv file passed with `--env-file`. Use `--model`, `QWEN_MODEL`, or `ANTHROPIC_MODEL` to select a model. [Alibaba Model Studio Chat API](https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope), [Claude model IDs](https://platform.claude.com/docs/en/about-claude/models/model-ids-and-versions)
 
-For Gemini, select `--provider gemini` and provide `GEMINI_API_KEY` in the environment or a dotenv file passed with `--env-file`. The preset uses the shared `agk-oai` adapter and defaults to `gemini-4-hydrogen`. Use `--model` or `GEMINI_MODEL` to select a model. Snout supplies context, image, and reasoning metadata for Gemini 4 Hydrogen and Gemini 3.8 Flash. `GEMINI_BASE_URL` can point the preset at a configured compatible endpoint. Rust hosts can use `agk_oai::OpenAiProvider::gemini`. [Google’s OpenAI compatibility docs](https://aistudio.google.com/docs/openai)
+For Gemini, select `--provider gemini` and provide `GEMINI_API_KEY` in the environment or a dotenv file passed with `--env-file`. The preset uses the shared `snout-oai` adapter and defaults to `gemini-4-hydrogen`. Use `--model` or `GEMINI_MODEL` to select a model. Snout supplies context, image, and reasoning metadata for Gemini 4 Hydrogen and Gemini 3.8 Flash. `GEMINI_BASE_URL` can point the preset at a configured compatible endpoint. Rust hosts can use `snout_oai::OpenAiProvider::gemini`. [Google’s OpenAI compatibility docs](https://aistudio.google.com/docs/openai)
 
 ```sh
 snout models --provider gemini --allow-model gemini-3.8-flash
@@ -112,7 +112,7 @@ Use `snout decide` for typed predicate, choice, and rubric questions over shared
 With credentials in the environment, set `AGK_LIVE_PROVIDER` to `qwen`, `anthropic`, or `gemini` and run the opt-in test. It sends two small prompts and verifies that an ACP session can resume headlessly on the same thread.
 
 ```sh
-cargo test --locked -p agenkitty --test acp_cli live_provider_smoke_runs_acp_and_headless -- --ignored
+cargo test --locked -p snout-cli --test acp_cli live_provider_smoke_runs_acp_and_headless -- --ignored
 ```
 
 The `session` commands print JSON and read metadata without selecting a provider. `show` prints the session identity. `export` includes session metadata and up to 1,000 recent redacted events. Discovery and resume use the workspace recorded when the session was created. Pass the same `--session-root` when working with a custom store.

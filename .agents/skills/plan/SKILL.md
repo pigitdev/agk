@@ -124,7 +124,7 @@ await group("A", [
   task(1, "glm-5.4", "low"),          // one function, exact brief
   task(2, "glm-5.4", "low"),
 ])
-await check("cargo test -p agk-tui")
+await check("cargo test -p snout-tui")
 
 await group("B", [
   task(3, "glm-5.4", "medium"),       // follows task 1's pattern

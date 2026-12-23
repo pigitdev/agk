@@ -8,13 +8,13 @@ ignores:
   - '**/tests.rs'
   - '**/examples/**'
   - '**/benches/**'
-  - 'crates/agenkitty/src/main.rs'
-  - 'crates/agenkitty/src/args.rs'
-  - 'crates/agenkitty/src/args/**'
-  - 'crates/agenkitty/src/events/human.rs'
-  - 'crates/agenkitty/src/skills/cli.rs'
+  - 'crates/snout-cli/src/main.rs'
+  - 'crates/snout-cli/src/args.rs'
+  - 'crates/snout-cli/src/args/**'
+  - 'crates/snout-cli/src/events/human.rs'
+  - 'crates/snout-cli/src/skills/cli.rs'
   # The egress shim runs as its own process, wrapping a sandboxed command.
-  - 'crates/agenkitty/src/tools/process/egress_shim.rs'
+  - 'crates/snout-cli/src/tools/process/egress_shim.rs'
 rule:
   kind: macro_invocation
   has:

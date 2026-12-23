@@ -1,4 +1,4 @@
-# Working in AGK
+# Working in Snout
 
 ## Rust checks
 

@@ -2,18 +2,18 @@
 
 Snout is [PiGit](https://pigit.dev)'s coding agent for the terminal. Run `snout` in a repository to work in the TUI, `snout run` for a single headless turn, or `snout acp` to connect an editor.
 
-This repository also holds AGK, the Rust libraries Snout is built on. Use `agk` for the runtime, `agk-core` for shared contracts, and `agk-anthropic`, `agk-oai`, or `agk-qwen` for providers. The `agenkitty` package adds agent specifications, skills and tool policy, and provides the `snout` executable. The workspace builds independently from Pocopine.
+This repository also holds the Rust libraries Snout is built on. Use `snout` for the runtime, `snout-core` for shared contracts, and `snout-anthropic`, `snout-oai`, or `snout-qwen` for providers. The `snout-cli` package adds agent specifications, skills and tool policy, and provides the `snout` executable. The workspace builds independently from Pocopine.
 
 Snout was called AGK before. The `agk` command, `AGK_*` environment variables, and existing settings folders keep working. Project settings stay in `.agenkitty/`, and saved API keys and protocol names are unchanged.
 
 ## Get started
 
 ```sh
-cargo run --locked -p agk --example summarize
-cargo run --locked -p agenkitty --bin snout
+cargo run --locked -p snout --example summarize
+cargo run --locked -p snout-cli --bin snout
 ```
 
-The summary example uses a mock model and needs no API key. See the [Agenkit guide](docs/guides/agenkit/README.md) for runtime setup and the [Qwen example](examples/agenkitty-qwen/README.md) for running the `snout` CLI with a provider.
+The summary example uses a mock model and needs no API key. See the [Agenkit guide](docs/guides/agenkit/README.md) for runtime setup and the [Qwen example](examples/snout-qwen/README.md) for running the `snout` CLI with a provider.
 
 In a terminal, `snout` opens the launcher on first use. Use ↑/↓ to choose TUI, MCP, ACP, or command help, Space to remember the choice, and Enter to open it. Use `snout launcher` to choose again. The TUI opens directly with `snout tui`. Type `/` for commands or press Ctrl+P to search them, including during a turn. `/accounts` shows configured providers and their key status. Use `/skills` and `/mcp` to browse the active session’s available skills and MCP tools and add a selection to the draft. Use `/attach` to manage workspace images for a model that accepts them.
 
@@ -55,9 +55,9 @@ Price files are checked in order from `--model-prices PATH` to `SNOUT_MODEL_PRIC
 
 ## Host integration
 
-The host authenticates the caller and supplies an AGK `Principal` through `.principal(...)` or `with_principal`. Public flows expose redacted events through `PublicFlowStream` and report client-safe failures through `PublicFlowError`. The host maps these types to its own transport. The [streaming guide](docs/guides/agenkit/streaming-and-secrets.md) covers visibility and reasoning controls.
+The host authenticates the caller and supplies a Snout `Principal` through `.principal(...)` or `with_principal`. Public flows expose redacted events through `PublicFlowStream` and report client-safe failures through `PublicFlowError`. The host maps these types to its own transport. The [streaming guide](docs/guides/agenkit/streaming-and-secrets.md) covers visibility and reasoning controls.
 
-AGK emits structured events on `agk.trace` and operational logs on `agk.log`. Run and step spans use the `agk.ai.*` namespace.
+The libraries emit structured events on `agk.trace` and operational logs on `agk.log`. Run and step spans use the `agk.ai.*` namespace.
 
 ## Development
 

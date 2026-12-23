@@ -148,7 +148,7 @@ tool output also means the host's normal redaction applies with no extra work.
 
 Record the delegation in your session metadata as its own event kind at both
 ends: the parent gets a "spawned" event carrying the child's thread id, and the
-child's own opening event carries the inverse reference. Agenkitty ships
+child's own opening event carries the inverse reference. Snout ships
 `subagent_started` / `subagent_finished` for exactly this, and its event-kind
 decoding tolerates kinds it doesn't know, so an older reader can still open a
 log written by a newer build.

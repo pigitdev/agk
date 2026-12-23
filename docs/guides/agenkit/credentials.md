@@ -52,13 +52,13 @@ let agenkit = Agenkit::builder()
 ## 2. Per-user keys (BYOK)
 
 Implement `ProviderCredentials` and key on the caller `Principal`. The store
-lives in *your* app (a DB, a secrets manager); AGK calls it at runtime.
+lives in *your* app (a DB, a secrets manager); Snout calls it at runtime.
 
 ```rust
-use agk::server::{
+use snout::server::{
     BoxFuture, Principal, ProviderCredential, ProviderCredentials,
 };
-use agk_core::AgenkitResult;
+use snout_core::AgenkitResult;
 
 struct PerUserKeys { /* a handle to your store */ }
 
@@ -88,7 +88,7 @@ The principal is the one in scope for the request (set by the
 
 ## 3. OAuth (auth-code + PKCE)
 
-AGK exchanges and refreshes provider tokens. Your application supplies the
+Snout exchanges and refreshes provider tokens. Your application supplies the
 provider endpoints and stores the tokens.
 
 ```rust
@@ -144,7 +144,7 @@ credential.
 | A credential never reaches the client | host-only types, not serializable; never in `FlowStreamEvent` / trace fields |
 | A secret never lands in a log or panic | `SecretString` redacts `Debug`/`Display`, zeroizes on drop |
 | A token-endpoint error never echoes the body | `to_server_error`-style collapse to a stable kind (the body can quote a code/secret) |
-| The app owns the token store | AGK resolves and refreshes provider credentials |
+| The app owns the token store | Snout resolves and refreshes provider credentials |
 
 Deploy-time host credentials (`credentials.toml`, used to authenticate the
 *deploy* process to Railway/Render/…) are a **separate** concern and never mix

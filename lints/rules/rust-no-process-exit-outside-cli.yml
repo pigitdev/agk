@@ -8,7 +8,7 @@ ignores:
   - '**/tests.rs'
   - '**/examples/**'
   - '**/main.rs'
-  - 'crates/agenkitty/src/args.rs'
+  - 'crates/snout-cli/src/args.rs'
 rule:
   any:
     - pattern: std::process::exit($$$)

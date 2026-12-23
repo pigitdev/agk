@@ -1,7 +1,7 @@
 ---
 name: agenkit-flows
 description: >-
-  Use when authoring or touching AGK flow work — flows, the
+  Use when authoring or touching Snout flow work — flows, the
   #[ai_flow] / #[ai_tool] macros, AiAgent / AiRetriever, ctx.ai / ctx.step /
   ctx.parallel / ctx.reduce / ctx.retrieve / ctx.agent, agent threads, the
   public stream, or exposing a flow through a host transport. Keeps work on the
@@ -25,7 +25,7 @@ are **declared**. Full guide: `docs/guides/agenkit/`.
 | Define a tool / flow | `#[ai_tool]` / `#[ai_flow]` (or `impl AiTool` / `Flow::new`) | a `.poco` template or a bespoke trait — flows are plain Rust |
 | Call a flow | `agenkit.flow(Marker).input(x).run()` (typed); `flow("id")` only for dynamic/runner use | a stringly-typed call when the flow is statically known |
 | Expose a flow to clients | a host handler that runs `flow(M).input(i).run()` and maps errors through `PublicFlowError::from(&error)` | returning the raw `AgenkitError` |
-| Thread the caller identity | map the authenticated caller to an AGK `Principal` and use `.principal(...)` or `with_principal` | accepting identity from the flow input |
+| Thread the caller identity | map the authenticated caller to a Snout `Principal` and use `.principal(...)` or `with_principal` | accepting identity from the flow input |
 | Stream progress | declare `stream = "progress"` and forward the output of `flow(M).input(i).stream()` through the host | bypassing the declared `StreamMode` with `stream_into` |
 | Combine parallel results | `ctx.reduce(name, c).fold(…)` (deterministic) or `.schema::<O>()` (model judge) | a hand-rolled join that drops failures or leaves branches uncancelled |
 
@@ -58,7 +58,7 @@ are **declared**. Full guide: `docs/guides/agenkit/`.
 - **Credentials** are server-only and resolved per request. Default = env
   (`{PROVIDER}_API_KEY`). For per-user keys (BYOK) implement `ProviderCredentials`
   keyed on the `Principal`; for OAuth use `OAuthCredentials` + an `OAuthTokenStore`
-  (AGK refreshes, the app stores). Wire either via
+  (Snout refreshes, the app stores). Wire either via
   `Agenkit::builder().credentials(..)`. Keep `SecretString` and credentials on the host (§D10). Guide:
   `docs/guides/agenkit/credentials.md`.
 - **`#[ai_flow]` marker = PascalCase of the fn name** — it must not collide with
@@ -71,8 +71,8 @@ both, plus the macro/contract tests (host `cargo test` does **not** catch
 wasm32-cfg or fmt issues CI enforces):
 
 ```
-cargo test -p agk -p agk-core \
-           -p agk-oai -p agk-anthropic -p agk-macros
-cargo clippy -p agk --target wasm32-unknown-unknown --all-targets -- -D warnings
-cargo fmt -p agk -- --check
+cargo test -p snout -p snout-core \
+           -p snout-oai -p snout-anthropic -p snout-macros
+cargo clippy -p snout --target wasm32-unknown-unknown --all-targets -- -D warnings
+cargo fmt -p snout -- --check
 ```

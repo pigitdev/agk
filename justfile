@@ -1,4 +1,4 @@
-# AGK development tasks. Run `just` to list them.
+# Snout development tasks. Run `just` to list them.
 # CI runs these same recipes, so a green `just check` here should be green there.
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
@@ -70,7 +70,7 @@ clippy:
 clippy-wasm:
     cargo clippy --workspace --all-features --all-targets --locked --target wasm32-unknown-unknown -- -D warnings
 
-# Run the tests. Extra arguments go to cargo test: `just test -p agk-tui`.
+# Run the tests. Extra arguments go to cargo test: `just test -p snout-tui`.
 test *args:
     cargo test --workspace --all-features --locked "$@"
 
@@ -90,17 +90,17 @@ deps:
 
 # Run the snout CLI from source: `just run models --provider qwen`.
 run *args:
-    cargo run --locked -p agenkitty --bin snout -- "$@"
+    cargo run --locked -p snout-cli --bin snout -- "$@"
 
 # Open the TUI from source in a workspace (default: this one).
 tui path=".":
-    cargo run --locked -p agenkitty --bin snout -- tui --path {{quote(path)}}
+    cargo run --locked -p snout-cli --bin snout -- tui --path {{quote(path)}}
 
 # Install snout from this checkout into ~/.cargo/bin, or $CARGO_INSTALL_ROOT/bin, with `agk`, its old name, as a link to it. `just install dist` builds it the way releases are built.
 install profile="release":
     #!/usr/bin/env bash
     set -euo pipefail
-    cargo install --locked --force --path crates/agenkitty --bin snout --profile {{profile}}
+    cargo install --locked --force --path crates/snout-cli --bin snout --profile {{profile}}
     bin="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin"
     ln -sfn snout "$bin/agk"
     echo "Installed $("$bin/snout" --version) in $bin"
@@ -110,7 +110,7 @@ install profile="release":
 uninstall:
     #!/usr/bin/env bash
     set -euo pipefail
-    cargo uninstall agenkitty --bin snout
+    cargo uninstall snout-cli --bin snout
     old="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/agk"
     if [[ "$(readlink "$old" || true)" == snout ]]; then rm "$old"; fi
 
@@ -123,7 +123,7 @@ package target=host:
     #!/usr/bin/env bash
     set -euo pipefail
     version="$(just version)"
-    cargo build --locked --profile dist -p agenkitty --bin snout --target {{target}}
+    cargo build --locked --profile dist -p snout-cli --bin snout --target {{target}}
     name="snout-v${version}-{{target}}"
     stage="target/package/${name}"
     rm -rf "$stage"

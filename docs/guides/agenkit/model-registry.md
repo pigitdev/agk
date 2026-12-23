@@ -4,10 +4,10 @@ The host owns an `Arc<ModelRegistry>` and supplies it to `Agenkit::builder().mod
 
 ```rust
 use std::sync::Arc;
-use agk::server::{
+use snout::server::{
     Agenkit, DEFAULT_MODEL_REFRESH_INTERVAL, FilePrices, Model, ModelRegistry,
 };
-use agk_anthropic::AnthropicProvider;
+use snout_anthropic::AnthropicProvider;
 
 // The host creates state_dir before building the registry.
 let provider = AnthropicProvider::from_env("anthropic")?;
@@ -29,7 +29,7 @@ let agenkit = Agenkit::builder()
 # let _ = (report, refresher, agenkit);
 ```
 
-Anthropic discovery is exposed by `AnthropicProvider::model_source()` and `AnthropicModelSource`. The latter also has `get` for one native model ID. `agk_oai::GeminiModelSource` reads Google's native model listing. `OpenAiModelSource` supplies IDs and creation dates from compatible endpoints. `OpenRouterModelSource` implements both `ModelSource` and `PriceSource`. `ModelsDev` implements both traits as a community fallback. `ModelsDev::only` keeps the rows for the namespaces a host reads. Hosts can implement either async trait for their own feeds.
+Anthropic discovery is exposed by `AnthropicProvider::model_source()` and `AnthropicModelSource`. The latter also has `get` for one native model ID. `snout_oai::GeminiModelSource` reads Google's native model listing. `OpenAiModelSource` supplies IDs and creation dates from compatible endpoints. `OpenRouterModelSource` implements both `ModelSource` and `PriceSource`. `ModelsDev` implements both traits as a community fallback. `ModelsDev::only` keeps the rows for the namespaces a host reads. Hosts can implement either async trait for their own feeds.
 
 `lookup(&ModelRef)` returns an `Option<Arc<Model>>` from memory. It checks the full alias and supports a bare name such as `"gpt-4o"`. If multiple aliases share a bare name, source entries take precedence over manual-only aliases. Manual metadata takes precedence. Provider sources fill unknown fields in builder order, followed by community sources. Manual pricing overrides source prices. Price sources match full aliases, with earlier sources taking precedence and community rates last. A price file can describe a model whose limits and capabilities are still unknown.
 
@@ -86,7 +86,7 @@ Snout was called AGK before. The `AGK_` form of each variable still works when t
 
 The CLI also reads the Models.dev catalogue, which supplies model limits and details: context, input and output limits, reasoning options, modalities, release dates, and prices, including long-context price tiers. The provider's own list says which models the key can use and wins for the request shapes its API reports, such as thinking style, effort levels, and web search. Limits come from the catalogue only. Pass `--provider-limits` or set `SNOUT_PROVIDER_LIMITS=1` to fill limits the catalogue lacks from the provider's list; an OpenAI-compatible server always uses its own. Turn the catalogue off with `--no-models-dev` or `SNOUT_MODELS_DEV=0`, and the provider's list then supplies everything.
 
-The CLI downloads the catalogue from `https://models.agenkitty.com/api.json`, Agenkitty's mirror of Models.dev. The mirror checks Models.dev for changes every 15 minutes and serves the catalogue unchanged. To use another source in the Models.dev format, such as `https://models.dev/api.json`, pass `--models-url URL` or set `SNOUT_MODELS_URL`.
+The CLI downloads the catalogue from `https://models.agenkitty.com/api.json`, Snout's mirror of Models.dev. The mirror checks Models.dev for changes every 15 minutes and serves the catalogue unchanged. To use another source in the Models.dev format, such as `https://models.dev/api.json`, pass `--models-url URL` or set `SNOUT_MODELS_URL`.
 
 The CLI stores one copy of the catalogue in `models/catalogue-<first 12 hex digits of SHA-256 of the URL>.json` and keeps its `ETag` beside it. Each refresh sends the `ETag` back, so an unchanged catalogue costs no download. A changed catalogue replaces the file whole. If a refresh fails, the CLI keeps using the copy on disk. Snout processes that share the cache take turns through a lock file beside the copy. When one process downloads a new copy, the others read it from disk instead of asking again.
 

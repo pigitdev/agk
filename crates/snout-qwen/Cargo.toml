@@ -1,0 +1,29 @@
+[package]
+name = "snout-qwen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "First-party Qwen/DashScope provider for Snout. Wraps the OpenAI-compatible Chat Completions provider with Qwen defaults, model handles, and server-only credentials."
+
+# Host-only: depends on the host-side snout runtime + reqwest, which
+# do not build for wasm32. The browser never calls a provider directly (§D10).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+snout = { workspace = true }
+snout-core = { workspace = true }
+snout-oai = { workspace = true }
+# TLS: rustls; `snout::server::http_client_builder` sets the trusted roots.
+reqwest = { version = "0.13", default-features = false, features = [
+    "json",
+    "stream",
+    "rustls",
+] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+futures = "0.3"
+serde_json = { workspace = true }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }
+wiremock = "0.6"
+
+[lints]
+workspace = true

@@ -1,25 +1,25 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/agk-primitives",
-    "crates/agenkitty",
-    "crates/agenkitty-core",
-    "crates/agenkitty-run",
-    "crates/agenkitty-skills",
-    "crates/agk",
-    "crates/agk-anthropic",
-    "crates/agk-core",
-    "crates/agk-macros",
-    "crates/agk-oai",
-    "crates/agk-qwen",
-    "crates/agk-tui",
+    "crates/snout-primitives",
+    "crates/snout-cli",
+    "crates/snout-agent",
+    "crates/snout-run",
+    "crates/snout-skills",
+    "crates/snout",
+    "crates/snout-anthropic",
+    "crates/snout-core",
+    "crates/snout-macros",
+    "crates/snout-oai",
+    "crates/snout-qwen",
+    "crates/snout-tui",
 ]
 
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/pigitdev/agk"
+repository = "https://github.com/pigitdev/snout"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -32,17 +32,17 @@ missing_safety_doc = "deny"
 undocumented_unsafe_blocks = "deny"
 
 [workspace.dependencies]
-agk-primitives = { path = "crates/agk-primitives", version = "0.2.0" }
-agenkitty-core = { path = "crates/agenkitty-core", version = "0.2.0" }
-agenkitty-run = { path = "crates/agenkitty-run", version = "0.2.0" }
-agenkitty-skills = { path = "crates/agenkitty-skills", version = "0.2.0" }
-agk = { path = "crates/agk", version = "0.2.0" }
-agk-anthropic = { path = "crates/agk-anthropic", version = "0.2.0" }
-agk-core = { path = "crates/agk-core", version = "0.2.0" }
-agk-macros = { path = "crates/agk-macros", version = "0.2.0" }
-agk-oai = { path = "crates/agk-oai", version = "0.2.0" }
-agk-qwen = { path = "crates/agk-qwen", version = "0.2.0" }
-agk-tui = { path = "crates/agk-tui", version = "0.2.0" }
+snout-primitives = { path = "crates/snout-primitives", version = "0.2.0" }
+snout-agent = { path = "crates/snout-agent", version = "0.2.0" }
+snout-run = { path = "crates/snout-run", version = "0.2.0" }
+snout-skills = { path = "crates/snout-skills", version = "0.2.0" }
+snout = { path = "crates/snout", version = "0.2.0" }
+snout-anthropic = { path = "crates/snout-anthropic", version = "0.2.0" }
+snout-core = { path = "crates/snout-core", version = "0.2.0" }
+snout-macros = { path = "crates/snout-macros", version = "0.2.0" }
+snout-oai = { path = "crates/snout-oai", version = "0.2.0" }
+snout-qwen = { path = "crates/snout-qwen", version = "0.2.0" }
+snout-tui = { path = "crates/snout-tui", version = "0.2.0" }
 proc-macro2 = "1"
 quote = "1"
 serde = { version = "1", features = ["derive"] }

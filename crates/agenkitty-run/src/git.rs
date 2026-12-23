@@ -272,6 +272,43 @@ pub async fn locate(workspace: &Path) -> Result<(PathBuf, PathBuf)> {
     Ok((PathBuf::from(root), PathBuf::from(prefix)))
 }
 
+/// The files of `workspace` that differ from the last commit, new ones
+/// included, from the workspace's own folder. agk's own files don't count.
+pub async fn uncommitted(workspace: &Path) -> Result<Vec<String>> {
+    let (_, prefix) = locate(workspace).await?;
+    let status = output(
+        workspace,
+        &[
+            "--no-optional-locks",
+            // The repository's settings can name a program here.
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--porcelain=v1",
+            "--no-renames",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            ".",
+        ],
+    )
+    .await?;
+    let mut files = Vec::new();
+    for entry in status.split(|byte| *byte == 0) {
+        let Some(path) = entry.get(3..) else {
+            continue;
+        };
+        let path = std::str::from_utf8(path).context("A changed path isn't UTF-8")?;
+        if let Ok(path) = Path::new(path).strip_prefix(&prefix)
+            && !path.as_os_str().is_empty()
+            && !path.starts_with(".agenkitty")
+        {
+            files.push(path.to_string_lossy().into_owned());
+        }
+    }
+    Ok(files)
+}
+
 /// The commit `HEAD` names.
 pub(crate) async fn head(dir: &Path) -> Result<String> {
     git(dir, &["rev-parse", "--verify", "HEAD^{commit}"])

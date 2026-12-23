@@ -212,6 +212,9 @@ pub(crate) struct SessionOptions {
     /// The plans this user trusts, outside every repository.
     #[arg(skip)]
     plan_trust: Option<PathBuf>,
+    /// This user's trusted recipes, by repository.
+    #[arg(skip)]
+    recipe_trust: Option<PathBuf>,
     /// The user's list of machines, for planning to choose from.
     #[arg(skip)]
     machines_file: Option<PathBuf>,
@@ -790,6 +793,8 @@ impl SessionOptions {
             preferences::data_directory().map(|directory| directory.join("worktrees"));
         self.plan_trust =
             preferences::data_directory().map(|directory| directory.join("plan-trust.json"));
+        self.recipe_trust =
+            preferences::data_directory().map(|directory| directory.join("recipe-trust.json"));
         self.machines_file =
             preferences::config_directory().map(|directory| directory.join("machines.toml"));
         // The edge of the program: `ssh` gets these variables and no others.
@@ -893,6 +898,13 @@ impl SessionOptions {
     /// The plans this user trusts, when agk has a folder of its own for it.
     pub(crate) fn plan_trust(&self) -> Option<crate::plan::PlanTrust> {
         self.plan_trust.clone().map(crate::plan::PlanTrust::new)
+    }
+
+    /// The recipes this user trusts, when agk has a folder of its own for it.
+    pub(crate) fn recipe_trust(&self) -> Option<crate::recipes::RecipeTrust> {
+        self.recipe_trust
+            .clone()
+            .map(crate::recipes::RecipeTrust::new)
     }
 
     /// The plan drafts saved for `workspace`, beside its sessions.
@@ -1066,7 +1078,13 @@ impl SessionOptions {
                 .map(str::to_owned),
             );
             #[cfg(unix)]
-            tool_ids.push(crate::tools::PROCESS_RUN_TOOL_ID.to_owned());
+            tool_ids.extend(
+                [
+                    crate::tools::PROCESS_RUN_TOOL_ID,
+                    agenkitty_core::recipes::TEST_TOOL,
+                ]
+                .map(str::to_owned),
+            );
         }
         #[cfg(unix)]
         if self.machine.is_some() {
@@ -1081,6 +1099,7 @@ impl SessionOptions {
             thought_summaries: self.thought_summaries && selection == ProviderArg::Gemini,
             default_profile: self.tool_options.tool_profile.unwrap_or_default(),
             overrides: ConfigChange::default(),
+            recipe_trust: self.recipe_trust(),
         });
         Ok((
             runner,

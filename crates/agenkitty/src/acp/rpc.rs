@@ -204,6 +204,15 @@ pub(super) fn with_tool_result(mut update: Value, tool: &str, output: &Value) ->
             return with_tool_text(update, &text);
         }
     }
+    // The client draws each command's result from the report.
+    if tool == agenkitty_core::recipes::TEST_TOOL && output["runs"].is_array() {
+        if output["passed"] == false {
+            update["status"] = json!("failed");
+        }
+        update["_meta"][agenkitty_core::recipes::TEST_REPORT_META] =
+            crate::tools::session::redact_json(output);
+        return update;
+    }
     // The goal is on its way to a plan, and the session plans now.
     if tool == agenkitty_core::plan::GOAL_PLAN_TOOL && output.is_object() {
         update["_meta"][agk_core::stream::GOAL_PLAN_META] = json!({

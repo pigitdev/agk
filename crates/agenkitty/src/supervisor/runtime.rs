@@ -21,6 +21,7 @@ use crate::attachments::{UnsupportedImageModel, has_images, model_accepts_images
 use crate::events::{FrameworkEvent, RunStatus};
 use crate::policy::{ToolApprover, no_approver_reason};
 use crate::project::load_project_config;
+use crate::recipes::{Gate, RecipeTrust};
 use crate::sessions::{LOCAL_PRINCIPAL, SessionHost, project_id_from_root};
 use crate::settings::{ConfigChange, SessionSettings, session_tool_decision};
 #[cfg(unix)]
@@ -178,6 +179,35 @@ impl QwenProviderConfig {
             base_url,
             default_model: default_model.into(),
         })
+    }
+}
+
+/// Put `call` to the host's approver, showing `detail`. An error says why it
+/// may not run; without an approver none may.
+async fn ask(
+    approver: Option<&Arc<dyn ToolApprover>>,
+    call: &ToolCall,
+    reason: String,
+    detail: serde_json::Value,
+) -> std::result::Result<(), String> {
+    let Some(approver) = approver else {
+        return Err(no_approver_reason(&reason));
+    };
+    let request = ApprovalRequest::new(call.tool_id.as_str(), reason)
+        .with_call_id(call.id.clone())
+        .with_detail(detail);
+    match approver.approve(request).await {
+        ApprovalDecision::Approved => Ok(()),
+        ApprovalDecision::Denied { reason } => Err(reason),
+    }
+}
+
+/// Keep that the person let these recipes run. Failing to only asks again.
+fn trust_recipes(trust: Option<&RecipeTrust>, workspace: &Path, text: &str) {
+    if let Some(trust) = trust
+        && let Err(error) = trust.trust(workspace, text)
+    {
+        tracing::warn!(%error, "could not keep that the recipes are trusted");
     }
 }
 
@@ -645,6 +675,14 @@ impl FrameworkRunner {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_recipe_trust(mut self, trust: RecipeTrust) -> Self {
+        if let Some(settings) = &mut self.settings {
+            settings.recipe_trust = Some(trust);
+        }
+        self
+    }
+
     pub(crate) fn with_configuration_overrides(mut self, overrides: ConfigChange) -> Self {
         if let Some(settings) = &mut self.settings {
             settings.overrides = overrides;
@@ -853,6 +891,10 @@ impl FrameworkRunner {
             .settings
             .as_ref()
             .map(|settings| settings.workspace.clone());
+        let recipe_trust = self
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.recipe_trust.clone());
         let builder = AgentSession::builder(&self.agenkit)
             .agent_id(options.agent_id.clone())
             .principal(local_principal())
@@ -863,6 +905,7 @@ impl FrameworkRunner {
                 let approver = approver_for_hook.clone();
                 let tool_hooks = tool_hooks_for_hook.clone();
                 let workspace = workspace.clone();
+                let recipe_trust = recipe_trust.clone();
                 let session_runtime = session_runtime_for_hook.clone();
                 let memory_runtime = memory_runtime_for_hook.clone();
                 let artifact_runtime = artifact_runtime_for_hook.clone();
@@ -878,25 +921,73 @@ impl FrameworkRunner {
                     // resolves through the host approver (M1d) and fails
                     // closed without one. Auto may attach a tighter process
                     // sandbox to a recognized read-only command.
-                    match session_tool_decision(&policy, tool_profile, workspace.as_deref(), call) {
+                    let recipes_after = workspace
+                        .as_deref()
+                        .and_then(|root| crate::recipes::recipes_after(root, call));
+                    if tool == agenkitty_core::recipes::TEST_TOOL
+                        && let Some(workspace) = workspace.as_deref()
+                    {
+                        let trust = recipe_trust.as_ref();
+                        let args = match crate::recipes::gate(
+                            &policy,
+                            tool_profile,
+                            workspace,
+                            trust,
+                            call,
+                        ) {
+                            Gate::Block(reason) => return ToolDecision::Block { reason },
+                            Gate::Run(args) => args,
+                            Gate::Ask {
+                                reason,
+                                detail,
+                                args,
+                                text,
+                            } => {
+                                if let Err(reason) =
+                                    ask(approver.as_ref(), call, reason, detail).await
+                                {
+                                    return ToolDecision::Block { reason };
+                                }
+                                trust_recipes(trust, workspace, &text);
+                                args
+                            }
+                        };
+                        if let Some(hooks) = tool_hooks
+                            && let ToolDecision::Block { reason } = hooks.before_tool(call).await
+                        {
+                            return ToolDecision::Block { reason };
+                        }
+                        return ToolDecision::ReplaceArgs { args };
+                    }
+                    let mut decision =
+                        session_tool_decision(&policy, tool_profile, workspace.as_deref(), call);
+                    // The recipes say what runs unasked, so whoever may edit
+                    // files freely still asks before changing them (RFC-130).
+                    if recipes_after.is_some() && decision == PolicyDecision::Allow {
+                        decision = PolicyDecision::Ask {
+                            reason: "recipe changes always ask".to_owned(),
+                        };
+                    }
+                    match decision {
                         PolicyDecision::Deny { reason } => return ToolDecision::Block { reason },
                         PolicyDecision::Rewrite { args } => {
                             return ToolDecision::ReplaceArgs { args };
                         }
                         PolicyDecision::Ask { reason } => {
-                            let Some(approver) = approver else {
-                                return ToolDecision::Block {
-                                    reason: no_approver_reason(&reason),
-                                };
+                            let reason = if recipes_after.is_some() {
+                                "recipe changes always ask".to_owned()
+                            } else {
+                                reason
                             };
-                            let request = ApprovalRequest::new(tool, reason)
-                                .with_call_id(call.id.clone())
-                                .with_detail(call.args.clone());
-                            match approver.approve(request).await {
-                                ApprovalDecision::Approved => {}
-                                ApprovalDecision::Denied { reason } => {
-                                    return ToolDecision::Block { reason };
-                                }
+                            if let Err(reason) =
+                                ask(approver.as_ref(), call, reason, call.args.clone()).await
+                            {
+                                return ToolDecision::Block { reason };
+                            }
+                            if let (Some(Some(text)), Some(root)) =
+                                (&recipes_after, workspace.as_deref())
+                            {
+                                trust_recipes(recipe_trust.as_ref(), root, text);
                             }
                         }
                         PolicyDecision::Allow => {}
@@ -2329,6 +2420,7 @@ mod tests {
         .unwrap()
         .with_approver(Arc::new(crate::policy::StaticApprover(true)))
         .with_session_settings(SessionSettings {
+            recipe_trust: None,
             machines: None,
             registry: Default::default(),
             workspace: root.clone(),
@@ -2453,6 +2545,7 @@ mod tests {
         )
         .unwrap()
         .with_session_settings(SessionSettings {
+            recipe_trust: None,
             machines: None,
             registry: Default::default(),
             workspace: root.to_path_buf(),

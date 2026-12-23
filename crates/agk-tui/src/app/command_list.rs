@@ -344,7 +344,7 @@ mod tests {
                 count: 3
             }
         );
-        assert_eq!(menu.summary(), "29 commands · type to filter");
+        assert_eq!(menu.summary(), "31 commands · type to filter");
         assert_eq!(menu.completion(0, "/"), Some("model"));
     }
 
@@ -375,8 +375,11 @@ mod tests {
     #[test]
     fn typing_filters_to_a_flat_list() {
         let menu = menu("/re", &[]);
-        assert_eq!(menu.commands(), [BuiltIn::Resume, BuiltIn::Rename]);
-        assert_eq!(menu.summary(), "2 matches");
+        assert_eq!(
+            menu.commands(),
+            [BuiltIn::Resume, BuiltIn::Rename, BuiltIn::Recipes]
+        );
+        assert_eq!(menu.summary(), "3 matches");
         let (lines, _) = menu.lines(0, 100, 10);
         assert!(!text(&lines).iter().any(|line| line.contains("SESSION")));
         assert_eq!(menu.completion(0, "/re"), Some("sume"));

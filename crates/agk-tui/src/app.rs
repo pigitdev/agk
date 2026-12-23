@@ -71,6 +71,7 @@ pub(crate) mod sessions;
 pub(crate) mod status;
 mod status_line;
 mod status_panel;
+mod testing;
 mod text_panel;
 mod tray;
 mod usage_panel;
@@ -418,6 +419,10 @@ async fn run_observed(
                     app.plan_upkeep().await;
                     if let Some(path) = app.pending_edit_file.take() {
                         let workspace = app.options.workspace.clone();
+                        let recipes = path.ends_with(agenkitty_core::recipes::RECIPES_FILE);
+                        let before = std::fs::metadata(&path)
+                            .and_then(|file| file.modified())
+                            .ok();
                         drop(input);
                         screen.relinquish();
                         let edited = tokio::task::spawn_blocking(move || {
@@ -431,6 +436,8 @@ async fn run_observed(
                         app.plans.refresh(&app.options.workspace);
                         if let Err(error) = edited {
                             app.show_notice(Notice::error(&error.to_string()));
+                        } else if recipes {
+                            app.recipes_edited(before).await;
                         }
                     }
                 },
@@ -525,6 +532,7 @@ enum Panel {
     Usage(usage_panel::UsagePanel),
     Status,
     Theme(Themes),
+    Test(testing::TestPanel),
     Statusline(workflows::StatusLinePanel),
     TextCommand(text_panel::TextCommand),
     Copy(CopyReply),
@@ -672,6 +680,7 @@ enum PickerPanel {
     Queue,
     Copy,
     Theme,
+    Test,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -701,6 +710,7 @@ impl Panel {
             (Self::AddAccount(panel), PickerPanel::Provider) => Some(&mut panel.picker),
             (Self::Machines(panel), PickerPanel::Machine) => Some(&mut panel.picker),
             (Self::Theme(panel), PickerPanel::Theme) => Some(&mut panel.picker),
+            (Self::Test(panel), PickerPanel::Test) => Some(&mut panel.picker),
             (Self::Queue(panel), PickerPanel::Queue) => Some(&mut panel.picker),
             _ => None,
         }
@@ -1353,6 +1363,10 @@ impl<'a> App<'a> {
                 _ => {}
             }
             self.transcript.update(update);
+            // A call may have changed the recipes the side pane shows.
+            if update["status"] == "completed" {
+                self.plans.refresh_recipes(&self.options.workspace);
+            }
             // The goal went to a plan: the session plans it from here.
             if update["_meta"][agk_core::stream::GOAL_PLAN_META].is_object()
                 && let Some(client) = self.client.as_mut()
@@ -2015,6 +2029,8 @@ impl<'a> App<'a> {
                 self.plans.open_list(&self.options.workspace);
             }
             BuiltIn::Goal => self.goal_command(args).await?,
+            BuiltIn::Recipes => self.show_recipes(),
+            BuiltIn::Test => self.test_command(args).await?,
             BuiltIn::Plan if args.eq_ignore_ascii_case("off") => self.leave_planning().await?,
             BuiltIn::Plan => self.plan_words(args).await?,
             BuiltIn::Start => self.start_planned().await?,

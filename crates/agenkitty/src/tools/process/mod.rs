@@ -22,8 +22,9 @@ mod registry;
 mod run;
 mod sandbox;
 
-pub(crate) use auto::{auto_read_args, auto_runs};
+pub(crate) use auto::{auto_read_args, auto_runs, auto_runs_script};
 pub use common::{CapturedStream, ResourceLimits};
+pub(crate) use machine::shown_output;
 // Crate-internal reuse seams for the MCP stdio transport (`tools::mcp`): the
 // sandboxed-child builder plus its lifecycle helpers. These stay `pub(crate)`
 // (not part of the process tool's public surface) — MCP spawns its server the

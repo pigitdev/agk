@@ -44,6 +44,8 @@ pub(super) enum BuiltIn {
     Diff,
     Model,
     Machines,
+    Recipes,
+    Test,
     Skills,
     Mcp,
     Attach,
@@ -57,7 +59,7 @@ pub(super) enum BuiltIn {
 }
 
 impl BuiltIn {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 31] = [
         Self::Accounts,
         Self::Permissions,
         Self::Effort,
@@ -77,6 +79,8 @@ impl BuiltIn {
         Self::Diff,
         Self::Model,
         Self::Machines,
+        Self::Recipes,
+        Self::Test,
         Self::Skills,
         Self::Mcp,
         Self::Attach,
@@ -110,6 +114,8 @@ impl BuiltIn {
             Self::Diff => "/diff",
             Self::Model => "/model",
             Self::Machines => "/machines",
+            Self::Recipes => "/recipes",
+            Self::Test => "/test",
             Self::Skills => "/skills",
             Self::Mcp => "/mcp",
             Self::Attach => "/attach",
@@ -144,6 +150,8 @@ impl BuiltIn {
             Self::Diff => "Review file changes from this session",
             Self::Model => "Choose the model for this session",
             Self::Machines => "SSH machines a plan may build or run on",
+            Self::Recipes => "Show how this repository tests and ships",
+            Self::Test => "Run this repository's tests",
             Self::Skills => "Browse skills and add one to your prompt",
             Self::Mcp => "Browse MCP tools available to this session",
             Self::Attach => "Add or remove a workspace image or file",
@@ -158,7 +166,7 @@ impl BuiltIn {
     }
 
     /// Every command in the order the list shows them, section by section.
-    pub const LISTED: [Self; 29] = [
+    pub const LISTED: [Self; 31] = [
         Self::New,
         Self::Plan,
         Self::Start,
@@ -176,6 +184,8 @@ impl BuiltIn {
         Self::Usage,
         Self::Permissions,
         Self::Machines,
+        Self::Recipes,
+        Self::Test,
         Self::Skills,
         Self::Mcp,
         Self::Attach,
@@ -207,6 +217,8 @@ impl BuiltIn {
             Self::Model | Self::Effort | Self::Accounts | Self::Usage => Group::Model,
             Self::Permissions
             | Self::Machines
+            | Self::Recipes
+            | Self::Test
             | Self::Skills
             | Self::Mcp
             | Self::Attach
@@ -226,6 +238,7 @@ impl BuiltIn {
             Self::Rename => Some("‹title›"),
             Self::Plan => Some("‹prompt›"),
             Self::Goal => Some("‹condition›"),
+            Self::Test => Some("‹scope›"),
             _ => None,
         }
     }
@@ -255,6 +268,7 @@ impl BuiltIn {
                 | Self::Mention
                 | Self::Copy
                 | Self::Machines
+                | Self::Recipes
                 | Self::Pwd
         )
     }
@@ -275,6 +289,7 @@ impl BuiltIn {
             Self::Resume
                 | Self::Plan
                 | Self::Goal
+                | Self::Test
                 | Self::Attach
                 | Self::Rename
                 | Self::Fork

@@ -174,6 +174,23 @@ pub(crate) fn render(
                 &mut hits,
             );
         }
+        Some(PaneTab::Recipes { file, mut scroll }) => {
+            super::recipes::render_recipes(frame, &file, &mut scroll, body_area);
+            let missing = matches!(file, super::recipes::RecipesFile::Missing);
+            if let Some(PaneTab::Recipes { scroll: kept, .. }) = pane.tabs.get_mut(pane.active_tab)
+            {
+                *kept = scroll;
+            }
+            render_footer(
+                frame,
+                FooterMode::Recipes { missing },
+                pane.zoomed,
+                split,
+                main_busy,
+                footer_area,
+                &mut hits,
+            );
+        }
         Some(PaneTab::Drafting {
             prompt,
             started_at,
@@ -392,14 +409,16 @@ fn render_tab_strip(frame: &mut Frame<'_>, pane: &PlanPane, area: Rect) -> Hits 
     right.push(Span::styled(chevron, surface::quiet()));
     let right_width: usize = right.iter().map(Span::width).sum();
 
-    let mut left = vec![
-        Span::raw(" "),
-        Span::styled("◇", plan_glyph_style()),
-        Span::raw(" "),
-    ];
+    let glyph = if matches!(pane.active(), Some(PaneTab::Recipes { .. })) {
+        Span::styled("≡", super::recipes::recipes_glyph_style())
+    } else {
+        Span::styled("◇", plan_glyph_style())
+    };
+    let mut left = vec![Span::raw(" "), glyph, Span::raw(" ")];
     let title = match pane.active() {
         Some(PaneTab::List { .. }) | None => "Plans".to_owned(),
         Some(PaneTab::Drafting { .. }) => "Drafting plan".to_owned(),
+        Some(PaneTab::Recipes { .. }) => super::recipes::TAB_TITLE.to_owned(),
         Some(PaneTab::Plan { entry, .. }) => safe_text(&entry.title),
     };
     let close_suffix_width = if is_list { 0 } else { 3 };
@@ -1272,6 +1291,9 @@ enum FooterMode {
     },
     /// The line a new task is written on.
     Add,
+    Recipes {
+        missing: bool,
+    },
     /// The output of a task's eval, over the Run view.
     Eval,
     /// One of the run's agents, over its Run view.
@@ -1350,6 +1372,18 @@ fn render_footer(
             vec![("r", "retry"), ("x", "let go"), ("^/", switch_label)]
         }
         FooterMode::Drafting { has_error: false } => vec![("^/", switch_label)],
+        FooterMode::Recipes { missing } => {
+            let mut keys = if missing {
+                vec![("⏎", "ask agk")]
+            } else {
+                vec![("e", "edit in $EDITOR")]
+            };
+            keys.extend([
+                ("z", if zoomed { "back beside" } else { "wide" }),
+                ("^/", switch_label),
+            ]);
+            keys
+        }
         FooterMode::Add => vec![("⏎", "draft it"), ("esc", "close"), ("^/", switch_label)],
         FooterMode::Eval => vec![
             ("↑↓", "scroll"),

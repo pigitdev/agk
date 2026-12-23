@@ -24,6 +24,15 @@ async fn tool_agent(dir: &Path) -> (Agent, String) {
                     "fs.write",
                     json!({"path": "fixture.txt", "content": "approved fixture"}),
                 )
+                .on_prompt_tool(
+                    "write the recipes",
+                    "fs.write",
+                    json!({
+                        "path": ".agenkitty/recipes.toml",
+                        "content": "[test]\ndefault = [\"echo 3 passed\"]\n",
+                    }),
+                )
+                .on_prompt_tool("run the tests", "test", json!({"scope": "all"}))
                 .on_prompt_tool("inspect cwd", "process.run", json!({"command":["pwd"]}))
                 .on_prompt_tool(
                     "discard changes",
@@ -37,6 +46,7 @@ async fn tool_agent(dir: &Path) -> (Agent, String) {
         FrameworkRunner::from_builder_with_repo_tools_and_session_root(builder, dir, &transcript)
             .unwrap()
             .with_session_settings(SessionSettings {
+                recipe_trust: None,
                 machines: None,
                 registry: Default::default(),
                 workspace: dir.to_path_buf(),
@@ -54,7 +64,7 @@ async fn tool_agent(dir: &Path) -> (Agent, String) {
         thread_id: None,
         max_steps_per_turn: 1,
         tool_ids: if cfg!(unix) {
-            vec!["fs.write".into(), "process.run".into()]
+            vec!["fs.write".into(), "process.run".into(), "test".into()]
         } else {
             vec!["fs.write".into()]
         },
@@ -173,6 +183,86 @@ async fn auto_mode_runs_safe_commands_and_asks_before_destructive_git_over_acp()
         request["id"].as_str().unwrap(),
         &json!({"result":{"outcome":{"outcome":"cancelled"}}}),
     ));
+    finish_turn(agent.active.pop_front().unwrap()).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_allowed_recipe_edit_lets_its_tests_run_and_every_edit_asks() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".agenkitty")).unwrap();
+    // Even a project that lets files be written freely asks about these.
+    std::fs::write(
+        root.join(".agenkitty/config.toml"),
+        "[policy]\nwrite_mode = \"allow\"\n",
+    )
+    .unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let (mut agent, id) = tool_agent(&root).await;
+    let trust = crate::recipes::RecipeTrust::new(state.path().join("recipe-trust.json"));
+    let session = agent.sessions.get_mut(&id).unwrap();
+    session.runner = session.runner.clone().with_recipe_trust(trust);
+    let prompt = |text| json!({"sessionId":id,"prompt":[{"type":"text","text":text}]});
+    for request_id in [1, 2] {
+        assert!(
+            agent
+                .prompt(json!(request_id), prompt("write the recipes"))
+                .is_none()
+        );
+        let turn = agent.active.front_mut().unwrap();
+        let (_, request) = next_permission(turn).await;
+        let params = &request["params"];
+        assert_eq!(
+            params["toolCall"]["title"],
+            "fs.write: recipe changes always ask"
+        );
+        assert_eq!(
+            params["toolCall"]["content"][0]["type"], "diff",
+            "{request}"
+        );
+        assert_eq!(
+            params["options"].as_array().unwrap().len(),
+            2,
+            "no Always: {request}"
+        );
+        turn.permission_result(
+            request["id"].as_str().unwrap(),
+            &json!({"result":{"outcome":{"outcome":"selected","optionId":"allow-once"}}}),
+        );
+        finish_turn(agent.active.pop_front().unwrap()).await;
+    }
+    if !crate::tools::process::auto_runs_script("true") {
+        return;
+    }
+
+    // What the person allowed runs, in Manual too.
+    assert!(agent.prompt(json!(3), prompt("run the tests")).is_none());
+    let (updates, _) = finish_with_updates(agent.active.pop_front().unwrap()).await;
+    let report = updates
+        .iter()
+        .find_map(|update| {
+            update["params"]["update"]["_meta"].get(agenkitty_core::recipes::TEST_REPORT_META)
+        })
+        .unwrap_or_else(|| panic!("a report: {updates:#?}"));
+    assert_eq!(report["passed"], true);
+    assert_eq!(report["runs"][0]["counts"], "3 passed");
+
+    // A change from somewhere else asks, with every command shown.
+    std::fs::write(
+        root.join(".agenkitty/recipes.toml"),
+        "[test]\ndefault = [\"false\"]\n",
+    )
+    .unwrap();
+    assert!(agent.prompt(json!(4), prompt("run the tests")).is_none());
+    let turn = agent.active.front_mut().unwrap();
+    let (_, request) = next_permission(turn).await;
+    let input = &request["params"]["toolCall"]["rawInput"];
+    assert_eq!(input["commands"], json!(["false"]));
+    turn.permission_result(
+        request["id"].as_str().unwrap(),
+        &json!({"result":{"outcome":{"outcome":"cancelled"}}}),
+    );
     finish_turn(agent.active.pop_front().unwrap()).await;
 }
 
@@ -487,6 +577,7 @@ async fn usage_updates_include_turn_and_session_totals_and_replay_the_latest_sna
     )
     .unwrap()
     .with_session_settings(SessionSettings {
+        recipe_trust: None,
         machines: None,
         registry: Default::default(),
         workspace: root.clone(),
@@ -656,6 +747,7 @@ async fn image_prompts_reach_vision_models_and_survive_a_switch_to_text() {
     )
     .unwrap()
     .with_session_settings(SessionSettings {
+        recipe_trust: None,
         machines: None,
         registry: Default::default(),
         workspace: root.clone(),
@@ -1087,6 +1179,7 @@ await group("A", [task(1, "local/default", "low")])
         FrameworkRunner::from_builder_with_repo_tools_and_session_root(builder, root, &sessions)
             .unwrap()
             .with_session_settings(SessionSettings {
+                recipe_trust: None,
                 machines: None,
                 registry: Default::default(),
                 workspace: root.to_path_buf(),
@@ -1231,6 +1324,7 @@ async fn a_goal_carries_the_turn_on_until_it_holds_then_clears_and_replays() {
     )
     .unwrap()
     .with_session_settings(SessionSettings {
+        recipe_trust: None,
         machines: None,
         registry: Default::default(),
         workspace: root.clone(),
@@ -1673,6 +1767,7 @@ async fn agent_on(
             .unwrap()
             .with_plan_defaults(defaults)
             .with_session_settings(SessionSettings {
+                recipe_trust: None,
                 machines: None,
                 registry: Default::default(),
                 workspace: dir.to_path_buf(),

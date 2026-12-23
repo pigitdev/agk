@@ -38,6 +38,7 @@ pub(crate) mod pager;
 mod pager_text;
 mod plan_card;
 mod shell;
+mod test_card;
 mod tool;
 pub(crate) mod viewport;
 
@@ -217,6 +218,8 @@ enum Entry {
         files: Vec<FileDiff>,
         expanded: bool,
     },
+    /// The side pane shows the recipes: what they hold.
+    Recipes(String),
     /// A revision of a plan draft, from `plan.write` (board 21).
     PlanCard(Box<PlanCard>),
 }
@@ -265,6 +268,7 @@ impl Transcript {
                 | Entry::Goal { .. }
                 | Entry::Summary(_)
                 | Entry::PlanDrafted { .. }
+                | Entry::Recipes(_)
                 | Entry::PlanCard(_) => {}
             }
         }
@@ -414,6 +418,18 @@ impl Transcript {
             title: safe_text(title),
             detail,
         });
+    }
+
+    /// `/recipes` opened the side pane. Shown again in a row, the line is
+    /// brought up to date.
+    pub fn recipes_shown(&mut self, summary: String) {
+        self.finish();
+        if let Some(Entry::Recipes(shown)) = self.entries.back_mut() {
+            *shown = summary;
+            self.invalidate(self.entries.len() - 1);
+        } else {
+            self.push(Entry::Recipes(summary));
+        }
     }
 
     /// A running plan waits on the person: the one thing a plan writes into
@@ -642,6 +658,7 @@ impl Transcript {
         let title = update["title"].as_str().map(safe_text);
         let mut result =
             tool::ResultDetails::from_acp(&update["_meta"][agk_core::stream::PROCESS_RESULT_META]);
+        result.set_test(&update["_meta"][agenkitty_core::recipes::TEST_REPORT_META]);
         let arguments = update.get("rawInput").filter(|value| {
             !value.is_null() && !value.as_object().is_some_and(serde_json::Map::is_empty)
         });
@@ -1012,6 +1029,9 @@ impl Transcript {
                         surface::fit(&format!("  {text}"), width),
                         surface::secondary(),
                     )),
+                    Entry::Recipes(summary) => {
+                        out.push(crate::app::plans::recipes_shown_line(summary, width));
+                    }
                     Entry::PlanDrafted {
                         heading,
                         title,

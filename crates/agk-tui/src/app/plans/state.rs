@@ -56,6 +56,11 @@ pub(crate) enum PaneTab {
         /// Where the reader is among the plan's progress notes.
         notes: NoteCursor,
     },
+    /// `.agenkitty/recipes.toml`, from `/recipes`.
+    Recipes {
+        file: super::recipes::RecipesFile,
+        scroll: usize,
+    },
 }
 
 /// Outcome of handling a key while the side pane has focus.
@@ -65,6 +70,9 @@ pub(crate) enum PlanKeyAction {
     FocusMain,
     NewPlan,
     EditPlan(PathBuf),
+    EditRecipes(PathBuf),
+    /// Ask the agent to write the recipes a repository doesn't have.
+    WriteRecipes,
     Flash(String),
     RetryDraft(String),
     DismissDraft(String),
@@ -219,6 +227,9 @@ impl PlanPane {
                         **entry = fresh;
                     }
                 }
+                PaneTab::Recipes { file, .. } => {
+                    *file = super::recipes::RecipesFile::load(workspace);
+                }
                 PaneTab::Drafting { .. } => {}
             }
         }
@@ -304,7 +315,8 @@ impl PlanPane {
         self.active_tab = active
             .and_then(|active| {
                 self.tabs.iter().position(|tab| match (tab, &active) {
-                    (PaneTab::List { .. }, PaneTab::List { .. }) => true,
+                    (PaneTab::List { .. }, PaneTab::List { .. })
+                    | (PaneTab::Recipes { .. }, PaneTab::Recipes { .. }) => true,
                     (PaneTab::Plan { slug: a, .. }, PaneTab::Plan { slug: b, .. }) => a == b,
                     _ => false,
                 })
@@ -369,7 +381,9 @@ impl PlanPane {
     }
 
     pub(crate) fn scroll_active(&mut self, delta: isize) {
-        if let Some(PaneTab::Plan { scroll, .. }) = self.tabs.get_mut(self.active_tab) {
+        if let Some(PaneTab::Plan { scroll, .. } | PaneTab::Recipes { scroll, .. }) =
+            self.tabs.get_mut(self.active_tab)
+        {
             if delta < 0 {
                 *scroll = scroll.saturating_sub(delta.unsigned_abs());
             } else {
@@ -447,6 +461,8 @@ impl PlanPane {
         }
 
         match self.tabs.get_mut(self.active_tab) {
+            Some(PaneTab::Recipes { .. }) if plain => self.recipes_key(key, workspace),
+            Some(PaneTab::Recipes { .. }) => PlanKeyAction::None,
             Some(PaneTab::List { selected }) => match key.code {
                 KeyCode::Up | KeyCode::Char('k') if plain => {
                     *selected = selected.saturating_sub(1);

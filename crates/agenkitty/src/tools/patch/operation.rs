@@ -153,6 +153,31 @@ pub(crate) fn is_auto_patch(root: &Path, call: &agk_core::ToolCall) -> bool {
         })
 }
 
+/// For a patch that touches a path `wanted` picks: what that file says after
+/// it, or `None` inside when the patch moves or deletes it or can't apply.
+pub(crate) fn new_text_of(
+    root: &Path,
+    patch: &str,
+    wanted: impl Fn(&str) -> bool,
+) -> Option<Option<String>> {
+    use super::PATCH_APPLY_TOOL_ID;
+
+    let operations = parse_patch(patch, PATCH_APPLY_TOOL_ID).ok()?;
+    let touched = operations.iter().any(|operation| match operation {
+        ParsedOperation::Add { path, .. } | ParsedOperation::Delete { path } => wanted(path),
+        ParsedOperation::Update { path, move_to, .. } => {
+            wanted(path) || move_to.as_deref().is_some_and(&wanted)
+        }
+    });
+    touched.then(|| {
+        prepare_patch(root, patch, PATCH_APPLY_TOOL_ID)
+            .ok()?
+            .into_iter()
+            .find(|change| change.summary.destination.is_none() && wanted(&change.summary.path))?
+            .new_content
+    })
+}
+
 pub(crate) fn prepare_patch(
     root: &Path,
     patch: &str,

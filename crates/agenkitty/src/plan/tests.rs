@@ -93,6 +93,7 @@ async fn drafting_uses_agent_loop_with_read_only_tools_and_writes_files() {
     )
     .unwrap()
     .with_session_settings(SessionSettings {
+        recipe_trust: None,
         machines: None,
         registry: Default::default(),
         workspace: dir.path().to_path_buf(),
@@ -164,6 +165,7 @@ async fn drafting_refuses_to_write_secret_material() {
     )
     .unwrap()
     .with_session_settings(SessionSettings {
+        recipe_trust: None,
         machines: None,
         registry: Default::default(),
         workspace: dir.path().to_path_buf(),
@@ -213,6 +215,7 @@ pub(super) fn runner_with(dir: &std::path::Path, provider: MockProvider) -> Fram
     )
     .unwrap()
     .with_session_settings(SessionSettings {
+        recipe_trust: None,
         machines: None,
         registry: Default::default(),
         workspace: dir.to_path_buf(),

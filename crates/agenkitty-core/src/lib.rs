@@ -10,6 +10,7 @@ pub mod events;
 pub mod machines;
 pub mod plan;
 pub mod policy;
+pub mod recipes;
 pub mod sandbox_api;
 pub mod secrets;
 pub mod sessions;

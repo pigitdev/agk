@@ -13,6 +13,7 @@ mod log_tail;
 #[cfg(test)]
 mod mouse_tests;
 mod progress;
+mod recipes;
 #[cfg(test)]
 mod run_tests;
 mod run_view;
@@ -31,6 +32,7 @@ pub(crate) use click::PaneClick;
 pub(crate) use divider::DividerEvent;
 pub(crate) use drafting::DraftNews;
 pub(crate) use layout::PaneLayout;
+pub(crate) use recipes::{RecipesFile, shown_line as recipes_shown_line};
 pub(crate) use runs::RunNews;
 pub(crate) use state::{PlanKeyAction, PlanPane};
 pub(crate) use store::PlanCounts;

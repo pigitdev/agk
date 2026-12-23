@@ -8,8 +8,6 @@
 //! script. What agk writes into a plan as it runs (its state and branch,
 //! task marks, answers, decisions and progress notes) leaves it trusted.
 
-use std::collections::BTreeMap;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use agenkitty_core::plan::parse;
@@ -17,28 +15,31 @@ use anyhow::{Context as _, Result, anyhow};
 use serde_json::{Value, json};
 
 use super::draft::plans_dir_inside;
+use crate::trust_file::TrustFile;
 
 /// The plans this user trusts, in one file of their own.
 #[derive(Clone, Debug)]
 pub struct PlanTrust {
-    path: PathBuf,
+    file: TrustFile,
 }
 
 impl PlanTrust {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            file: TrustFile::new(path),
+        }
     }
 
     /// Whether the plan `slug` of `workspace` is trusted as it stands now.
     pub fn is_trusted(&self, workspace: &Path, slug: &str) -> Result<bool> {
         let fingerprint = fingerprint(workspace, slug)?;
-        Ok(self.read()?.get(&key(workspace, slug)) == Some(&fingerprint))
+        Ok(self.file.read()?.get(&key(workspace, slug)) == Some(&fingerprint))
     }
 
     /// Trust the plan `slug` of `workspace` as it stands now.
     pub fn trust(&self, workspace: &Path, slug: &str) -> Result<()> {
         let fingerprint = fingerprint(workspace, slug)?;
-        self.change(|trusted| {
+        self.file.change(|trusted| {
             trusted.insert(key(workspace, slug), fingerprint);
         })
     }
@@ -46,50 +47,18 @@ impl PlanTrust {
     /// Stop trusting the plan `slug` of `workspace`, once it is deleted: a
     /// new plan by its name asks again.
     pub fn forget(&self, workspace: &Path, slug: &str) -> Result<()> {
-        self.change(|trusted| {
+        self.file.change(|trusted| {
             trusted.remove(&key(workspace, slug));
         })
-    }
-
-    fn change(&self, change: impl FnOnce(&mut BTreeMap<String, String>)) -> Result<()> {
-        let parent = self
-            .path
-            .parent()
-            .context("The plan trust file needs a folder")?;
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Could not make {}", parent.display()))?;
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.path.with_extension("lock"))
-            .context("Could not open the plan trust lock")?;
-        lock.lock().context("Could not lock the plan trust file")?;
-        let mut trusted = self.read()?;
-        change(&mut trusted);
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        file.write_all(&serde_json::to_vec_pretty(&trusted)?)?;
-        file.persist(&self.path).map_err(|error| error.error)?;
-        Ok(())
-    }
-
-    fn read(&self) -> Result<BTreeMap<String, String>> {
-        match std::fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("{} doesn't read as JSON", self.path.display())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-            Err(error) => {
-                Err(error).with_context(|| format!("Could not read {}", self.path.display()))
-            }
-        }
     }
 }
 
 fn key(workspace: &Path, slug: &str) -> String {
-    let workspace = workspace
-        .canonicalize()
-        .unwrap_or_else(|_| workspace.to_path_buf());
-    format!("{}\n{slug}", workspace.display())
+    format!(
+        "{}
+{slug}",
+        crate::trust_file::workspace_key(workspace)
+    )
 }
 
 /// What the plan runs, hashed.

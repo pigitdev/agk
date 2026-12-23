@@ -59,7 +59,17 @@ fn decision(allowed: bool) -> ApprovalDecision {
 impl ToolApprover for ClientApprover {
     fn approve<'a>(&'a self, request: ApprovalRequest) -> BoxFuture<'a, ApprovalDecision> {
         Box::pin(async move {
-            let key = remembered_key(&request);
+            let recipes = self.2.as_deref().is_some_and(|root| {
+                request.detail.as_ref().is_some_and(|args| {
+                    let call = agk_core::ToolCall::new("", &request.tool_id, args.clone());
+                    crate::recipes::recipes_after(root, &call).is_some()
+                })
+            });
+            // Allowing a call of `test` trusts the recipes until they
+            // change, and a change to them is asked about each time.
+            let key = (!recipes && request.tool_id != agenkitty_core::recipes::TEST_TOOL)
+                .then(|| remembered_key(&request))
+                .flatten();
             // Serialize approvals within a session so an identical queued call
             // observes the user's standing choice before opening another prompt.
             let mut remembered = self.1.decisions.lock().await;

@@ -91,6 +91,12 @@ impl MachineRunTool {
     }
 }
 
+/// What a model is shown of the output kept at `path`.
+pub(crate) fn shown_output(path: &Path) -> std::io::Result<String> {
+    let output = read_ends(path)?;
+    Ok(truncate_output(&output, DEFAULT_MAX_STDOUT_BYTES, DEFAULT_MAX_LINES).text)
+}
+
 /// The start and the end of a command's output, which can be far larger
 /// than what a model is shown of it.
 fn read_ends(path: &Path) -> std::io::Result<Vec<u8>> {

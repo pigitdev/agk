@@ -59,6 +59,12 @@ pub(crate) fn auto_runs(call: &ToolCall) -> bool {
     }
 }
 
+/// Whether Auto mode runs a shell command of the recipes without asking, by
+/// the same rules.
+pub(crate) fn auto_runs_script(script: &str) -> bool {
+    super::sandbox::kernel_sandbox_available() && !git_writes::script_changes_git(script)
+}
+
 impl ReadOnlyCommand {
     pub fn from_input(root: &Path, input: &mut ProcessRunInput) -> AgenkitResult<Option<Self>> {
         let Some(marker) = input.env.as_mut().and_then(|env| env.remove(READ_ONLY_ENV)) else {

@@ -313,6 +313,9 @@ fn draw_themed(frame: &mut Frame<'_>, app: &mut App<'_>, links: &mut Links) {
                 .render(frame, app.theme)
                 .hits(MenuClick::rows(PickerPanel::Theme)),
         ),
+        Panel::Test(panel) => {
+            menu_hits.extend(panel.render(frame).hits(MenuClick::rows(PickerPanel::Test)))
+        }
         Panel::Statusline(panel) => panel.render(frame),
         Panel::TextCommand(panel) => panel.render(frame),
         Panel::Copy(panel) => {

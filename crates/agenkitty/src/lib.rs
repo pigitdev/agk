@@ -33,6 +33,8 @@ pub mod policy;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod recipes;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod sandbox_api;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod sessions;
@@ -44,6 +46,8 @@ pub mod skills;
 pub mod supervisor;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tools;
+#[cfg(not(target_arch = "wasm32"))]
+mod trust_file;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use supervisor::{

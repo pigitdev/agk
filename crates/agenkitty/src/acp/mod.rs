@@ -5,6 +5,7 @@ mod approvals;
 mod plan_drafts;
 mod plan_runs;
 mod planning;
+mod recipes;
 mod replay;
 mod rpc;
 mod session_list;

@@ -18,6 +18,7 @@ mod selection;
 pub mod session;
 pub mod skills;
 pub mod specs;
+mod test;
 pub(crate) mod web_search_lessons;
 
 pub use agenkitty_core::tools::*;
@@ -88,6 +89,7 @@ pub use skills::{
     limits_from_config, register_skill_tools, resolve_skill_roots, resolve_skill_tool_ids,
 };
 pub use specs::builtin_tool_specs;
+pub use test::{TestInput, TestOutput, TestTool};
 
 pub use session::{
     CurrentSessionContext, InMemorySessionMetadataStore, LocalJsonlSessionMetadataStore,

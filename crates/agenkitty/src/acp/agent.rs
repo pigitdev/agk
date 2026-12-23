@@ -11,6 +11,7 @@ use agenkitty_core::plan::{
     PLAN_RUN_TRANSCRIPT_REQUEST, PLAN_START_REQUEST, PLAN_STARTED_EVENT, PLAN_TRUST_REQUEST,
     PlanRunStatus, RunState,
 };
+use agenkitty_core::recipes::RECIPES_TRUST_REQUEST;
 use agk_core::ThinkingLevel;
 use agk_core::stream::{
     SESSION_COMPACT_REQUEST, SESSION_GOAL_EVENT, SESSION_GOAL_META, SESSION_GOAL_OWNER_META,
@@ -836,6 +837,13 @@ impl Agent {
                 .and_then(|session| self.sessions.get(session))
             {
                 Some(session) => plan_runs::trust(&self.options, &session.runner, id, &params),
+                None => error(id, -32602, "Create or load the session first"),
+            },
+            RECIPES_TRUST_REQUEST => match params["sessionId"]
+                .as_str()
+                .and_then(|session| self.sessions.get(session))
+            {
+                Some(session) => super::recipes::trust(&self.options, &session.runner, id, &params),
                 None => error(id, -32602, "Create or load the session first"),
             },
             STEER_REQUEST if self.steering => self.steer_session(id, &params),

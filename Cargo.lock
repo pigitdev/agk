@@ -77,6 +77,7 @@ name = "agenkitty-core"
 version = "0.2.0"
 dependencies = [
  "agk-core",
+ "globset",
  "serde",
  "serde_json",
  "toml",

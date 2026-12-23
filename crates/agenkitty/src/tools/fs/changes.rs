@@ -20,7 +20,9 @@ pub(crate) fn preview_text_change(
     let path = input["path"].as_str()?;
     let content = input["content"].as_str()?;
     let target = checked_target_path(root, path, tool).ok()?;
-    if !is_ordinary_edit_target(root, Path::new(path), &target) {
+    if !is_ordinary_edit_target(root, Path::new(path), &target)
+        && !crate::recipes::is_recipes_path(root, path)
+    {
         return None;
     }
     let old_text = Snapshot::read(root, path, tool)?.text();

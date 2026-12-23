@@ -1,3 +1,4 @@
+use agenkitty_core::recipes::{TEST_TOOL, TestReport};
 use ratatui::{
     style::{Color, Style},
     text::{Line, Span},
@@ -5,6 +6,7 @@ use ratatui::{
 use serde_json::Value;
 
 use super::fields::{self, ROW_FOLD};
+use super::test_card::TestCard;
 use super::{shell, wrap_rows};
 use crate::surface;
 use crate::text::{lines::prefix_lines, safe_text};
@@ -25,14 +27,23 @@ pub(super) struct ResultDetails {
     duration: Option<Duration>,
     exit_code: Option<i64>,
     failure_tail: Option<String>,
+    /// What a call of `test` ran.
+    test: Option<Box<TestReport>>,
 }
 
 impl ResultDetails {
+    pub fn set_test(&mut self, report: &Value) {
+        if report.is_object() {
+            self.test = serde_json::from_value(report.clone()).ok().map(Box::new);
+        }
+    }
+
     pub fn from_acp(meta: &Value) -> Self {
         Self {
             duration: meta["durationMs"].as_u64().map(Duration::from_millis),
             exit_code: meta["exitCode"].as_i64(),
             failure_tail: meta["failureTail"].as_str().map(safe_text),
+            test: None,
         }
     }
 
@@ -44,6 +55,7 @@ impl ResultDetails {
     pub fn merge(&mut self, update: Self) {
         self.duration = update.duration.or(self.duration);
         self.exit_code = update.exit_code.or(self.exit_code);
+        self.test = update.test.or(self.test.take());
         if update.failure_tail.is_some() {
             self.failure_tail = update.failure_tail;
         }
@@ -53,6 +65,19 @@ impl ResultDetails {
 impl Activity<'_> {
     pub fn rows(&self, width: usize, focused: bool, open: bool) -> Vec<Line<'static>> {
         let (mut icon, status, tone) = status(self.status);
+        // A call that didn't run says why, like any other tool.
+        if self.tool == TEST_TOOL && (self.result.test.is_some() || self.text.is_none()) {
+            return TestCard {
+                arguments: self.arguments,
+                report: self.result.test.as_deref(),
+                icon,
+                status,
+                tone,
+                focused,
+                open,
+            }
+            .rows(width);
+        }
         if self.tool == "process.run" && self.status == "completed" {
             icon = "•";
         }

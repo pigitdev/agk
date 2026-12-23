@@ -247,6 +247,8 @@ impl App<'_> {
             PlanKeyAction::None | PlanKeyAction::FocusMain => {}
             PlanKeyAction::NewPlan => self.start_new_plan(),
             PlanKeyAction::EditPlan(path) => self.pending_edit_file = Some(path),
+            PlanKeyAction::EditRecipes(path) => self.pending_edit_file = Some(path),
+            PlanKeyAction::WriteRecipes => self.write_recipes().await,
             PlanKeyAction::Flash(message) => self.flash(message),
             PlanKeyAction::RetryDraft(draft) => self.plan_draft_action(&draft, true).await?,
             PlanKeyAction::DismissDraft(draft) => self.plan_draft_action(&draft, false).await?,
@@ -703,6 +705,7 @@ impl App<'_> {
                 }
                 super::workflows::StatusLineAction::None => {}
             },
+            Panel::Test(_) => self.test_key(key).await,
             Panel::Theme(panel) => match panel.key(key) {
                 PickerInput::Close => self.panel = Panel::Compose,
                 PickerInput::Activate(index) => self.apply_theme(Theme::ALL[index]),

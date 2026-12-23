@@ -248,6 +248,12 @@ fn process_tool_specs() -> Vec<ToolSpec> {
             .side_effecting()
     }
     vec![
+        // The recipes gate decides when it asks (RFC-130).
+        command(
+            agenkitty_core::recipes::TEST_TOOL,
+            "Run the repository's own tests",
+            ToolMode::Ask,
+        ),
         command(
             PROCESS_RUN_TOOL_ID,
             "Run a sandboxed command",

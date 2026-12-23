@@ -67,6 +67,8 @@ fn run(workspace: &std::path::Path, state: RunState, cards: Vec<RunCard>) -> Pla
         cards,
         error: None,
         note: None,
+        cost: Default::default(),
+        budget_micros: None,
     }
 }
 
@@ -588,4 +590,22 @@ fn a_rewritten_plan_says_so_in_run_and_running_offers_stop() {
         assert!(screen.contains(wanted), "{wanted:?} in\n{screen}");
     }
     assert!(!screen.contains("S stop"), "{screen}");
+}
+
+#[test]
+fn the_run_view_says_how_far_it_is_and_what_it_cost() {
+    let dir = tempfile::tempdir().expect("a workspace");
+    let mut status = run(dir.path(), RunState::Running, Vec::new());
+    status.tasks = vec![
+        task(1, TaskRunState::Taken),
+        task(2, TaskRunState::Working),
+        task(3, TaskRunState::Dropped),
+    ];
+    assert_eq!(status.tally(), "1 of 2", "no cost is known yet");
+    status.cost.micros = 3_100_000;
+    status.budget_micros = Some(5_000_000);
+    assert_eq!(status.tally(), "1 of 2 · $3.10 of $5.00");
+    status.cost.unpriced = true;
+    status.budget_micros = None;
+    assert_eq!(status.tally(), "1 of 2 · $3.10+");
 }

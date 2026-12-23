@@ -1,16 +1,19 @@
 //! The run's event log, `.agenkitty/plans/<slug>.log.jsonl`: one line per
 //! thing that happened, which a restart reads to carry on where the run was.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use agenkitty_core::ToolProfile;
+use agenkitty_core::plan::RunCost;
 use agenkitty_core::plan::{PlanEffort, TaskMark, TaskRunState};
-use agenkitty_run::HostRecord;
+use agenkitty_run::{HostRecord, ThreadCost};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
+
+use super::questions::TaskQuestion;
 
 /// One thing that happened in a run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +100,24 @@ pub(super) enum RunEvent {
     },
     TaskDropped {
         task: u32,
+    },
+    /// A task's worker ended its turn with a question.
+    TaskAsked {
+        task: u32,
+        question: TaskQuestion,
+    },
+    /// Its question was answered, by the coordinator or the person.
+    TaskAnswered {
+        task: u32,
+        answer: String,
+        by: String,
+    },
+    /// What a thread of the run has cost, over all its turns.
+    Spent {
+        thread: String,
+        micros: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unpriced: bool,
     },
     /// A task's work conflicted with the rest of its group, so the rest
     /// was taken first and the task runs again on top of it, from nothing.
@@ -304,6 +325,10 @@ pub(super) struct TaskProgress {
     pub report: Option<String>,
     /// Why it runs again on top of the rest of its group, when it does.
     pub set_aside: Option<SetAside>,
+    /// The question it waits on, until it is answered.
+    pub question: Option<TaskQuestion>,
+    /// Its question and the answer, until its worker carries on with them.
+    pub answered: Option<(String, String)>,
     /// How many times it was set aside, which a reset keeps.
     pub set_aside_count: u32,
     pub started_at_ms: Option<u64>,
@@ -354,6 +379,8 @@ pub(super) struct Progress {
     /// Models a task's agent couldn't start on: none of the run's tasks
     /// goes to them again.
     pub unavailable: BTreeSet<String>,
+    /// What each thread of the run has cost.
+    pub costs: BTreeMap<String, ThreadCost>,
     /// The records the workspaces answer wrote, in order.
     pub host: Vec<HostRecord>,
 }
@@ -419,6 +446,7 @@ impl Progress {
             RunEvent::TaskStarted { task, thread } => {
                 let task = self.tasks.entry(task).or_default();
                 task.thread = Some(thread);
+                task.answered = None;
                 task.runs += 1;
                 task.failed = false;
                 task.blocked = false;
@@ -574,8 +602,34 @@ impl Progress {
             }
             RunEvent::Asked { card, .. } => self.last_card = self.last_card.max(card),
             RunEvent::Answered { .. } => {}
+            RunEvent::TaskAsked { task, question } => {
+                let task = self.tasks.entry(task).or_default();
+                task.question = Some(question);
+                task.mark(at_ms, TaskRunState::Waiting);
+            }
+            RunEvent::TaskAnswered { task, answer, .. } => {
+                let task = self.tasks.entry(task).or_default();
+                task.answered = task.question.take().map(|asked| (asked.text, answer));
+            }
+            RunEvent::Spent {
+                thread,
+                micros,
+                unpriced,
+            } => {
+                self.costs.insert(thread, ThreadCost { micros, unpriced });
+            }
             RunEvent::Host { kind, body } => self.host.push(HostRecord { kind, body }),
         }
+    }
+
+    /// What the run has cost so far.
+    pub(super) fn cost(&self) -> RunCost {
+        self.costs
+            .values()
+            .fold(RunCost::default(), |total, thread| RunCost {
+                micros: total.micros.saturating_add(thread.micros),
+                unpriced: total.unpriced || thread.unpriced,
+            })
     }
 
     pub(super) fn check_done(&self, step: usize, command: &str) -> bool {

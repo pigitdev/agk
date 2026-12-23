@@ -76,6 +76,15 @@ pub struct AgentReply {
     pub goal: Option<GoalOutcome>,
 }
 
+/// What a thread has cost so far, over all its turns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThreadCost {
+    /// In millionths of a US dollar.
+    pub micros: u64,
+    /// Some of what it used has no known price, so it cost more than this.
+    pub unpriced: bool,
+}
+
 /// A question for the person, answered with one of its choices.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Question {
@@ -144,6 +153,13 @@ pub trait TurnEvents: Send + Sync {
 
     /// The turn's thread, as soon as it has one, so a restart can carry it on.
     fn started(&self, thread: &str);
+
+    /// What the turn's thread has cost, its earlier turns included. A
+    /// harness that knows says so before the turn ends, however it ends, so
+    /// a plan can keep to its budget.
+    fn spent(&self, thread: &str, cost: ThreadCost) {
+        let _ = (thread, cost);
+    }
 
     /// Ask the person, for as long as they take. Resolves with the index of
     /// their choice, or `None` when it can't be answered, such as when the

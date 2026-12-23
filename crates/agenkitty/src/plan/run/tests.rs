@@ -1,6 +1,8 @@
 //! Plan runs end to end, on a temporary git repository, with agk's own
 //! harness over the mock provider.
 
+mod limits;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

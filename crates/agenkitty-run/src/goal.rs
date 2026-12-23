@@ -81,15 +81,19 @@ pub async fn check(
         goal.trim(),
         transcript(messages)
     );
-    let verdict = kit
+    let model = ModelRef::new(model);
+    let (verdict, usage) = kit
         .ai()
-        .model(ModelRef::new(model))
+        .model(model.clone())
         .system(CHECKER)
         .prompt(prompt)
         .schema::<Verdict>()
-        .generate_structured()
+        .generate_structured_with_usage()
         .await?;
-    Ok(judged(goal, verdict))
+    Ok(GoalCheck {
+        usage: usage.map(|usage| (model, usage)),
+        ..judged(goal, verdict)
+    })
 }
 
 fn judged(goal: &str, verdict: Verdict) -> GoalCheck {
@@ -99,11 +103,13 @@ fn judged(goal: &str, verdict: Verdict) -> GoalCheck {
             verdict: GoalVerdict::Met,
             reason,
             follow_up: String::new(),
+            usage: None,
         },
         Answer::Stuck => GoalCheck {
             verdict: GoalVerdict::Stuck,
             reason,
             follow_up: String::new(),
+            usage: None,
         },
         Answer::NotYet => {
             let next = match verdict.next.trim() {
@@ -113,6 +119,7 @@ fn judged(goal: &str, verdict: Verdict) -> GoalCheck {
             GoalCheck {
                 verdict: GoalVerdict::NotYet,
                 follow_up: follow_up(goal, next),
+                usage: None,
                 reason,
             }
         }

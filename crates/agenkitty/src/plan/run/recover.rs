@@ -15,14 +15,16 @@ use agenkitty_core::{ToolProfile, body_looks_like_secret};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use futures::future::BoxFuture;
 use serde_json::Value;
+use tokio::sync::mpsc;
 
 use crate::plan::COORDINATOR;
 use crate::plan::extract_plan_and_script;
 
+use super::engine::Control;
 use super::log::Progress;
 use super::script::{Step, glob_matches, plan_steps};
 use super::task::thinking;
-use agenkitty_run::{AgentHarness, AgentReply, AgentTurn, Question, TurnEvents};
+use agenkitty_run::{AgentHarness, AgentReply, AgentTurn, Question, ThreadCost, TurnEvents};
 
 const RULES: &str = "\
 You are the coordinator of a plan that is running. Workers do its tasks, \
@@ -56,6 +58,8 @@ pub(super) struct Coordinator {
     pub session: String,
     pub model: String,
     pub effort: PlanEffort,
+    /// Where it says what its turns cost.
+    pub control: mpsc::UnboundedSender<Control>,
 }
 
 impl Coordinator {
@@ -81,7 +85,8 @@ impl Coordinator {
             prompt,
             goal: None,
         };
-        self.harness.run(turn, Arc::new(Quiet)).await
+        let events = Arc::new(Quiet(self.control.clone()));
+        self.harness.run(turn, events).await
     }
 }
 
@@ -154,10 +159,17 @@ impl<'a> Asking<'a> {
 }
 
 /// The coordinator reads; it never asks the person anything.
-struct Quiet;
+struct Quiet(mpsc::UnboundedSender<Control>);
 
 impl TurnEvents for Quiet {
     fn started(&self, _thread: &str) {}
+
+    fn spent(&self, thread: &str, cost: ThreadCost) {
+        let _ = self.0.send(Control::Spent {
+            thread: thread.to_owned(),
+            cost,
+        });
+    }
 
     fn ask(&self, _question: Question) -> BoxFuture<'static, Option<usize>> {
         Box::pin(async { None })

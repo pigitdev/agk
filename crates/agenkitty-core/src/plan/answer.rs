@@ -95,7 +95,7 @@ fn remove_question(lines: &mut Vec<String>, index: usize) -> Result<(), String> 
     Ok(())
 }
 
-fn add_decision(lines: &mut Vec<String>, decision: &str) {
+pub(super) fn add_decision(lines: &mut Vec<String>, decision: &str) {
     if let Some((heading, end)) = section(lines, "Decisions") {
         let last = (heading + 1..end)
             .rev()

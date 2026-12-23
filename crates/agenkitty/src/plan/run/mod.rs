@@ -13,6 +13,7 @@ mod engine;
 mod goal_check;
 mod hub;
 mod log;
+mod questions;
 mod recover;
 mod script;
 mod task;
@@ -20,7 +21,7 @@ mod task;
 pub(crate) use agenkitty_run::git::work_base;
 pub use agenkitty_run::{
     AgentHarness, AgentReply, AgentTurn, CheckJob, CheckRun, Checker, GitWorktrees, GoalOutcome,
-    Question, RunWatcher, TurnEvents, Unstarted, Workspaces,
+    Question, RunWatcher, ThreadCost, TurnEvents, Unstarted, Workspaces,
 };
 pub(crate) use agk::{AgkHarness, Runners};
 pub(crate) use check::SandboxChecker;

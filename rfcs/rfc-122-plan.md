@@ -1,8 +1,8 @@
 # RFC-122: plans — `/plan`, the coordinator, and `/machines`
 
-**Status:** Draft (design only; nothing below is built yet)
+**Status:** Built, except running work on other machines (P4) and a coordinator moving a task between them
 **Amended by:** RFC-123 (one goal per session, carried by a plan when it is big; `/plan` drafts in the session; a plan is done when its goal is met)
-**Crates:** `agk-tui` (side pane, `/plan`, `/machines`), `agenkitty` (plan runner, coordinator tools, machine checks), `agk` (child threads, a script runtime), `agenkitty-core` (plan and machine config types)
+**Crates:** `agk-tui` (side pane, `/plan`, `/machines`), `agenkitty` (plan runner, the coordinator's turns, machine checks), `agk` (child threads, a script runtime), `agenkitty-core` (plan and machine config types)
 **Design:** Paper file "Agk Cli", boards 14 Plans and 15 Machines
 **Skill:** `.agents/skills/plan/SKILL.md` (how the coordinator drafts and runs a plan)
 **Relates to:** RFC-121 (skills), the code-mode cell (`crates/agk/src/server/code_mode.rs`), agent threads (`crates/agk/src/server/thread.rs`)
@@ -329,15 +329,16 @@ The reason goes in the script comment.
 
 ### While a plan runs
 
-The coordinator gets four tools and nothing else. It has no shell and cannot
-write files.
+agk asks the coordinator one thing at a time, each in a read-only turn that
+ends with a JSON answer. It has no shell and cannot write files. Any harness
+that runs a turn can do this, so there are no tools to offer it.
 
-| Tool | Use |
-| ---- | --- |
-| `plan.answer(question, choice, basis)` | Answers a worker's question, when the `answers` limit allows. `basis` names the decision, file or rule it rests on. |
-| `plan.retry(task, brief)` | Runs a failed task once more, with the failure output and a sharper brief. |
-| `plan.move(task, machine)` | Moves a task that has not started to another allowed machine, or to this computer. |
-| `plan.ask(question, choices)` | Sends a question to the user. |
+| Asked | Answers |
+| ----- | ------- |
+| A worker's question, when the `answers` limit allows | `answer` with a choice and its basis: the decision, file or rule it rests on; or `ask`, which leaves it to the user. |
+| A task that keeps failing | `retry` with a new brief, model and effort; `replan`; or `ask`. |
+| The tasks left, after a replan is called for | The new plan and script. |
+| The plan's goal, once every group is taken | `met`, `not_yet` or `stuck` (RFC-123). |
 
 What it cannot do:
 
@@ -346,11 +347,12 @@ What it cannot do:
   task failed;
 - answer a question the `answers` limit keeps for the user.
 
-When a task keeps failing, agk also asks the coordinator in a read-only turn of
-its own, apart from these tools: to change the task, or to rewrite the tasks
-left (see Recovery and Replanning under Execution).
-
 ### Question routing
+
+A worker that needs a decision ends its turn with `QUESTION:`, or `CRITICAL
+QUESTION:`, and two or more numbered choices. Asking isn't failing: it costs
+no retry. The worker carries on, on the same thread, once it is answered.
+A question waits through a pause or a restart.
 
 1. **The plan itself:** decisions already in the plan answer the question.
 2. **The coordinator:** answers next, if the `answers` limit allows it:
@@ -360,7 +362,8 @@ left (see Recovery and Replanning under Execution).
    - `none` sends every question to the user.
 3. **The user:** anything left comes as a card in the Run view.
 
-Each answer becomes a line under Decisions.
+Each answer becomes a line under Decisions, and every task that starts after
+it is told.
 
 ## Execution
 
@@ -508,6 +511,13 @@ Defaults:
   workers, from the estimate. The user can change any of them in the Doc view.
 - **Unset fields:** no `budget` means no budget, and no `machines` means `here`
   only.
+- **The budget:** a run adds up what each of its threads cost: its workers'
+  and the coordinator's turns, with their goal checks and compactions. Once
+  that reaches `budget`, nothing new starts. Agents at work finish, so a run
+  can end a little over. A card then offers to raise the budget, carry on
+  without one, or stop the plan. The choice is written to the plan file. When
+  a model has no known price the budget can't be kept, and the card says so.
+  Drafting the plan is the session's cost, not the run's.
 - **Nothing hidden:** agk adds no timeout, size, retry-count or concurrency limit
   of its own. The built-in rule is "retry once, then the coordinator changes the
   task, then it replans, then ask". It is a behaviour, not a cap, and the skill

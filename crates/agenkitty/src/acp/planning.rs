@@ -26,8 +26,10 @@ pub(super) async fn planning_meta(runner: &FrameworkRunner, session: &str) -> Op
 }
 
 /// Put the session into planning, or take it out. The answer's
-/// `configOptions` is the session's configuration from now on.
+/// `configOptions` is the session's configuration from now on. `draft` names
+/// a draft to plan on with, whichever session drafted it.
 pub(super) async fn set_planning(
+    options: &SessionOptions,
     runner: &FrameworkRunner,
     run_options: &AgentRunOptions,
     session: &str,
@@ -40,6 +42,12 @@ pub(super) async fn set_planning(
     let Some(workspace) = runner.session_workspace() else {
         return error(id, -32602, "Planning needs an open workspace");
     };
+    if on && let Some(slug) = params["draft"].as_str() {
+        let trust = options.plan_trust();
+        if let Err(err) = crate::plan::adopt_draft(workspace, slug, session, trust.as_ref()) {
+            return error(id, -32010, &redact_text(&format!("{err:#}")));
+        }
+    }
     let change = ConfigChange {
         planning: Some(on),
         ..ConfigChange::default()

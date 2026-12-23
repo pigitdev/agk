@@ -19,7 +19,7 @@ use crate::ui::section::pad_between;
 
 use super::click::PaneClick;
 use super::progress::NoteCursor;
-use super::state::{DocView, PaneTab, PlanPane, PlanViewTab};
+use super::state::{DocView, PaneTab, PlanPane, PlanViewTab, is_draft};
 use super::store::{PlanEntry, PlanListStatus};
 
 /// What clicking a part of the pane does, by where it was drawn.
@@ -288,6 +288,7 @@ pub(crate) fn render(
                             matches!(run.state, RunState::Running | RunState::Pausing)
                         }),
                     from_elsewhere,
+                    revises: view != PlanViewTab::Run && run.is_none() && is_draft(&entry),
                     notes: note_keys,
                 },
                 pane.zoomed,
@@ -1151,6 +1152,8 @@ enum FooterMode {
         stops: bool,
         /// The plan came from elsewhere, so `s` is held to start it.
         from_elsewhere: bool,
+        /// Whether `r` plans on with the draft.
+        revises: bool,
         /// The keys of the plan's progress notes, when it has some.
         notes: Option<NoteKeys>,
     },
@@ -1222,6 +1225,7 @@ fn render_footer(
             ("↑↓", "choose"),
             ("⏎", "open"),
             ("n", "new"),
+            ("r", "revise"),
             ("d", "delete"),
             ("^/", switch_label),
         ],
@@ -1244,6 +1248,7 @@ fn render_footer(
             agents,
             stops,
             from_elsewhere,
+            revises,
             notes,
         } => {
             let mut keys = Vec::new();
@@ -1269,6 +1274,9 @@ fn render_footer(
                 "s" if from_elsewhere => ("hold s", label),
                 _ => (key, label),
             }));
+            if revises {
+                keys.push(("r", "revise"));
+            }
             if stops {
                 keys.push(("S", "stop"));
             }

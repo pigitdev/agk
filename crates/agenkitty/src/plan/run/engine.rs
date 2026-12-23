@@ -3,6 +3,9 @@
 //! the plan's branch, the checks between, and a card whenever it needs the
 //! person. Everything it does goes in its log, so it carries on from there.
 
+mod budget;
+mod questions;
+
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -12,8 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use agenkitty_core::ToolProfile;
 use agenkitty_core::plan::{
     AnswersPolicy, CheckRunState, NOTE_META, Plan, PlanRunStatus, PlanTask, ProgressKind, RunCard,
-    RunState, RunStep, RunTask, TaskMark, TaskRunState, TaskStatus, add_progress_in_text, parse,
-    set_field_in_text, set_task_mark_in_text,
+    RunCost, RunState, RunStep, RunTask, TaskMark, TaskRunState, TaskStatus, add_progress_in_text,
+    parse, set_field_in_text, set_task_mark_in_text,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use futures::StreamExt as _;
@@ -26,12 +29,13 @@ use crate::tools::session::redact_text;
 
 use super::goal_check::{self, GoalCheck, GoalVerdict};
 use super::log::{Ended, Progress, ReplanKind, RunEvent, RunLog, Setup};
+use super::questions::{Ruling, TaskQuestion};
 use super::recover::{self, Coordinator, Failing, Limits, Recovery, Replan, ReplanCause};
 use super::script::{ScriptTask, Step, plan_steps};
 use super::task::{self, Crew, Finished, Job, Why};
 use agenkitty_run::{
     AgentHarness, Attempt, CheckJob, Checker, HostLog, Keep, Landed, Line, LineStart, Question,
-    RunWatcher, Unstarted, Workspace, Workspaces,
+    RunWatcher, ThreadCost, Unstarted, Workspace, Workspaces,
 };
 
 /// What a run hears while it goes.
@@ -55,6 +59,11 @@ pub(super) enum Control {
     Started {
         task: u32,
         thread: String,
+    },
+    /// What a thread of the run has cost so far.
+    Spent {
+        thread: String,
+        cost: ThreadCost,
     },
 }
 
@@ -180,7 +189,13 @@ struct GroupContext<'a> {
 }
 
 type Running = FuturesUnordered<BoxFuture<'static, (u32, Result<Finished>)>>;
-type Recovering = FuturesUnordered<BoxFuture<'static, (u32, Result<Recovery>)>>;
+type Recovering = FuturesUnordered<BoxFuture<'static, (u32, Look)>>;
+
+/// What the coordinator looked at for a task, and what it made of it.
+enum Look {
+    Failure(Result<Recovery>),
+    Question(TaskQuestion, Result<Ruling>),
+}
 
 /// What answering a card does.
 enum CardAction {
@@ -191,6 +206,8 @@ enum CardAction {
     },
     /// A task failed twice; it waits until the person says what to do.
     TaskFailed(u32),
+    /// A task's worker asked something, and carries on with the answer.
+    Question(u32, TaskQuestion),
     /// The step under way waits for the answer.
     Blocking,
 }
@@ -225,6 +242,12 @@ pub struct PlanRun {
     replan: Option<PendingReplan>,
     /// The failed tasks the coordinator is looking at now.
     looking: BTreeSet<u32>,
+    /// Tasks the coordinator is to look at next, once the budget allows.
+    to_look: VecDeque<u32>,
+    /// What the plan may spend, in millionths of a dollar.
+    budget: Option<u64>,
+    /// What was decided since the run last read the plan.
+    decided: Vec<String>,
     /// Tasks dropped in the group under way, which groups after it may
     /// have counted on.
     dropped_lately: Vec<u32>,
@@ -259,6 +282,8 @@ impl PlanRun {
             cards: Vec::new(),
             error: None,
             note: None,
+            cost: RunCost::default(),
+            budget_micros: None,
         };
         let handle = RunControl {
             control: control_tx.clone(),
@@ -284,6 +309,9 @@ impl PlanRun {
             offered: Vec::new(),
             replan: None,
             looking: BTreeSet::new(),
+            to_look: VecDeque::new(),
+            budget: None,
+            decided: Vec::new(),
             dropped_lately: Vec::new(),
             recovered: false,
         };
@@ -300,6 +328,14 @@ impl PlanRun {
                 outcome => break outcome,
             }
         };
+        // What the last turns cost can still be on its way.
+        while let Ok(control) = self.control.try_recv() {
+            if let Control::Spent { thread, cost } = control
+                && let Err(error) = self.thread_spent(thread, cost)
+            {
+                tracing::warn!(%error, "could not record what the plan run cost");
+            }
+        }
         let (event, state) = match outcome {
             Ok(Flow::Continue) => (RunEvent::Done, RunState::Done),
             Ok(Flow::Paused | Flow::Replanned | Flow::Again) => {
@@ -384,6 +420,9 @@ impl PlanRun {
             &self.progress,
         );
         self.status.state = RunState::Running;
+        self.budget = plan.front_matter.budget.map(budget::micros);
+        self.decided.clear();
+        self.show_cost();
         self.publish();
 
         let setup = match self.progress.setup.clone() {
@@ -414,6 +453,7 @@ impl PlanRun {
             session: setup.session.clone(),
             model: plan.front_matter.coordinator.model.clone(),
             effort: plan.front_matter.coordinator.effort,
+            control: self.control_tx.clone(),
         });
         let crew = Arc::new(Crew {
             harness: self.host.harness.clone(),
@@ -497,6 +537,9 @@ impl PlanRun {
     /// what is missing when not yet, and a card when it is stuck or
     /// couldn't be checked.
     async fn check_goal(&mut self, at: &GroupContext<'_>) -> Result<Flow> {
+        if let Some(flow) = self.within_budget(&mut VecDeque::new()).await? {
+            return Ok(flow);
+        }
         let markdown = std::fs::read_to_string(&self.markdown)
             .with_context(|| format!("Could not read {}", self.markdown.display()))?;
         let current =
@@ -678,7 +721,11 @@ impl PlanRun {
             .is_some_and(|plan| plan.front_matter.session.is_some());
         if !owned {
             let session = setup.session.clone();
-            self.edit_plan(|text| set_field_in_text(text, "session", &session));
+            if let Err(error) =
+                self.edit_keeping_trust(|text| set_field_in_text(text, "session", &session))
+            {
+                tracing::warn!(%error, "could not name the plan's session in its file");
+            }
         }
         self.note(&format!("Started on {branch}{NOTE_META}{}", short(&base)));
         Ok(setup)
@@ -702,6 +749,7 @@ impl PlanRun {
         let at_once = at.plan.front_matter.at_once.max(1);
         let mut waiting = VecDeque::new();
         let mut recovering = Recovering::new();
+        self.to_look.clear();
         for task in at.tasks {
             let progress = self
                 .progress
@@ -713,7 +761,11 @@ impl PlanRun {
                 continue;
             }
             if progress.failed {
-                self.after_failure(task.number, at, &mut waiting, &mut recovering)?;
+                self.after_failure(task.number, &mut waiting)?;
+            } else if progress.question.is_some() {
+                self.to_look.push_back(task.number);
+            } else if let Some((question, answer)) = progress.answered {
+                waiting.push_back((task.number, Why::Answered { question, answer }));
             } else if progress.thread.is_some() {
                 waiting.push_back((task.number, Why::CarryOn));
             } else {
@@ -722,7 +774,16 @@ impl PlanRun {
         }
         let mut running = Running::new();
         loop {
-            while !self.pausing
+            let within = !self.over_budget();
+            while within
+                && !self.pausing
+                && !self.stopping
+                && let Some(number) = self.to_look.pop_front()
+            {
+                self.look(number, at, &mut recovering)?;
+            }
+            while within
+                && !self.pausing
                 && !self.stopping
                 && self.replan.is_none()
                 && running.len() < at_once
@@ -759,26 +820,37 @@ impl PlanRun {
                 return Ok(Some(Flow::Paused));
             }
             if running.is_empty() && recovering.is_empty() {
+                let more = !waiting.is_empty() || !self.to_look.is_empty() || self.replan.is_some();
+                if more && self.over_budget() {
+                    match self.within_budget(&mut waiting).await? {
+                        Some(flow) => return Ok(Some(flow)),
+                        None => continue,
+                    }
+                }
                 if let Some(pending) = self.replan.take() {
                     match self.replan(at, pending).await? {
                         Some(flow) => return Ok(Some(flow)),
                         None => continue,
                     }
                 }
-                let cards = self
-                    .cards
-                    .iter()
-                    .any(|(_, action)| matches!(action, CardAction::TaskFailed(_)));
+                let cards = self.cards.iter().any(|(_, action)| {
+                    matches!(action, CardAction::TaskFailed(_) | CardAction::Question(..))
+                });
                 if waiting.is_empty() && !cards {
                     break;
                 }
             }
             tokio::select! {
                 Some((number, outcome)) = running.next(), if !running.is_empty() => {
-                    self.task_ended(number, outcome, at, &mut waiting, &mut recovering)?;
+                    self.task_ended(number, outcome, &mut waiting)?;
                 }
                 Some((number, outcome)) = recovering.next(), if !recovering.is_empty() => {
-                    self.recovered(number, outcome, &mut waiting)?;
+                    match outcome {
+                        Look::Failure(outcome) => self.recovered(number, outcome, &mut waiting)?,
+                        Look::Question(question, ruling) => {
+                            self.ruled(number, &question, ruling, &mut waiting)?;
+                        }
+                    }
                 }
                 Some(control) = self.control.recv() => self.handle(control, &mut waiting)?,
             }
@@ -806,7 +878,7 @@ impl PlanRun {
         // plan's limit.
         let effort = match why {
             Why::Retry(_) => base.raised(plan.front_matter.workers.effort),
-            Why::Fresh | Why::CarryOn => base,
+            Why::Fresh | Why::CarryOn | Why::Answered { .. } => base,
         };
         let goal = PlanTask {
             number: script.number,
@@ -850,6 +922,7 @@ impl PlanRun {
             why,
             recovered: recovery.map(|recovery| recovery.why),
             earlier: self.earlier_reports(plan, script.number),
+            decided: self.decided.clone(),
             set_aside,
         }
     }
@@ -879,9 +952,7 @@ impl PlanRun {
         &mut self,
         number: u32,
         outcome: Result<Finished>,
-        at: &GroupContext<'_>,
         waiting: &mut VecDeque<(u32, Why)>,
-        recovering: &mut Recovering,
     ) -> Result<()> {
         // What the task sent before it ended comes first, such as the
         // thread it started, which a retry carries on. A turn that ends in
@@ -898,6 +969,19 @@ impl PlanRun {
                 })?;
                 self.sync_task(number);
                 self.set_task(number, |task| task.state = TaskRunState::Finished);
+            }
+            Err(error) if error.is::<TaskQuestion>() => {
+                if let Some(question) = error.downcast_ref::<TaskQuestion>() {
+                    self.record(RunEvent::TaskAsked {
+                        task: number,
+                        question: question.clone(),
+                    })?;
+                    self.to_look.push_back(number);
+                    self.set_task(number, |task| {
+                        task.state = TaskRunState::Waiting;
+                        task.note = Some(format!("It asks: {question}"));
+                    });
+                }
             }
             Err(error) => {
                 let blocked = error.downcast_ref::<task::Blocked>().is_some();
@@ -917,7 +1001,7 @@ impl PlanRun {
                     unstarted,
                     model,
                 })?;
-                self.after_failure(number, at, waiting, recovering)?;
+                self.after_failure(number, waiting)?;
             }
         }
         self.publish();
@@ -929,13 +1013,7 @@ impl PlanRun {
     /// started goes to the coordinator, which changes the task. When the
     /// changed task fails too, the coordinator rewrites the plan's tasks;
     /// a block after that change waits on the person.
-    fn after_failure(
-        &mut self,
-        number: u32,
-        at: &GroupContext<'_>,
-        waiting: &mut VecDeque<(u32, Why)>,
-        recovering: &mut Recovering,
-    ) -> Result<()> {
+    fn after_failure(&mut self, number: u32, waiting: &mut VecDeque<(u32, Why)>) -> Result<()> {
         let progress = self
             .progress
             .tasks
@@ -950,7 +1028,11 @@ impl PlanRun {
             return self.want_replan(number, &error, false);
         }
         if progress.blocked || progress.unstarted || progress.failures > 1 {
-            self.start_recovery(number, &progress, at, recovering);
+            self.to_look.push_back(number);
+            self.set_task(number, |task| {
+                task.state = TaskRunState::Failed;
+                task.note = Some(error);
+            });
             return Ok(());
         }
         waiting.push_back((number, Why::Retry(error.clone())));
@@ -958,6 +1040,27 @@ impl PlanRun {
             task.state = TaskRunState::Waiting;
             task.note = Some(format!("Failed once, so it runs again: {error}"));
         });
+        Ok(())
+    }
+
+    /// Have the coordinator look at what task `number` waits on: its
+    /// question, or why it keeps failing.
+    fn look(
+        &mut self,
+        number: u32,
+        at: &GroupContext<'_>,
+        recovering: &mut Recovering,
+    ) -> Result<()> {
+        let progress = self
+            .progress
+            .tasks
+            .get(&number)
+            .cloned()
+            .unwrap_or_default();
+        match progress.question.clone() {
+            Some(question) => self.route_question(number, question, at, recovering)?,
+            None => self.start_recovery(number, &progress, at, recovering),
+        }
         Ok(())
     }
 
@@ -1001,7 +1104,7 @@ impl PlanRun {
                 failing.root = own.root;
             }
             let outcome = recover::recover(&coordinator, &plan, &failing, &limits).await;
-            (number, outcome)
+            (number, Look::Failure(outcome))
         }));
     }
 
@@ -1080,7 +1183,8 @@ impl PlanRun {
     /// The run pauses while the coordinator looks at failed tasks: their
     /// looks end unanswered, to start again when the plan carries on.
     fn let_go_of_looks(&mut self) {
-        for number in std::mem::take(&mut self.looking) {
+        let left = std::mem::take(&mut self.to_look);
+        for number in std::mem::take(&mut self.looking).into_iter().chain(left) {
             self.set_task(number, |task| {
                 task.note = Some("The coordinator looks at it when the plan carries on".to_owned());
             });
@@ -1625,6 +1729,15 @@ impl PlanRun {
     /// Wait for the answer to `card`, handling everything else meanwhile.
     /// `None` when the plan is paused or stopped first.
     async fn wait_for(&mut self, card: u64) -> Result<Option<usize>> {
+        self.wait_for_among(card, &mut VecDeque::new()).await
+    }
+
+    /// [`Self::wait_for`], while other cards can send tasks to `waiting`.
+    async fn wait_for_among(
+        &mut self,
+        card: u64,
+        waiting: &mut VecDeque<(u32, Why)>,
+    ) -> Result<Option<usize>> {
         loop {
             if let Some((answered, choice)) = self.answered.take()
                 && answered == card
@@ -1639,7 +1752,7 @@ impl PlanRun {
                 .recv()
                 .await
                 .context("The plan's controls closed")?;
-            self.handle(control, &mut VecDeque::new())?;
+            self.handle(control, waiting)?;
         }
     }
 
@@ -1656,6 +1769,7 @@ impl PlanRun {
                 self.record(RunEvent::TaskStarted { task, thread })?;
                 self.sync_task(task);
             }
+            Control::Spent { thread, cost } => self.thread_spent(thread, cost)?,
             Control::Ask {
                 task,
                 question,
@@ -1740,6 +1854,9 @@ impl PlanRun {
                 2 => self.drop_task(task)?,
                 _ => self.stopping = true,
             },
+            CardAction::Question(task, question) => {
+                self.answer_question(task, &question, choice, "You", None, waiting)?;
+            }
             CardAction::Blocking => self.answered = Some((card, choice)),
         }
         Ok(())
@@ -1856,24 +1973,48 @@ impl PlanRun {
     /// edit that can't be made, such as while they have it half rewritten,
     /// is left out rather than stopping the run.
     fn edit_plan(&self, edit: impl FnOnce(&str) -> std::result::Result<String, String>) {
-        let saved = (|| -> Result<()> {
-            let text = std::fs::read_to_string(&self.markdown)?;
-            let edited = edit(&text).map_err(anyhow::Error::msg)?;
-            let dir = self
-                .markdown
-                .parent()
-                .context("The plan file has no folder")?;
-            let file = tempfile::NamedTempFile::new_in(dir)?;
-            std::fs::write(file.path(), edited)?;
-            if let Ok(meta) = std::fs::metadata(&self.markdown) {
-                let _ = std::fs::set_permissions(file.path(), meta.permissions());
-            }
-            file.persist(&self.markdown).map_err(|error| error.error)?;
-            Ok(())
-        })();
-        if let Err(error) = saved {
+        if let Err(error) = self.write_plan_text(edit) {
             tracing::warn!(%error, "could not update the plan file");
         }
+    }
+
+    /// Change something the plan's trust covers, for the person: a plan they
+    /// trust stays trusted, and one they don't isn't by this.
+    fn edit_keeping_trust(
+        &self,
+        edit: impl FnOnce(&str) -> std::result::Result<String, String>,
+    ) -> Result<()> {
+        let (workspace, slug) = (&self.request.workspace, &self.request.slug);
+        let trust = self
+            .host
+            .trust
+            .as_ref()
+            .filter(|trust| trust.is_trusted(workspace, slug).unwrap_or(false));
+        self.write_plan_text(edit)?;
+        match trust {
+            Some(trust) => trust.trust(workspace, slug),
+            None => Ok(()),
+        }
+    }
+
+    /// Change the plan file in place, or say why it couldn't.
+    fn write_plan_text(
+        &self,
+        edit: impl FnOnce(&str) -> std::result::Result<String, String>,
+    ) -> Result<()> {
+        let text = std::fs::read_to_string(&self.markdown)?;
+        let edited = edit(&text).map_err(anyhow::Error::msg)?;
+        let dir = self
+            .markdown
+            .parent()
+            .context("The plan file has no folder")?;
+        let file = tempfile::NamedTempFile::new_in(dir)?;
+        std::fs::write(file.path(), edited)?;
+        if let Ok(meta) = std::fs::metadata(&self.markdown) {
+            let _ = std::fs::set_permissions(file.path(), meta.permissions());
+        }
+        file.persist(&self.markdown).map_err(|error| error.error)?;
+        Ok(())
     }
 
     /// Add a progress note with this computer's local time.
@@ -2054,6 +2195,8 @@ fn status_of(
         cards: Vec::new(),
         error: progress.error.clone(),
         note: progress.note.clone(),
+        cost: progress.cost(),
+        budget_micros: plan.front_matter.budget.map(budget::micros),
     }
 }
 

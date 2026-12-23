@@ -248,6 +248,7 @@ impl App<'_> {
             PlanKeyAction::Flash(message) => self.flash(message),
             PlanKeyAction::RetryDraft(draft) => self.plan_draft_action(&draft, true).await?,
             PlanKeyAction::DismissDraft(draft) => self.plan_draft_action(&draft, false).await?,
+            PlanKeyAction::Revise(slug) => self.revise_draft(&slug).await?,
             PlanKeyAction::StartRun(slug) => self.start_plan_run(&slug).await?,
             PlanKeyAction::StartTrusted(slug) => self.start_trusted_plan_run(&slug).await?,
             PlanKeyAction::PauseRun(slug) => self.pause_plan_run(&slug).await?,

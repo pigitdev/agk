@@ -1006,6 +1006,7 @@ impl FrameworkRunner {
                                 verdict: GoalVerdict::Unchecked,
                                 reason: "The goal needs a plan".to_owned(),
                                 follow_up: String::new(),
+                                usage: None,
                             });
                         }
                         agenkitty_run::goal::check(&kit, &model, &goal, "", messages).await

@@ -12,9 +12,10 @@ use futures::future::BoxFuture;
 use tokio::sync::{mpsc, oneshot};
 
 use super::engine::Control;
+use super::questions::TaskQuestion;
 use agenkitty_run::{
-    AgentHarness, AgentTurn, Attempt, Completed, GoalOutcome, Line, Question, TurnEvents,
-    Workspaces,
+    AgentHarness, AgentTurn, Attempt, Completed, GoalOutcome, Line, Question, ThreadCost,
+    TurnEvents, Workspaces,
 };
 
 /// What worker threads are saved as.
@@ -32,6 +33,11 @@ and commits the work when your group is done.
 work, a file or command the task needs that isn't there, or access you \
 don't have, don't work around it: reply with a first line that starts with \
 \"BLOCKED:\" and says what, so the person can fix it.
+- If the task needs a decision that neither it nor the plan makes, don't \
+guess: reply with a first line that starts with \"QUESTION:\" and asks it, \
+then at least two choices as a numbered list, one to a line. When a choice \
+deletes data, changes a public API or adds a dependency, start with \
+\"CRITICAL QUESTION:\" instead. You carry on once it's answered.
 - If you can't do the task for another reason, reply with a first line that \
 starts with \"FAILED:\" and says why.";
 
@@ -74,6 +80,11 @@ pub(super) enum Why {
     Retry(String),
     /// The run stopped while it worked.
     CarryOn,
+    /// Its question was answered.
+    Answered {
+        question: String,
+        answer: String,
+    },
 }
 
 /// One task, as its worker gets it.
@@ -94,6 +105,8 @@ pub(super) struct Job {
     /// What the tasks before it reported, one line each, such as what a
     /// task that only read found.
     pub earlier: Vec<String>,
+    /// What was decided since the run last read the plan.
+    pub decided: Vec<String>,
     /// Its first attempt conflicted with the rest of its group, which is on
     /// the branch now: the branch that keeps that attempt, and the files.
     pub set_aside: Option<(Option<String>, Vec<String>)>,
@@ -172,6 +185,11 @@ pub(super) async fn work(crew: Arc<Crew>, job: Job) -> Result<Finished> {
 /// failed or is blocked.
 fn reply_outcome(reply: &agenkitty_run::AgentReply) -> Result<()> {
     let text = reply.text.trim_start();
+    match TaskQuestion::read(text) {
+        Some(Ok(question)) => return Err(question.into()),
+        Some(Err(error)) => return Err(Blocked(format!("{error:#}")).into()),
+        None => {}
+    }
     if let Some(reason) = text.strip_prefix("BLOCKED:") {
         return Err(Blocked(reason.trim().to_owned()).into());
     }
@@ -191,11 +209,11 @@ fn prompt(crew: &Crew, job: &Job) -> String {
     match (&job.why, &job.thread) {
         // An attempt whose agent never started left no thread to go back
         // to, so the task starts afresh, told why.
-        (Why::Fresh, _) | (Why::Retry(_), None) => {
+        (Why::Fresh, _) | (Why::Retry(_) | Why::Answered { .. }, None) => {
             let mut prompt = format!("Plan: {}\n\nGoal:\n{}\n", crew.plan_title, crew.goal.trim());
-            if !crew.decisions.is_empty() {
+            if !crew.decisions.is_empty() || !job.decided.is_empty() {
                 prompt.push_str("\nDecided already:\n");
-                for decision in &crew.decisions {
+                for decision in crew.decisions.iter().chain(&job.decided) {
                     prompt.push_str("- ");
                     prompt.push_str(decision);
                     prompt.push('\n');
@@ -241,8 +259,18 @@ fn prompt(crew: &Crew, job: &Job) -> String {
                     "\nAn earlier attempt at this task failed:\n{error}\n"
                 ));
             }
+            if let Why::Answered { question, answer } = &job.why {
+                prompt.push_str(&format!(
+                    "\nAn earlier attempt at this task asked: {question}\nThe answer: {answer}\n"
+                ));
+            }
             prompt
         }
+        (Why::Answered { question, answer }, Some(_)) => format!(
+            "You asked about task {}: {question}\nThe answer: {answer}\n\nCarry on with the \
+             task and finish it: {}",
+            job.number, job.title
+        ),
         (Why::Retry(error), Some(_)) => format!(
             "Your last attempt at task {} failed:\n{error}\n\nYour worktree still has the \
              changes you made. Do the task again: {}",
@@ -283,6 +311,13 @@ impl TurnEvents for TaskEvents {
         let _ = self.control.send(Control::Started {
             task: self.task,
             thread,
+        });
+    }
+
+    fn spent(&self, thread: &str, cost: ThreadCost) {
+        let _ = self.control.send(Control::Spent {
+            thread: thread.to_owned(),
+            cost,
         });
     }
 

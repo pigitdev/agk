@@ -11,7 +11,8 @@ mod tests;
 
 pub use answer::answer_question_in_text;
 pub use edit::{
-    add_progress_in_text, set_field_in_text, set_front_matter_in_text, set_task_mark_in_text,
+    add_decision_in_text, add_progress_in_text, clear_field_in_text, set_field_in_text,
+    set_front_matter_in_text, set_task_mark_in_text,
 };
 pub use model::{
     AnswersPolicy, CoordinatorSpec, Decision, GOAL_PLAN_TOOL, NOTE_META, OpenQuestion,
@@ -26,5 +27,6 @@ pub use model::{
 pub use parse::parse;
 pub use print::{print, print_front_matter};
 pub use run_status::{
-    CheckRunState, PlanRunStatus, RunCard, RunState, RunStep, RunTask, TaskMark, TaskRunState,
+    CheckRunState, PlanRunStatus, RunCard, RunCost, RunState, RunStep, RunTask, TaskMark,
+    TaskRunState, dollars,
 };

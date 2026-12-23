@@ -672,7 +672,15 @@ impl Agent {
             return error(id, -32602, "Create or load the session first");
         };
         let answer = if method == PLAN_PLANNING_REQUEST {
-            planning::set_planning(&session.runner, &session.options, session_id, id, params).await
+            planning::set_planning(
+                &self.options,
+                &session.runner,
+                &session.options,
+                session_id,
+                id,
+                params,
+            )
+            .await
         } else {
             planning::start(
                 &self.options,

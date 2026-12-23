@@ -68,6 +68,8 @@ pub(crate) enum PlanKeyAction {
     Flash(String),
     RetryDraft(String),
     DismissDraft(String),
+    /// Plan on with this draft in the session.
+    Revise(String),
     /// Start the plan, or carry on its run.
     StartRun(String),
     /// Start a plan from elsewhere, which the person held `s` to trust.
@@ -360,6 +362,18 @@ impl PlanPane {
         }
     }
 
+    /// `r`: plan on with a draft, from the composer.
+    fn revise(&mut self, slug: String, drafted: bool) -> PlanKeyAction {
+        if !drafted || self.runs.contains_key(&slug) {
+            return PlanKeyAction::Flash(
+                "Only a plan that hasn't started can go back to planning".to_owned(),
+            );
+        }
+        self.focused = false;
+        self.zoomed = false;
+        PlanKeyAction::Revise(slug)
+    }
+
     pub(crate) fn key(&mut self, key: KeyEvent, workspace: &Path) -> PlanKeyAction {
         if key.kind != KeyEventKind::Press {
             return PlanKeyAction::None;
@@ -420,6 +434,16 @@ impl PlanPane {
                     self.focused = false;
                     self.zoomed = false;
                     PlanKeyAction::NewPlan
+                }
+                KeyCode::Char('r') if plain => {
+                    let Some(entry) = selected
+                        .checked_sub(1)
+                        .and_then(|index| self.entries.get(index))
+                    else {
+                        return PlanKeyAction::None;
+                    };
+                    let (slug, drafted) = (entry.slug.clone(), is_draft(entry));
+                    self.revise(slug, drafted)
                 }
                 KeyCode::Char('d') if plain => {
                     let Some(entry) = selected
@@ -566,6 +590,10 @@ impl PlanPane {
                     PlanViewTab::Script => PlanKeyAction::EditPlan(entry.path.with_extension("js")),
                     PlanViewTab::Run => PlanKeyAction::None,
                 },
+                KeyCode::Char('r') if plain && *view != PlanViewTab::Run => {
+                    let (slug, drafted) = (slug.clone(), is_draft(entry));
+                    self.revise(slug, drafted)
+                }
                 KeyCode::Char('s') if plain && *view != PlanViewTab::Run => {
                     let slug = slug.clone();
                     if let Some(why) = start_refusal(entry, self.runs.get(&slug)) {
@@ -685,6 +713,14 @@ impl PlanPane {
             None => PlanKeyAction::None,
         }
     }
+}
+
+/// Whether the plan is still a draft, which planning can go on with.
+pub(super) fn is_draft(entry: &PlanEntry) -> bool {
+    entry
+        .content
+        .as_ref()
+        .is_ok_and(|plan| plan.front_matter.state == PlanState::Planning)
 }
 
 /// Why `s` can't start the plan now, if it can't.

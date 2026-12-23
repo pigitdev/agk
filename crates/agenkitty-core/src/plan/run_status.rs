@@ -136,6 +136,28 @@ pub struct RunCard {
     pub choices: Vec<String>,
 }
 
+/// What a run has cost so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunCost {
+    /// In millionths of a US dollar.
+    pub micros: u64,
+    /// Some of what it used has no known price, so it cost more than this.
+    #[serde(default)]
+    pub unpriced: bool,
+}
+
+/// Millionths of a US dollar as people write them, in as many decimals as a
+/// small amount needs.
+pub fn dollars(micros: u64) -> String {
+    let amount = micros as f64 / 1_000_000.0;
+    if micros > 0 && micros < 10_000 {
+        format!("${amount:.4}")
+    } else {
+        format!("${amount:.2}")
+    }
+}
+
 /// A plan run, whole.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -158,14 +180,58 @@ pub struct PlanRunStatus {
     /// it carries on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default)]
+    pub cost: RunCost,
+    /// What the plan may spend, in millionths of a US dollar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_micros: Option<u64>,
 }
 
 impl PlanRunStatus {
+    /// How far the run is and what it cost: `2 of 9 · $3.10 of $5.00`. A cost
+    /// that leaves something out ends in `+`, and one agk can't tell at all
+    /// isn't shown.
+    pub fn tally(&self) -> String {
+        let counted = self
+            .tasks
+            .iter()
+            .filter(|task| task.state != TaskRunState::Dropped);
+        let taken = counted
+            .clone()
+            .filter(|task| task.state == TaskRunState::Taken)
+            .count();
+        let mut tally = format!("{taken} of {}", counted.count());
+        if self.cost.micros > 0 {
+            tally.push_str(" · ");
+            tally.push_str(&dollars(self.cost.micros));
+            if self.cost.unpriced {
+                tally.push('+');
+            }
+            if let Some(budget) = self.budget_micros {
+                tally.push_str(" of ");
+                tally.push_str(&dollars(budget));
+            }
+        }
+        tally
+    }
+
     /// How many agents are at work.
     pub fn working(&self) -> usize {
         self.tasks
             .iter()
             .filter(|task| task.state == TaskRunState::Working)
             .count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_amounts_keep_their_digits() {
+        assert_eq!(dollars(0), "$0.00");
+        assert_eq!(dollars(1_200), "$0.0012");
+        assert_eq!(dollars(3_100_000), "$3.10");
     }
 }

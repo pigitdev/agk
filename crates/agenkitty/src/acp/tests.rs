@@ -1790,6 +1790,40 @@ async fn planning_drafts_with_plan_write_and_start_works_a_one_task_goal_here() 
     let runner = agent.sessions[&id].runner.clone();
     assert!(!runner.session_planning(&id).await.unwrap());
 
+    // A draft another session left is taken up here by its name.
+    let path = root.join(PLANS_DIR).join("retry-jitter.md");
+    let theirs = saved.replace(&format!("session: {id}"), "session: another");
+    std::fs::write(&path, &theirs).unwrap();
+    for (draft, taken) in [
+        ("not-there", false),
+        ("../escape", false),
+        ("retry-jitter", true),
+    ] {
+        let again = ask(
+            &mut agent,
+            PLAN_PLANNING_REQUEST,
+            json!({"sessionId": id, "on": true, "draft": draft}),
+        )
+        .await;
+        assert_eq!(again["result"]["planning"] == true, taken, "{again}");
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+    std::fs::write(&path, saved.replace("state: planning", "state: paused")).unwrap();
+    let refused = ask(
+        &mut agent,
+        PLAN_PLANNING_REQUEST,
+        json!({"sessionId": id, "on": true, "draft": "retry-jitter"}),
+    )
+    .await;
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("hasn't started"),
+        "{refused}"
+    );
+    std::fs::write(&path, &saved).unwrap();
+
     // A draft of one task becomes the session's goal, and its brief the turn.
     let started = ask(&mut agent, PLAN_START_REQUEST, json!({"sessionId": id})).await;
     assert_eq!(started["result"]["mode"], "here", "{started}");

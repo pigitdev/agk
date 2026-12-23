@@ -17,6 +17,8 @@ use crate::text::safe_text;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PlanningAsk {
     On,
+    /// On, with a draft from the list.
+    Revise,
     Off,
     Start,
 }
@@ -44,6 +46,19 @@ impl App<'_> {
             self.tray = draft.tray;
             self.report_send_error(error);
         }
+        Ok(())
+    }
+
+    /// `r` on a draft: plan on with it here, whichever session drafted it.
+    pub(super) async fn revise_draft(&mut self, slug: &str) -> Result<()> {
+        let Some(client) = self.client.as_mut() else {
+            self.flash("Open a session from /accounts to plan");
+            return Ok(());
+        };
+        let id = client
+            .plan_run(PLAN_PLANNING_REQUEST, json!({"on": true, "draft": slug}))
+            .await?;
+        self.planning_request = Some((id, PlanningAsk::Revise));
         Ok(())
     }
 
@@ -96,7 +111,7 @@ impl App<'_> {
         if let Some(client) = self.client.as_mut() {
             client.planning = result["planning"]
                 .as_bool()
-                .unwrap_or(ask == PlanningAsk::On);
+                .unwrap_or(matches!(ask, PlanningAsk::On | PlanningAsk::Revise));
             if ask == PlanningAsk::Start {
                 client.planning = false;
             }
@@ -104,6 +119,7 @@ impl App<'_> {
         self.apply_configuration(result);
         match ask {
             PlanningAsk::On => {}
+            PlanningAsk::Revise => self.flash("Planning again · say what to change"),
             PlanningAsk::Off => match result["draft"].as_str() {
                 Some(_) => self.flash("Left planning · the draft waits in /plan"),
                 None => self.flash("Left planning"),

@@ -698,6 +698,11 @@ impl<T: DeserializeOwned + JsonSchema> AiStructured<T> {
 
     /// Generate and validate typed structured output.
     pub async fn generate_structured(self) -> AgenkitResult<T> {
+        Ok(self.generate_structured_with_usage().await?.0)
+    }
+
+    /// Generate typed structured output plus its token usage.
+    pub async fn generate_structured_with_usage(self) -> AgenkitResult<(T, Option<Usage>)> {
         // The real JSON Schema for `T` — providers that support it constrain
         // generation; others fall back to JSON mode + a prompt instruction.
         let schema = json_schema_for::<T>();
@@ -711,9 +716,10 @@ impl<T: DeserializeOwned + JsonSchema> AiStructured<T> {
                 AgenkitError::validation("model did not return JSON for a structured request")
             })?;
 
-        serde_json::from_value(value).map_err(|err| {
+        let output = serde_json::from_value(value).map_err(|err| {
             AgenkitError::validation(format!("structured output did not match schema: {err}"))
-        })
+        })?;
+        Ok((output, response.usage))
     }
 
     /// Generate structured output while streaming Genkit-style partial objects

@@ -18,7 +18,7 @@ pub(crate) use drafts::{
 };
 pub(crate) use hand_off::{drafting_prompt, goal_tools, ready_draft};
 pub(crate) use planning::{
-    check_draft, planning_system, planning_tools, session_draft, write_draft,
+    adopt_draft, check_draft, planning_system, planning_tools, session_draft, write_draft,
 };
 pub(crate) use run::PlanRuns;
 pub use trust::PlanTrust;

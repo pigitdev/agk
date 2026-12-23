@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use agenkitty_core::plan::{
-    PLAN_WRITE_TOOL, PLANS_DIR, Plan, PlanState, is_valid_slug, parse, print, slugify,
+    PLAN_WRITE_TOOL, PLANS_DIR, Plan, PlanState, is_valid_slug, parse, print, set_field_in_text,
+    slugify,
 };
 use agenkitty_core::policy::ToolMode;
 use agenkitty_core::{PolicyEvaluator, ToolProfile, body_looks_like_secret};
@@ -124,6 +125,39 @@ fn draft_of(workspace: &Path, slug: &str, session: &str) -> Option<Plan> {
     (plan.front_matter.state == PlanState::Planning
         && plan.front_matter.session.as_deref() == Some(session))
     .then_some(plan)
+}
+
+/// Make the draft `slug` the one the session `session` plans on, whichever
+/// session drafted it. A trusted draft stays trusted, and one that isn't
+/// doesn't become so.
+pub(crate) fn adopt_draft(
+    workspace: &Path,
+    slug: &str,
+    session: &str,
+    trust: Option<&super::PlanTrust>,
+) -> Result<()> {
+    ensure!(is_valid_slug(slug), "A plan name is required");
+    let path = plans_dir_inside(workspace)?.join(format!("{slug}.md"));
+    ensure!(
+        !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()),
+        "{} is a symbolic link",
+        path.display()
+    );
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("Could not read {}", path.display()))?;
+    let plan = parse(&text).map_err(|error| anyhow!("The plan doesn't read: {error}"))?;
+    ensure!(
+        plan.front_matter.state == PlanState::Planning,
+        "Only a plan that hasn't started can go back to planning"
+    );
+    let trusted = trust.filter(|trust| trust.is_trusted(workspace, slug).unwrap_or(false));
+    let edited = set_field_in_text(&text, "session", session).map_err(anyhow::Error::msg)?;
+    // Written even when nothing changes: the session's draft is its newest.
+    replace(&path, &edited)?;
+    match trusted {
+        Some(trust) => trust.trust(workspace, slug),
+        None => Ok(()),
+    }
 }
 
 /// The session's newest draft, by its name.

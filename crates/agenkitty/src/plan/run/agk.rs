@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use agenkitty_core::{ApprovalDecision, ApprovalRequest, FrameworkEventKind, ToolProfile};
 use agk::server::{ToolCall, ToolDecision, ToolEnded};
-use agk_core::ThinkingLevel;
+use agk_core::{CostEstimate, SessionUsage, ThinkingLevel};
 use anyhow::{Context as _, Result, bail};
 use futures::future::BoxFuture;
 
@@ -18,7 +18,7 @@ use crate::tools::default_fs_read_only_tool_ids;
 use crate::tools::session::redact_text;
 
 use agenkitty_run::{
-    AgentHarness, AgentReply, AgentTurn, GoalOutcome, Question, TurnEvents, Unstarted,
+    AgentHarness, AgentReply, AgentTurn, GoalOutcome, Question, ThreadCost, TurnEvents, Unstarted,
 };
 
 /// Files of the project's own settings that a worktree gets a copy of, so an
@@ -110,6 +110,9 @@ impl AgentHarness for AgkHarness {
             options.thread_id = Some(thread.clone());
             options.prompt = turn.prompt;
             let report = runner.run_prompt(options).await?;
+            if let Some(cost) = thread_cost(&report) {
+                events.spent(&thread, cost);
+            }
             if report.failed() {
                 let message = report
                     .events
@@ -151,6 +154,35 @@ impl AgentHarness for AgkHarness {
             }
         })
     }
+}
+
+/// What the turn's thread has cost, from the usage the turn ended with.
+fn thread_cost(report: &AgentRunReport) -> Option<ThreadCost> {
+    let usage: SessionUsage = report
+        .events
+        .iter()
+        .rev()
+        .find(|event| event.kind == FrameworkEventKind::SessionUsage)
+        .and_then(|event| {
+            serde_json::from_value(event.payload.as_ref()?.get("usage")?.clone()).ok()
+        })?;
+    let micros = usage
+        .cost
+        .as_ref()
+        .map_or(0, |cost| (cost.amount * 1_000_000.0).round() as u64);
+    let unpriced = |cost: Option<&CostEstimate>, used: u64| cost.is_none() && used > 0;
+    Some(ThreadCost {
+        micros,
+        unpriced: unpriced(
+            usage.cost.as_ref(),
+            usage.turns.total() + usage.compaction.total(),
+        ) || usage.last_turn.as_ref().is_some_and(|turn| {
+            unpriced(
+                turn.cost.as_ref(),
+                turn.generation.total() + turn.compaction.total(),
+            )
+        }),
+    })
 }
 
 /// How the turn's last goal check went, if it had one.

@@ -809,6 +809,9 @@ pub struct GoalCheck {
     /// The next user message when the goal doesn't hold yet: what is
     /// missing, for the agent to carry on with.
     pub follow_up: String,
+    /// The model the check asked and what it used, which the turn's usage
+    /// and cost count. `None` when it asked none.
+    pub usage: Option<(ModelRef, Usage)>,
 }
 
 /// A handle to cancel a running turn. Cancellation interrupts provider work and
@@ -1191,7 +1194,14 @@ impl AgentLoop {
                                 verdict: GoalVerdict::Unchecked,
                                 reason: error.to_string(),
                                 follow_up: String::new(),
+                                usage: None,
                             });
+                            if let Some((model, usage)) = &check.usage {
+                                let priced = self.inner.models.resolve(model).await;
+                                let cost = priced
+                                    .and_then(|model| model.pricing.as_ref()?.cost_micros(usage));
+                                observer.charge(*usage, cost);
+                            }
                             let _ = events.send(AgentEvent::GoalChecked {
                                 verdict: check.verdict,
                                 reason: check.reason,
@@ -1338,6 +1348,17 @@ struct RuntimeObserver<'a> {
 }
 
 impl RuntimeObserver<'_> {
+    /// Count a model call toward the turn's usage and cost.
+    fn charge(&self, usage: Usage, cost_micros: Option<u64>) {
+        if let Ok(mut total) = self.turn_usage.lock() {
+            total.usage = total.usage.merge(usage);
+            if let Some(cost) = cost_micros {
+                total.cost_micros =
+                    Some(total.cost_micros.unwrap_or_default().saturating_add(cost));
+            }
+        }
+    }
+
     fn ended(&self, call: &ToolCall, outcome: ToolOutcome) {
         if let Some(ended) = &self.ended {
             ended
@@ -1382,14 +1403,8 @@ impl LoopObserver for RuntimeObserver<'_> {
         usage: Option<Usage>,
         cost_micros: Option<u64>,
     ) {
-        if let Some(u) = usage
-            && let Ok(mut total) = self.turn_usage.lock()
-        {
-            total.usage = total.usage.merge(u);
-            if let Some(cost) = cost_micros {
-                total.cost_micros =
-                    Some(total.cost_micros.unwrap_or_default().saturating_add(cost));
-            }
+        if let Some(usage) = usage {
+            self.charge(usage, cost_micros);
         }
         self.trace.model_response(step, model, usage, cost_micros);
     }
@@ -3445,12 +3460,14 @@ mod tests {
                             verdict: GoalVerdict::NotYet,
                             reason: "the tests haven't run".to_owned(),
                             follow_up: "Run the tests.".to_owned(),
+                            usage: Some((ModelRef::new("local/checker"), Usage::new(100, 7))),
                         }
                     } else {
                         GoalCheck {
                             verdict: GoalVerdict::Met,
                             reason: "they pass".to_owned(),
                             follow_up: String::new(),
+                            usage: Some((ModelRef::new("local/checker"), Usage::new(100, 7))),
                         }
                     })
                 })
@@ -3467,6 +3484,11 @@ mod tests {
             })
             .collect();
         assert_eq!(verdicts, [GoalVerdict::NotYet, GoalVerdict::Met]);
+        let usage = session.usage_snapshot().await.unwrap().turns;
+        assert!(
+            usage.input_tokens >= 200 && usage.output_tokens >= 14,
+            "both checks count toward the session's usage: {usage:?}"
+        );
         let history = session.history().await.unwrap();
         let texts: Vec<_> = history.iter().map(|m| m.content.as_text()).collect();
         assert_eq!(texts, ["first", "answer", "Run the tests.", "answer"]);

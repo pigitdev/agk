@@ -18,6 +18,7 @@ use crate::selection::{Join, RowCopy};
 use crate::surface;
 use crate::text::{safe_text, width::display_width};
 use crate::transcript::highlight::code_lines;
+use crate::ui::section::pad_between;
 
 use super::click::PaneClick;
 use super::state::PlanViewTab;
@@ -157,10 +158,14 @@ pub(super) fn build_run_lines(
         return finish(lines, targets);
     };
     if let Some(branch) = &run.branch {
-        lines.push(Line::styled(
-            surface::fit(&safe_text(branch), w),
+        let tally = run.tally();
+        let room = w.saturating_sub(display_width(&tally) + 1);
+        let mut row = vec![Span::styled(
+            surface::fit(&safe_text(branch), room),
             surface::quiet(),
-        ));
+        )];
+        pad_between(&mut row, vec![Span::styled(tally, surface::quiet())], width);
+        lines.push(Line::from(row));
     }
     let before = lines.len();
     super::timeline::agent_lines(&mut lines, run, w, now_ms());

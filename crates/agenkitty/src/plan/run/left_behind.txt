@@ -12,12 +12,15 @@ refs/heads/plan/three.t2.try1
 The log:
 {"base":"<commit>","branch":"plan/three","event":"started","profile":"auto","session":"session-1","worktrees":"<root>/data/worktrees/repo-<key>/three"}
 {"event":"task_started","task":1,"thread":"<thread>"}
+{"event":"spent","micros":0,"thread":"<thread>","unpriced":true}
 {"commit":"<commit>","event":"task_finished","report":"Done.","task":1}
 {"event":"task_started","task":2,"thread":"<thread>"}
+{"event":"spent","micros":0,"thread":"<thread>","unpriced":true}
 {"commit":"<commit>","event":"task_finished","report":"Done.","task":2}
 {"commit":"<commit>","event":"group_part_taken","group":"A","tasks":[1]}
 {"event":"task_set_aside","files":["shared.txt"],"saved":"plan/three.t2.try1","task":2}
 {"event":"task_started","task":2,"thread":"<thread>"}
+{"event":"spent","micros":0,"thread":"<thread>","unpriced":true}
 {"commit":"<commit>","event":"task_finished","report":"Done.","task":2}
 {"commit":"<commit>","event":"group_taken","group":"A","tasks":[2]}
 {"command":"test -f one.txt","event":"check_failed","log":"<root>/data/worktrees/repo-<key>/three/check-2.log","step":1}
@@ -25,9 +28,12 @@ The log:
 {"card":1,"choice":"Run it again","event":"answered"}
 {"command":"test -f one.txt","event":"check_passed","step":1}
 {"event":"task_started","task":3,"thread":"<thread>"}
+{"event":"spent","micros":0,"thread":"<thread>","unpriced":true}
 {"commit":"<commit>","event":"task_finished","report":"Done.","task":3}
 {"commit":"<commit>","event":"group_taken","group":"B","tasks":[3]}
 {"event":"task_started","task":4,"thread":"<thread>"}
+{"event":"spent","micros":0,"thread":"<thread>","unpriced":true}
 {"commit":"<commit>","event":"task_finished","report":"Done.","task":4}
 {"commit":"<commit>","event":"group_taken","group":"C","tasks":[4]}
+{"event":"spent","micros":0,"thread":"<thread>","unpriced":true}
 {"event":"done"}

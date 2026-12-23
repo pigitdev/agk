@@ -6,6 +6,7 @@
 //! edit is parsed again before it is returned, so a file is never written in
 //! a shape that wouldn't read back.
 
+use super::answer::add_decision;
 use super::model::{Plan, PlanFrontMatter, TaskStatus};
 use super::parse;
 
@@ -58,6 +59,31 @@ pub fn set_field_in_text(source: &str, key: &str, value: &str) -> Result<String,
     }
     let edited = lines.concat();
     reparse(&edited)?;
+    Ok(edited)
+}
+
+/// Take the top-level front matter field `key`, one line long, out.
+pub fn clear_field_in_text(source: &str, key: &str) -> Result<String, String> {
+    let mut lines = lines_of(source);
+    let (start, close) = front_matter(&lines).ok_or("The plan has no front matter")?;
+    let prefix = format!("{key}:");
+    if let Some(at) = (start..close).find(|at| lines[*at].starts_with(&prefix)) {
+        lines.remove(at);
+    }
+    let edited = lines.concat();
+    reparse(&edited)?;
+    Ok(edited)
+}
+
+/// Add `decision`, a whole `- ` bullet on one line, under `## Decisions`.
+pub fn add_decision_in_text(source: &str, decision: &str) -> Result<String, String> {
+    let mut lines = lines_of(source);
+    add_decision(&mut lines, &format!("{}\n", decision.trim_end()));
+    let edited = lines.concat();
+    let before = reparse(source)?.decisions.len();
+    if reparse(&edited)?.decisions.len() != before + 1 {
+        return Err("The decision couldn't be added safely".to_owned());
+    }
     Ok(edited)
 }
 

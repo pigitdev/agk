@@ -295,7 +295,14 @@ pub(crate) fn prepare_command(
                 setrlimit(Resource::RLIMIT_FSIZE, bytes, bytes).map_err(errno_to_io)?;
             }
             if let Some(count) = limits.max_processes {
-                setrlimit(Resource::RLIMIT_NPROC, count, count).map_err(errno_to_io)?;
+                // nix has no RLIMIT_NPROC on macOS.
+                rustix::process::setrlimit(
+                    rustix::process::Resource::Nproc,
+                    rustix::process::Rlimit {
+                        current: Some(count),
+                        maximum: Some(count),
+                    },
+                )?;
             }
             // Block ptrace / `/proc/<pid>/mem` reads of this process's memory
             // (defense in depth alongside RLIMIT_CORE=0, so secrets in the child
@@ -545,6 +552,40 @@ mod tests {
                 .any(|(k, v)| k == "HTTP_PROXY" && v == Some(want)),
             "HTTP_PROXY should be injected into the child env"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_cap_reaches_the_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical_root(dir.path()).unwrap();
+        let limits = ResourceLimits {
+            max_processes: Some(321),
+            ..ResourceLimits::default()
+        };
+        let (mut cmd, _cwd) = prepare_command(
+            &root,
+            &["cat".to_string(), "/proc/self/limits".to_string()],
+            false,
+            false,
+            None,
+            None,
+            &BTreeMap::new(),
+            "/usr/bin:/bin",
+            &limits,
+            &SandboxPolicy::unconfined(),
+            None,
+            None,
+        )
+        .unwrap();
+        let out = cmd.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("Max processes"))
+            .unwrap();
+        let caps: Vec<_> = line.split_whitespace().skip(2).take(2).collect();
+        assert_eq!(caps, ["321", "321"]);
     }
 
     #[test]
